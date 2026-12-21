@@ -10,13 +10,13 @@ export const SESSION_RESIDENCY_SECTION = 'sessionResidency';
 
 export const SessionResidencyConfigSchema = z
   .object({
-    idleTtlMs: z.number().int().min(0).max(2_147_483_647).optional().meta({ 'x-default-formula': '600000 ms (180000 ms inside a 4 GiB shared V8 pointer cage)' }),
-    maxLiveSessions: z.number().int().min(1).optional().meta({ 'x-default-formula': 'max(16, floor(totalmem / 128 MiB)), bounded to <= 24 inside a 4 GiB shared V8 pointer cage' }),
+    idleTtlMs: z.number().int().min(0).max(2_147_483_647).optional().meta({ 'x-default-formula': '1800000 ms (300000 ms inside a 4 GiB shared V8 pointer cage)' }),
+    maxLiveSessions: z.number().int().min(1).optional().meta({ 'x-default-formula': 'max(12, min(64, floor(totalmem / 512 MiB))), bounded to max(8, min(24, floor(min(totalmem, 4096 MiB) / 128 MiB))) inside a 4 GiB shared V8 pointer cage' }),
     minIdleMs: z.number().int().min(0).max(2_147_483_647).optional(),
-    sweepIntervalMs: z.number().int().min(1_000).max(2_147_483_647).optional(),
-    maxConcurrentRestores: z.number().int().min(1).optional().meta({ 'x-default-formula': 'CPU worker default: min(availableParallelism - 1, floor(totalmem / 4 / workerHeap)), at least 1 (<= 4 inside a 4 GiB shared V8 pointer cage)' }),
+    sweepIntervalMs: z.number().int().min(0).max(2_147_483_647).optional(),
+    maxConcurrentRestores: z.number().int().min(1).optional().meta({ 'x-default-formula': 'CPU worker default: max(1, min(8, availableParallelism - 1, floor(totalmem / 8 / workerHeap))) (<= 4 inside a 4 GiB shared V8 pointer cage)' }),
     maxQueuedRestores: z.number().int().min(0).optional().meta({ 'x-default-formula': 'max(128, availableParallelism * 16)' }),
-    maxResidentHeapBytes: z.number().int().min(0).optional().meta({ 'x-default-formula': 'max(256 MiB, floor(totalmem / 8 / MiB) MiB), bounded by 60% of the effective V8 heap (<= 1024 MiB and 45% of heap limit inside a 4 GiB shared V8 pointer cage)' }),
+    maxResidentHeapBytes: z.number().int().min(0).optional().meta({ 'x-default-formula': 'min(4096 MiB, max(256 MiB, floor(totalmem / 8 / MiB) MiB)), bounded by 60% of the effective V8 heap (<= 1024 MiB and 45% of heap limit inside a 4 GiB shared V8 pointer cage)' }),
     restoreTimeoutMs: z.number().int().min(5_000).max(2_147_483_647).optional(),
   })
   .strict();
@@ -24,10 +24,10 @@ export const SessionResidencyConfigSchema = z
 export type SessionResidencyConfig = z.infer<typeof SessionResidencyConfigSchema>;
 
 export const DEFAULT_SESSION_RESIDENCY_CONFIG: Required<SessionResidencyConfig> = {
-  idleTtlMs: isSharedPointerCage() ? 180_000 : 600_000,
+  idleTtlMs: isSharedPointerCage() ? 300_000 : 1_800_000,
   maxLiveSessions: RESOURCE_DEFAULTS.liveSessions,
-  minIdleMs: 60_000,
-  sweepIntervalMs: 30_000,
+  minIdleMs: 120_000,
+  sweepIntervalMs: 120_000,
   maxConcurrentRestores: RESOURCE_DEFAULTS.cpuWorkers,
   maxQueuedRestores: RESOURCE_DEFAULTS.queuedRestores,
   maxResidentHeapBytes: Math.min(

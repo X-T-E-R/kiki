@@ -395,18 +395,22 @@ export function useOlderHistoryPagination(
     const viewport = viewportRef.current;
     if (viewport === null || element === null) return;
 
-    const loadAtTop = () => {
-      if (!visibleRef.current || element.clientHeight <= 0 || !olderIntentRef.current) return;
+    const loadAtTop = (knownClientHeight?: number, knownScrollTop?: number) => {
+      if (!visibleRef.current || !olderIntentRef.current) return;
+      const cachedHeight = knownClientHeight ?? viewport.getCachedClientHeight?.() ?? 0;
+      const clientHeight = cachedHeight > 0 ? cachedHeight : element.clientHeight;
+      if (clientHeight <= 0) return;
       if (Date.now() - olderIntentAtRef.current > TRANSCRIPT_OLDER_INTENT_MS) {
         olderIntentRef.current = false;
         return;
       }
       const current = stateRef.current;
+      const scrollTop = knownScrollTop ?? element.scrollTop;
       if (
         olderInflightRef.current ||
         current.loadingOlder ||
         (!current.hasMoreHistory && current.olderError === undefined) ||
-        element.scrollTop > olderPrefetchDistance(element.clientHeight)
+        scrollTop > olderPrefetchDistance(clientHeight)
       ) {
         return;
       }
@@ -440,23 +444,23 @@ export function useOlderHistoryPagination(
         case 'touch':
         case 'key':
           recordIntent(nav.direction === 'up');
-          loadAtTop();
+          if (nav.direction === 'up') loadAtTop();
           break;
         case 'pointer':
           if (nav.onScrollbar) {
             recordIntent(nav.direction === 'up');
-            loadAtTop();
+            if (nav.direction === 'up') loadAtTop();
           }
           break;
         case 'scroll':
-          if (!nav.programmatic) loadAtTop();
+          if (!nav.programmatic) loadAtTop(nav.clientHeight, nav.top);
           break;
         case 'command':
           break;
       }
     });
 
-    const frame = requestAnimationFrame(loadAtTop);
+    const frame = requestAnimationFrame(() => { loadAtTop(); });
     return () => {
       cancelAnimationFrame(frame);
       unsub();

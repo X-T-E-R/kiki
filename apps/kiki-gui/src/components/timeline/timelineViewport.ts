@@ -89,6 +89,10 @@ export interface TimelineViewport {
   isProgrammaticScrollActive(): boolean;
   /** True when `scrollTop` matches the latest programmatic resize-adjustment write. */
   isAtProgrammaticResizeOffset(scrollTop: number): boolean;
+  /** Pure-JS check (zero layout read) for whether a programmatic resize offset is pending. */
+  hasPendingProgrammaticResize?(): boolean;
+  /** Latest ResizeObserver-cached viewport clientHeight (0 when unmeasured/hidden, zero DOM read). */
+  getCachedClientHeight?(): number;
   /** Monotonic generation counter incremented only by real user scroll/navigation intent. */
   getIntentId(): number;
   /** True when the scroll box currently has scrollable content overflowing the viewport. */
@@ -404,10 +408,10 @@ export function attachTimelineViewport(scrollNode: HTMLElement): TimelineViewpor
 
   const handleScroll = () => {
     if (!scrollNode.isConnected) return;
-    const clientHeight = scrollNode.clientHeight;
+    const clientHeight = hasNativeRo && viewportHeight > 0 ? viewportHeight : scrollNode.clientHeight;
     // Never sample a hidden/collapsed scroll box (content-visibility/display:none reports 0).
     if (clientHeight <= 0) return;
-    const clientWidth = scrollNode.clientWidth;
+    const clientWidth = hasNativeRo && viewportWidth > 0 ? viewportWidth : scrollNode.clientWidth;
     const top = scrollNode.scrollTop;
     const scrollHeight = scrollNode.scrollHeight;
     const maxScroll = Math.max(0, scrollHeight - clientHeight);
@@ -505,7 +509,11 @@ export function attachTimelineViewport(scrollNode: HTMLElement): TimelineViewpor
         ?? scrollNode.clientHeight;
       const nextWidth = (entryWidth !== undefined && entryWidth > 0 ? entryWidth : undefined)
         ?? scrollNode.clientWidth;
-      if (nextHeight <= 0) return;
+      if (nextHeight <= 0) {
+        viewportHeight = 0;
+        viewportWidth = 0;
+        return;
+      }
       if (viewportHeight === 0) {
         viewportHeight = nextHeight;
         if (nextWidth > 0) viewportWidth = nextWidth;
@@ -667,6 +675,9 @@ export function attachTimelineViewport(scrollNode: HTMLElement): TimelineViewpor
       lastProgrammaticCause === 'resize' &&
       lastProgrammaticTop !== null &&
       Math.abs(scrollTop - lastProgrammaticTop) <= 1,
+    hasPendingProgrammaticResize: () =>
+      lastProgrammaticCause === 'resize' && lastProgrammaticTop !== null,
+    getCachedClientHeight: () => (hasNativeRo && viewportHeight > 0 ? viewportHeight : 0),
     getIntentId: () => intentId,
     contentScrollsUp,
     followReleased: () => {

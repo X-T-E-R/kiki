@@ -1214,13 +1214,13 @@ voice_mode = "none"
 # ##########################################################################
 
 [session_residency]
-# idle_ttl_ms: integer (adaptive default: 600000 ms (180000 ms inside a 4 GiB shared V8 pointer cage))
-# max_live_sessions: integer (adaptive default: max(16, floor(totalmem / 128 MiB)), bounded to <= 24 inside a 4 GiB shared V8 pointer cage)
-min_idle_ms = 60000
-sweep_interval_ms = 30000
-# max_concurrent_restores: integer (adaptive default: CPU worker default: min(availableParallelism - 1, floor(totalmem / 4 / workerHeap)), at least 1 (<= 4 inside a 4 GiB shared V8 pointer cage))
+# idle_ttl_ms: integer (adaptive default: 1800000 ms (300000 ms inside a 4 GiB shared V8 pointer cage))
+# max_live_sessions: integer (adaptive default: max(12, min(64, floor(totalmem / 512 MiB))), bounded to max(8, min(24, floor(min(totalmem, 4096 MiB) / 128 MiB))) inside a 4 GiB shared V8 pointer cage)
+min_idle_ms = 120000
+sweep_interval_ms = 120000
+# max_concurrent_restores: integer (adaptive default: CPU worker default: max(1, min(8, availableParallelism - 1, floor(totalmem / 8 / workerHeap))) (<= 4 inside a 4 GiB shared V8 pointer cage))
 # max_queued_restores: integer (adaptive default: max(128, availableParallelism * 16))
-# max_resident_heap_bytes: integer (adaptive default: max(256 MiB, floor(totalmem / 8 / MiB) MiB), bounded by 60% of the effective V8 heap (<= 1024 MiB and 45% of heap limit inside a 4 GiB shared V8 pointer cage))
+# max_resident_heap_bytes: integer (adaptive default: min(4096 MiB, max(256 MiB, floor(totalmem / 8 / MiB) MiB)), bounded by 60% of the effective V8 heap (<= 1024 MiB and 45% of heap limit inside a 4 GiB shared V8 pointer cage))
 restore_timeout_ms = 60000
 
 # ##########################################################################
@@ -1334,6 +1334,8 @@ search_limit = 32
 
 [thread_communication]
 enabled = false
+# prepare_slice_bytes: integer
+# prepare_slice_ms: integer
 
 # ##########################################################################
 # tokenCounting (config.toml: token_counting)

@@ -145,13 +145,20 @@ export function HeaderAccessorySlots({
 
 export function SidebarWidgetSlots({
   dock,
+  sessionId,
+  workspaceId,
+  enabled = true,
 }: {
   readonly dock?: 'top' | 'bottom';
+  readonly sessionId?: string;
+  readonly workspaceId?: string;
+  readonly enabled?: boolean;
 }) {
   const { locale } = useI18n();
   const navigate = useNavigate();
   const layoutPrefs = useLayoutPreferences();
-  const { slots } = usePluginGuiSlots({});
+  const { slots } = usePluginGuiSlots({ sessionId, workspaceId, enabled });
+  if (!enabled) return null;
   const items = applyWorkbenchSlotPrefs(
     selectSidebarWidgetSlots(slots),
     layoutPrefs.workbenchSlots,

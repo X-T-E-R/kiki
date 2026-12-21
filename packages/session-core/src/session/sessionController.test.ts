@@ -4157,6 +4157,65 @@ describe('SessionController transcript authority', () => {
     } finally { controller.close(); }
   });
 
+  it('waits on event-driven contentRead signals without scheduling 10ms busy-poll timers, and aborts cleanly', async () => {
+    const { controller, client } = await openTranscriptController();
+    const step = (ordinal: number, text: string) => ({
+      kind: 'step' as const,
+      stepId: `t0.s${ordinal}`,
+      turnId: 't0',
+      ordinal,
+      state: 'completed' as const,
+      frames: [{ kind: 'text' as const, frameId: `t0.s${ordinal}.f`, role: 'assistant' as const, text }],
+    });
+    const partialTurn: import('@kiki/transcript').TranscriptTurn = {
+      kind: 'turn',
+      turnId: 't0',
+      ordinal: 0,
+      state: 'completed',
+      origin: { kind: 'user' },
+      prompt: 'opening',
+      stepsPartial: true,
+      steps: [step(2, 'tail')],
+    };
+    let resolvePage: ((value: AgentTranscriptResponse) => void) | undefined;
+    client.getAgentTranscript.mockImplementation(
+      () => new Promise<AgentTranscriptResponse>((resolve) => { resolvePage = resolve; }),
+    );
+    controller.handleTranscript(resetEvent('main', emptySnapshot({ items: [partialTurn] }), 2, true));
+
+    const shortPolls: number[] = [];
+    const realSetTimeout = globalThis.setTimeout;
+    const pollSpy = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((fn: TimerHandler, delay?: number, ...args: unknown[]) => {
+      if (typeof delay === 'number' && delay > 0 && delay <= 50) shortPolls.push(delay);
+      return realSetTimeout(fn, delay, ...args);
+    }) as typeof setTimeout);
+
+    try {
+      const abort = new AbortController();
+      const abortedRead = controller.completeContentRead('main', { kind: 'turn', id: 't0' }, ['steps'], abort.signal);
+      await Promise.resolve();
+      abort.abort();
+      await expect(abortedRead).rejects.toThrow(/aborted/i);
+
+      const pending = controller.completeContentRead('main', { kind: 'turn', id: 't0' }, ['steps']);
+      await new Promise<void>((resolve) => realSetTimeout(resolve, 25));
+      expect(resolvePage).toBeDefined();
+      expect(shortPolls).toEqual([]);
+      resolvePage!({
+        agent_id: 'main',
+        items: [{ ...partialTurn, stepsPartial: false, steps: [step(0, 'head'), step(1, 'mid'), step(2, 'tail')] }],
+        has_more: false,
+        coverage: { kind: 'full', hasMoreOlder: false },
+      });
+      await pending;
+      expect(shortPolls).toEqual([]);
+      expect(composedTurns(controller, 'main')[0]?.steps.map((entry) => entry.ordinal)).toEqual([0, 1, 2]);
+    } finally {
+      pollSpy.mockRestore();
+      controller.close();
+    }
+  });
+
   it('shows, for a turn read twice, the copy read later: by cursor within a live epoch, by arrival otherwise', async () => {
     const assistantText = (controller: SessionController) =>
       controller.getState().blocks.flatMap((block) => block.kind === 'assistant' && block.turnId === 't1' ? [block.text] : [])[0];

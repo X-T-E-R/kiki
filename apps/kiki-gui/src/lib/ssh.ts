@@ -119,7 +119,7 @@ export function useSshHosts(client: KikiClient, enabled = true) {
     queryFn: () => fallbackOnEmbedForbidden(embedMode, async () => (await sshApi(client).list()).hosts, () => []),
     enabled,
     retry: (failureCount, error) => shouldRetryInEmbed(embedMode, error, !isLocalOwnerRequiredError(error) && failureCount < 2),
-    staleTime: 10_000,
+    staleTime: 30_000,
   });
 }
 
@@ -140,7 +140,7 @@ export function useSshHostsWithStatus(client: KikiClient, enabled = true) {
     ),
     enabled,
     retry: (failureCount, error) => shouldRetryInEmbed(embedMode, error, !isLocalOwnerRequiredError(error) && failureCount < 2),
-    staleTime: 10_000,
+    staleTime: 30_000,
   });
 }
 
@@ -152,7 +152,7 @@ export function useSessionSshHosts(client: KikiClient, sessionId: string | undef
       fallbackOnEmbedForbidden(embedMode, async () => (await sshApi(client).sessionHosts(sessionId!)).hosts, () => []),
     enabled: enabled && sessionId !== undefined,
     retry: (failureCount, error) => shouldRetryInEmbed(embedMode, error, !isLocalOwnerRequiredError(error) && failureCount < 2),
-    staleTime: 5_000,
+    staleTime: 30_000,
     refetchOnWindowFocus: true,
   });
 }

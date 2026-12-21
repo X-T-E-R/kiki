@@ -38,17 +38,32 @@ export class StaleGuardCleared extends Event2<z.infer<typeof staleGuardClearedSc
 }
 export interface StaleGuardCleared extends z.infer<typeof staleGuardClearedSchema> {}
 
+function ensureMutableStaleGuardState(
+  state: StaleGuardModelState,
+  silent: boolean,
+): StaleGuardModelState {
+  if (!silent || !Object.isFrozen(state)) return state;
+  return new Map(state);
+}
+
 export const staleGuardKey = defineState(
   'staleGuard',
   (): StaleGuardModelState => new Map(),
 ).replayable({
   schema: z.custom<StaleGuardModelState>(),
+  directSilentFold: true,
 })
-  .on(StaleGuardRecorded, (s, e) => {
-    s.set(staleGuardStateMapKey(e.path, e.runtimeId), e.size === undefined
+  .on(StaleGuardRecorded, (s, e, ctx) => {
+    const draft = ensureMutableStaleGuardState(s, ctx.silent);
+    draft.set(staleGuardStateMapKey(e.path, e.runtimeId), e.size === undefined
       ? { mtimeMs: e.mtimeMs }
       : { mtimeMs: e.mtimeMs, size: e.size });
+    return ctx.silent ? draft : undefined;
   })
-  .on(StaleGuardCleared, (s) => {
+  .on(StaleGuardCleared, (s, _e, ctx) => {
+    if (ctx.silent && Object.isFrozen(s)) {
+      return s.size === 0 ? s : new Map();
+    }
     s.clear();
+    return ctx.silent ? s : undefined;
   });

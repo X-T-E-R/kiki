@@ -2400,13 +2400,80 @@ async function loadVerifiedSegmentBytes(
   }
 }
 
+/** Read options for logical cold-segment reads. */
+export interface ColdLogicalReadOptions extends StorageReadOptions {
+  readonly verifyAllSegments?: boolean;
+}
+
+function intersectingColdSegments(manifest: ColdManifest, start: number, end: number): ColdSegment[] {
+  const segments = manifest.segments;
+  if (segments.length === 0 || start >= manifest.sealedCut || end < 0) return [];
+  const coldEnd = Math.min(end, manifest.sealedCut - 1);
+  if (coldEnd < start) return [];
+  const first = Math.max(0, Math.min(segments.length - 1, Math.floor(start / manifest.segmentBytes)));
+  const last = Math.max(first, Math.min(segments.length - 1, Math.floor(coldEnd / manifest.segmentBytes)));
+  const needed: ColdSegment[] = [];
+  for (let index = first; index <= last; index += 1) {
+    const segment = segments[index]!;
+    if (segment.logicalStart <= end && segment.logicalEnd > start) {
+      needed.push(segment);
+    }
+  }
+  return needed;
+}
+
+async function verifyColdSegmentMeta(
+  storage: IFileSystemStorageService,
+  scope: string,
+  key: string,
+  manifest: ColdManifest,
+  segment: ColdSegment,
+  needsBytes: boolean,
+  signal: AbortSignal | undefined,
+  segmentCache: PinnedSegmentCache | undefined,
+  diskLookups: Map<string, VerifiedDiskSegmentLookup> | undefined,
+): Promise<void> {
+  if (segmentCache?.get(segment.key) !== undefined) return;
+  const expected = segment.logicalEnd - segment.logicalStart;
+  if (expected < 1 || expected > manifest.segmentBytes) throw corrupted(scope, key, 'segment');
+  const diskLookup = await statDiskSegmentForCache(storage, scope, key, manifest, segment, expected, needsBytes, signal);
+  if (diskLookup !== undefined) {
+    if (diskLookup !== 'checked') diskLookups?.set(segment.key, diskLookup);
+    return;
+  }
+  const sized = await storage.size(scope, segment.key);
+  if (sized === undefined) throw corrupted(scope, key, 'segment-missing');
+  if (sized > compressedInputLimit(expected)) throw corrupted(scope, key, 'segment');
+}
+
+/** Verifies presence and compressed size bounds for every segment listed in an active cold manifest without reading segment payloads. */
+export async function verifyColdSegments(
+  storage: IFileSystemStorageService,
+  scope: string,
+  key: string,
+  signal?: AbortSignal,
+): Promise<void> {
+  signal?.throwIfAborted();
+  const [manifest, size] = await Promise.all([
+    loadMatchedManifest(storage, scope, key, undefined, signal),
+    storage.size(scope, key),
+  ]);
+  if (manifest === undefined) return;
+  if (size === undefined || size < manifest.sealedCut) throw corrupted(scope, key, 'original-shrunk');
+  await Promise.all(
+    manifest.segments.map((segment) =>
+      verifyColdSegmentMeta(storage, scope, key, manifest, segment, false, signal, undefined, undefined),
+    ),
+  );
+}
+
 async function* readPinned(
   storage: IFileSystemStorageService,
   scope: string,
   key: string,
   manifest: ColdManifest,
   range: StorageReadRange | undefined,
-  options: StorageReadOptions | undefined,
+  options: ColdLogicalReadOptions | undefined,
   segmentCache?: PinnedSegmentCache,
   hotTailHandle?: FileHandle,
   hotTailPath?: string,
@@ -2420,25 +2487,22 @@ async function* readPinned(
   }
   if (size === 0 || requestedEnd < start) return;
   const end = Math.min(requestedEnd, size - 1);
-  const needed: ColdSegment[] = [];
+  const needed = intersectingColdSegments(manifest, start, end);
   const diskLookups = new Map<string, VerifiedDiskSegmentLookup>();
-  await Promise.all(
-    manifest.segments.map(async (segment) => {
-      const needsBytes = segment.logicalStart <= end && segment.logicalEnd > start;
-      if (needsBytes) needed.push(segment);
-      if (segmentCache?.get(segment.key) !== undefined) return;
-      const expected = segment.logicalEnd - segment.logicalStart;
-      if (expected < 1 || expected > manifest.segmentBytes) throw corrupted(scope, key, 'segment');
-      const diskLookup = await statDiskSegmentForCache(storage, scope, key, manifest, segment, expected, needsBytes, options?.signal);
-      if (diskLookup !== undefined) {
-        if (diskLookup !== 'checked') diskLookups.set(segment.key, diskLookup);
-        return;
-      }
-      const sized = await storage.size(scope, segment.key);
-      if (sized === undefined) throw corrupted(scope, key, 'segment-missing');
-      if (sized > compressedInputLimit(expected)) throw corrupted(scope, key, 'segment');
-    }),
-  );
+  if (options?.verifyAllSegments === true) {
+    await Promise.all(
+      manifest.segments.map((segment) => {
+        const needsBytes = segment.logicalStart <= end && segment.logicalEnd > start;
+        return verifyColdSegmentMeta(storage, scope, key, manifest, segment, needsBytes, options.signal, segmentCache, diskLookups);
+      }),
+    );
+  } else if (needed.length > 0) {
+    await Promise.all(
+      needed.map((segment) =>
+        verifyColdSegmentMeta(storage, scope, key, manifest, segment, true, options?.signal, segmentCache, diskLookups),
+      ),
+    );
+  }
   let prefetched: { readonly segmentKey: string; readonly promise: Promise<Uint8Array> } | undefined;
   for (let index = 0; index < needed.length; index += 1) {
     const segment = needed[index]!;
@@ -2518,7 +2582,7 @@ export interface PinnedLogicalRead {
   readonly size: number | undefined;
   readonly sealed: boolean;
   readonly scanPlan?: PinnedLogicalScanPlan;
-  read(range?: StorageReadRange, options?: StorageReadOptions): AsyncIterable<Uint8Array>;
+  read(range?: StorageReadRange, options?: ColdLogicalReadOptions): AsyncIterable<Uint8Array>;
   close(): void;
 }
 
@@ -2666,7 +2730,7 @@ export async function* readLogicalBytes(
   scope: string,
   key: string,
   range?: StorageReadRange,
-  options?: StorageReadOptions,
+  options?: ColdLogicalReadOptions,
 ): AsyncIterable<Uint8Array> {
   const pinned = await openPinnedLogicalRead(storage, scope, key, options?.signal);
   try {

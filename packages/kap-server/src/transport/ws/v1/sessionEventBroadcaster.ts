@@ -89,6 +89,7 @@ import { recordSessionViewTiming, timeSessionViewPhase, type SessionViewTimingCo
 import {
   boundedTranscriptOps,
   boundedTranscriptSnapshot,
+  oversizedAppendPreviewKey,
   singleOversizedAppendBatch,
   singleReplaceableToolUpsertBatch,
   TRANSCRIPT_WINDOW_BYTES,
@@ -225,6 +226,8 @@ export type TranscriptSince = Record<string, TranscriptCursor | number>;
 interface PendingTranscriptPreviewCoalesce {
   readonly agentId: string;
   readonly previewKey: string;
+  readonly targetKey: string;
+  readonly minGrade: 'delta' | 'block';
   readonly epoch?: string;
   readonly startSeq: number;
   throughSeq: number;
@@ -306,7 +309,7 @@ const MIN_QUEUED_TASK_BYTES = 256;
 const MAX_GLOBAL_RAW_RING_BYTES = 4 * 1024 * 1024;
 const GLOBAL_SESSION_ID = '__global__';
 const TRANSCRIPT_RESET_TAIL_TURNS = 20;
-const DEFAULT_TRANSCRIPT_PREVIEW_COALESCE_MS = 100;
+const DEFAULT_TRANSCRIPT_PREVIEW_COALESCE_MS = 150;
 let nextInteractionConsumerId = 0;
 let processQueuedLiveBytes = 0;
 
@@ -346,6 +349,37 @@ function clearStreamPendingPreviewOps(stream: TranscriptStream | undefined, agen
     if (pending.timer !== undefined) clearTimeout(pending.timer);
   }
   stream.pendingPreviewOps.clear();
+}
+
+function previewTargetKey(previewKey: string): string {
+  return previewKey.startsWith('tool-upsert\0') ? `frame\0${previewKey.slice('tool-upsert\0'.length)}` : previewKey;
+}
+
+function batchReplacesPendingPreview(
+  pending: PendingTranscriptPreviewCoalesce,
+  ops: readonly TranscriptOperation[],
+  transcript: AgentTranscript | undefined,
+): boolean {
+  const requiresBlockVisible = pending.minGrade === 'block';
+  for (const op of ops) {
+    if (op.op === 'reset') return true;
+    if (op.op === 'task.upsert') {
+      if (pending.targetKey === `task\0${op.task.taskId}`) return true;
+      continue;
+    }
+    if (op.op === 'frame.upsert') {
+      if (pending.targetKey === `frame\0${op.turnId}\0${op.stepId}\0${op.frame.frameId}`) return true;
+      continue;
+    }
+    if (op.op === 'append') {
+      const targetKey = op.target.type === 'task'
+        ? `task\0${op.target.taskId}`
+        : `frame\0${op.target.turnId}\0${op.target.stepId}\0${op.target.frameId}`;
+      if (targetKey !== pending.targetKey || requiresBlockVisible || transcript === undefined) continue;
+      if (oversizedAppendPreviewKey(op, transcript) === pending.targetKey) return true;
+    }
+  }
+  return false;
 }
 
 function coalesceCatchupBatches(
@@ -1630,6 +1664,14 @@ export class SessionEventBroadcaster {
     }
   }
 
+  private hasTranscriptRecipient(state: SessionState, agentId: string): boolean {
+    for (const [target, sub] of state.targets) {
+      if (gradeFor(sub.transcriptGrades, agentId) === 'off') continue;
+      if (this.hasTranscriptBaseline(state, target, agentId)) return true;
+    }
+    return false;
+  }
+
   private hasTranscriptBaseline(state: SessionState, target: BroadcastTarget, agentId: string): boolean {
     if (state.transcriptSeeded.has(target)) return true;
     const seed = state.pendingTranscriptSeeds.get(target);
@@ -1837,6 +1879,10 @@ export class SessionEventBroadcaster {
     const opsDisposable = service.onSessionOps(
       state.sessionId,
       ({ agentId, ops }, cursor) => {
+        if (!this.hasTranscriptRecipient(state, agentId)) {
+          clearStreamPendingPreviewOps(stream, agentId);
+          return;
+        }
         const transcript = this.opts.transcriptService?.forSessionLive(state.sessionId)?.getAgent(agentId);
         const coalescable = transcript !== undefined && this.transcriptPreviewCoalesceMs > 0
           ? singleOversizedAppendBatch(ops, transcript) ?? singleReplaceableToolUpsertBatch(ops, transcript)
@@ -1895,6 +1941,8 @@ export class SessionEventBroadcaster {
           const nextPending: PendingTranscriptPreviewCoalesce = {
             agentId,
             previewKey: coalescable.previewKey,
+            targetKey: previewTargetKey(coalescable.previewKey),
+            minGrade: coalescable.minGrade,
             epoch: cursor.epoch,
             startSeq: cursor.seq,
             throughSeq: cursor.seq,
@@ -1912,7 +1960,11 @@ export class SessionEventBroadcaster {
         }
         if (pending !== undefined) {
           if (pending.epoch !== cursor.epoch) clearStreamPendingPreviewOps(stream, agentId);
-          else this.flushPendingTranscriptPreviews(state, agentId);
+          else if (cursor.seq === pending.throughSeq + 1 && batchReplacesPendingPreview(pending, ops, transcript)) {
+            clearStreamPendingPreviewOps(stream, agentId);
+            this.deliverTranscriptOpsBatch(state, agentId, ops, cursor, cursor.seq, pending.startSeq);
+            return;
+          } else this.flushPendingTranscriptPreviews(state, agentId);
         }
         this.deliverTranscriptOpsBatch(state, agentId, ops, cursor, cursor.seq);
       },

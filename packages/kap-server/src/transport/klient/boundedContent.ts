@@ -19,6 +19,7 @@ const ROSTER_SEGMENT_LIMIT = 2048;
 const ROSTER_PAGE_BYTES = 1024 * 1024;
 const OBJECT_WINDOW = 64;
 const ID_KEYS = /^(?:id|kind|state|status|role|op|.*Id|.*_id|mediaType|marker|interactionKind|type)$/u;
+const PROSE_KEYS = new Set(['prompt', 'text', 'resultSummary', 'outputTail']);
 const OPAQUE_FIELDS = new Set(['input', 'output', 'display', 'request', 'response', 'payload', 'content', 'customData', 'detail']);
 
 type Path = ContentRef['path'];
@@ -189,11 +190,12 @@ function jsonStringBytes(text: string): number {
   return bytes;
 }
 
-function tryCompactFlatObject(value: unknown, maxBytes: number, textLimit: number): number | undefined {
+function tryCompactFlatObject(value: unknown, maxBytes: number, proseLimit: number, defaultLimit: number): number | undefined {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return undefined;
   const proto = Object.getPrototypeOf(value) as unknown;
   if (proto !== Object.prototype && proto !== null) return undefined;
   const record = value as Record<string, unknown>;
+  if (Object.getOwnPropertySymbols(record).length > 0) return undefined;
   const kind = record['kind'];
   if (kind === 'marker' || kind === 'tool') return undefined;
   let totalKeys = 0;
@@ -209,7 +211,10 @@ function tryCompactFlatObject(value: unknown, maxBytes: number, textLimit: numbe
     let valueBytes: number;
     if (typeof child === 'string') {
       valueBytes = jsonStringBytes(child);
-      if (valueBytes > textLimit && !ID_KEYS.test(key)) return undefined;
+      if (!ID_KEYS.test(key)) {
+        const limit = PROSE_KEYS.has(key) ? proseLimit : defaultLimit;
+        if (valueBytes > limit) return undefined;
+      }
     } else if (child === null) {
       valueBytes = 4;
     } else if (typeof child === 'boolean') {
@@ -233,8 +238,10 @@ function projectAt(value: unknown, path: Path, source: ContentSource, entity: ob
     : source.kind === 'task'
       ? Math.max(CONTENT_PREVIEW_BYTES, Math.min(8 * 1024, maxBytes))
       : CONTENT_PREVIEW_BYTES;
-  if (media === undefined) {
-    const compactBytes = tryCompactFlatObject(value, maxBytes, Math.min(textBytes, CONTENT_PREVIEW_BYTES));
+  if (media === undefined || path.length === 0) {
+    const defaultTextLimit = Math.min(textBytes, CONTENT_PREVIEW_BYTES);
+    const proseTextLimit = path.length === 0 ? textBytes : defaultTextLimit;
+    const compactBytes = tryCompactFlatObject(value, maxBytes, proseTextLimit, defaultTextLimit);
     if (compactBytes !== undefined) return { value, refs: [], valueBytes: compactBytes };
   }
   let arrayWindow = ARRAY_WINDOW;
@@ -355,7 +362,7 @@ function projectValue(value: unknown, path: Path, cuts: Cut[], textBytes: number
   }
   if (typeof value === 'string') {
     const key = path.at(-1);
-    const prose = (path.length === 1 && (key === 'prompt' || key === 'text' || key === 'resultSummary' || key === 'outputTail')) ||
+    const prose = (path.length === 1 && typeof key === 'string' && PROSE_KEYS.has(key)) ||
       (path.length === 5 && path[0] === 'steps' && path[2] === 'frames' && key === 'text');
     if (typeof key === 'string' && ID_KEYS.test(key) || key === 'url' && path.at(-2) === 'source') return value;
     const limit = prose ? textBytes : Math.min(textBytes, CONTENT_PREVIEW_BYTES);

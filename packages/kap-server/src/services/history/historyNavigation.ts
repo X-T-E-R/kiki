@@ -1,9 +1,8 @@
 import { existsSync } from 'node:fs';
-import type { HistoryDirectoryRequest } from '@kiki/agent-core-v2/agent/tools/history/historyListTool';
 import type { HistoryPreparation } from '@kiki/agent-core-v2/agent/tools/history/historyTools';
 import type { ContentSource } from '@kiki/transcript';
 import type { TranscriptService } from '../transcript/transcriptService';
-import type { HistoryLocatorStore, HistoryNavRow, HistoryNavSearch } from './historyLocatorStore';
+import type { HistoryDirectoryListRequest, HistoryLocatorStore, HistoryNavRow, HistoryNavSearch } from './historyLocatorStore';
 import { decodeHistoryRef, encodeHistoryRef } from './historySource';
 import { HistoryNavigationWorker } from './worker/host';
 import type { NavigationMethod, NavigationReport } from './worker/protocol';
@@ -34,7 +33,7 @@ export class HistoryNavigation implements HistoryLocatorStore {
     return this.invoke('scan', [session, agent, search, through, limits], signal, session, agent);
   }
 
-  list({ signal, ...request }: HistoryDirectoryRequest) {
+  list({ signal, ...request }: HistoryDirectoryListRequest) {
     return this.invoke('list', [request], signal, request.sessionId, request.agentId);
   }
 

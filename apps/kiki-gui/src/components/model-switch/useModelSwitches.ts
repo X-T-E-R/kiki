@@ -121,11 +121,12 @@ export function useModelSwitches(
         }
         failed = true;
         const locked = isSessionLockedError(error);
-        const preparing = !locked && error instanceof ApiError && error.code === API_CODES.REQUEST_INVALID &&
+        const forbidden = isForbiddenHttpError(error);
+        const preparing = !locked && !forbidden && error instanceof ApiError && error.code === API_CODES.REQUEST_INVALID &&
           (error.details as { reason?: unknown } | undefined)?.reason === 'model_switch_queue_preparing';
         failureCount = preparing ? 0 : failureCount + 1;
         preparingCount = preparing ? preparingCount + 1 : 0;
-        const retrying = !locked && failureCount < 3;
+        const retrying = !locked && !forbidden && failureCount < 3;
         setLoading(preparing);
         if (!preparing) setError(error instanceof Error ? error : new Error(String(error)));
         const preparingDelay = preparingCount <= 5 ? 100 : Math.min(1000, 100 * 2 ** (preparingCount - 5));

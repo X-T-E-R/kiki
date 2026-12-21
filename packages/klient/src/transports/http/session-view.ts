@@ -4,8 +4,58 @@ import type { KlientFrame } from '../codec.js';
 import { confirmsTranscriptCoverage, gradeFor, GRADE_RANK, TRANSCRIPT_COVERAGE_VERSION } from '@kiki/transcript';
 import { degradeUnconfirmedTranscriptSignal } from './transcript-coverage.js';
 
-const TURN_GRADE_ATTACH_DEBOUNCE_MS = 250;
-const BUSY_ATTACH_BACKOFF_MS = [250, 500, 1000, 2000] as const;
+const DEFAULT_TURN_GRADE_ATTACH_DEBOUNCE_MS = 40;
+const MIN_ADAPTIVE_TURN_GRADE_DEBOUNCE_MS = 16;
+const MAX_ADAPTIVE_TURN_GRADE_DEBOUNCE_MS = 120;
+const LOW_LATENCY_RTT_MS = 250;
+const TURN_GRADE_DEBOUNCE_ENV = 'KIKI_KLIENT_TURN_DEBOUNCE_MS';
+const BUSY_ATTACH_BACKOFF_ENV = 'KIKI_KLIENT_BUSY_ATTACH_BACKOFF_MS';
+const DEFAULT_BUSY_ATTACH_BACKOFF_MS = [50, 150, 400, 1000] as const;
+const UNOBSERVED_LATENCY_BUSY_ATTACH_BACKOFF_MS = [250, 500, 1000, 2000] as const;
+
+/** Optional ordered-view attach timing overrides; omitted values use adaptive defaults. */
+export interface HttpSessionViewOptions {
+  /** Coalescing wait for added `turn` transcript grades; `0` attaches immediately. Defaults to an RTT-scaled value in [16, 120] ms (40 ms without telemetry). */
+  readonly turnGradeDebounceMs?: number;
+  /** Retry delays after SESSION_BUSY attach failures, indexed by consecutive retry count. */
+  readonly busyAttachBackoffMs?: readonly number[];
+}
+
+function nonNegativeFinite(value: unknown): number | undefined {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return undefined;
+  return value;
+}
+
+function parseEnvNonNegative(raw: string | undefined): number | undefined {
+  if (raw === undefined || raw.trim() === '') return undefined;
+  const value = Number(raw);
+  return nonNegativeFinite(value);
+}
+
+function sanitizeBackoff(values: readonly number[] | undefined): readonly number[] | undefined {
+  if (values === undefined) return undefined;
+  const cleaned: number[] = [];
+  for (const value of values) {
+    const delay = nonNegativeFinite(value);
+    if (delay !== undefined) cleaned.push(delay);
+  }
+  return cleaned.length > 0 ? cleaned : undefined;
+}
+
+function parseBackoffEnv(raw: string | undefined): readonly number[] | undefined {
+  if (raw === undefined || raw.trim() === '') return undefined;
+  const parsed: number[] = [];
+  for (const part of raw.split(',')) {
+    const delay = parseEnvNonNegative(part);
+    if (delay === undefined) return undefined;
+    parsed.push(delay);
+  }
+  return parsed.length > 0 ? parsed : undefined;
+}
+
+function nodeEnv(): Readonly<Record<string, string | undefined>> | undefined {
+  return typeof process !== 'undefined' && process.env !== undefined ? process.env : undefined;
+}
 
 interface ActiveView {
   readonly id: string;
@@ -48,6 +98,9 @@ export class HttpSessionViews {
   private readonly views = new Map<string, ActiveView>();
   private generation = 0;
 
+  private readonly turnGradeDebounceOption: number | undefined;
+  private readonly busyAttachBackoffOption: readonly number[] | undefined;
+
   constructor(private readonly host: {
     nextId(): string;
     connect(): void;
@@ -55,7 +108,12 @@ export class HttpSessionViews {
     send(frame: KlientFrame): void;
     restart(): void;
     nudge(): void;
-  }) {}
+    recentRttMs?(): number | undefined;
+  }, options: HttpSessionViewOptions = {}) {
+    const env = nodeEnv();
+    this.turnGradeDebounceOption = nonNegativeFinite(options.turnGradeDebounceMs) ?? parseEnvNonNegative(env?.[TURN_GRADE_DEBOUNCE_ENV]);
+    this.busyAttachBackoffOption = sanitizeBackoff(options.busyAttachBackoffMs) ?? parseBackoffEnv(env?.[BUSY_ATTACH_BACKOFF_ENV]);
+  }
 
   get hasDemand(): boolean { return this.views.size > 0; }
 
@@ -154,7 +212,7 @@ export class HttpSessionViews {
       this.clearAttachTimer(view);
       this.clearRetryTimer(view);
       const isBusy = frame.code === 40901 || String(frame.code) === 'SESSION_BUSY';
-      const backoff = BUSY_ATTACH_BACKOFF_MS[view.attachRetries];
+      const backoff = this.resolveBusyAttachBackoffMs()[view.attachRetries];
       if (isBusy && backoff !== undefined) {
         view.attachRetries += 1;
         view.retryTimer = setTimeout(() => {
@@ -191,12 +249,37 @@ export class HttpSessionViews {
     return true;
   }
 
+  private resolveTurnGradeDebounceMs(): number {
+    if (this.turnGradeDebounceOption !== undefined) return this.turnGradeDebounceOption;
+    const rtt = this.host.recentRttMs?.();
+    if (rtt !== undefined && Number.isFinite(rtt) && rtt > 0) {
+      return Math.min(MAX_ADAPTIVE_TURN_GRADE_DEBOUNCE_MS, Math.max(MIN_ADAPTIVE_TURN_GRADE_DEBOUNCE_MS, Math.round(rtt * 0.5)));
+    }
+    return DEFAULT_TURN_GRADE_ATTACH_DEBOUNCE_MS;
+  }
+
+  private resolveBusyAttachBackoffMs(): readonly number[] {
+    if (this.busyAttachBackoffOption !== undefined) return this.busyAttachBackoffOption;
+    if (this.host.recentRttMs !== undefined) {
+      const rtt = this.host.recentRttMs();
+      if (rtt === undefined || !Number.isFinite(rtt) || rtt <= 0 || rtt >= LOW_LATENCY_RTT_MS) {
+        return UNOBSERVED_LATENCY_BUSY_ATTACH_BACKOFF_MS;
+      }
+    }
+    return DEFAULT_BUSY_ATTACH_BACKOFF_MS;
+  }
+
   private scheduleAttach(view: ActiveView): void {
     this.clearAttachTimer(view);
+    const delayMs = this.resolveTurnGradeDebounceMs();
+    if (delayMs === 0) {
+      if (this.views.has(view.id) && this.host.isOpen()) this.attach(view);
+      return;
+    }
     view.attachTimer = setTimeout(() => {
       view.attachTimer = undefined;
       if (this.views.has(view.id) && this.host.isOpen()) this.attach(view);
-    }, TURN_GRADE_ATTACH_DEBOUNCE_MS);
+    }, delayMs);
   }
 
   private clearAttachTimer(view: ActiveView): void {

@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { memo, useCallback, useMemo } from 'react';
 import { useLocation } from 'react-router-dom';
 import { agentPath, MAIN_AGENT_ID, type SessionController, type SessionViewState, type SubagentBlock } from '@kiki/session-core/session';
 import { useTimelineNavigation } from '../../lib/useTimelineNavigation';
@@ -16,7 +16,7 @@ interface WorkspaceInspectorProps extends RailProps {
 }
 
 /** Keep the center's presentation state intact when the reader returns from a peek. */
-export function WorkspaceInspector({
+export const WorkspaceInspector = memo(function WorkspaceInspector({
   controller, sessionState, surfaceAgentId, focusedAgentId, state, subagent, forest,
   sessionPending, onReviewPending, ...rail
 }: WorkspaceInspectorProps) {
@@ -54,7 +54,7 @@ export function WorkspaceInspector({
     return [...items.values()];
   }, [agentId, sessionPending, sessionState.blocks, inspected.blocks, forest]);
 
-  const review = (kind: 'approval' | 'question', id: string) => {
+  const review = useCallback((kind: 'approval' | 'question', id: string) => {
     const matches = (candidate: (typeof pending)[number]) => candidate.kind === kind && pendingId(candidate) === id;
     if (surfaceAgentId === MAIN_AGENT_ID && onReviewPending && sessionPending?.some(matches)) {
       onReviewPending(kind, id);
@@ -67,7 +67,7 @@ export function WorkspaceInspector({
     const base = `${prefix}/s/${encodeURIComponent(sessionId)}`;
     const route = origin === MAIN_AGENT_ID ? base : `${base}/agent/${encodeURIComponent(origin)}`;
     navigateTimeline({ kind: 'interaction', id }, { sessionId, agentId: origin, route });
-  };
+  }, [agentId, navigateTimeline, onReviewPending, pathname, pending, sessionId, sessionPending, surfaceAgentId]);
   const selected = agentId === MAIN_AGENT_ID ? undefined : agentId;
   return (
     <RightRail {...rail} forest={forest} state={inspected} surfaceAgentId={surfaceAgentId}
@@ -75,4 +75,4 @@ export function WorkspaceInspector({
       sessionBlocks={sessionState.blocks} sessionPending={pending}
       onReviewPending={review} />
   );
-}
+});

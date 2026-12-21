@@ -163,7 +163,7 @@ interface McpPickFailureNotice extends McpPickFailure {
   readonly client: KikiClient;
 }
 
-export function useMcpPicker(sessionId: string | undefined) {
+export function useMcpPicker(sessionId: string | undefined, enabled = true) {
   const { client, scopeId, spaceKey, connectionId, connectionSource } = useConnection();
   const embedMode = useEmbedMode();
   const { locale } = useI18n();
@@ -203,8 +203,8 @@ export function useMcpPicker(sessionId: string | undefined) {
   const draftCatalog = useQuery({
     queryKey: ['draft-mcp-catalog', connectionKey] as const,
     queryFn: () => fallbackOnEmbedForbidden(embedMode, () => mcpCatalog!.list!(), () => []),
-    enabled: !scoped && !peerConnection && typeof mcpCatalog?.list === 'function',
-    staleTime: 5_000,
+    enabled: enabled && !scoped && !peerConnection && typeof mcpCatalog?.list === 'function',
+    staleTime: 30_000,
     retry: false,
   });
 
@@ -230,8 +230,8 @@ export function useMcpPicker(sessionId: string | undefined) {
       ]);
       return { kind: 'reads', rows: mcpFallbackRows({ servers, catalog }) };
     },
-    enabled: scoped,
-    staleTime: 5_000,
+    enabled: enabled && scoped,
+    staleTime: 30_000,
     retry: false,
     refetchInterval: (query) => (Date.now() < settleUntil || settling(query.state.data) ? CONNECT_RECHECK_MS : false),
   });

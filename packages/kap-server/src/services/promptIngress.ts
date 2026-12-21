@@ -21,6 +21,7 @@ export type PromptIngressItem = PromptItem & { readonly agent_id?: string };
 const PAGE_SIZE = 64;
 const INDEX_KEY = 'index.json';
 const STATE_META_CACHE_MAX_ENTRIES = 256;
+const PAYLOAD_CACHE_MAX_ENTRIES = 128;
 const DEFAULT_SUBMIT_SETTLE_TIMEOUT_MS = 5_000;
 const ADMISSION_ERROR_TEXT_MAX_CHARS = 300;
 const ADMISSION_ERROR_CAUSE_MAX_CHARS = 500;
@@ -211,6 +212,10 @@ interface IndexPage { readonly keys: readonly (string | null)[] }
 export type ExternalUncertaintySettlement =
   | { readonly kind: 'steered' }
   | { readonly kind: 'queued'; readonly deliveryReason: 'executor_deferred' | 'no_active_turn' };
+export interface PromptBeforeSubmitOptions {
+  readonly liveSessionPinned?: boolean;
+  readonly onSubphase?: (name: string, elapsedMs: number) => void;
+}
 export interface PromptIngressExecution {
   readonly body: PromptSubmission;
   readonly fingerprint: string;
@@ -218,7 +223,7 @@ export interface PromptIngressExecution {
   readonly signal: AbortSignal;
   readonly steerTarget?: { readonly turnId?: number; readonly promptId?: string };
   onRestoreProgress(progress: RestoreProgress): void;
-  beforeSubmit(): Promise<void>;
+  beforeSubmit(options?: PromptBeforeSubmitOptions): Promise<void>;
   onSteerHandedOff?(): void;
   onExternalUncertainty?(baseReceipt: PromptIngressResult): void;
 }
@@ -245,6 +250,7 @@ export class PromptIngress {
   private readonly pendingContent = new Map<string, { readonly key: string; readonly promptId: string }>();
   private readonly stateMetaCache = new Map<string, CachedSessionStateMeta>();
   private readonly stateMetaFlights = new Map<string, Promise<CachedSessionStateMeta | undefined>>();
+  private readonly payloadCache = new Map<string, PromptSubmission>();
   private readonly mutexes = new Map<string, Promise<void>>();
   private readonly sessionIngressLocks = new Map<string, { refs: number; readonly ready: Promise<IStorageLock> }>();
   private readonly publishedPageKeys = new Set<string>();
@@ -542,7 +548,28 @@ export class PromptIngress {
       }
     }
   }
-  private async withSessionIngressLock<T>(target: Target, operation: () => Promise<T>): Promise<T> {
+  private hasPinnedLiveSessionScope(target: Target): boolean {
+    const live = this.core.accessor.get(ISessionManager).get(target.sessionId);
+    if (live === undefined) return false;
+    const ctx = live.accessor.get(ISessionContext);
+    if (ctx.ephemeral) return false;
+    const sessionsScope = this.core.accessor.get(IBootstrapService).scope('sessions');
+    return sessionScopeOf(workspacePersistenceScope(sessionsScope, ctx.workspaceId), target.sessionId) === target.scope;
+  }
+  private cachePayload(progressKey: string, payload: PromptSubmission): void {
+    if (this.payloadCache.has(progressKey)) this.payloadCache.delete(progressKey);
+    else if (this.payloadCache.size >= PAYLOAD_CACHE_MAX_ENTRIES) {
+      const oldest = this.payloadCache.keys().next().value;
+      if (oldest !== undefined) this.payloadCache.delete(oldest);
+    }
+    this.payloadCache.set(progressKey, payload);
+  }
+  private takeCachedPayload(progressKey: string): PromptSubmission | undefined {
+    const cached = this.payloadCache.get(progressKey);
+    if (cached !== undefined) this.payloadCache.delete(progressKey);
+    return cached;
+  }
+  private async withSessionIngressLock<T>(target: Target, operation: () => Promise<T>, onReleaseMs?: (elapsedMs: number) => void): Promise<T> {
     const storage = this.core.accessor.get(IFileSystemStorageService);
     const lockKey = promptIngressLockKey(target.scope);
     let entry = this.sessionIngressLocks.get(target.scope);
@@ -588,7 +615,9 @@ export class PromptIngress {
         if (this.sessionIngressLocks.get(target.scope) === entry) {
           this.sessionIngressLocks.delete(target.scope);
         }
+        const releaseStarted = onReleaseMs === undefined ? 0 : performance.now();
         await lock.release().catch(() => undefined);
+        if (onReleaseMs !== undefined) onReleaseMs(Number((performance.now() - releaseStarted).toFixed(2)));
       }
     }
   }
@@ -598,11 +627,42 @@ export class PromptIngress {
       try { return await operation(); } finally { await lock.release(); }
     }));
   }
-  private lockedKey<T>(target: Target, key: string, operation: () => Promise<T>): Promise<T> {
-    return this.withSessionIngressLock(target, () => this.withMutex(`${target.scope}\0key:${key}`, async () => {
+  private async lockedKey<T>(
+    target: Target,
+    key: string,
+    operation: () => Promise<T>,
+    options?: PromptBeforeSubmitOptions,
+  ): Promise<T> {
+    const onSubphase = options?.onSubphase;
+    let releaseTotalMs = 0;
+    let lockReleased = false;
+    const runKeyLock = (): Promise<T> => this.withMutex(`${target.scope}\0key:${key}`, async () => {
       const lock = await this.core.accessor.get(IFileSystemStorageService).acquireLock(`${target.scope}/prompt-ingress`, `${key}.lock`, { waitForMs: 5000 });
-      try { return await operation(); } finally { await lock.release(); }
-    }));
+      try {
+        return await operation();
+      } finally {
+        const releaseStarted = onSubphase === undefined ? 0 : performance.now();
+        await lock.release();
+        if (onSubphase !== undefined) {
+          releaseTotalMs += performance.now() - releaseStarted;
+          lockReleased = true;
+        }
+      }
+    });
+    const usePinnedFastPath = options?.liveSessionPinned === true && this.hasPinnedLiveSessionScope(target);
+    try {
+      if (usePinnedFastPath) {
+        return await runKeyLock();
+      }
+      return await this.withSessionIngressLock(target, runKeyLock, onSubphase === undefined ? undefined : (ms) => {
+        releaseTotalMs += ms;
+        lockReleased = true;
+      });
+    } finally {
+      if (onSubphase !== undefined && lockReleased) {
+        onSubphase('before_submit_release', Number(releaseTotalMs.toFixed(2)));
+      }
+    }
   }
   private async backUpCorruptDoc(scope: string, key: string): Promise<void> {
     const storage = this.core.accessor.get(IFileSystemStorageService);
@@ -962,7 +1022,8 @@ export class PromptIngress {
         return preExisting;
       }
       const content = await this.retainMedia(target, body.content);
-      savedPayload = { ...body, content, admission: undefined };
+      const createdPayload = { ...body, content, admission: undefined };
+      savedPayload = createdPayload;
       return this.lockedIndex(target, async () => {
         const [raced, index] = await Promise.all([
           this.read(target, key),
@@ -971,7 +1032,7 @@ export class PromptIngress {
         if (raced !== undefined) {
           if (raced.fingerprint !== fingerprint) throw new Error2(ErrorCodes.PROMPT_ID_CONFLICT, 'This prompt_id already belongs to another request.');
           if (raced.result === undefined && await this.documents().get(`${target.scope}/prompt-ingress/payloads`, `${key}.json`) === undefined) {
-            await this.documents().set(`${target.scope}/prompt-ingress/payloads`, `${key}.json`, savedPayload);
+            await this.documents().set(`${target.scope}/prompt-ingress/payloads`, `${key}.json`, createdPayload);
           }
           await this.publish(target, raced, true);
           return raced;
@@ -985,7 +1046,7 @@ export class PromptIngress {
           error: duplicate === undefined ? undefined : { code: 40903, message: 'An identical message is already waiting for restoration. This copy is held. Cancel it or explicitly resume it to send it separately.' },
           steerTarget: body.delivery_mode === 'steer' ? steerTarget : undefined };
         const settledWrites = await Promise.allSettled([
-          this.documents().set(`${target.scope}/prompt-ingress/payloads`, `${key}.json`, savedPayload),
+          this.documents().set(`${target.scope}/prompt-ingress/payloads`, `${key}.json`, createdPayload),
           this.documents().set<Index>(`${target.scope}/prompt-ingress`, INDEX_KEY, { next: ordinal + 1 }),
           this.ensurePageKey(target, created),
         ]);
@@ -993,6 +1054,7 @@ export class PromptIngress {
           if (outcome.status === 'rejected') throw outcome.reason;
         }
         await this.save(target, created);
+        this.cachePayload(progressKey, createdPayload);
         this.publishedPageKeys.add(this.pageKeyToken(target, created));
         if (created.admission === 'waiting_switch') await this.registerSwitchEntry(target, key);
         if (duplicate === undefined) this.pendingContent.set(contentIdentity, { key, promptId: body.prompt_id! });
@@ -1101,6 +1163,7 @@ export class PromptIngress {
     this.heldExternalUncertainties.delete(uncertaintyToken);
     this.pendingExternalReconciliations.delete(uncertaintyToken);
     if (entry === undefined || entry.admission === 'admitted') return undefined;
+    this.payloadCache.delete(`${target.scope}/${key}`);
     this.workers.get(`${target.scope}/${key}`)?.controller.abort(new Error('Prompt cancelled'));
     if (entry.admission !== 'cancelled') this.schedule(target, entry);
     return entry.admission === 'cancelled';
@@ -1584,7 +1647,7 @@ export class PromptIngress {
         }
         if (this.unsettledSubmits.has(progressKey)) return;
         controller.signal.throwIfAborted();
-        const payload = await this.payload(target, key);
+        const payload = this.takeCachedPayload(progressKey) ?? await this.payload(target, key);
         controller.signal.throwIfAborted();
         if (payload.delivery_mode === 'steer') {
           this.inFlightDurableSteers.set(token, { target, key, progressKey });
@@ -1600,17 +1663,30 @@ export class PromptIngress {
             this.progress.set(progressKey, { phase: progress.phase, started_at: previous?.started_at ?? progress.startedAt,
               elapsed_ms: previous === undefined ? progress.elapsedMs : Date.now() - Date.parse(previous.started_at), queue_position: progress.queuePosition });
           },
-          beforeSubmit: async () => {
+          beforeSubmit: async (beforeSubmitOptions) => {
+            const onSubphase = beforeSubmitOptions?.onSubphase;
+            const lockWaitStart = onSubphase === undefined ? 0 : performance.now();
             await this.lockedKey(target, key, async () => {
+              if (onSubphase !== undefined) {
+                onSubphase('before_submit_lock_wait', Number((performance.now() - lockWaitStart).toFixed(2)));
+              }
+              const readStart = onSubphase === undefined ? 0 : performance.now();
               entry = (await this.read(target, key))!;
+              if (onSubphase !== undefined) {
+                onSubphase('before_submit_read', Number((performance.now() - readStart).toFixed(2)));
+              }
               if (entry.cancelRequested || controller.signal.aborted || this.closed) throw new Error('Prompt admission cancelled');
               submittingStarted = true;
               registerUnsettledSubmit?.();
               entry = { ...entry, stage: 'submitting', restoreProgress: this.progressSnapshot(progressKey) };
+              const writeStart = onSubphase === undefined ? 0 : performance.now();
               await this.save(target, entry);
+              if (onSubphase !== undefined) {
+                onSubphase('before_submit_write', Number((performance.now() - writeStart).toFixed(2)));
+              }
               clearTimeout(timeout);
               if (entry.contentIdentity !== undefined && this.pendingContent.get(entry.contentIdentity)?.key === entry.key) this.pendingContent.delete(entry.contentIdentity);
-            });
+            }, beforeSubmitOptions);
           } }));
         const trackedFlight = rawSubmitFlight.then(async (resolved) => {
           if (!this.closed) {
@@ -1755,6 +1831,7 @@ export class PromptIngress {
 
   async close(): Promise<void> {
     this.closed = true;
+    this.payloadCache.clear();
     this.clearOutboxRetry();
     for (const timer of this.externalReconcileRetryTimers.values()) clearTimeout(timer);
     this.externalReconcileRetryTimers.clear();

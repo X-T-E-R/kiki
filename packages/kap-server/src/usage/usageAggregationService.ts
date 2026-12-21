@@ -1098,6 +1098,7 @@ export class UsageAggregationService {
         created.settled = true;
         if (this.queryFlights.get(key) === created) this.queryFlights.delete(key);
       });
+      void created.promise.catch(() => undefined);
       flight = created;
       this.queryFlights.set(key, flight);
     }

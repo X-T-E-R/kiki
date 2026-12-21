@@ -1080,7 +1080,7 @@ function SessionMediaThumb({
   const preview = useMediaPreview();
   const [hostRef, visible] = useVisibleOnce();
   const [attempt, setAttempt] = useState(0);
-  const load = useSessionMedia(item, preview?.sessionId, visible, true, attempt);
+  const load = useSessionMedia(item, preview?.sessionId, visible || size === 'strip', true, attempt);
   const [failedUrl, setFailedUrl] = useState<string>();
   const failedRef = useRef(false);
   const isDecodeFailed = load.status === 'ready' && failedUrl === load.url;
@@ -1768,7 +1768,7 @@ function UrlMediaPart({ item, size, onOpen, onStripFailure }: { item: MediaRef &
       onContextMenu={imageMenu.openMenu}
     />
   )
-    : !visible ? <span aria-busy="true" className={`${THUMB_SIZE[size].slot} ${THUMB_SIZE[size].frame}`} />
+    : !visible && size !== 'strip' ? <span aria-busy="true" className={`${THUMB_SIZE[size].slot} ${THUMB_SIZE[size].frame}`} />
     : item.kind === 'video' ? <InlineUrlVideo url={item.url} name={name} byteSize={item.size} size={size} attempt={attempt} onError={() => { setFailed(source); }} />
     : <button type="button" onClick={() => { if (onOpen !== undefined) onOpen(); else preview?.openImage(item.url, downloadName); }} onContextMenu={imageMenu.openMenu} title={name} className={`block overflow-hidden ${THUMB_SIZE[size].frame} transition-opacity hover:opacity-90 focus-visible:outline-2 focus-visible:outline-selected-ink`}><img key={attempt} src={item.url} alt={name} referrerPolicy="no-referrer" decoding="async" onError={() => { setFailed(source); }} className={`${THUMB_SIZE[size].img} object-cover`} /></button>;
   return <span ref={hostRef} className="inline-flex">{body}{imageMenu.menuElement}</span>;
@@ -1790,10 +1790,10 @@ function DeferredMediaPart({ item, size, onStripFailure }: { item: MediaRef & { 
     (item.name === undefined || item.origin !== undefined);
   const autoHydrate = item.kind === 'image' || item.kind === 'video' || item.kind === 'audio' || isOmittedPlaceholder;
   useEffect(() => {
-    if (!visible || !autoHydrate || detail.request === undefined || attempted.current === target || status === 'error') return;
+    if (!(visible || size === 'strip') || !autoHydrate || detail.request === undefined || attempted.current === target || status === 'error') return;
     attempted.current = target;
     detail.request();
-  }, [visible, autoHydrate, detail.request, target, status]);
+  }, [visible, size, autoHydrate, detail.request, target, status]);
   useEffect(() => {
     if (size === 'strip' && status === 'error' && deferredFailureKind !== undefined) {
       onStripFailure?.(deferredFailureKind);

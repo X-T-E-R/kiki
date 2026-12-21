@@ -21,7 +21,11 @@ import { GlobalSearchError, IGlobalSearchService } from '../search/searchService
 import { makeSnippet } from '../search/snippet';
 import { resolveHistoryAgentId } from './history/historyDirectory';
 import { matchHistoryText, planHistoryQuery } from './history/historyQuery';
-import type { HistoryLocatorStore } from './history/historyLocatorStore';
+import {
+  HISTORY_NAV_SCAN_BYTES,
+  HISTORY_NAV_SCAN_RECORDS,
+  type HistoryLocatorStore,
+} from './history/historyLocatorStore';
 import { decodeHistorySortedCursor } from './history/historySortedSearch';
 import type {
   BoundedTranscriptSnapshot,
@@ -255,8 +259,10 @@ async function navigationSearch(transcript: TranscriptService, nav: HistoryLocat
     warning: gaps.includes('source_pending') ? 'The captured transcript ends in an unfinished record; restart the query after its writer settles.' :
       gaps.includes('page_local_relevance') ? 'Transcript relevance ranks only this page; continuation scans newest-first and may find stronger matches.' : undefined,
     indexState: { state: 'unavailable', stale: true, degraded: SEARCH_INDEX_UNAVAILABLE },
-    fallback: { reason: SEARCH_INDEX_UNAVAILABLE, scope: 'requested_session_wire', maxBytes: 8 << 20,
-      maxRecords: 50_000, bytesRead: scan.bytesRead, recordsRead: scan.recordsRead, truncated: !scan.complete } };
+    fallback: { reason: SEARCH_INDEX_UNAVAILABLE, scope: 'requested_session_wire',
+      maxBytes: scan.scanLimits?.maxBytes ?? HISTORY_NAV_SCAN_BYTES,
+      maxRecords: scan.scanLimits?.maxRecords ?? HISTORY_NAV_SCAN_RECORDS,
+      bytesRead: scan.bytesRead, recordsRead: scan.recordsRead, truncated: !scan.complete } };
 }
 
 async function legacyNavigationSearch(transcript: TranscriptService, nav: HistoryLocatorStore,
@@ -298,7 +304,9 @@ async function legacyNavigationSearch(transcript: TranscriptService, nav: Histor
       scanned: { bytes: scan.bytesRead, records: scan.recordsRead } },
     indexState: { state: 'unavailable', stale: true, degraded: SEARCH_INDEX_UNAVAILABLE },
     fallback: { reason: SEARCH_INDEX_UNAVAILABLE, scope: 'requested_session_wire',
-      maxBytes: 8 << 20, maxRecords: 50_000, bytesRead: scan.bytesRead,
+      maxBytes: scan.scanLimits?.maxBytes ?? HISTORY_NAV_SCAN_BYTES,
+      maxRecords: scan.scanLimits?.maxRecords ?? HISTORY_NAV_SCAN_RECORDS,
+      bytesRead: scan.bytesRead,
       recordsRead: scan.recordsRead, truncated: !scan.complete || hits.length > input.pageSize },
   };
 }

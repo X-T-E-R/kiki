@@ -3169,6 +3169,7 @@ export function Sidebar({
     initialPageParam: undefined as string | undefined,
     queryFn: ({ pageParam }) => client.listEphemeralSessions({ before_id: pageParam, page_size: 50 }),
     getNextPageParam: (page) => page.has_more ? page.next_cursor : undefined,
+    staleTime: 30_000,
     refetchInterval: (query) =>
       wsStatus === 'open'
         ? ((Array.isArray(query.state.data?.pages) && Array.isArray(query.state.data.pages[0]?.items) ? query.state.data.pages[0].items.length : 0) > 0 ? 60_000 : false)
@@ -3959,7 +3960,13 @@ export function Sidebar({
         ) : null}
       </div>
 
-      <SidebarWidgetSlots dock="top" />
+      {inert !== true ? (
+        <SidebarWidgetSlots
+          dock="top"
+          sessionId={selectedRemoteId === undefined && selectedLocalSubspaceId === undefined && allSpaceActivePlace === undefined ? activeSessionId : undefined}
+          workspaceId={selectedRemoteId === undefined && selectedLocalSubspaceId === undefined && allSpaceActivePlace === undefined ? effectiveDefaultNavWorkspaceId : undefined}
+        />
+      ) : null}
 
       <div className="space-y-1 px-2.5 pb-1.5">
         <div ref={newSessionPickerAnchorRef} className="flex items-center gap-0.5">
@@ -5066,7 +5073,13 @@ export function Sidebar({
         * not the connection words are there). The row never overlaps the
         * list above it: it is a flex sibling, not an overlay, and the list
         * keeps bottom padding for its last row. */}
-      <SidebarWidgetSlots dock="bottom" />
+      {inert !== true ? (
+        <SidebarWidgetSlots
+          dock="bottom"
+          sessionId={selectedRemoteId === undefined && selectedLocalSubspaceId === undefined && allSpaceActivePlace === undefined ? activeSessionId : undefined}
+          workspaceId={selectedRemoteId === undefined && selectedLocalSubspaceId === undefined && allSpaceActivePlace === undefined ? effectiveDefaultNavWorkspaceId : undefined}
+        />
+      ) : null}
       <div className="relative flex min-h-12 shrink-0 items-center gap-1 px-2.5 pointer-coarse:border-t pointer-coarse:border-hairline/70 pointer-coarse:py-1.5" data-sidebar-footer>
         <button
           type="button"

@@ -46,12 +46,31 @@ export interface PatchEntry {
 
 export type ReplayCheckpointStateReader = <T>(key: ReplayableStateKey<T>) => DeepReadonly<T> | undefined;
 
+/** Contextual checkpoint metadata supplied to `migrateMissingFromCheckpoint` handlers. */
+export interface ReplayCheckpointMigrationContext {
+  readonly isBranch: boolean;
+  readonly savedStateNames: ReadonlySet<string>;
+}
+
+/** Bounded journal-read context supplied to `upgradeLegacyCheckpoint` handlers. */
+export interface ReplayCheckpointUpgradeContext {
+  readonly offset: number;
+  readonly readJournalRange: (start: number, end: number) => Promise<Buffer | undefined>;
+}
+
 export interface ReplayableOptions<S> {
   readonly schema: z.ZodType<S>;
   readonly durable?: boolean;
   readonly blobs?: StateBlobCodec<S>;
   readonly directSilentFold?: boolean;
-  readonly migrateMissingFromCheckpoint?: (readState: ReplayCheckpointStateReader) => S | undefined;
+  readonly migrateMissingFromCheckpoint?: (
+    readState: ReplayCheckpointStateReader,
+    context?: ReplayCheckpointMigrationContext,
+  ) => S | undefined;
+  readonly upgradeLegacyCheckpoint?: (
+    raw: unknown,
+    context: ReplayCheckpointUpgradeContext,
+  ) => Promise<S | undefined> | S | undefined;
 }
 
 export interface UndoableOptions<S> {
@@ -63,7 +82,14 @@ export interface ReplayableStateMeta<S> {
   readonly durable: boolean;
   readonly blobs?: StateBlobCodec<S>;
   readonly directSilentFold?: boolean;
-  readonly migrateMissingFromCheckpoint?: (readState: ReplayCheckpointStateReader) => S | undefined;
+  readonly migrateMissingFromCheckpoint?: (
+    readState: ReplayCheckpointStateReader,
+    context?: ReplayCheckpointMigrationContext,
+  ) => S | undefined;
+  readonly upgradeLegacyCheckpoint?: (
+    raw: unknown,
+    context: ReplayCheckpointUpgradeContext,
+  ) => Promise<S | undefined> | S | undefined;
   readonly undoable?: UndoableOptions<S>;
   readonly folds: ReadonlyMap<Event2Class<any, any>, StateFold<S, any>>;
 }
@@ -87,7 +113,14 @@ class ReplayableStateKeyImpl<S> implements ReplayableStateKey<S> {
     readonly durable: boolean;
     readonly blobs?: StateBlobCodec<S>;
     readonly directSilentFold?: boolean;
-    readonly migrateMissingFromCheckpoint?: (readState: ReplayCheckpointStateReader) => S | undefined;
+    readonly migrateMissingFromCheckpoint?: (
+      readState: ReplayCheckpointStateReader,
+      context?: ReplayCheckpointMigrationContext,
+    ) => S | undefined;
+    readonly upgradeLegacyCheckpoint?: (
+      raw: unknown,
+      context: ReplayCheckpointUpgradeContext,
+    ) => Promise<S | undefined> | S | undefined;
     undoable?: UndoableOptions<S>;
     readonly folds: Map<Event2Class<any, any>, StateFold<S, any>>;
   };
@@ -104,6 +137,7 @@ class ReplayableStateKeyImpl<S> implements ReplayableStateKey<S> {
       blobs: opts.blobs,
       directSilentFold: opts.directSilentFold,
       migrateMissingFromCheckpoint: opts.migrateMissingFromCheckpoint,
+      upgradeLegacyCheckpoint: opts.upgradeLegacyCheckpoint,
       folds: new Map(),
     };
   }

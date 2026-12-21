@@ -910,16 +910,26 @@ export function registerPromptsRoutes(app: RouteHost, core: Scope, transcriptSer
       const logContext = { sessionId: session_id, agentId: req.body.agent_id ?? 'main', promptId: req.body.prompt_id, requestId: req.id };
       const phase = <T>(name: string, action: () => Promise<T>) => observeRestore(progress => ingressExecution?.onRestoreProgress(progress), () => withRestoreDeadline(() => timeRestorePhase(log, logContext, name, action)));
       const admissionSubphases: Record<string, number> = {};
+      const recordSubphase = (name: string, elapsedMs: number): void => {
+        admissionSubphases[name] = elapsedMs;
+        if (log.level === 'debug') {
+          log.debug('prompt admission subphase', { ...logContext, subphase: name, elapsedMs });
+        }
+      };
       const subphase = async <T>(name: string, action: () => Promise<T>): Promise<T> => {
         const started = performance.now();
         try {
           return await action();
         } finally {
-          const elapsedMs = Number((performance.now() - started).toFixed(2));
-          admissionSubphases[name] = elapsedMs;
-          if (log.level === 'debug') {
-            log.debug('prompt admission subphase', { ...logContext, subphase: name, elapsedMs });
-          }
+          recordSubphase(name, Number((performance.now() - started).toFixed(2)));
+        }
+      };
+      const syncSubphase = <T>(name: string, action: () => T): T => {
+        const started = performance.now();
+        try {
+          return action();
+        } finally {
+          recordSubphase(name, Number((performance.now() - started).toFixed(2)));
         }
       };
       const sendResult = (result: z.input<typeof promptItemSchema> & Pick<PromptIngressResult, 'resolved_parts'>) => {
@@ -1044,83 +1054,105 @@ export function registerPromptsRoutes(app: RouteHost, core: Scope, transcriptSer
             },
           ));
         }
-        const resolvedContent = preparedMedia === undefined ? submittedContent : preparedMedia.content;
-        const parts = contentToCoreParts(resolvedContent);
-        retryContentRanges = preparedMedia?.sourceRanges;
-        if (parts.length !== resolvedContent.length && retryContentRanges !== undefined) {
-          let skipped = 0;
-          retryContentRanges = retryContentRanges.map(({ index, start, end }) => {
-            const first = start - skipped;
-            const length = contentToCoreParts(resolvedContent.slice(start, end)).length;
-            skipped += end - start - length;
-            return { index, start: first, end: first + length };
+        const { parts } = syncSubphase('content_prepare', () => {
+          const resolvedContent = preparedMedia === undefined ? submittedContent : preparedMedia.content;
+          const nextParts = contentToCoreParts(resolvedContent);
+          retryContentRanges = preparedMedia?.sourceRanges;
+          if (nextParts.length !== resolvedContent.length && retryContentRanges !== undefined) {
+            let skipped = 0;
+            retryContentRanges = retryContentRanges.map(({ index, start, end }) => {
+              const first = start - skipped;
+              const length = contentToCoreParts(resolvedContent.slice(start, end)).length;
+              skipped += end - start - length;
+              return { index, start: first, end: first + length };
+            });
+          }
+          reservation = reservePrompt(resolved.prompt, req.body.prompt_id, retryPromptId !== undefined || req.query.receipt === 'true', retryFingerprint, {
+            waitForLaunch: req.query.receipt === 'true' || ingressExecution !== undefined || effectiveDeliveryMode === 'steer' ? false : undefined,
+            nativeSteer: effectiveDeliveryMode === 'steer' && (resolved.profile.data().executorId ?? 'native') === 'native'
+              ? { turnId: steerTarget?.turnId, preemptForeground: req.body.preempt_foreground } : undefined,
+            contentRanges: retryContentRanges,
+            parentReceiptManaged: resolved.agentId !== MAIN_AGENT_ID,
           });
-        }
-        reservation = reservePrompt(resolved.prompt, req.body.prompt_id, retryPromptId !== undefined || req.query.receipt === 'true', retryFingerprint, {
-          waitForLaunch: req.query.receipt === 'true' || ingressExecution !== undefined || effectiveDeliveryMode === 'steer' ? false : undefined,
-          nativeSteer: effectiveDeliveryMode === 'steer' && (resolved.profile.data().executorId ?? 'native') === 'native'
-            ? { turnId: steerTarget?.turnId, preemptForeground: req.body.preempt_foreground } : undefined,
-          contentRanges: retryContentRanges,
-          parentReceiptManaged: resolved.agentId !== MAIN_AGENT_ID,
+          return { parts: nextParts };
         });
 
-        if (req.body.profile !== undefined) {
-          await validateProfileSelection(session, resolved.profile, req.body.profile);
-        }
-        const execution: PromptExecutionBinding | undefined =
-          req.body.execution === undefined && req.body.profile === undefined &&
-            req.body.model === undefined &&
-            req.body.model_switch_mode === undefined &&
-            req.body.confirm_alias_repoint === undefined &&
-            req.body.thinking === undefined &&
-            req.body.permission_mode === undefined &&
-            req.body.plan_gate === undefined &&
-            req.body.plan_mode === undefined &&
-            req.body.goal_objective === undefined &&
-            req.body.goal_replace === undefined &&
-            req.body.goal_follow_up_timing === undefined &&
-            req.body.goal_initial_status === undefined &&
-            req.body.goal_control === undefined &&
-            req.body.persona_greeting_reply === undefined &&
-            req.body.after_model_switch === undefined &&
-            req.body.output_schema === undefined
-            ? undefined
-            : {
-                execution: req.body.execution,
-                afterModelSwitch: req.body.after_model_switch,
-                modelSwitchMode: req.body.model_switch_mode,
-                confirmAliasRepoint: req.body.confirm_alias_repoint,
-                profile: req.body.profile,
-                model: req.body.model,
-                thinking: req.body.thinking,
-                permissionMode: req.body.permission_mode,
-                planGate: req.body.plan_gate,
-                planMode: req.body.plan_mode,
-                goalObjective: req.body.goal_objective,
-                goalReplace: req.body.goal_replace,
-                goalFollowUpTiming: req.body.goal_follow_up_timing,
-                goalInitialStatus: req.body.goal_initial_status,
-                goalControl: req.body.goal_control,
-                personaGreetingReply: req.body.persona_greeting_reply,
-                outputSchema: req.body.output_schema,
-              };
-        validatePromptRuntimeControls(resolved.accessor, execution);
-        let deferredDisabledTools: readonly string[] | undefined;
-        if (req.body.disabled_tools !== undefined) {
-          if (execution !== undefined && !resolved.profile.isRunnable()) {
-            deferredDisabledTools = req.body.disabled_tools;
-          } else {
-            try {
-              await resolved.toolPolicy.setSessionDisabledTools(req.body.disabled_tools);
-            } catch (error) {
-              if (error instanceof ProfileError) {
-                throw new Error2(ErrorCodes.REQUEST_INVALID, error.message);
+        const { execution, deferredDisabledTools } = await subphase('profile_and_controls', async () => {
+          if (req.body.profile !== undefined) {
+            await validateProfileSelection(session, resolved.profile, req.body.profile);
+          }
+          const nextExecution: PromptExecutionBinding | undefined =
+            req.body.execution === undefined && req.body.profile === undefined &&
+              req.body.model === undefined &&
+              req.body.model_switch_mode === undefined &&
+              req.body.confirm_alias_repoint === undefined &&
+              req.body.thinking === undefined &&
+              req.body.permission_mode === undefined &&
+              req.body.plan_gate === undefined &&
+              req.body.plan_mode === undefined &&
+              req.body.goal_objective === undefined &&
+              req.body.goal_replace === undefined &&
+              req.body.goal_follow_up_timing === undefined &&
+              req.body.goal_initial_status === undefined &&
+              req.body.goal_control === undefined &&
+              req.body.persona_greeting_reply === undefined &&
+              req.body.after_model_switch === undefined &&
+              req.body.output_schema === undefined
+              ? undefined
+              : {
+                  execution: req.body.execution,
+                  afterModelSwitch: req.body.after_model_switch,
+                  modelSwitchMode: req.body.model_switch_mode,
+                  confirmAliasRepoint: req.body.confirm_alias_repoint,
+                  profile: req.body.profile,
+                  model: req.body.model,
+                  thinking: req.body.thinking,
+                  permissionMode: req.body.permission_mode,
+                  planGate: req.body.plan_gate,
+                  planMode: req.body.plan_mode,
+                  goalObjective: req.body.goal_objective,
+                  goalReplace: req.body.goal_replace,
+                  goalFollowUpTiming: req.body.goal_follow_up_timing,
+                  goalInitialStatus: req.body.goal_initial_status,
+                  goalControl: req.body.goal_control,
+                  personaGreetingReply: req.body.persona_greeting_reply,
+                  outputSchema: req.body.output_schema,
+                };
+          validatePromptRuntimeControls(resolved.accessor, nextExecution);
+          let nextDeferredDisabledTools: readonly string[] | undefined;
+          if (req.body.disabled_tools !== undefined) {
+            if (nextExecution !== undefined && !resolved.profile.isRunnable()) {
+              nextDeferredDisabledTools = req.body.disabled_tools;
+            } else {
+              try {
+                await resolved.toolPolicy.setSessionDisabledTools(req.body.disabled_tools);
+              } catch (error) {
+                if (error instanceof ProfileError) {
+                  throw new Error2(ErrorCodes.REQUEST_INVALID, error.message);
+                }
+                throw error;
               }
-              throw error;
+            }
+          }
+          return { execution: nextExecution, deferredDisabledTools: nextDeferredDisabledTools };
+        });
+        if (ingressExecution !== undefined) {
+          let beforeSubmitDetailed = false;
+          const beforeSubmitStarted = performance.now();
+          try {
+            await ingressExecution.beforeSubmit({
+              liveSessionPinned: !session.accessor.get(ISessionContext).ephemeral,
+              onSubphase: (name, elapsedMs) => {
+                beforeSubmitDetailed = true;
+                recordSubphase(name, elapsedMs);
+              },
+            });
+          } finally {
+            if (!beforeSubmitDetailed) {
+              recordSubphase('before_submit', Number((performance.now() - beforeSubmitStarted).toFixed(2)));
             }
           }
         }
-        await ingressExecution?.beforeSubmit();
         const admission = await subphase('admit_run', () => admitPromptRun(core, session, resolved, reservation!));
         try {
           if (resolved.agentId === MAIN_AGENT_ID) {
@@ -1134,13 +1166,13 @@ export function registerPromptsRoutes(app: RouteHost, core: Scope, transcriptSer
             const settlement = watchPromptSettlements(resolved.events);
             let result: PromptWithSkillsResult;
             try {
-              result = await submitReservedSkillPrompt(resolved.skill, {
+              result = await subphase('skill_submit', () => submitReservedSkillPrompt(resolved.skill, {
                 input: parts,
-                skills: req.body.skills,
+                skills: req.body.skills!,
                 execution,
                 appendTiming: req.body.append_timing,
                 deferredDisabledTools,
-              }, admission.reservation);
+              }, admission.reservation));
             } catch (error) {
               await settlement.dispose();
               throw error;
@@ -1148,7 +1180,7 @@ export function registerPromptsRoutes(app: RouteHost, core: Scope, transcriptSer
             enqueued = true;
             settlement.settle(result.prompt_id, () => preparedMedia?.discard());
             if (retryFingerprint !== undefined) {
-              const receipt = await promptRetryFor(resolved.prompt).lookup(result.prompt_id, retryFingerprint);
+              const receipt = await subphase('receipt_lookup', () => promptRetryFor(resolved.prompt).lookup(result.prompt_id, retryFingerprint));
               if (receipt === undefined) throw new Error2(ErrorCodes.INTERNAL, 'Prompt receipt is missing.');
               return projectPromptRetryReceipt(result.prompt_id, receipt, req.body.content);
             }
@@ -1203,7 +1235,7 @@ export function registerPromptsRoutes(app: RouteHost, core: Scope, transcriptSer
                 if (receipt === undefined) throw new Error2(ErrorCodes.INTERNAL, 'Prompt receipt is missing.');
                 return projectPromptRetryReceipt(handle.id, receipt, req.body.content);
               })()
-            : promptSubmitResultSchema.parse(projectPromptHandle(handle));
+            : syncSubphase('receipt_project', () => promptSubmitResultSchema.parse(projectPromptHandle(handle)));
           return baseReceipt;
         } catch (error) {
           if (!enqueued) admission.fail(error);

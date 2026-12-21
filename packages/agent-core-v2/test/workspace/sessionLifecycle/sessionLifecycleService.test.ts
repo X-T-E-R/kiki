@@ -1113,7 +1113,7 @@ describe('SessionLifecycleService unload', () => {
     const controller = {
       onWillCreateSession: Event.None, onDidCreateSession: created.event,
       onWillCloseSession: Event.None, onDidCloseSession: Event.None,
-      onDidArchiveSession: Event.None, onDidForkSession: Event.None,
+      onDidArchiveSession: Event.None, onDidForkSession: Event.None, onDidReadyPendingEphemeralSave: Event.None,
       resume: async (id: string) => {
         const handle = { id } as ISessionScopeHandle;
         created.fire({ sessionId: id, handle, source: 'resume' });

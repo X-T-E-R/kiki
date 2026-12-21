@@ -86,6 +86,10 @@ export interface HttpChannelOptions {
   readonly validator?: HttpChannelValidator;
   /** Explicitly disable validation even when a validator is provided. */
   readonly validate?: boolean;
+  /** Coalescing wait for turn-grade-only ordered-view expansions; `0` attaches immediately. Defaults to an RTT-scaled value in [16, 120] ms. */
+  readonly turnGradeDebounceMs?: number;
+  /** Retry delays after SESSION_BUSY ordered-view attach failures, indexed by consecutive retry count. */
+  readonly busyAttachBackoffMs?: readonly number[];
 }
 
 /**
@@ -187,6 +191,7 @@ export class HttpChannel implements KlientChannel {
   private batchFlushScheduled = false;
   private batchFlushTimer: ReturnType<typeof setTimeout> | undefined;
   private readonly validator: HttpChannelValidator | undefined;
+  private lastHttpRoundTripMs: number | undefined;
   readonly rest: HttpRestFacade;
   private closed = false;
 
@@ -501,6 +506,8 @@ export class HttpChannel implements KlientChannel {
         ensureCurrent();
       }
       acceptRequestId(response.headers.get('x-request-id'));
+      const roundTripMs = performance.now() - startedAt;
+      if (Number.isFinite(roundTripMs) && roundTripMs >= 0) this.lastHttpRoundTripMs = Math.round(roundTripMs);
       phase = 'body';
       if (timedOutPhase !== undefined) throw timeoutError();
       try {
@@ -571,6 +578,9 @@ export class HttpChannel implements KlientChannel {
       token: options.token,
       WebSocket: options.WebSocket,
       onDiagnostic: options.onSocketDiagnostic,
+      turnGradeDebounceMs: options.turnGradeDebounceMs,
+      busyAttachBackoffMs: options.busyAttachBackoffMs,
+      recentRttMs: () => this.lastHttpRoundTripMs,
     });
     this.validator = options.validate === false ? undefined : options.validator;
     this.rest = createHttpRestFacade({
@@ -1192,6 +1202,7 @@ class HttpEventSocket {
   private lifecycleNudgeTimer: ReturnType<typeof setTimeout> | undefined;
   private detachLifecycleListeners: (() => void) | undefined;
   private probeSentAt = 0;
+  private observedSocketRttMs: number | undefined;
   private lastInboundAt = 0;
   private openedAt = 0;
   private connectStartedAt = 0;
@@ -1206,14 +1217,7 @@ class HttpEventSocket {
     nudge: () => this.nudge(),
   });
   private readonly idPrefix = `h${Date.now().toString(36)}`;
-  readonly sessionViews = new HttpSessionViews({
-    nextId: () => this.nextId(),
-    connect: () => { this.requireWebSocket(); this.ensureConnected(); },
-    isOpen: () => this.state === 'open',
-    send: (frame) => { this.send(frame); },
-    restart: () => { this.restart('view_restart'); },
-    nudge: () => { this.nudge(); },
-  });
+  readonly sessionViews: HttpSessionViews;
 
   rebind(wsUrl: string, token: string | undefined): void {
     this.wsUrl = wsUrl;
@@ -1333,11 +1337,32 @@ class HttpEventSocket {
     token?: string;
     WebSocket?: typeof WebSocket;
     onDiagnostic?: (event: HttpSocketDiagnostic) => void;
+    turnGradeDebounceMs?: number;
+    busyAttachBackoffMs?: readonly number[];
+    recentRttMs?: () => number | undefined;
   }) {
     this.wsUrl = options.eventsUrl ?? toWebSocketUrl(options.endpoint);
     this.token = options.token;
     this.WebSocketCtor = options.WebSocket ?? globalThis.WebSocket;
     this.onDiagnostic = options.onDiagnostic;
+    this.sessionViews = new HttpSessionViews({
+      nextId: () => this.nextId(),
+      connect: () => { this.requireWebSocket(); this.ensureConnected(); },
+      isOpen: () => this.state === 'open',
+      send: (frame) => { this.send(frame); },
+      restart: () => { this.restart('view_restart'); },
+      nudge: () => { this.nudge(); },
+      recentRttMs: () => {
+        const socketRtt = this.observedSocketRttMs;
+        const httpRtt = options.recentRttMs?.();
+        if (socketRtt === undefined) return httpRtt;
+        if (httpRtt === undefined) return socketRtt;
+        return Math.min(socketRtt, httpRtt);
+      },
+    }, {
+      turnGradeDebounceMs: options.turnGradeDebounceMs,
+      busyAttachBackoffMs: options.busyAttachBackoffMs,
+    });
     this.attachLifecycleListeners();
   }
 
@@ -1668,6 +1693,10 @@ class HttpEventSocket {
       if (generation !== this.socketGeneration || this.ws !== ws || typeof event.data !== 'string') return;
       this.lastInboundAt = Date.now();
       if (this.probeTimer !== undefined) {
+        if (this.probeSentAt > 0) {
+          const rttMs = Date.now() - this.probeSentAt;
+          if (Number.isFinite(rttMs) && rttMs >= 0) this.observedSocketRttMs = rttMs;
+        }
         clearTimeout(this.probeTimer);
         this.probeTimer = undefined;
         this.probeSentAt = 0;

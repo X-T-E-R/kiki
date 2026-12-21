@@ -150,7 +150,7 @@ import { androidBridge, subscribeAndroidHostEvents } from './lib/androidBridge';
 import { normalizeDeepLinkRoute } from './mobile/mobileShellRoute';
 import { SidebarContext } from './components/sidebarContext';
 import { AppRail } from './components/AppRail';
-import { useDeferSecondaryBootQueries } from './lib/bootHydrationGate';
+import { useDeferCatalogQueries, useDeferSecondaryBootQueries } from './lib/bootHydrationGate';
 import { retryRootReadModelDelay, retryRootReadModelQuery } from './lib/readModelRetry';
 
 // Pages and shellchrome a cold `/s/:id` session view never renders initially
@@ -452,6 +452,7 @@ function NormalApp() {
   const wideNoSidebarOverlay = useMediaQuery('(min-width: 1360px)');
   const drawerClosed = drawerStage && !sidebarOpen;
   const deferSecondaryBoot = useDeferSecondaryBootQueries() && drawerClosed;
+  const deferCatalog = useDeferCatalogQueries();
   const [backgroundReady, setBackgroundReady] = useState(false);
   useEffect(() => {
     if (deferSecondaryBoot) return;
@@ -517,6 +518,8 @@ function NormalApp() {
   });
   const pendingNavigationRef = useRef(pendingNavigation);
   pendingNavigationRef.current = pendingNavigation;
+  const navigateRef = useRef(navigate);
+  navigateRef.current = navigate;
   // A plugin's "bring up this session" hands focus between desktop windows.
   // On a phone it would only change the page with nobody touching it, so
   // this watch does not run in phone mode. Nothing waits on this client: the
@@ -530,6 +533,9 @@ function NormalApp() {
       // the watch was off is recorded on the first read, never replayed.
       focusWatch.current.client = null;
       focusWatch.current.local = null;
+      return;
+    }
+    if (!isDesktopHost(host) && deferCatalog) {
       return;
     }
     let closed = false;
@@ -634,7 +640,7 @@ function NormalApp() {
               owner: { homeId: activeSpace()?.homeId ?? 'main', scopeId: 'local' },
               closed: () => closed,
               showMainWindow: isDesktopHost(host) ? host.showMainWindow : undefined,
-              navigate: (target) => { void navigate(target); },
+              navigate: (target) => { void navigateRef.current(target); },
             });
             if (closed) return;
             focusWatch.current.current = applied.cursor;
@@ -672,7 +678,7 @@ function NormalApp() {
         document.removeEventListener('visibilitychange', onVisibilityChange);
       }
     };
-  }, [client, localClient, connectionSource, host, navigate, phoneMode]);
+  }, [client, localClient, connectionSource, host, phoneMode, deferCatalog]);
 
   // Sync native desktop prefs into localStorage on boot; listen for tray
   // "New Session" events.

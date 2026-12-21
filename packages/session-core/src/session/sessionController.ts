@@ -654,6 +654,7 @@ export class SessionController {
   private readonly contentReaderRootCounts = new Map<string, number>();
   private contentPumpRunning = false;
   private readonly contentPumpReads = new Map<string, { readonly agentId: string }>();
+  private readonly contentReadWaiters = new Set<() => void>();
   private readonly contentRanges = new Map<string, string>();
   private contentRangeBytes = 0;
   private readonly rangeControllers = new Map<AbortController, string>();
@@ -670,6 +671,7 @@ export class SessionController {
   private readonly entityPageCursors = new Map<string, string | null>();
   private latestSnapshot: SessionSnapshotResponse | undefined;
   private durableIngressReadInFlight: Promise<void> | undefined;
+  private durableIngressLastReadAt = 0;
   private readonly durableSteerReads = new Map<string, { agentId: string; promptId: string }>();
   private readonly durablePromptReads = new Map<string, { text: string; appendTiming?: DeferredAppendTiming }>();
   private durableSteerReadTimer: ReturnType<typeof setTimeout> | undefined;
@@ -848,6 +850,27 @@ export class SessionController {
     if (view === this.viewOf(agentId)) return;
     this.writeView(agentId, view);
     this.publish(agentId);
+    this.notifyContentReadWaiters();
+  }
+
+  private notifyContentReadWaiters(): void {
+    if (this.contentReadWaiters.size === 0) return;
+    const waiters = [...this.contentReadWaiters];
+    this.contentReadWaiters.clear();
+    for (const wake of waiters) wake();
+  }
+
+  private waitForContentReadSignal(signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted === true || this.closed) return Promise.resolve();
+    return new Promise((resolve) => {
+      const done = (): void => {
+        this.contentReadWaiters.delete(done);
+        signal?.removeEventListener('abort', done);
+        resolve();
+      };
+      this.contentReadWaiters.add(done);
+      signal?.addEventListener('abort', done, { once: true });
+    });
   }
 
   /**
@@ -1260,6 +1283,7 @@ export class SessionController {
     this.finishBootstrapOpening();
     this.pauseDurableSteerReads();
     this.resolveResyncIdleWaiters();
+    this.notifyContentReadWaiters();
     for (const controller of this.snapshotControllers) controller.abort();
     this.snapshotControllers.clear();
     this.abortInFlightHistoryReads();
@@ -1446,6 +1470,7 @@ export class SessionController {
     this.durablePromptReads.clear();
     this.cancelAllFirstScreenSeeds();
     this.resolveResyncIdleWaiters();
+    this.notifyContentReadWaiters();
     for (const controller of this.snapshotControllers) controller.abort();
     this.snapshotControllers.clear();
     this.abortAutomaticRosterRead();
@@ -1990,7 +2015,7 @@ export class SessionController {
           } else {
             this.handleReconnectAck();
           }
-          void this.refreshDurableIngress();
+          void this.refreshDurableIngress(true);
           if (this.shell.snapshotSubagents.length > 0) void this.refreshRoster(signal.currentSessionCursor);
         }
         return;
@@ -2483,7 +2508,7 @@ export class SessionController {
     if (this.closed || this.droppedLiveAgents.size === 0 || this.shell.resyncError?.retryable === false) return;
     const liveAgents = new Set(this.droppedLiveAgents);
     this.droppedLiveAgents.clear();
-    void this.refreshDurableIngress();
+    void this.refreshDurableIngress(true);
     const storeAgentIds = [...this.storeTimelines].map(({ agentId }) => agentId);
     if (storeAgentIds.length === 0) {
       void this.resync();
@@ -2887,10 +2912,11 @@ export class SessionController {
     this.durableSteerReadTimer = undefined;
   }
 
-  async refreshDurableIngress(): Promise<void> {
+  async refreshDurableIngress(force = false): Promise<void> {
     const read = this.client.listDurableIngress?.bind(this.client);
     if (read === undefined || !this.hasKnownSavedSession() || this.closed || this.isSuspended) return;
     if (this.durableIngressReadInFlight !== undefined) return this.durableIngressReadInFlight;
+    if (!force && this.durableIngressLastReadAt > 0 && Date.now() - this.durableIngressLastReadAt < 2_000) return;
     let request!: Promise<void>;
     request = (async () => {
       try {
@@ -2907,6 +2933,7 @@ export class SessionController {
           cursor = next;
         }
         if (!this.closed && !this.isSuspended) {
+          this.durableIngressLastReadAt = Date.now();
           const retainedOther = this.getDurableIngress().filter(
             (item) => (item.agent_id ?? MAIN_AGENT_ID) !== MAIN_AGENT_ID &&
               !records.some((next) => next.prompt_id === item.prompt_id && (next.agent_id ?? MAIN_AGENT_ID) === (item.agent_id ?? MAIN_AGENT_ID)),
@@ -2976,7 +3003,7 @@ export class SessionController {
   }
 
   async refreshPrompts(): Promise<void> {
-    await this.refreshDurableIngress();
+    await this.refreshDurableIngress(true);
   }
 
   async refreshTasks(): Promise<void> {
@@ -3369,7 +3396,6 @@ export class SessionController {
     this.publishView(agentId, setLoadingOlder(view(), true));
     try {
       for (;;) {
-        await waitUnlessAborted(10, signal);
         if (obsolete()) return { kind: 'cancelled', changed: false };
         if (this.contentEntity(agentId, source) === undefined) {
           this.publishView(agentId, { ...setLoadingOlder(view(), false), olderError: undefined });
@@ -3391,6 +3417,7 @@ export class SessionController {
           this.publishView(agentId, setOlderError(view(), message));
           return { kind: 'failed', changed: false };
         }
+        await this.waitForContentReadSignal(signal);
       }
     } finally {
       lease.release();
@@ -3916,16 +3943,23 @@ export class SessionController {
   }
 
   async completeContentRead(agentId: string, source: ContentSource, roots: readonly string[], signal?: AbortSignal): Promise<void> {
+    const readerKey = this.contentReaderKey(agentId, source, roots);
+    const priorFailure = source.kind === 'turn' ? this.viewOf(agentId).detailLoads[`structure:${source.id}`] : undefined;
     const lease = this.beginContentRead(agentId, source, roots);
     try {
       for (;;) {
         signal?.throwIfAborted();
         if (this.closed) throw new Error('Content reader unavailable');
         if (source.kind === 'turn' && roots.includes('steps') && this.turnHasGap(agentId, source.id)) {
-          await new Promise<void>((resolve) => { setTimeout(resolve, 10); });
           const view = this.viewOf(agentId);
           const load = view.detailLoads[`structure:${source.id}`];
-          if (load?.status === 'error') throw new Error(load.message);
+          if (load?.status === 'error' && load !== priorFailure) throw new Error(load.message);
+          const reader = this.contentReaders.get(readerKey);
+          const inFlight = this.contentPumpReads.has(readerKey);
+          if (reader === undefined || (reader.blocked && !inFlight && reader.retryTimer === undefined)) {
+            throw new Error(load?.status === 'error' ? load.message : 'Could not load turn step structure. Retry to continue.');
+          }
+          await this.waitForContentReadSignal(signal);
           continue;
         }
         const ref = this.contentRefsFor(agentId, source).find((candidate) => roots.includes(String(candidate.path[0])) && !this.isContentRange(agentId, candidate));
@@ -4165,6 +4199,7 @@ export class SessionController {
     }
     this.contentPumpReads.delete(key);
     target.blocked = false;
+    this.notifyContentReadWaiters();
   }
 
   private async pumpContentReads(): Promise<void> {
@@ -4265,6 +4300,7 @@ export class SessionController {
             this.contentReaders.delete(key);
             this.contentReaders.set(key, target);
           }
+          this.notifyContentReadWaiters();
           void this.pumpContentReads();
         });
       }

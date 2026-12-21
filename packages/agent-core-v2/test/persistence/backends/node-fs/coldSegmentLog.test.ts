@@ -2138,6 +2138,7 @@ describe('cold segment journal', () => {
         onDidCloseSession: Event.None,
         onDidArchiveSession: Event.None,
         onDidForkSession: Event.None,
+        onDidReadyPendingEphemeralSave: Event.None,
         create: async () => ({ id: sessionId }) as ISessionScopeHandle,
         get: () => undefined,
         list: () => [],
@@ -3948,4 +3949,54 @@ describe('cold segment journal', () => {
       await rm(root, { recursive: true, force: true });
     }
   }, 20_000);
+
+  it('stats only intersecting cold segments on narrow pinned reads while preserving intersecting integrity checks', async () => {
+    const sizedKeys: string[] = [];
+    class SizeTrackingStorage extends RecordingStorage {
+      override async size(scope: string, key: string): Promise<number | undefined> {
+        sizedKeys.push(key);
+        return super.size(scope, key);
+      }
+    }
+    const storage = new SizeTrackingStorage();
+    const log = createTestAppendLogStore(storage);
+    disposables.add(log);
+    const journal = buildJournal();
+    await storage.write(SCOPE, KEY, journal.bytes);
+    await log.sealCold(SCOPE, KEY, journal.sealedCut, { segmentBytes: SEGMENT_BYTES });
+    const manifest = JSON.parse(Buffer.from((await storage.read(SCOPE, coldManifestKey(KEY)))!).toString('utf8')) as {
+      segments: Array<{ key: string; logicalStart: number; logicalEnd: number }>;
+    };
+    expect(manifest.segments.length).toBeGreaterThanOrEqual(3);
+
+    const pinned = await openPinnedLogicalRead(storage, SCOPE, KEY);
+    try {
+      const targetSeg = manifest.segments[2]!;
+      sizedKeys.length = 0;
+      const narrow = await concatBytes(
+        pinned.read({ start: targetSeg.logicalStart + 4, end: Math.min(targetSeg.logicalEnd - 1, targetSeg.logicalStart + 63) }),
+      );
+      expect(narrow).toEqual(journal.bytes.subarray(targetSeg.logicalStart + 4, Math.min(targetSeg.logicalEnd, targetSeg.logicalStart + 64)));
+      expect([...new Set(sizedKeys.filter(isSegmentKey))]).toEqual([targetSeg.key]);
+
+      sizedKeys.length = 0;
+      const hotTail = await concatBytes(pinned.read({ start: journal.sealedCut, end: journal.bytes.byteLength - 1 }));
+      expect(hotTail).toEqual(journal.bytes.subarray(journal.sealedCut));
+      expect(sizedKeys.filter(isSegmentKey)).toEqual([]);
+
+      await storage.delete(SCOPE, manifest.segments[0]!.key);
+      const stillReadable = await concatBytes(
+        pinned.read({ start: targetSeg.logicalStart + 4, end: targetSeg.logicalStart + 19 }),
+      );
+      expect(stillReadable).toEqual(journal.bytes.subarray(targetSeg.logicalStart + 4, targetSeg.logicalStart + 20));
+      await expect(
+        concatBytes(pinned.read({ start: 0, end: 31 })),
+      ).rejects.toMatchObject({
+        code: StorageErrors.codes.STORAGE_CORRUPTED,
+        details: { reason: 'segment-missing' },
+      });
+    } finally {
+      pinned.close();
+    }
+  });
 });

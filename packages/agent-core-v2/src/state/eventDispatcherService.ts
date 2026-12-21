@@ -56,6 +56,8 @@ import {
   keepsUndoCheckpoints,
   type FoldContext,
   type PatchEntry,
+  type ReplayCheckpointMigrationContext,
+  type ReplayCheckpointUpgradeContext,
   type ReplayableStateKey,
 } from './state';
 import {
@@ -858,7 +860,7 @@ export class EventDispatcherService extends Service implements IEventDispatcher 
       }
       const wire = await this.wire.journalIdentity();
       candidateTailBytes = Math.max(0, wire.size - candidateOffset);
-      const upgraded = fromForkSource !== undefined || missing.length > 0 || keys.length !== names.size;
+      let upgraded = fromForkSource !== undefined || missing.length > 0 || keys.length !== names.size;
       const verification: VerifyReplayCheckpointWireResult = fromForkSource !== undefined
         ? await this.verifyForkSourceCheckpointWire(envelope.wire, wire, fromForkSource)
         : await verifyReplayCheckpointWireDetailed(envelope.wire, {
@@ -883,13 +885,30 @@ export class EventDispatcherService extends Service implements IEventDispatcher 
         return { hit: false, reason: 'decode_failed', offset, tailBytes };
       }
       const savedStates = new Map(payload.states.map((state) => [state.name, state]));
+      const storage = this.storage?.current;
+      const journalScope = fromForkSource?.sourceAgentScope ?? this.scope.current?.scope();
+      const upgradeContext: ReplayCheckpointUpgradeContext = {
+        offset,
+        readJournalRange: (start, end) =>
+          storage === undefined || journalScope === undefined
+            ? Promise.resolve(undefined)
+            : readLogicalRangeBuffer(storage, journalScope, start, end),
+      };
       const restored: { readonly key: ReplayableStateKey<any>; readonly value: unknown; readonly meta: StateMeta }[] = [];
       for (const key of keys) {
         const saved = savedStates.get(key.name);
         if (saved === undefined) continue;
         if (!isStateMeta(saved.meta)) return { hit: false, reason: 'decode_failed', offset, tailBytes };
-        const parsed = key.replayable.schema.safeParse(saved.value);
-        if (!parsed.success) return { hit: false, reason: 'decode_failed', offset, tailBytes };
+        let parsed = key.replayable.schema.safeParse(saved.value);
+        if (!parsed.success) {
+          const upgrader = key.replayable.upgradeLegacyCheckpoint;
+          if (upgrader === undefined) return { hit: false, reason: 'decode_failed', offset, tailBytes };
+          const upgradedValue = await upgrader(saved.value, upgradeContext);
+          if (upgradedValue === undefined) return { hit: false, reason: 'decode_failed', offset, tailBytes };
+          parsed = key.replayable.schema.safeParse(upgradedValue);
+          if (!parsed.success) return { hit: false, reason: 'decode_failed', offset, tailBytes };
+          upgraded = true;
+        }
         for (const clock of ['conversation', 'world'] as const) {
           if (key !== pluginStateKeys[clock]) continue;
           for (const [name, entry] of Object.entries(pluginStateKeys[clock].replayable.schema.parse(parsed.data))) {
@@ -911,6 +930,10 @@ export class EventDispatcherService extends Service implements IEventDispatcher 
       }
       const readRestoredState = <T>(target: ReplayableStateKey<T>) =>
         this.agentState.has(target) ? this.agentState.get(target) : undefined;
+      const migrationContext: ReplayCheckpointMigrationContext = {
+        isBranch: this.scope.current?.isBranch === true,
+        savedStateNames: names,
+      };
       const migratedEntries: { readonly key: ReplayableStateKey<any>; readonly value: unknown; readonly checkpoints: number[] }[] = [];
       for (const key of missing) {
         const checkpoints: number[] = [];
@@ -920,7 +943,7 @@ export class EventDispatcherService extends Service implements IEventDispatcher 
           for (let index = 0; index < depth; index++) checkpoints.push(0);
         }
         if (key.replayable.migrateMissingFromCheckpoint !== undefined) {
-          const migrated = key.replayable.migrateMissingFromCheckpoint(readRestoredState);
+          const migrated = key.replayable.migrateMissingFromCheckpoint(readRestoredState, migrationContext);
           if (migrated === undefined) {
             this.resetReplayableState();
             return { hit: false, reason: 'key_mismatch', offset, tailBytes };
@@ -1656,9 +1679,31 @@ async function digestLogicalWireRange(
   return read === end - start ? hash.digest('hex') : undefined;
 }
 
+async function readLogicalRangeBuffer(
+  storage: IFileSystemStorageService,
+  scope: string,
+  start: number,
+  end: number,
+): Promise<Buffer | undefined> {
+  if (end < start || start < 0) return undefined;
+  if (end === start) return Buffer.alloc(0);
+  const expected = end - start;
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for await (const bytes of readLogicalBytes(storage, scope, AGENT_WIRE_RECORD_KEY, { start, end: end - 1 }, { chunkBytes: 256 * 1024 })) {
+    chunks.push(bytes);
+    total += bytes.byteLength;
+  }
+  return total === expected ? Buffer.concat(chunks, total) : undefined;
+}
+
 function freezeDirectSilentValue(value: unknown): void {
   if (value === null || typeof value !== 'object') return;
   if (Array.isArray(value)) {
+    if (!Object.isFrozen(value)) Object.freeze(value);
+    return;
+  }
+  if (value instanceof Map || value instanceof Set) {
     if (!Object.isFrozen(value)) Object.freeze(value);
     return;
   }

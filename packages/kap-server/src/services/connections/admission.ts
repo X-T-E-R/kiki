@@ -69,9 +69,10 @@ function readPairingCodes(
   return { codes, skipped };
 }
 export function sameIdentity(a: ConnectionIdentity, b: ConnectionIdentity): boolean { return a.homeId === b.homeId && a.hostId === b.hostId && a.protocol === b.protocol; }
+interface AdmissionLease { readonly close: () => void; readonly passive: boolean }
 export class ConnectionAdmission {
   private state: State = { enabled: false, grants: [], pairingCodes: [] };
-  private readonly leases = new Map<string, Set<() => void>>();
+  private readonly leases = new Map<string, Set<AdmissionLease>>();
   private readonly persistedConnectedAt = new Map<string, number>();
   private tail: Promise<unknown> = Promise.resolve();
   private connectionWriteScheduled = false;
@@ -425,12 +426,22 @@ export class ConnectionAdmission {
       return { ...pub, activeLeases: this.leases.get(entry.id)?.size ?? 0 };
     });
   }
-  attach(id: string, close: () => void): () => void {
+  attach(id: string, close: () => void, options?: { readonly passive?: boolean }): () => void {
     if (!this.status().enabled || this.state.grants.find((entry) => entry.id === id)?.status !== 'approved') { close(); return () => {}; }
-    const set = this.leases.get(id) ?? new Set<() => void>(); set.add(close); this.leases.set(id, set);
-    return () => { set.delete(close); if (set.size === 0) this.leases.delete(id); };
+    const lease: AdmissionLease = { close, passive: options?.passive === true };
+    const set = this.leases.get(id) ?? new Set<AdmissionLease>(); set.add(lease); this.leases.set(id, set);
+    return () => { set.delete(lease); if (set.size === 0) this.leases.delete(id); };
   }
   activeCount(): number { return [...this.leases.values()].reduce((sum, set) => sum + set.size, 0); }
+  interactiveActiveCount(): number {
+    let count = 0;
+    for (const set of this.leases.values()) {
+      for (const lease of set) {
+        if (!lease.passive) count += 1;
+      }
+    }
+    return count;
+  }
   closeAll(): void { for (const id of this.leases.keys()) this.closeGrant(id); }
   private async revokePrevious(source: ConnectionIdentity): Promise<void> {
     for (const entry of this.state.grants) if (entry.status === 'approved' && sameIdentity(entry.source, source) && sameIdentity(entry.target, this.identity)) await this.revokeGrant(entry);
@@ -440,7 +451,7 @@ export class ConnectionAdmission {
     this.closeGrant(entry.id);
     await this.emit({ kind: 'revoked', enabled: this.state.enabled, grantId: entry.id, source: entry.source, reason: 'deleted' });
   }
-  private closeGrant(id: string): void { const set = this.leases.get(id); this.leases.delete(id); for (const close of set ?? []) close(); }
+  private closeGrant(id: string): void { const set = this.leases.get(id); this.leases.delete(id); for (const lease of set ?? []) lease.close(); }
   private find(secret: string): StoredGrant | undefined {
     const candidate = Buffer.from(digest(secret));
     return this.state.grants.find((entry) => { const expected = Buffer.from(entry.digest); return expected.length === candidate.length && timingSafeEqual(candidate, expected); });

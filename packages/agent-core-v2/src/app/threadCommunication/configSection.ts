@@ -8,6 +8,8 @@ export const THREAD_COMMUNICATION_SECTION = 'threadCommunication';
 export const ThreadCommunicationConfigSchema = z
   .object({
     enabled: z.boolean().default(false),
+    prepareSliceBytes: z.number().int().min(0).optional(),
+    prepareSliceMs: z.number().int().min(0).optional(),
   })
   .strict();
 

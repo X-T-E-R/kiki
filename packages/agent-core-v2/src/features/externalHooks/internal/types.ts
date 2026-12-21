@@ -52,6 +52,9 @@ export interface HookResult {
   readonly structuredOutput?: boolean;
   readonly failClosed?: boolean;
   readonly cleanupError?: string;
+  readonly hookId?: string;
+  readonly pluginId?: string;
+  readonly durationMs?: number;
 }
 
 export interface HookBlockDecision {

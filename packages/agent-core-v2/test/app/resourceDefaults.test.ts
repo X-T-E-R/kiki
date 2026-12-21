@@ -148,7 +148,7 @@ async function residencyFixture(home: string, configured: SessionResidencyConfig
   const controller = {
     onWillCreateSession: Event.None, onDidCreateSession: didCreate.event,
     onWillCloseSession: Event.None, onDidCloseSession: didClose.event,
-    onDidArchiveSession: Event.None, onDidForkSession: Event.None,
+    onDidArchiveSession: Event.None, onDidForkSession: Event.None, onDidReadyPendingEphemeralSave: Event.None,
     resume: async (sessionId: string) => {
       const existing = handles.get(sessionId);
       if (existing !== undefined) return existing;

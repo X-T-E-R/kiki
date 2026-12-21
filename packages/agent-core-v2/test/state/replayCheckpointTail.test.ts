@@ -1,4 +1,7 @@
 import { createHash } from 'node:crypto';
+import { cp, mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -9,7 +12,21 @@ import { ILogService } from '#/_base/log/log';
 import { IAgentBlobService, MISSING_MEDIA_PLACEHOLDER } from '#/agent/blob/agentBlobService';
 import { AgentBlobServiceImpl } from '#/agent/blob/agentBlobServiceImpl';
 import { ContextAppendLoopEvent, ContextAppendMessage, ContextApplyCompaction, ContextClear, ContextUndo } from '#/agent/contextMemory/contextEvents';
+import {
+  permissionModeCeilingKey,
+  permissionModeKey,
+  PermissionSetMode,
+  PermissionSetModeCeiling,
+} from '#/agent/permissionMode/permissionModeOps';
 import { pluginToolContextKey } from '#/agent/plugin/pluginToolContextOps';
+import {
+  AgentBranchSealed,
+  AgentToolLockChanged,
+  branchCoverageKey,
+  branchSealedKey,
+  branchToolLockKey,
+} from '#/features/btw/branchOps';
+import { StaleGuardCleared, staleGuardKey, StaleGuardRecorded } from '#/features/staleGuard/staleGuardOps';
 import { dynamicPromptKey } from '#/agent/profile/dynamicPrompt';
 import { taskKey, TaskStarted } from '#/agent/task/taskOps';
 import { taskCompactionReminderKey } from '#/agent/task/taskService';
@@ -18,7 +35,11 @@ import { PluginStateRegistryService } from '#/agent/pluginState/pluginStateServi
 import { PluginFactRecorded, pluginConversationStateKey, pluginWorldStateKey } from '#/agent/pluginState/pluginStateKeys';
 import { ContextRebuildPreferenceChanged, contextRebuildControlKey } from '#/agent/contextRebuild/contextRebuildOps';
 import { z } from 'zod';
-import { TurnPrompt, turnKey } from '#/agent/loop/turnOps';
+import { TurnEnded, TurnPrompt, turnKey } from '#/agent/loop/turnOps';
+import { IAgentLoopService } from '#/agent/loop/loop';
+import { IAgentTaskService } from '#/agent/task/task';
+import { decodeReplayCheckpointGraphAsync, encodeReplayCheckpointGraph } from '#/state/replayCheckpointCodec';
+import { appServices, createTestAgent, homeDirServices, taskServices } from '../harness';
 import { agentMessageMaterializationsKey } from '#/session/agentCollaboration/messageReceiptState';
 import { defineState, type ReplayableStateKey } from '#/state/state';
 import { contextMemoryKey, contextRevisionKey } from '#/agent/contextMemory/contextOps';
@@ -2115,4 +2136,254 @@ describe('replay checkpoint tail', () => {
     expect(reads.full).toBe(1);
     expect(identityCallsAtReplayStart).toBe(1);
   });
+
+  it('migrates legacy checkpoints missing permissionMode.ceiling and branch.* keys on non-branch agents while replaying post-checkpoint tail facts', async () => {
+    const storage = new InMemoryStorageService();
+    const legacy = harness(storage, [turnKey, permissionModeKey]);
+    await legacy.wire.seal();
+    await legacy.dispatcher.restore();
+    await legacy.dispatcher.dispatchDurably(new PermissionSetMode({ mode: 'auto' }));
+    await legacy.dispatcher.dispatchDurably(
+      new TurnPrompt({ turnId: 0, input: [{ type: 'text', text: 'hello' }], origin: { kind: 'user' } }),
+    );
+    expect(await legacy.dispatcher.saveReplayCheckpoint?.()).toBe(true);
+
+    const upgraded = harness(storage, [
+      turnKey,
+      permissionModeKey,
+      permissionModeCeilingKey,
+      branchCoverageKey,
+      branchToolLockKey,
+      branchSealedKey,
+    ]);
+    const reads = watchReads(upgraded.wire);
+    await upgraded.dispatcher.restore();
+    expect(reads.full).toBe(0);
+    expect(upgraded.state.get(permissionModeKey)).toBe('auto');
+    expect(upgraded.state.get(permissionModeCeilingKey)).toBeNull();
+    expect(upgraded.state.get(branchToolLockKey)).toBe(false);
+    expect(upgraded.state.get(branchSealedKey)).toBe(false);
+    expect(upgraded.state.get(branchCoverageKey)).toEqual({ turnId: 0, workSeq: 0 });
+
+    await upgraded.dispatcher.dispatchDurably(new PermissionSetModeCeiling({ ceiling: 'review' }));
+    expect(upgraded.state.get(permissionModeCeilingKey)).toBe('review');
+
+    const reopenedTail = harness(storage, [
+      turnKey,
+      permissionModeKey,
+      permissionModeCeilingKey,
+      branchCoverageKey,
+      branchToolLockKey,
+      branchSealedKey,
+    ]);
+    const tailReads = watchReads(reopenedTail.wire);
+    await reopenedTail.dispatcher.restore();
+    expect(tailReads.full).toBe(0);
+    expect(reopenedTail.state.get(permissionModeCeilingKey)).toBe('review');
+  });
+
+  it('falls back to canonical full replay when a branch agent with prior turns lacks branch.* keys in checkpoint', async () => {
+    const storage = new InMemoryStorageService();
+    const seeded = harness(storage, [turnKey, permissionModeKey]);
+    await seeded.wire.seal();
+    await seeded.dispatcher.restore();
+    await seeded.dispatcher.dispatchDurably(
+      new TurnPrompt({ turnId: 0, input: [{ type: 'text', text: 'branch work' }], origin: { kind: 'user' } }),
+    );
+    expect(await seeded.dispatcher.saveReplayCheckpoint?.()).toBe(true);
+    await seeded.dispatcher.dispatchDurably(new AgentToolLockChanged({ locked: true }));
+    await seeded.dispatcher.dispatchDurably(new AgentBranchSealed({ sealed: true }));
+
+    const ix = disposables.add(new TestInstantiationService());
+    ix.stub(IFileSystemStorageService, storage);
+    const log = disposables.add(new AppendLogStore(storage));
+    ix.stub(IAppendLogStore, log);
+    const docs = new JsonAtomicDocumentStore(storage);
+    ix.stub(IAtomicDocumentStore, docs);
+    ix.stub(IBlobStore, new BlobStoreService(storage));
+    ix.stub(IAgentBlobService, noopBlob);
+    ix.stub(ILogService, noopLogger);
+    ix.stub(ITelemetryService, noopTelemetryService);
+    ix.set(IEventBus, new SyncDescriptor(EventBusService));
+    ix.stub(IAgentScopeContext, {
+      _serviceBrand: undefined,
+      agentId: 'branch_1',
+      parentAgentId: 'main',
+      isBranch: true,
+      scope: (...segments: string[]) => [SCOPE, ...segments].join('/'),
+    });
+    ix.set(IAgentStateService, new SyncDescriptor(AgentStateService));
+    ix.set(IWireService, new SyncDescriptor(WireService));
+    ix.set(IEventDispatcher, new SyncDescriptor(EventDispatcherService));
+    const state = ix.get(IAgentStateService);
+    state.contributeState(contextMemoryKey);
+    state.contributeState(contextRevisionKey);
+    state.contributeState(turnKey);
+    state.contributeState(permissionModeKey);
+    state.contributeState(permissionModeCeilingKey);
+    state.contributeState(branchCoverageKey);
+    state.contributeState(branchToolLockKey);
+    state.contributeState(branchSealedKey);
+    const wire = ix.get(IWireService);
+    const dispatcher = ix.get(IEventDispatcher);
+    const reads = watchReads(wire);
+    await dispatcher.restore();
+    expect(reads.full).toBe(1);
+    expect(state.get(branchToolLockKey)).toBe(true);
+    expect(state.get(branchSealedKey)).toBe(true);
+    expect(state.get(branchCoverageKey).turnId).toBe(0);
+    expect(state.get(branchCoverageKey).workSeq).toBeGreaterThanOrEqual(1);
+  });
+
+  it('replays staleGuard via directSilentFold without mutating frozen maps and preserves live immutability', async () => {
+    const storage = new InMemoryStorageService();
+    const seeded = harness(storage, [staleGuardKey]);
+    await seeded.wire.seal();
+    await seeded.dispatcher.restore();
+    for (let i = 0; i < 200; i += 1) {
+      await seeded.dispatcher.dispatchDurably(new StaleGuardRecorded({ path: `/tmp/file-${i}.ts`, mtimeMs: 1000 + i, size: i }));
+    }
+    const afterLive = seeded.state.get(staleGuardKey);
+    expect(afterLive.size).toBe(200);
+    await seeded.dispatcher.dispatchDurably(new StaleGuardCleared({}));
+    expect(afterLive.size).toBe(200);
+    expect(seeded.state.get(staleGuardKey).size).toBe(0);
+    await seeded.dispatcher.dispatchDurably(new StaleGuardRecorded({ path: '/tmp/final.ts', mtimeMs: 9999, size: 42 }));
+
+    const replayed = harness(storage, [staleGuardKey]);
+    await replayed.dispatcher.restore();
+    const restoredMap = replayed.state.get(staleGuardKey);
+    expect(Object.isFrozen(restoredMap)).toBe(true);
+    expect(restoredMap.size).toBe(1);
+    expect(restoredMap.get('/tmp/final.ts')).toEqual({ mtimeMs: 9999, size: 42 });
+
+    await replayed.dispatcher.dispatchDurably(new StaleGuardRecorded({ path: '/tmp/live-after-restore.ts', mtimeMs: 12345 }));
+    expect(restoredMap.size).toBe(1);
+    expect(replayed.state.get(staleGuardKey).size).toBe(2);
+    expect(replayed.state.get(staleGuardKey).get('/tmp/live-after-restore.ts')).toEqual({ mtimeMs: 12345 });
+  });
+
+  it('upgrades a legacy turn checkpoint after user-cancel + autonomous-complete + compaction identically to canonical replay and holds late task receipts', async () => {
+    const home = await mkdtemp(path.join(tmpdir(), 'kiki-legacy-turn-hold-'));
+    try {
+      const realAppendLog = appServices((reg) => {
+        reg.define(IAppendLogStore, AppendLogStore);
+      });
+      let checkpointScope = '';
+      const seed = createTestAgent(homeDirServices(home), realAppendLog, taskServices());
+      try {
+        await seed.get(IWireService).seal();
+        await seed.restorePersisted();
+        const dispatcher = seed.get(IEventDispatcher);
+        await dispatcher.dispatchDurably(
+          new TurnPrompt({ turnId: 0, input: [{ type: 'text', text: 'start work' }], origin: { kind: 'user' } }),
+        );
+        await dispatcher.dispatchDurably(new TurnEnded({ turnId: 0, reason: 'cancelled' }));
+        await dispatcher.dispatchDurably(
+          new TurnPrompt({
+            turnId: 1,
+            input: [{ type: 'text', text: 'continue goal' }],
+            origin: { kind: 'system_trigger', name: 'goal_continuation' },
+          }),
+        );
+        await dispatcher.dispatchDurably(new TurnEnded({ turnId: 1, reason: 'completed' }));
+        await dispatcher.dispatchDurably(new ContextApplyCompaction({ summary: 'compacted', compactedCount: 2 }));
+        await vi.waitFor(async () => {
+          await seed.get(IWireService).flush();
+          expect(await dispatcher.saveReplayCheckpoint?.()).toBe(true);
+        });
+        checkpointScope = `${seed.get(IAgentScopeContext).scope()}/replay-checkpoints`;
+      } finally {
+        await seed.dispose();
+      }
+
+      const patcher = createTestAgent(homeDirServices(home), realAppendLog, taskServices());
+      try {
+        const docs = patcher.get(IAtomicDocumentStore);
+        const envelope = await docs.get<{ graph: any; stateNames: string[]; [key: string]: unknown }>(checkpointScope, CHECKPOINT_KEY);
+        expect(envelope).toBeDefined();
+        const decoded = await decodeReplayCheckpointGraphAsync(envelope!.graph) as {
+          states: Array<{ name: string; value: Record<string, unknown>; meta: unknown }>;
+        };
+        const turnEntry = decoded.states.find((entry) => entry.name === 'turn');
+        expect(turnEntry).toBeDefined();
+        const legacyTurnValue = { ...turnEntry!.value };
+        delete legacyTurnValue['heldCancelledTurns'];
+        delete legacyTurnValue['openTurnIds'];
+        turnEntry!.value = legacyTurnValue;
+        await docs.set(checkpointScope, CHECKPOINT_KEY, {
+          ...envelope,
+          graph: encodeReplayCheckpointGraph(decoded),
+        });
+      } finally {
+        await patcher.dispose();
+      }
+
+      const homeUpgraded = `${home}-upgraded`;
+      const homeCanonical = `${home}-canonical`;
+      await cp(home, homeUpgraded, { recursive: true });
+      await cp(home, homeCanonical, { recursive: true });
+
+      const verifyRestoreAndLateReceipt = async (targetHome: string, deleteCheckpointFirst: boolean) => {
+        const agent = createTestAgent(homeDirServices(targetHome), realAppendLog, taskServices());
+        try {
+          if (deleteCheckpointFirst) {
+            const docs = agent.get(IAtomicDocumentStore);
+            const scope = `${agent.get(IAgentScopeContext).scope()}/replay-checkpoints`;
+            await docs.delete(scope, CHECKPOINT_KEY);
+          }
+          const reads = watchReads(agent.get(IWireService));
+          await agent.restorePersisted();
+          const turnState = agent.get(IAgentStateService).get(turnKey);
+          const loop = agent.get(IAgentLoopService);
+          const tasks = agent.get(IAgentTaskService);
+          const enqueueSpy = vi.spyOn(loop, 'enqueue');
+          await tasks.recordCompletedTask(
+            {
+              taskId: tasks.allocateTaskId?.('agent') ?? 'agent-1234abcd',
+              kind: 'agent',
+              description: 'late child receipt from cancelled turn 0',
+              status: 'completed',
+              detached: true,
+              startedAt: 1000,
+              endedAt: 2000,
+              ownerTurnId: 0,
+              agentId: 'child-0',
+            },
+            'child finished late',
+          );
+          await vi.waitFor(() =>
+            expect(enqueueSpy.mock.calls.some(([request]) => request.kind === 'task_notification')).toBe(true),
+          );
+          const notificationRequest = enqueueSpy.mock.calls.find(([request]) => request.kind === 'task_notification')![0];
+          await loop.settled();
+          return {
+            fullReads: reads.full,
+            turnState,
+            admission: notificationRequest.admission,
+            llmCalls: agent.llmCalls.length,
+          };
+        } finally {
+          await agent.dispose();
+        }
+      };
+
+      const upgradedOutcome = await verifyRestoreAndLateReceipt(homeUpgraded, false);
+      const canonicalOutcome = await verifyRestoreAndLateReceipt(homeCanonical, true);
+
+      expect(upgradedOutcome.fullReads).toBe(0);
+      expect(canonicalOutcome.fullReads).toBe(1);
+      expect(upgradedOutcome.turnState.heldCancelledTurns).toEqual({ 0: true });
+      expect(upgradedOutcome.turnState.openTurnIds).toEqual([]);
+      expect(upgradedOutcome.turnState).toEqual(canonicalOutcome.turnState);
+      expect(upgradedOutcome.admission).toBe('activeOrNextTurn');
+      expect(canonicalOutcome.admission).toBe('activeOrNextTurn');
+      expect(upgradedOutcome.llmCalls).toBe(0);
+      expect(canonicalOutcome.llmCalls).toBe(0);
+    } finally {
+      await rm(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      await rm(`${home}-upgraded`, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      await rm(`${home}-canonical`, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  }, 30_000);
 });

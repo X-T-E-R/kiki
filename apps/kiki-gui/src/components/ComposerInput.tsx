@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ComponentType } from 'react';
+import { memo, useEffect, useLayoutEffect, useRef, useState, type ComponentType } from 'react';
 
 import { markInteractiveInputActive } from '@kiki/session-core/session';
 
@@ -33,7 +33,7 @@ interface PendingUpgradeFocus {
   readonly direction: 'forward' | 'backward' | 'none';
 }
 
-export function ComposerInput(props: ComposerInputProps) {
+export const ComposerInput = memo(function ComposerInput(props: ComposerInputProps) {
   const phoneMode = usePhoneMode();
   const isNarrowViewport = useMediaQuery('(max-width: 767px)');
   const isPhone = phoneMode || isNarrowViewport;
@@ -353,4 +353,4 @@ export function ComposerInput(props: ComposerInputProps) {
       />
     </div>
   );
-}
+});

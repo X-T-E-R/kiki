@@ -240,4 +240,130 @@ describe('useOlderHistoryPagination event-driven anchor capture', () => {
 
     viewport.dispose();
   });
+
+  it('reads zero clientHeight across continuous live scroll subscriptions while still triggering near-top pagination', async () => {
+    const uaSpy = vi.spyOn(window.navigator, 'userAgent', 'get').mockReturnValue('Mozilla/5.0 Chrome/135.0.0.0');
+    vi.stubGlobal('ResizeObserver', class {
+      constructor(private readonly cb: ResizeObserverCallback) {}
+      observe(target: Element) {
+        this.cb(
+          [{
+            target,
+            contentRect: new DOMRectReadOnly(0, 0, 800, 600),
+            borderBoxSize: [{ blockSize: 600, inlineSize: 800 }],
+            contentBoxSize: [{ blockSize: 600, inlineSize: 800 }],
+            devicePixelContentBoxSize: [{ blockSize: 600, inlineSize: 800 }],
+          } as unknown as ResizeObserverEntry],
+          this as unknown as ResizeObserver,
+        );
+      }
+      unobserve() {}
+      disconnect() {}
+    });
+
+    const scrollEl = document.createElement('div');
+    scrollEl.setAttribute('data-transcript-scroll', '');
+    let scrollTop = 2400;
+    let clientHeightReads = 0;
+    Object.defineProperties(scrollEl, {
+      scrollTop: {
+        configurable: true,
+        get: () => scrollTop,
+        set: (value: number) => { scrollTop = value; },
+      },
+      scrollHeight: { configurable: true, get: () => 5000 },
+      clientHeight: {
+        configurable: true,
+        get: () => {
+          clientHeightReads += 1;
+          return 600;
+        },
+      },
+      clientWidth: { configurable: true, get: () => 800 },
+    });
+    document.body.append(scrollEl);
+
+    const viewport: TimelineViewport = attachTimelineViewport(scrollEl);
+    const virtualizer = {
+      options: { getItemKey: (index: number) => `row-${index}` },
+    } as unknown as TranscriptVirtualizer;
+    const onLoadOlder = vi.fn(async () => false);
+    const state: SessionViewState = {
+      ...createViewState('sess-older-zero-read'),
+      loaded: true,
+      hasMoreHistory: true,
+      blocks: [
+        { kind: 'user', id: 'u-1', turnId: 't1', text: 'hello', createdAt: '2026-01-01T00:00:00.000Z' },
+        { kind: 'assistant', id: 'a-1', turnId: 't1', text: 'world', streaming: false, createdAt: '2026-01-01T00:00:01.000Z' },
+      ],
+    };
+
+    function Harness() {
+      const viewportRef = useRef<TimelineViewport | null>(viewport);
+      const scrollRef = useRef<HTMLDivElement | null>(scrollEl);
+      const virtualizerRef = useRef<TranscriptVirtualizer | null>(virtualizer);
+      const stateRef = useRef(state);
+      const visibleRef = useRef(true);
+      const readingIntentRef = useRef(0);
+      useOlderHistoryPagination({
+        viewportRef,
+        scrollElement: scrollEl,
+        scrollRef,
+        virtualizerRef,
+        controller: undefined,
+        agentId: 'main',
+        state,
+        stateRef,
+        visible: true,
+        visibleRef,
+        loaded: true,
+        loadError: undefined,
+        virtualNodesLength: 20,
+        readingIntentRef,
+        onLoadOlder,
+        captureMeasuredAnchor: () => ({ atEnd: false, key: 'row-5', offset: 0 }),
+        resolveFoldMemberId: () => undefined,
+        resolveSettledRow: () => undefined,
+        settleAnchor: async () => undefined,
+        holdProgrammaticScroll: () => () => undefined,
+        onUserDirection: () => undefined,
+      });
+      return null;
+    }
+
+    const container = document.createElement('div');
+    document.body.append(container);
+    const root = createRoot(container);
+    roots.push(root);
+    try {
+      await act(async () => {
+        root.render(<Harness />);
+        await Promise.resolve();
+      });
+
+      // Zero counter BEFORE dispatching real upward wheel + scroll burst.
+      clientHeightReads = 0;
+
+      // Record upward intent via wheel, then scroll down from 2400 toward 1000 (not near top yet).
+      scrollEl.dispatchEvent(new WheelEvent('wheel', { deltaY: -300, bubbles: true }));
+      for (const nextTop of [2100, 1800, 1500, 1200]) {
+        scrollTop = nextTop;
+        scrollEl.dispatchEvent(new Event('scroll'));
+      }
+      expect(clientHeightReads).toBe(0);
+      expect(onLoadOlder).not.toHaveBeenCalled();
+
+      // Continue scrolling upward into the near-top prefetch band: still 0 clientHeight reads, and pagination fires!
+      await act(async () => {
+        scrollTop = 120;
+        scrollEl.dispatchEvent(new Event('scroll'));
+        await Promise.resolve();
+      });
+      expect(clientHeightReads).toBe(0);
+      expect(onLoadOlder).toHaveBeenCalledTimes(1);
+    } finally {
+      viewport.dispose();
+      uaSpy.mockRestore();
+    }
+  });
 });

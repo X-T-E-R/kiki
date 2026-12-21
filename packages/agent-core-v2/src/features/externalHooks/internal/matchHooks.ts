@@ -63,19 +63,47 @@ export function indexHooks(
   return byEvent;
 }
 
+export function filterMatchedIndexedHooks(
+  entries: readonly IndexedHookDef[] | undefined,
+  matcherValue: HookMatcherValue | undefined,
+): IndexedHookDef[] {
+  if (entries === undefined || entries.length === 0) return [];
+  const value = matcherValueText(matcherValue);
+  return entries.filter((indexed) => indexed.matcher === undefined || indexed.matcher.test(value));
+}
+
+export interface MatchedHooksExecutionOptions {
+  readonly nodeCompileCacheDir?: string;
+}
+
 export async function runMatchedHooks(
   hostProcess: IHostProcessService,
   byEvent: ReadonlyMap<string, readonly IndexedHookDef[]>,
   event: string,
   args: ExternalHooksRunnerTriggerArgs,
   callbacks: HookRunCallbacks = {},
+  executionOptions?: MatchedHooksExecutionOptions,
 ): Promise<HookResult[]> {
   const matcherValue = matcherValueText(args.matcherValue);
+  const preMatched = filterMatchedIndexedHooks(byEvent.get(event), matcherValue);
+  return runPreMatchedHooks(hostProcess, preMatched, event, args, callbacks, executionOptions, matcherValue);
+}
+
+/** Runs already-matched indexed hooks without re-running matcher regexes or rebuilding an event map. */
+export async function runPreMatchedHooks(
+  hostProcess: IHostProcessService,
+  entries: readonly IndexedHookDef[],
+  event: string,
+  args: ExternalHooksRunnerTriggerArgs,
+  callbacks: HookRunCallbacks = {},
+  executionOptions?: MatchedHooksExecutionOptions,
+  precomputedMatcherValue?: string,
+): Promise<HookResult[]> {
+  if (entries.length === 0) return [];
+  const matcherValue = precomputedMatcherValue ?? matcherValueText(args.matcherValue);
   const matched: HookDef[] = [];
   const seen = new Map<string, number>();
-  for (const indexed of byEvent.get(event) ?? []) {
-    if (indexed.matcher !== undefined && !indexed.matcher.test(matcherValue)) continue;
-    const { hook } = indexed;
+  for (const { hook } of entries) {
     const key = (hook.cwd ?? '') + '\0' + hook.command;
     const existingIndex = seen.get(key);
     if (existingIndex !== undefined) {
@@ -113,6 +141,8 @@ export async function runMatchedHooks(
         env: hook.env,
         signal: args.signal,
         failClosed: hook.failClosed,
+        pluginId: hook.pluginId,
+        nodeCompileCacheDir: executionOptions?.nodeCompileCacheDir,
       }),
     ),
   );

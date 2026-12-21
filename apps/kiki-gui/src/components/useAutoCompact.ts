@@ -39,7 +39,7 @@ export function useAutoCompact(input: {
   const { client } = useConnection();
   const queryClient = useQueryClient();
   const { sessionId, agentId, refreshKey } = input;
-  const enabled = sessionId !== undefined;
+  const enabled = sessionId !== undefined && sessionId !== '';
   const key = autoCompactQueryKey(sessionId ?? '', agentId);
   const query = useQuery({
     queryKey: [...key, refreshKey ?? ''],

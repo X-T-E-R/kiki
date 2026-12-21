@@ -50,7 +50,7 @@ import {
   hasPendingConversationOpen,
 } from './conversationOpen';
 import { activeSpace } from './spaceStorage';
-import { useDeferSecondaryBootQueries } from './bootHydrationGate';
+import { useDeferCatalogQueries } from './bootHydrationGate';
 import type { NavScopeIdentity } from './navHistory';
 import { useThreadTitleResolver } from './threadTitles';
 
@@ -182,7 +182,7 @@ export function useAwayNotifications({ host, sessions, listSessions, unifiedInbo
   // event socket is open, work-change events trigger immediate coalesced reads
   // and the fallback timer backs off so an idle window stays quiet.
   const wsOpen = connection.wsStatus === 'open';
-  const deferSecondaryBoot = useDeferSecondaryBootQueries();
+  const deferSecondaryBoot = useDeferCatalogQueries();
   useEffect(() => {
     if (host.notify === undefined || deferSecondaryBoot) return;
     const storage = spaceStorage.capture();

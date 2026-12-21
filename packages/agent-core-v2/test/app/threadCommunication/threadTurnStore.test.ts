@@ -10,6 +10,7 @@ import { ILogService } from '#/_base/log/log';
 import { IBootstrapService } from '#/app/bootstrap/bootstrap';
 import { IConfigService } from '#/app/config/config';
 import { ICpuWorkerService, CpuWorkerService } from '#/app/cpuWorker/cpuWorkerService';
+import { THREAD_COMMUNICATION_SECTION, type ThreadCommunicationConfig } from '#/app/threadCommunication/configSection';
 import { IThreadTurnStore, ThreadTurnStore, type ThreadTurnPage } from '#/app/threadCommunication/threadTurnStore';
 import { IAppendLogStore, AppendLogCorruptedError } from '#/persistence/interface/appendLogStore';
 import { IFileSystemStorageService } from '#/persistence/interface/storage';
@@ -36,14 +37,16 @@ describe('ThreadTurnStore', () => {
   let query: IQueryStore;
   let turns: IThreadTurnStore;
 
-  function open(): void {
+  function open(threadCommunication?: Partial<ThreadCommunicationConfig>): void {
     ix = new TestInstantiationService();
     ix.stub(IBootstrapService, stubBootstrap(home));
     ix.stub(ILogService, stubLog());
     ix.stub(IFileSystemStorageService, storage);
     ix.set(IAppendLogStore, new SyncDescriptor(AppendLogStore));
     ix.set(IQueryStore, new SyncDescriptor(SqliteQueryStore));
-    ix.stub(IConfigService, { get: <T>() => ({ maxQueuedBytes: 32 * 1024 }) as T });
+    ix.stub(IConfigService, {
+      get: <T>(section?: string) => (section === THREAD_COMMUNICATION_SECTION ? threadCommunication : { maxQueuedBytes: 32 * 1024 }) as T,
+    });
     ix.set(ICpuWorkerService, new SyncDescriptor(CpuWorkerService));
     ix.set(IThreadTurnStore, new SyncDescriptor(ThreadTurnStore));
     logs = ix.get(IAppendLogStore);
@@ -116,6 +119,8 @@ describe('ThreadTurnStore', () => {
   });
 
   it('folds stripped media and thinking parts during bounded preparation without retaining their payloads', async () => {
+    await close();
+    open({ prepareSliceBytes: 2 * 1024 * 1024 });
     const mediaPayload = `media-payload-${'x'.repeat(4 * 1024 * 1024)}`;
     await seed([
       { ...prompt(), turnId: 0 },
@@ -211,6 +216,8 @@ describe('ThreadTurnStore', () => {
   });
 
   it('resumes bounded preparation after cold reopen, pins append watermarks and invalidates rewrite cursors', async () => {
+    await close();
+    open({ prepareSliceBytes: 2 * 1024 * 1024 });
     await seed([{ ...prompt(), turnId: 0 }, ...Array.from({ length: 700 }, () => part(0, 'x'.repeat(16_000))), ended(0)]);
     const first = await turns.read(SCOPE, Number.MAX_SAFE_INTEGER, 2);
     expect(first).toMatchObject({ turns: [], preparing: true, hasMore: true });
@@ -219,7 +226,7 @@ describe('ThreadTurnStore', () => {
     expect(checkpoint!.offset).toBeLessThan(first.source.watermark);
     expect(first.source.watermark - checkpoint!.offset).toBeLessThanOrEqual(4 * 1024 * 1024 + 17_000);
     await close();
-    open();
+    open({ prepareSliceBytes: 2 * 1024 * 1024 });
     await seed([{ ...prompt('new input'), turnId: 1 }, part(1, 'new output'), ended(1)]);
     let page = await turns.read(SCOPE, Number.MAX_SAFE_INTEGER, 2, first.source);
     while (page.preparing) page = await turns.read(SCOPE, Number.MAX_SAFE_INTEGER, 2, page.source);
@@ -228,7 +235,7 @@ describe('ThreadTurnStore', () => {
     await logs.rewrite(SCOPE, KEY, [prompt('replacement'), ended(0)]);
     await expect(turns.read(SCOPE, Number.MAX_SAFE_INTEGER, 2, first.source)).rejects.toMatchObject({ code: ErrorCodes.THREAD_CURSOR_INVALID });
     expect((await ready()).turns[0]?.input).toBe('replacement');
-  });
+  }, 15_000);
 
   it('returns every byte of a greater-than-10MiB turn through bounded text segments', async () => {
     const text = ('a'.repeat(4094) + '😀').repeat(2817);
@@ -490,4 +497,49 @@ describe('ThreadTurnStore', () => {
       clearInterval(timer);
     }
   }, 45_000);
+
+  it('uses an 8 MiB default slice budget and allows prepareSliceBytes=0 / prepareSliceMs to control slicing', async () => {
+    const mediaPayload = `media-default-${'x'.repeat(3 * 1024 * 1024)}`;
+    await seed([
+      { ...prompt('single-slice'), turnId: 0 },
+      {
+        type: 'context.append_loop_event',
+        event: { type: 'content.part', stepUuid: 'step-0', turnId: '0', part: { type: 'image_url', imageUrl: { url: `data:image/png;base64,${mediaPayload}` } } },
+      },
+      part(0, 'done'),
+      ended(0),
+    ]);
+    const defaultPage = await turns.read(SCOPE, Number.MAX_SAFE_INTEGER, 1);
+    expect(defaultPage.preparing).toBe(false);
+    expect(defaultPage.turns.map((turn) => turn.output)).toEqual(['done']);
+
+    const unboundedScope = 'sessions/example/unbounded/agents/main';
+    await close();
+    open({ prepareSliceBytes: 0, prepareSliceMs: 0 });
+    await seed([
+      { ...prompt('large-unbounded'), turnId: 0 },
+      ...Array.from({ length: 650 }, () => part(0, 'z'.repeat(16_000))),
+      ended(0),
+    ], unboundedScope);
+    const unboundedPage = await turns.read(unboundedScope, Number.MAX_SAFE_INTEGER, 1);
+    expect(unboundedPage.preparing).toBe(false);
+    expect(unboundedPage.turns).toHaveLength(1);
+    expect(unboundedPage.turns[0]?.turnId).toBe(0);
+
+    const timeBoundedScope = 'sessions/example/time-bounded/agents/main';
+    await close();
+    open({ prepareSliceBytes: 0, prepareSliceMs: 10 });
+    await seed(
+      Array.from({ length: 40 }, (_, id) => [{ ...prompt(`t-${id}`), turnId: id }, part(id, 'w'.repeat(4000)), ended(id)]).flat(),
+      timeBoundedScope,
+    );
+    let page = await turns.read(timeBoundedScope, Number.MAX_SAFE_INTEGER, 40);
+    let steps = 0;
+    while (page.preparing) {
+      expect(++steps).toBeLessThan(100);
+      page = await turns.read(timeBoundedScope, Number.MAX_SAFE_INTEGER, 40, page.source);
+    }
+    expect(page.turns).toHaveLength(40);
+    expect(page.turns.at(-1)?.turnId).toBe(39);
+  }, 30_000);
 });

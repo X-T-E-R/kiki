@@ -19,6 +19,13 @@ import { historyNavigationRecord } from './historyWirePrefilter';
 import { streamLogicalWireRecordsAwaited } from './logicalWireRead';
 import { matchHistoryText, planHistoryQuery, type HistoryMode } from './historyQuery';
 import { makeSnippet } from '../../search/snippet';
+import {
+  HISTORY_NAV_ADAPTIVE_MIN_REMAINING_MS,
+  computeAdaptiveNextBytes,
+  effectiveScanLimits,
+  yieldAdaptiveSlice,
+  type EffectiveHistoryScanLimits,
+} from './historyAdaptiveSlice';
 import { searchSortedHistory, type HistorySortedCursor } from './historySortedSearch';
 import type { TranscriptService } from '../transcript/transcriptService';
 import { HistoryCanonicalReader, type CanonicalToolLookup, type CanonicalEntityLookup } from './historyCanonicalReader';
@@ -29,11 +36,87 @@ import { discoverHistoryDirectoryTail, historyDirectoryWindowGuard, historyDirec
 export const HISTORY_NAV_COLLECTION = 'history_navigation_v1';
 export const HISTORY_NAV_SCAN_BYTES = 8 << 20;
 export const HISTORY_NAV_SCAN_RECORDS = 50_000;
+const HISTORY_NAV_DEFAULT_SLICE_BUDGET_MS = 250;
+const HISTORY_NAV_DEFAULT_MAX_ADAPTIVE_BYTES = 64 << 20;
 const HISTORY_NAV_CHUNK_BYTES = 1 << 20;
 const HISTORY_NAV_MAX_LINE_BYTES = 32 << 20;
 const MAX_SCANNERS = 2;
 const MAX_QUEUED_SCANS = 8;
 const MAX_SLICE_CONFLICT_RETRIES = 2;
+
+export interface HistoryNavScanLimits {
+  readonly maxBytes?: number;
+  readonly maxRecords?: number;
+  readonly allowOversize?: boolean;
+  readonly timeBudgetMs?: number;
+}
+
+export type HistoryDirectoryListRequest = HistoryDirectoryRequest & { readonly timeBudgetMs?: number };
+
+interface ResolvedNavigationLimits {
+  readonly maxBytes: number;
+  readonly maxRecords: number;
+  readonly timeBudgetMs: number;
+  readonly maxAdaptiveBytes: number;
+  readonly adaptive: boolean;
+  readonly allowOversize?: boolean;
+}
+
+function envNonNegativeInteger(name: string, fallback: number): number {
+  const raw = process.env[name];
+  if (raw === undefined) return fallback;
+  const trimmed = raw.trim();
+  if (!/^\d+$/u.test(trimmed)) return fallback;
+  const value = Number(trimmed);
+  return Number.isSafeInteger(value) ? value : fallback;
+}
+
+function configuredScanBytes(): number {
+  const value = envNonNegativeInteger('KIKI_HISTORY_NAV_SCAN_BYTES', HISTORY_NAV_SCAN_BYTES);
+  return value === 0 ? Number.POSITIVE_INFINITY : value;
+}
+
+function configuredScanRecords(): number {
+  const value = envNonNegativeInteger('KIKI_HISTORY_NAV_SCAN_RECORDS', HISTORY_NAV_SCAN_RECORDS);
+  return value === 0 ? Number.POSITIVE_INFINITY : value;
+}
+
+function configuredSliceBudgetMs(): number {
+  return envNonNegativeInteger('KIKI_HISTORY_NAV_SLICE_BUDGET_MS', HISTORY_NAV_DEFAULT_SLICE_BUDGET_MS);
+}
+
+function configuredMaxAdaptiveBytes(): number {
+  const value = envNonNegativeInteger('KIKI_HISTORY_NAV_MAX_ADAPTIVE_BYTES', HISTORY_NAV_DEFAULT_MAX_ADAPTIVE_BYTES);
+  return value === 0 ? Number.POSITIVE_INFINITY : value;
+}
+
+function resolveLimit(explicit: number | undefined, configured: number): { readonly value: number; readonly explicit: boolean } {
+  if (explicit === undefined) return { value: configured, explicit: false };
+  if (explicit === 0 || explicit === Number.POSITIVE_INFINITY) return { value: Number.POSITIVE_INFINITY, explicit: true };
+  if (Number.isFinite(explicit) && explicit > 0) return { value: Math.floor(explicit), explicit: true };
+  return { value: configured, explicit: false };
+}
+
+function sliceBudgetConfigured(limits: HistoryNavScanLimits | undefined): boolean {
+  return limits?.timeBudgetMs !== undefined || process.env['KIKI_HISTORY_NAV_SLICE_BUDGET_MS'] !== undefined;
+}
+
+function defaultSliceBudgetLimits(): HistoryNavScanLimits | undefined {
+  return process.env['KIKI_HISTORY_NAV_SLICE_BUDGET_MS'] === undefined ? { timeBudgetMs: 0 } : undefined;
+}
+
+function resolveNavigationLimits(limits: HistoryNavScanLimits | undefined, tailWindow: boolean): ResolvedNavigationLimits {
+  const configuredBytes = configuredScanBytes();
+  const configuredTailBytes = tailWindow && Number.isFinite(configuredBytes) ? Math.max(1, Math.floor(configuredBytes / 2)) : configuredBytes;
+  const bytes = resolveLimit(limits?.maxBytes, configuredTailBytes);
+  const records = resolveLimit(limits?.maxRecords, configuredScanRecords());
+  const explicitBudget = limits?.timeBudgetMs;
+  const timeBudgetMs = explicitBudget === undefined ? configuredSliceBudgetMs()
+    : Number.isFinite(explicitBudget) && explicitBudget > 0 ? Math.floor(explicitBudget) : 0;
+  const maxAdaptiveBytes = configuredMaxAdaptiveBytes();
+  const adaptive = !bytes.explicit && Number.isFinite(bytes.value) && timeBudgetMs > 0;
+  return { maxBytes: bytes.value, maxRecords: records.value, timeBudgetMs, maxAdaptiveBytes, adaptive, allowOversize: limits?.allowOversize };
+}
 
 function sameNavManifest(a: HistoryNavManifest | undefined, b: HistoryNavManifest | undefined): boolean {
   if (a === undefined || b === undefined) return a === b;
@@ -80,6 +163,7 @@ export interface HistoryNavScan {
   readonly ordered?: boolean;
   readonly orderedNext?: HistorySortedCursor;
   readonly gaps?: readonly string[];
+  readonly scanLimits?: EffectiveHistoryScanLimits;
 }
 
 export interface HistoryNavSearch {
@@ -237,7 +321,8 @@ export class HistoryLocatorEngine {
   private canonical(): HistoryCanonicalReader {
     if (!('ready' in this.store)) throw new Error('history_canonical_requires_navigation_db');
     return this.canonicalReader ??= new HistoryCanonicalReader(this.store as LazyHistoryNavigationDb,
-      this.transcript, (session, agent, signal) => this.scan(session, agent, signal), this.serial);
+      this.transcript, (session, agent, signal) => this.scan(session, agent, signal, undefined, undefined,
+        defaultSliceBudgetLimits()), this.serial);
   }
 
   lookupToolCall(session: string, agent: string, toolCallId: string, signal?: AbortSignal): Promise<CanonicalToolLookup> {
@@ -310,7 +395,7 @@ export class HistoryLocatorEngine {
 
   async scan(session: string, agent: string, signal?: AbortSignal,
     search?: HistoryNavSearch, through?: number,
-    limits?: { readonly maxBytes?: number; readonly maxRecords?: number; readonly allowOversize?: boolean }): Promise<HistoryNavScan | undefined> {
+    limits?: HistoryNavScanLimits): Promise<HistoryNavScan | undefined> {
     const location = await this.transcript.historyWireLocation(session, agent);
     if (location === undefined) return undefined;
     const { wirePath, workspaceId: workspace } = location;
@@ -336,11 +421,27 @@ export class HistoryLocatorEngine {
         scanSignal?.throwIfAborted();
         const input = { workspace, session, agent, wirePath, incarnation, key, signal: scanSignal, limits };
         if (search?.sort !== undefined && 'ready' in this.store) {
+          const resolved = resolveNavigationLimits(limits, false);
+          const adaptive = resolved.adaptive && this.directoryWindow === undefined && sliceBudgetConfigured(limits);
+          const scanLimits = effectiveScanLimits({
+            maxBytes: resolved.maxBytes,
+            maxRecords: resolved.maxRecords,
+            maxAdaptiveBytes: resolved.maxAdaptiveBytes,
+            adaptive,
+          });
           return await searchSortedHistory({ ...input, search,
             db: await (this.store as LazyHistoryNavigationDb).ready(),
-            maxBytes: limits?.maxBytes ?? HISTORY_NAV_SCAN_BYTES,
-            maxRecords: limits?.maxRecords ?? HISTORY_NAV_SCAN_RECORDS,
-            prepare: (asOf) => this.scanSlice({ ...input, stopAt: asOf }),
+            maxBytes: resolved.maxBytes,
+            maxRecords: resolved.maxRecords,
+            timeBudgetMs: resolved.timeBudgetMs,
+            maxAdaptiveBytes: resolved.maxAdaptiveBytes,
+            adaptive,
+            scanLimits,
+            prepare: (asOf, stepLimits) => this.scanSlice({ ...input, stopAt: asOf,
+              limits: { ...input.limits,
+                maxBytes: stepLimits?.maxBytes ?? resolved.maxBytes,
+                maxRecords: stepLimits?.maxRecords ?? resolved.maxRecords,
+                timeBudgetMs: 0 } }),
             textOf: originalText, refOf: (row, focus) => this.ref(row, focus) });
         }
         return await (search !== undefined && 'ready' in this.store
@@ -390,15 +491,22 @@ export class HistoryLocatorEngine {
 
   /** Search reads a fixed byte page against the one durable session projection. Query state is ephemeral. */
   private async scanSearchSlice(input: { workspace: string; session: string; agent: string; wirePath: string;
-    incarnation: string; key: string; signal?: AbortSignal }, search: HistoryNavSearch): Promise<HistoryNavScan> {
+    incarnation: string; key: string; signal?: AbortSignal; limits?: HistoryNavScanLimits }, search: HistoryNavSearch): Promise<HistoryNavScan> {
     const db = await (this.store as LazyHistoryNavigationDb).ready();
+    const limits = resolveNavigationLimits(input.limits, false);
+    const adaptive = limits.adaptive && this.directoryWindow === undefined;
+    const scanLimits = effectiveScanLimits({
+      maxBytes: limits.maxBytes,
+      maxRecords: limits.maxRecords,
+      maxAdaptiveBytes: limits.maxAdaptiveBytes,
+      adaptive,
+    });
     const start = search.cursor?.offset ?? 0;
     const fileSize = (await stat(input.wirePath)).size;
     const asOf = search.asOf ?? fileSize;
     if (search.cursor !== undefined && search.cursor.incarnation !== input.incarnation ||
         !Number.isSafeInteger(asOf) || asOf < 0 || asOf > fileSize ||
         !Number.isSafeInteger(start) || start < 0 || start > asOf) throw new Error('stale_scan_cursor');
-    const target = Math.min(asOf, start + HISTORY_NAV_SCAN_BYTES);
     let saved = db.readManifest(input.key);
     if (saved !== undefined) {
       const manifest = saved;
@@ -410,23 +518,6 @@ export class HistoryLocatorEngine {
       }
     }
     if (saved !== undefined && saved.offset > asOf) throw new Error('stale_scan_cursor');
-    let projected: HistoryNavScan | undefined;
-    let projectionBytesRead = 0;
-    let projectionRecordsRead = 0;
-    while (saved === undefined || saved.offset < target) {
-      input.signal?.throwIfAborted();
-      const before = saved?.offset ?? 0;
-      projected = await this.scanSlice({ ...input, stopAt: target });
-      projectionBytesRead += projected.bytesRead;
-      projectionRecordsRead += projected.recordsRead;
-      saved = db.readManifest(input.key);
-      if (saved === undefined || saved.offset <= before || projected.complete && saved.offset < target) break;
-    }
-    const available = Math.min(target, saved?.offset ?? 0);
-    if (available <= start) return { complete: start === asOf, nextByteOffset: start,
-      ordinal: saved?.ordinal ?? 0, bytesRead: 0, recordsRead: 0,
-      projectionBytesRead, projectionRecordsRead, incarnation: input.incarnation,
-      incompleteReason: start === asOf ? undefined : projected?.incompleteReason ?? 'byte_budget', hits: [] };
     const plan = planHistoryQuery(search.query, search.mode);
     const asciiClauses = plan.mode !== 'terms' && plan.clauses.length > 0 &&
       plan.clauses.every((clause) => !NON_ASCII_LOWERCASE.test(clause.text))
@@ -434,67 +525,227 @@ export class HistoryLocatorEngine {
     const hits: HistoryHit[] = [];
     const emitted = new Set<string>();
     let matchedRecords = 0;
-    const read = await streamLogicalWireRecordsAwaited(input.wirePath, {
-      startByteOffset: start, maxBytes: available - start, maxRecords: HISTORY_NAV_SCAN_RECORDS,
-      maxLineBytes: HISTORY_NAV_MAX_LINE_BYTES, chunkBytes: HISTORY_NAV_CHUNK_BYTES,
-      signal: input.signal, includeRawRecord: true, decodeRecord: historyNavigationRecord,
-      onRecord: async (record, span, raw) => {
-        const event = record['event'];
-        const eventType = event !== null && typeof event === 'object'
-          ? (event as Record<string, unknown>)['type'] : undefined;
-        const canonicalPart = record['type'] === 'turn.prompt' ? 'prompt' : record['type']==='external.text'?'record':
-          eventType === 'content.part' ? 'text' : eventType === 'tool.result' ? 'output' : undefined;
-        if (canonicalPart !== undefined) {
-          const candidate = originalText(record, canonicalPart);
-          if (candidate === undefined) return;
-          if (asciiClauses !== undefined && !NON_ASCII_LOWERCASE.test(candidate) &&
-              !asciiClauses.some((clause) => candidate.includes(clause))) return;
-          if (matchHistoryText(candidate, plan) === undefined) return;
-        } else if (record['type'] === 'context.append_loop_event' || record['type'] === 'turn.ended') return;
-        const rows = db.rowsAtSource(input.workspace, input.session, input.agent, span.startByteOffset);
-        if (rows.length === 0) return;
-        const recordDigest = hashHistoryRecord(raw!);
-        let matched = false;
-        for (const row of rows) {
-          const role = row.role ?? (row.kind === 'turn' && row.part === 'prompt' ? 'user' : undefined);
-          if (row.part === undefined || row.part === 'input' || role === undefined ||
-              row.anchor.end !== span.endByteOffset || row.anchor.digest !== recordDigest ||
-              search.role !== undefined && role !== search.role ||
-              (role === 'tool' && search.includeToolOutput !== true && search.role !== 'tool' ||
-                role === 'record' && search.role !== 'record') ||
-              search.after !== undefined && (row.time === undefined || row.time < search.after) ||
-              search.before !== undefined && (row.time === undefined || row.time >= search.before) ||
-              emitted.has(rowKey(row))) continue;
-          const parent = await db.get<HistoryNavRow>(HISTORY_NAV_COLLECTION, rowKey({ ...row,
-            kind: 'turn', step: undefined, frame: undefined }));
-          if (parent?.active !== true) continue;
-          const text = originalText(record, row.part, row.selector);
-          if (text === undefined || digest(text) !== row.contentHash) continue;
-          const match = matchHistoryText(text, plan);
-          if (match === undefined) continue;
-          matched = true;
-          emitted.add(rowKey(row));
-          hits.push({ sessionId: row.session, agentId: row.agent, turn: row.turn, stepId: row.step,
-            role, time: row.time, matched: match.matched,
-            ref: this.ref(row, match.start), snippet: makeSnippet(text, match.matched[0] ?? search.query) });
-        }
-        if (matched) matchedRecords += 1;
-        return matchedRecords < search.pageSize;
-      },
-    });
-    const throughWatermark = read.nextByteOffset >= asOf;
-    const complete = throughWatermark || read.complete && available >= asOf;
-    return { complete, nextByteOffset: read.nextByteOffset, ordinal: saved?.ordinal ?? 0,
-      bytesRead: read.bytesRead, recordsRead: read.recordCount,
+    let projected: HistoryNavScan | undefined;
+    let projectionBytesRead = 0;
+    let projectionRecordsRead = 0;
+    let projectionRecordsRemaining = limits.maxRecords;
+    const projectTo = async (target: number, maxBytes: number, maxRecords: number): Promise<void> => {
+      while (saved === undefined || saved.offset < target) {
+        input.signal?.throwIfAborted();
+        if (projectionRecordsRemaining <= 0) break;
+        const before = saved?.offset ?? 0;
+        const stepRecords = Number.isFinite(projectionRecordsRemaining) ? Math.min(maxRecords, projectionRecordsRemaining) : maxRecords;
+        projected = await this.scanSlice({ ...input, stopAt: target, limits: {
+          ...input.limits, maxBytes, maxRecords: stepRecords, timeBudgetMs: 0 } });
+        projectionBytesRead += projected.bytesRead;
+        projectionRecordsRead += projected.recordsRead;
+        if (Number.isFinite(projectionRecordsRemaining)) projectionRecordsRemaining -= projected.recordsRead;
+        saved = db.readManifest(input.key);
+        if (saved === undefined || saved.offset <= before || projected.complete && saved.offset < target) break;
+      }
+    };
+    const scanRecords = (rangeStart: number, rangeBytes: number, maxRecords: number) =>
+      streamLogicalWireRecordsAwaited(input.wirePath, {
+        startByteOffset: rangeStart, maxBytes: rangeBytes, maxRecords,
+        maxLineBytes: HISTORY_NAV_MAX_LINE_BYTES, chunkBytes: HISTORY_NAV_CHUNK_BYTES,
+        signal: input.signal, includeRawRecord: true, decodeRecord: historyNavigationRecord,
+        onRecord: async (record, span, raw) => {
+          const event = record['event'];
+          const eventType = event !== null && typeof event === 'object'
+            ? (event as Record<string, unknown>)['type'] : undefined;
+          const canonicalPart = record['type'] === 'turn.prompt' ? 'prompt' : record['type']==='external.text'?'record':
+            eventType === 'content.part' ? 'text' : eventType === 'tool.result' ? 'output' : undefined;
+          if (canonicalPart !== undefined) {
+            const candidate = originalText(record, canonicalPart);
+            if (candidate === undefined) return;
+            if (asciiClauses !== undefined && !NON_ASCII_LOWERCASE.test(candidate) &&
+                !asciiClauses.some((clause) => candidate.includes(clause))) return;
+            if (matchHistoryText(candidate, plan) === undefined) return;
+          } else if (record['type'] === 'context.append_loop_event' || record['type'] === 'turn.ended') return;
+          const rows = db.rowsAtSource(input.workspace, input.session, input.agent, span.startByteOffset);
+          if (rows.length === 0) return;
+          const recordDigest = hashHistoryRecord(raw!);
+          let matched = false;
+          for (const row of rows) {
+            const role = row.role ?? (row.kind === 'turn' && row.part === 'prompt' ? 'user' : undefined);
+            if (row.part === undefined || row.part === 'input' || role === undefined ||
+                row.anchor.end !== span.endByteOffset || row.anchor.digest !== recordDigest ||
+                search.role !== undefined && role !== search.role ||
+                (role === 'tool' && search.includeToolOutput !== true && search.role !== 'tool' ||
+                  role === 'record' && search.role !== 'record') ||
+                search.after !== undefined && (row.time === undefined || row.time < search.after) ||
+                search.before !== undefined && (row.time === undefined || row.time >= search.before) ||
+                emitted.has(rowKey(row))) continue;
+            const parent = await db.get<HistoryNavRow>(HISTORY_NAV_COLLECTION, rowKey({ ...row,
+              kind: 'turn', step: undefined, frame: undefined }));
+            if (parent?.active !== true) continue;
+            const text = originalText(record, row.part, row.selector);
+            if (text === undefined || digest(text) !== row.contentHash) continue;
+            const match = matchHistoryText(text, plan);
+            if (match === undefined) continue;
+            matched = true;
+            emitted.add(rowKey(row));
+            hits.push({ sessionId: row.session, agentId: row.agent, turn: row.turn, stepId: row.step,
+              role, time: row.time, matched: match.matched,
+              ref: this.ref(row, match.start), snippet: makeSnippet(text, match.matched[0] ?? search.query) });
+          }
+          if (matched) matchedRecords += 1;
+          return matchedRecords < search.pageSize;
+        },
+      });
+    if (!adaptive) {
+      const target = limits.maxBytes === Number.POSITIVE_INFINITY ? asOf : Math.min(asOf, start + limits.maxBytes);
+      await projectTo(target, limits.maxBytes, limits.maxRecords);
+      const available = Math.min(target, saved?.offset ?? 0);
+      if (available <= start) return { complete: start === asOf, nextByteOffset: start,
+        ordinal: saved?.ordinal ?? 0, bytesRead: 0, recordsRead: 0,
+        projectionBytesRead, projectionRecordsRead, incarnation: input.incarnation,
+        incompleteReason: start === asOf ? undefined : projected?.incompleteReason ?? 'byte_budget',
+        hits: [], scanLimits };
+      const read = await scanRecords(start, available - start, limits.maxRecords);
+      const throughWatermark = read.nextByteOffset >= asOf;
+      const complete = throughWatermark || read.complete && available >= asOf;
+      return { complete, nextByteOffset: read.nextByteOffset, ordinal: saved?.ordinal ?? 0,
+        bytesRead: read.bytesRead, recordsRead: read.recordCount,
+        projectionBytesRead, projectionRecordsRead, incarnation: input.incarnation,
+        incompleteReason: complete ? undefined : read.incompleteReason ?? projected?.incompleteReason,
+        hits, scanLimits };
+    }
+    const deadline = performance.now() + limits.timeBudgetMs;
+    let sliceBytes = limits.maxBytes;
+    let nextTarget = Math.min(asOf, start + sliceBytes);
+    let queryStart = start;
+    let totalQueryBytes = 0;
+    let totalQueryRecords = 0;
+    let queryRecordsRemaining = limits.maxRecords;
+    let lastRead: Awaited<ReturnType<typeof scanRecords>> | undefined;
+    let lastAvailable = 0;
+    let firstChunk = true;
+    for (;;) {
+      input.signal?.throwIfAborted();
+      const stepStarted = performance.now();
+      const projectionBefore = projectionBytesRead;
+      await projectTo(nextTarget, sliceBytes, limits.maxRecords);
+      const available = Math.min(nextTarget, saved?.offset ?? 0);
+      if (available <= queryStart) {
+        if (firstChunk) return { complete: queryStart === asOf, nextByteOffset: queryStart,
+          ordinal: saved?.ordinal ?? 0, bytesRead: 0, recordsRead: 0,
+          projectionBytesRead, projectionRecordsRead, incarnation: input.incarnation,
+          incompleteReason: queryStart === asOf ? undefined : projected?.incompleteReason ?? 'byte_budget',
+          hits: [], scanLimits };
+        break;
+      }
+      const rangeRecords = Number.isFinite(queryRecordsRemaining) ? queryRecordsRemaining : limits.maxRecords;
+      if (rangeRecords <= 0) break;
+      const read = await scanRecords(queryStart, available - queryStart, rangeRecords);
+      lastRead = read;
+      lastAvailable = available;
+      totalQueryBytes += read.bytesRead;
+      totalQueryRecords += read.recordCount;
+      if (Number.isFinite(queryRecordsRemaining)) queryRecordsRemaining = Math.max(0, queryRecordsRemaining - read.recordCount);
+      const chunkStart = queryStart;
+      queryStart = read.nextByteOffset;
+      const throughWatermark = read.nextByteOffset >= asOf;
+      const complete = throughWatermark || read.complete && available >= asOf;
+      if (complete || hits.length >= search.pageSize) break;
+      if (read.incompleteReason !== 'byte_budget') break;
+      if (read.nextByteOffset <= chunkStart) break;
+      if (queryRecordsRemaining <= 0) break;
+      const usedBytes = projectionBytesRead + totalQueryBytes;
+      if (limits.maxAdaptiveBytes !== Number.POSITIVE_INFINITY && usedBytes >= limits.maxAdaptiveBytes) break;
+      if (deadline - performance.now() <= HISTORY_NAV_ADAPTIVE_MIN_REMAINING_MS) break;
+      await yieldAdaptiveSlice();
+      input.signal?.throwIfAborted();
+      const remainingMs = deadline - performance.now();
+      const ceiling = limits.maxAdaptiveBytes === Number.POSITIVE_INFINITY
+        ? Number.POSITIVE_INFINITY : limits.maxAdaptiveBytes - usedBytes;
+      if (ceiling <= 0) break;
+      const stepElapsed = Math.max(0.001, performance.now() - stepStarted);
+      const progressedBytes = Math.max(1, read.nextByteOffset - chunkStart + projectionBytesRead - projectionBefore);
+      const nextSlice = computeAdaptiveNextBytes(sliceBytes, progressedBytes / stepElapsed, remainingMs, ceiling);
+      if (nextSlice <= 0) break;
+      sliceBytes = nextSlice;
+      nextTarget = Math.min(asOf, queryStart + sliceBytes);
+      firstChunk = false;
+    }
+    if (lastRead === undefined) return { complete: start === asOf, nextByteOffset: start,
+      ordinal: saved?.ordinal ?? 0, bytesRead: 0, recordsRead: 0,
       projectionBytesRead, projectionRecordsRead, incarnation: input.incarnation,
-      incompleteReason: complete ? undefined : read.incompleteReason ?? projected?.incompleteReason,
-      hits };
+      incompleteReason: start === asOf ? undefined : projected?.incompleteReason ?? 'byte_budget',
+      hits: [], scanLimits };
+    const throughWatermark = lastRead.nextByteOffset >= asOf;
+    const complete = throughWatermark || lastRead.complete && lastAvailable >= asOf;
+    return { complete, nextByteOffset: lastRead.nextByteOffset, ordinal: saved?.ordinal ?? 0,
+      bytesRead: totalQueryBytes, recordsRead: totalQueryRecords,
+      projectionBytesRead, projectionRecordsRead, incarnation: input.incarnation,
+      incompleteReason: complete ? undefined : lastRead.incompleteReason ?? projected?.incompleteReason,
+      hits, scanLimits };
   }
 
   private async scanSlice(input: { workspace: string; session: string; agent: string; wirePath: string;
     incarnation: string; key: string; signal?: AbortSignal; search?: HistoryNavSearch;
-    stopAt?: number; startAt?: number;
-    limits?: { readonly maxBytes?: number; readonly maxRecords?: number; readonly allowOversize?: boolean } }): Promise<HistoryNavScan> {
+    stopAt?: number; startAt?: number; limits?: HistoryNavScanLimits }): Promise<HistoryNavScan> {
+    const directoryWindow = this.directoryWindow;
+    const tailWindow = directoryWindow !== undefined && directoryWindow.mode !== 'prefix';
+    const limits = resolveNavigationLimits(input.limits, tailWindow);
+    const adaptive = limits.adaptive && directoryWindow === undefined;
+    const scanLimits = effectiveScanLimits({
+      maxBytes: limits.maxBytes,
+      maxRecords: limits.maxRecords,
+      maxAdaptiveBytes: limits.maxAdaptiveBytes,
+      adaptive,
+    });
+    if (!adaptive) {
+      const step = await this.scanSliceStep({ ...input, limits: { ...input.limits, maxBytes: limits.maxBytes,
+        maxRecords: limits.maxRecords, allowOversize: limits.allowOversize, timeBudgetMs: 0 } });
+      return { ...step, scanLimits };
+    }
+    const deadline = performance.now() + limits.timeBudgetMs;
+    let stepBytes = limits.maxBytes;
+    let remainingRecords = limits.maxRecords;
+    let totalBytes = 0;
+    let totalRecords = 0;
+    let previousOffset: number | undefined;
+    let combinedHits: HistoryHit[] | undefined;
+    let last: HistoryNavScan | undefined;
+    for (;;) {
+      input.signal?.throwIfAborted();
+      const stepStarted = performance.now();
+      const step = await this.scanSliceStep({ ...input, limits: { ...input.limits, maxBytes: stepBytes,
+        maxRecords: remainingRecords, allowOversize: limits.allowOversize, timeBudgetMs: 0 } });
+      const stepElapsed = Math.max(0.001, performance.now() - stepStarted);
+      last = step;
+      totalBytes += step.bytesRead;
+      totalRecords += step.recordsRead;
+      if (step.hits !== undefined) combinedHits = combinedHits === undefined ? [...step.hits] : [...combinedHits, ...step.hits];
+      if (Number.isFinite(remainingRecords)) remainingRecords = Math.max(0, remainingRecords - step.recordsRead);
+      const progressed = step.recordsRead > 0 &&
+        (previousOffset === undefined ? step.bytesRead > 0 : step.nextByteOffset > previousOffset);
+      previousOffset = step.nextByteOffset;
+      if (step.complete) break;
+      if (step.incompleteReason !== 'byte_budget') break;
+      if (input.search !== undefined && (combinedHits?.length ?? 0) >= input.search.pageSize) break;
+      if (!progressed) break;
+      if (remainingRecords <= 0) break;
+      if (limits.maxAdaptiveBytes !== Number.POSITIVE_INFINITY && totalBytes >= limits.maxAdaptiveBytes) break;
+      if (deadline - performance.now() <= HISTORY_NAV_ADAPTIVE_MIN_REMAINING_MS) break;
+      await yieldAdaptiveSlice();
+      input.signal?.throwIfAborted();
+      const remainingMs = deadline - performance.now();
+      const ceiling = limits.maxAdaptiveBytes === Number.POSITIVE_INFINITY
+        ? Number.POSITIVE_INFINITY : limits.maxAdaptiveBytes - totalBytes;
+      const nextBytes = computeAdaptiveNextBytes(stepBytes, step.bytesRead / stepElapsed, remainingMs, ceiling);
+      if (nextBytes <= 0) break;
+      stepBytes = nextBytes;
+    }
+    const result = last;
+    return { ...result, bytesRead: totalBytes, recordsRead: totalRecords, scanLimits,
+      ...(combinedHits !== undefined ? { hits: combinedHits } : {}) };
+  }
+
+  private async scanSliceStep(input: { workspace: string; session: string; agent: string; wirePath: string;
+    incarnation: string; key: string; signal?: AbortSignal; search?: HistoryNavSearch;
+    stopAt?: number; startAt?: number; limits?: HistoryNavScanLimits }): Promise<HistoryNavScan> {
     const directoryWindow = this.directoryWindow;
     const tailWindow = directoryWindow !== undefined && directoryWindow.mode !== 'prefix';
     const guard = tailWindow ? historyDirectoryWindowGuard() : undefined;
@@ -1012,7 +1263,7 @@ export class HistoryLocatorEngine {
     }
   }
 
-  async list(request: HistoryDirectoryRequest): Promise<HistoryDirectoryPage> {
+  async list(request: HistoryDirectoryListRequest): Promise<HistoryDirectoryPage> {
     const target = { workspaceId: request.workspaceId, sessionId: request.sessionId, agentId: request.agentId };
     if (request.kind !== 'turns' || request.agentId === undefined) return {
       status: 'unavailable', target, source: 'navigation',
@@ -1038,7 +1289,8 @@ export class HistoryLocatorEngine {
       const recent = await this.recentDirectory(request);
       if (recent !== undefined) return recent;
     }
-    const scan = await this.scan(request.sessionId, request.agentId, request.signal, undefined, through);
+    const scan = await this.scan(request.sessionId, request.agentId, request.signal, undefined, through,
+      request.timeBudgetMs === undefined ? defaultSliceBudgetLimits() : { timeBudgetMs: request.timeBudgetMs });
     if (scan === undefined) return { status: 'unavailable', target, source: 'navigation',
       coverage: { complete: false, domain: 'directory', gaps: ['source_missing'] } };
     if (cursor?.preparation !== undefined && (cursor.preparation.incarnation !== scan.incarnation ||

@@ -2133,6 +2133,7 @@ function ChildAgentWorkspace({
           working={composerWorkingInfo}
           onAbort={headerBusy || runningAgentTask !== undefined ? () => { void handleTerminateAgent(); } : undefined}
           abortPending={stoppingTaskId !== null}
+          secondaryQueriesReady={agentState.loaded || agentLiveState.blocks.length > 0}
         />
       </div>}
       rail={railOpen ? (

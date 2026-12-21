@@ -18,6 +18,7 @@ import type { SessionController } from '@kiki/session-core/session';
 
 import { buildActivityModel, type ActivityEntry, type ActivityModel } from '@kiki/session-core/sessions';
 import { useI18n } from '../i18n';
+import { useDeferCatalogQueries } from '../lib/bootHydrationGate';
 import { useConnection, useOptionalControllerRegistry } from '../state/connection';
 
 const noopSubscribe = () => () => {};
@@ -49,13 +50,17 @@ export function useSessionActivity(sessions: readonly Session[], polling = true)
 } {
   const { client } = useConnection();
   const registry = useOptionalControllerRegistry();
+  const deferCatalog = useDeferCatalogQueries();
+  const activePolling = polling && !deferCatalog;
   const { t } = useI18n();
   const untitled = t('sidebar.untitled');
   const getLiveSnapshot = useCallback(() => {
     if (registry === null) return '';
     let snap = `${registry.snapshot()}:`;
     for (const controller of registry) {
-      snap += `${controller.sessionId}=${controller.getState().queuedPromptIds.length};`;
+      const controllerState = controller.getState();
+      const runningTasks = controllerState.tasks.filter((task) => task.status === 'running');
+      snap += `${controller.sessionId}=${controllerState.queuedPromptIds.length}:${runningTasks.map((task) => `${task.id}@${task.created_at}`).join(',')};`;
     }
     return snap;
   }, [registry]);
@@ -135,7 +140,7 @@ export function useSessionActivity(sessions: readonly Session[], polling = true)
       refetchOnWindowFocus: false,
       staleTime: pollInterval - 1_000,
       // Open sessions get live queue depth from the controller registry.
-      enabled: polling && !mountedSessionIds.has(sessionId),
+      enabled: activePolling && !mountedSessionIds.has(sessionId),
     })),
   });
   const taskQueries = useQueries({
@@ -145,7 +150,8 @@ export function useSessionActivity(sessions: readonly Session[], polling = true)
       refetchInterval: pollInterval,
       refetchOnWindowFocus: false,
       staleTime: pollInterval - 1_000,
-      enabled: polling,
+      // Open sessions already receive live task snapshots from their mounted controller.
+      enabled: activePolling && !mountedSessionIds.has(sessionId),
     })),
   });
 
@@ -173,9 +179,14 @@ export function useSessionActivity(sessions: readonly Session[], polling = true)
     const prompts = Object.fromEntries(
       busyIds.map((id, index) => [id, stablePromptData[index] as Awaited<ReturnType<typeof client.listPrompts>> | undefined]),
     );
-    const tasks = Object.fromEntries(
+    const tasks: Record<string, Awaited<ReturnType<typeof client.listTasks>>['items'] | undefined> = Object.fromEntries(
       busyIds.map((id, index) => [id, stableTaskData[index] as Awaited<ReturnType<typeof client.listTasks>>['items'] | undefined]),
     );
+    if (registry !== null) {
+      for (const controller of registry) {
+        tasks[controller.sessionId] = controller.getState().tasks.filter((task) => task.status === 'running');
+      }
+    }
     const liveQueuedCounts = Object.fromEntries(
       [...(registry ?? [])].map((controller) => [
         controller.sessionId,

@@ -2,8 +2,10 @@ import { useCallback, useContext, useEffect } from 'react';
 import { QueryClient, QueryClientContext, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { RequestGovernanceSnapshot } from '@kiki/protocol';
 import { useConnection, useOptionalConnection } from '../state/connection';
+import { useDeferCatalogQueries } from './bootHydrationGate';
 
 const ACTIVE_POLL_MS = 1000;
+const ACTIVE_BACKGROUND_WS_POLL_MS = 5_000;
 const IDLE_BACKGROUND_POLL_MS = 30_000;
 
 export interface SessionGovernanceQueuedInfo {
@@ -26,16 +28,20 @@ export function useRequestGovernance(options?: {
 }) {
   const { client, klient, scopeId, wsStatus } = useConnection();
   const queryClient = useQueryClient();
+  const deferCatalog = useDeferCatalogQueries();
   const available = typeof client.getRequestGovernance === 'function';
-  const enabled = available && (options?.enabled ?? true);
   const background = options?.background === true;
+  const enabled = available && (options?.enabled ?? true) && !(background && deferCatalog);
   const query = useQuery({
     queryKey: ['request-governance', scopeId],
     queryFn: () => client.getRequestGovernance(),
+    staleTime: background ? 2_000 : 0,
     refetchInterval: (q) => {
       if (!background) return ACTIVE_POLL_MS;
       const data = q.state.data;
-      if (data !== undefined && (data.active > 0 || data.queued > 0)) return ACTIVE_POLL_MS;
+      if (data !== undefined && (data.active > 0 || data.queued > 0)) {
+        return wsStatus === 'open' ? ACTIVE_BACKGROUND_WS_POLL_MS : ACTIVE_POLL_MS;
+      }
       return wsStatus === 'open' ? IDLE_BACKGROUND_POLL_MS : ACTIVE_POLL_MS;
     },
     retry: false,
@@ -103,6 +109,7 @@ export function useSessionGovernanceQueue(
     {
       queryKey: ['request-governance', scopeId],
       queryFn: () => client!.getRequestGovernance(),
+      staleTime: 2_000,
       refetchInterval: ACTIVE_POLL_MS,
       retry: false,
       enabled,

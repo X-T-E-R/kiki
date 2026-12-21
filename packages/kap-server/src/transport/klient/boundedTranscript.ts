@@ -6,6 +6,7 @@ import {
   type AgentTranscript,
   type AgentTranscriptSnapshot,
   type TranscriptAttachment,
+  type TranscriptFrame,
   type TranscriptOperation,
   type TranscriptResponse,
 } from '@kiki/transcript';
@@ -326,7 +327,27 @@ function boundedCollection<T extends object>(
 
 function collectionCoverage(returned: number, total: number) { return { returned, total, hasMore: returned < total }; }
 
-function canonicalFrame(transcript: AgentTranscript, turnId: string, stepId: string, frameId: string): { frame: import('@kiki/transcript').TranscriptFrame; stepIndex: number; frameIndex: number; omitted: boolean } | undefined {
+interface CanonicalFrameContext {
+  readonly frame: TranscriptFrame;
+  readonly stepIndex: number;
+  readonly frameIndex: number;
+  readonly omitted: boolean;
+}
+
+type FrameLookupCache = Map<string, CanonicalFrameContext | undefined>;
+
+interface AppendAnalysis {
+  readonly previewKey?: string;
+  readonly frameContext?: CanonicalFrameContext;
+  readonly task?: NonNullable<ReturnType<AgentTranscript['getTask']>>;
+  readonly oversized: boolean;
+}
+
+function frameContextKey(turnId: string, stepId: string, frameId: string): string {
+  return `${turnId}\0${stepId}\0${frameId}`;
+}
+
+function canonicalFrame(transcript: AgentTranscript, turnId: string, stepId: string, frameId: string): CanonicalFrameContext | undefined {
   const turn = transcript.getTurn(turnId);
   const stepIndex = turn?.steps.findLastIndex((candidate) => candidate.stepId === stepId) ?? -1;
   const step = stepIndex < 0 ? undefined : turn?.steps[stepIndex];
@@ -338,6 +359,21 @@ function canonicalFrame(transcript: AgentTranscript, turnId: string, stepId: str
     frameIndex,
     omitted: stepIndex < Math.max(0, (turn?.steps.length ?? 0) - 8) || frameIndex < Math.max(0, step.frames.length - 8),
   };
+}
+
+function lookupCanonicalFrame(
+  transcript: AgentTranscript,
+  turnId: string,
+  stepId: string,
+  frameId: string,
+  cache?: FrameLookupCache,
+): CanonicalFrameContext | undefined {
+  if (cache === undefined) return canonicalFrame(transcript, turnId, stepId, frameId);
+  const key = frameContextKey(turnId, stepId, frameId);
+  if (cache.has(key)) return cache.get(key);
+  const context = canonicalFrame(transcript, turnId, stepId, frameId);
+  cache.set(key, context);
+  return context;
 }
 
 function isOversizedTaskAppend(op: Extract<TranscriptOperation, { op: 'append' }>): boolean {
@@ -360,18 +396,35 @@ function isOversizedFrameAppend(
   return currentText !== undefined && currentText.length * 6 > byteLimit && jsonBytes(currentText) > byteLimit;
 }
 
+function analyzeAppend(
+  op: Extract<TranscriptOperation, { op: 'append' }>,
+  transcript: AgentTranscript,
+  frameCache?: FrameLookupCache,
+): AppendAnalysis {
+  if (op.target.type === 'task') {
+    const task = transcript.getTask(op.target.taskId);
+    const oversized = task !== undefined && isOversizedTaskAppend(op);
+    return {
+      oversized,
+      ...(task === undefined ? {} : { task }),
+      ...(oversized ? { previewKey: `task\0${op.target.taskId}` } : {}),
+    };
+  }
+  const target = op.target;
+  const context = lookupCanonicalFrame(transcript, target.turnId, target.stepId, target.frameId, frameCache);
+  if (context === undefined) return { oversized: false };
+  const oversized = isOversizedFrameAppend(op, context);
+  return {
+    frameContext: context,
+    oversized,
+    ...(oversized ? { previewKey: `frame\0${target.turnId}\0${target.stepId}\0${target.frameId}` } : {}),
+  };
+}
+
 /** Returns a stable target key when an append op would be converted into a bounded preview upsert. */
 export function oversizedAppendPreviewKey(op: TranscriptOperation, transcript: AgentTranscript): string | undefined {
   if (op.op !== 'append') return undefined;
-  if (op.target.type === 'task') {
-    const task = transcript.getTask(op.target.taskId);
-    return task !== undefined && isOversizedTaskAppend(op) ? `task\0${op.target.taskId}` : undefined;
-  }
-  const target = op.target;
-  const context = canonicalFrame(transcript, target.turnId, target.stepId, target.frameId);
-  return context !== undefined && isOversizedFrameAppend(op, context)
-    ? `frame\0${target.turnId}\0${target.stepId}\0${target.frameId}`
-    : undefined;
+  return analyzeAppend(op, transcript).previewKey;
 }
 
 /** Identifies a batch consisting solely of oversized preview-converting appends for one target. */
@@ -383,9 +436,10 @@ export function singleOversizedAppendBatch(
   let previewKey: string | undefined;
   let latestOp: Extract<TranscriptOperation, { op: 'append' }> | undefined;
   let startOffset: number | undefined;
+  const frameCache: FrameLookupCache | undefined = ops.length > 1 ? new Map() : undefined;
   for (const op of ops) {
     if (op.op !== 'append') return undefined;
-    const key = oversizedAppendPreviewKey(op, transcript);
+    const key = analyzeAppend(op, transcript, frameCache).previewKey;
     if (key === undefined) return undefined;
     if (previewKey === undefined) {
       previewKey = key;
@@ -406,6 +460,7 @@ export function singleReplaceableToolUpsertBatch(
   if (ops.length === 0) return undefined;
   let previewKey: string | undefined;
   let latestOp: Extract<TranscriptOperation, { op: 'frame.upsert' }> | undefined;
+  const frameCache: FrameLookupCache | undefined = ops.length > 1 ? new Map() : undefined;
   for (const op of ops) {
     if (op.op !== 'frame.upsert' || op.frame.kind !== 'tool' || op.frame.state !== 'running') return undefined;
     const oversizedInput = op.frame.inputText !== undefined && (
@@ -413,7 +468,7 @@ export function singleReplaceableToolUpsertBatch(
       (op.frame.inputText.length > 170 && jsonBytes(op.frame.inputText) > 1024)
     );
     if (!oversizedInput && op.frame.progress === undefined) return undefined;
-    const context = canonicalFrame(transcript, op.turnId, op.stepId, op.frame.frameId);
+    const context = lookupCanonicalFrame(transcript, op.turnId, op.stepId, op.frame.frameId, frameCache);
     if (context === undefined || context.frame.kind !== 'tool' || context.frame.state !== 'running') return undefined;
     const key = `tool-upsert\0${op.turnId}\0${op.stepId}\0${op.frame.frameId}`;
     if (previewKey === undefined) previewKey = key;
@@ -459,7 +514,9 @@ export function boundedTranscriptOps(ops: readonly TranscriptOperation[], transc
   if (ops.length === 0) return [];
   let skipIndices: Set<number> | undefined;
   let firstOversizedOffset: Map<number, number> | undefined;
-  if (ops.length > 1) {
+  const frameCache: FrameLookupCache | undefined = ops.length > 1 ? new Map() : undefined;
+  const appendAnalyses = ops.length > 1 ? new Map<number, AppendAnalysis>() : undefined;
+  if (appendAnalyses !== undefined) {
     const lastOversizedIndex = new Map<string, number>();
     const firstOversizedOffsetByKey = new Map<string, number>();
     for (let index = 0; index < ops.length; index += 1) {
@@ -468,7 +525,9 @@ export function boundedTranscriptOps(ops: readonly TranscriptOperation[], transc
         lastOversizedIndex.clear();
         firstOversizedOffsetByKey.clear();
       } else if (op.op === 'append') {
-        const key = oversizedAppendPreviewKey(op, transcript);
+        const analysis = analyzeAppend(op, transcript, frameCache);
+        appendAnalyses.set(index, analysis);
+        const key = analysis.previewKey;
         if (key !== undefined) {
           const prev = lastOversizedIndex.get(key);
           if (prev !== undefined) {
@@ -519,7 +578,7 @@ export function boundedTranscriptOps(ops: readonly TranscriptOperation[], transc
         result.push({ ...op, turn: boundedEntity(op.turn, { kind: 'turn', id: op.turn.turnId }, undefined, transcript.agentId, 'tail') });
         break;
       case 'frame.upsert': {
-        const context = canonicalFrame(transcript, op.turnId, op.stepId, op.frame.frameId);
+        const context = lookupCanonicalFrame(transcript, op.turnId, op.stepId, op.frame.frameId, frameCache);
         result.push({
           ...op,
           stepIndex: context?.stepIndex ?? op.stepIndex,
@@ -550,22 +609,21 @@ export function boundedTranscriptOps(ops: readonly TranscriptOperation[], transc
         result.push({ ...op, meta: boundedEntity(op.meta, { kind: 'meta', id: '' }) });
         break;
       case 'append': {
+        const analysis = appendAnalyses?.get(index) ?? analyzeAppend(op, transcript, frameCache);
         if (op.target.type === 'task') {
-          const task = transcript.getTask(op.target.taskId);
-          if (task !== undefined && isOversizedTaskAppend(op)) {
-            result.push({ op: 'task.upsert', task: boundedEntity(task, { kind: 'task', id: task.taskId }) });
+          if (analysis.task !== undefined && analysis.oversized) {
+            result.push({ op: 'task.upsert', task: boundedEntity(analysis.task, { kind: 'task', id: analysis.task.taskId }) });
             break;
           }
         } else {
-          const target = op.target;
-          const context = canonicalFrame(transcript, target.turnId, target.stepId, target.frameId);
-          if (context !== undefined && isOversizedFrameAppend(op, context)) {
-            const projected = boundedEntity(context.frame, { kind: 'frame', id: context.frame.frameId, turnId: target.turnId, stepId: target.stepId }, undefined, transcript.agentId);
+          const context = analysis.frameContext;
+          if (context !== undefined && analysis.oversized) {
+            const projected = boundedEntity(context.frame, { kind: 'frame', id: context.frame.frameId, turnId: op.target.turnId, stepId: op.target.stepId }, undefined, transcript.agentId);
             const baseOffset = firstOversizedOffset?.get(index) ?? op.offset;
             result.push({
               op: 'frame.upsert',
-              turnId: target.turnId,
-              stepId: target.stepId,
+              turnId: op.target.turnId,
+              stepId: op.target.stepId,
               stepIndex: context.stepIndex,
               frameIndex: context.frameIndex,
               frame: attachAppendBaseProof(projected, context.frame, baseOffset),

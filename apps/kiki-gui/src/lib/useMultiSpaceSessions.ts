@@ -13,6 +13,7 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useDeferCatalogQueries } from './bootHydrationGate';
 
 import type {
   MetaResponse,
@@ -124,18 +125,20 @@ export function useLocalHomeStatuses(options: {
   readonly enabled: boolean;
 }) {
   const host = useHost();
+  const deferCatalog = useDeferCatalogQueries();
+  const enabled = options.enabled && !deferCatalog;
   const httpQuery = useQuery({
     queryKey: ['spaces', 'local-home-statuses', options.baseUrl] as const,
     queryFn: ({ signal }) =>
       fetchLocalHomeStatuses({ url: options.baseUrl, token: options.token }, signal),
-    enabled: options.enabled,
-    refetchInterval: 8_000,
-    staleTime: 4_000,
+    enabled,
+    refetchInterval: 15_000,
+    staleTime: 15_000,
     retry: false,
   });
   const httpHealthy = httpQuery.data !== null && httpQuery.data !== undefined;
   const fallbackEnabled =
-    options.enabled &&
+    enabled &&
     !httpHealthy &&
     (httpQuery.data === null || httpQuery.isError);
   const desktopStatuses = useSpaceStatuses(host, fallbackEnabled);

@@ -6,6 +6,7 @@ import { createDecorator } from '#/_base/di/instantiation';
 import { ScopeActivation, registerScopedService } from '#/_base/di/scope';
 import { ILogService } from '#/_base/log/log';
 import { abortable } from '#/_base/utils/abort';
+import { IConfigService } from '#/app/config/config';
 import { LifecycleScope } from '#/app/scopes';
 import type { PromptOrigin } from '#/agent/contextMemory/types';
 import type { LoopRecordedEvent } from '#/agent/contextMemory/loopEventFold';
@@ -19,6 +20,7 @@ import { AGENT_WIRE_RECORD_KEY, type WireRecord } from '#/wire/record';
 import { ICpuWorkerService } from '#/app/cpuWorker/cpuWorkerService';
 import { runCpuStream } from '#/app/cpuWorker/stream';
 import type { ThreadTurn } from './threadCommunication';
+import { THREAD_COMMUNICATION_SECTION, type ThreadCommunicationConfig } from './configSection';
 import { parseThreadTurnRecord } from './threadTurnRecord';
 
 export interface ThreadTurnSource {
@@ -103,8 +105,9 @@ interface TailPreparation {
   replay?: { head: Head; end: number; turnId: number };
 }
 
-const SCAN_BYTES = 2 * 1024 * 1024;
-const SCAN_RECORDS = 8_192;
+const DEFAULT_SCAN_BYTES = 8 * 1024 * 1024;
+const DEFAULT_SCAN_RECORDS = 32_768;
+const DEFAULT_SCAN_TIME_BUDGET_MS = 4_000;
 const SCAN_COMMIT_OPS = 128;
 const COMMIT_BATCH_OPS = 64;
 const COMMIT_BATCH_BYTES = 1024 * 1024;
@@ -136,7 +139,18 @@ export class ThreadTurnStore implements IThreadTurnStore {
     @IQueryStore private readonly query: IQueryStore,
     @ILogService private readonly log: ILogService,
     @ICpuWorkerService private readonly cpu: ICpuWorkerService,
+    @IConfigService private readonly config?: IConfigService,
   ) {}
+
+  private sliceBudget(): { readonly maxBytes: number; readonly maxRecords: number; readonly maxMs: number } {
+    const configured = this.config?.get<ThreadCommunicationConfig>(THREAD_COMMUNICATION_SECTION);
+    const rawBytes = configured?.prepareSliceBytes;
+    const maxBytes = typeof rawBytes === 'number' && Number.isFinite(rawBytes) && rawBytes >= 0 ? Math.floor(rawBytes) : DEFAULT_SCAN_BYTES;
+    const maxRecords = maxBytes === 0 ? 0 : Math.max(8_192, Math.ceil((maxBytes / DEFAULT_SCAN_BYTES) * DEFAULT_SCAN_RECORDS));
+    const rawMs = configured?.prepareSliceMs;
+    const maxMs = typeof rawMs === 'number' && Number.isFinite(rawMs) && rawMs >= 0 ? Math.floor(rawMs) : DEFAULT_SCAN_TIME_BUDGET_MS;
+    return { maxBytes, maxRecords, maxMs };
+  }
 
   private async decode(line: Line, scope: string, signal?: AbortSignal): Promise<WireRecord | undefined> {
     try {
@@ -185,12 +199,18 @@ export class ThreadTurnStore implements IThreadTurnStore {
           head = await this.withPreparationSlot(signal, async () => {
             const operations = new Map<string, WriteOp>();
             const next = structuredClone(baseHead);
+            const budget = this.sliceBudget();
             const startedAt = Date.now();
+            const startedPerf = performance.now();
             const yieldBudget = createYieldBudget();
             let records = 0;
             let consumed = 0;
+            let stoppedByBudget = false;
             const hitSliceBudget = (): boolean =>
-              records >= SCAN_RECORDS || consumed >= SCAN_BYTES || operations.size >= SCAN_COMMIT_OPS;
+              (budget.maxBytes > 0 && consumed >= budget.maxBytes) ||
+              (budget.maxRecords > 0 && records >= budget.maxRecords) ||
+              (budget.maxMs > 0 && consumed > 0 && performance.now() - startedPerf >= budget.maxMs) ||
+              (budget.maxBytes > 0 && operations.size >= SCAN_COMMIT_OPS);
             for await (const line of lines(pinned, next.offset, selected.watermark, signal, yieldBudget)) {
               signal?.throwIfAborted();
               const record = await this.decode(line, scope, signal);
@@ -199,15 +219,18 @@ export class ThreadTurnStore implements IThreadTurnStore {
               consumed += line.end - line.start;
               if (record !== undefined) this.fold(collection, next, record, line, operations);
               next.offset = line.end;
-              if (line.bytes.byteLength > SCAN_BYTES) {
+              if (budget.maxBytes > 0 && line.bytes.byteLength > budget.maxBytes) {
                 this.log.warn('Thread history record exceeds preparation byte slice', {
                   record_bytes: line.bytes.byteLength, cancellation_check_bytes: 64 * 1024, duration_ms: Date.now() - startedAt,
                 });
               }
               await yieldIfTimeBudgetExceeded(yieldBudget, signal);
-              if (hitSliceBudget()) break;
+              if (hitSliceBudget()) {
+                stoppedByBudget = true;
+                break;
+              }
             }
-            if (next.offset >= selected.watermark || !hitSliceBudget()) {
+            if (next.offset >= selected.watermark || !stoppedByBudget) {
               next.covered = Math.max(next.covered, selected.watermark);
             }
             const scannedAt = Date.now();
@@ -310,13 +333,18 @@ export class ThreadTurnStore implements IThreadTurnStore {
     let count = page.items.length;
     if (count > limit || tail.complete) return { ready: true, offset: tail.offset };
     return this.withPreparationSlot(signal, async () => {
+      const budget = this.sliceBudget();
       const startedAt = Date.now();
+      const startedPerf = performance.now();
       const yieldBudget = createYieldBudget();
       const operations = new Map<string, WriteOp>();
       let consumed = 0;
       let records = 0;
       const available = (): boolean =>
-        consumed < SCAN_BYTES && records < SCAN_RECORDS && operations.size < SCAN_COMMIT_OPS;
+        (budget.maxBytes === 0 || consumed < budget.maxBytes) &&
+        (budget.maxRecords === 0 || records < budget.maxRecords) &&
+        (budget.maxMs === 0 || consumed === 0 || performance.now() - startedPerf < budget.maxMs) &&
+        (budget.maxBytes === 0 || operations.size < SCAN_COMMIT_OPS);
       while (available() && count <= limit && !tail.complete && !tail.fallback) {
         if (tail.replay !== undefined) {
           const replay = tail.replay;

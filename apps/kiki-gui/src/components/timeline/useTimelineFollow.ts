@@ -229,7 +229,8 @@ export function useTimelineFollow(options: UseTimelineFollowOptions): TimelineFo
       const observed = observedWindowRef.current;
       if (observed !== null && observed.height > 0) {
         const firstItem = target.getVirtualItems()[0];
-        const currentWidth = Math.round(target.scrollElement?.clientWidth ?? 0);
+        const cachedWidth = Math.round(target.scrollRect?.width ?? 0);
+        const currentWidth = cachedWidth > 0 ? cachedWidth : Math.round(target.scrollElement?.clientWidth ?? 0);
         const matchesSnapshot =
           firstItem?.key === observed.firstKey &&
           target.options.count === observed.count &&
@@ -412,11 +413,12 @@ export function useTimelineFollow(options: UseTimelineFollowOptions): TimelineFo
       if (currentInstance === null) return;
       const el = scrollRef.current;
       const firstItem = currentInstance.getVirtualItems()[0];
+      const cachedWidth = Math.round(currentInstance.scrollRect?.width ?? 0);
       observedWindowRef.current = {
         height: Math.ceil(entry.borderBoxSize?.[0]?.blockSize ?? entry.contentRect.height),
         firstKey: firstItem?.key,
         count: currentInstance.options.count,
-        width: Math.round(el?.clientWidth ?? 0),
+        width: cachedWidth > 0 ? cachedWidth : Math.round(el?.clientWidth ?? 0),
         hasTail: windowEl.lastElementChild?.hasAttribute('data-transcript-tail-slot') === true,
       };
       syncContentHeight(currentInstance);
@@ -559,14 +561,19 @@ export function useTimelineFollow(options: UseTimelineFollowOptions): TimelineFo
 
     const following = isFollowing();
     const el = scrollRef.current;
+    const cachedViewportHeight = instance.scrollRect?.height ?? 0;
+    const hasLaidOutViewport =
+      el !== null &&
+      el.isConnected &&
+      (instance.isScrolling && !following && cachedViewportHeight > 0
+        ? true
+        : el.clientHeight > 0);
     const canTrackTotalSize =
       initialScrollDoneRef.current &&
       !callbacksRef.current.isOlderOwningPrepend() &&
       !callbacksRef.current.isNavRestorePending() &&
       !(callbacksRef.current.isRekeyedFoldActive?.() === true) &&
-      el !== null &&
-      el.isConnected &&
-      el.clientHeight > 0;
+      hasLaidOutViewport;
     const prevTotalSize = lastTotalSizeRef.current;
     if (canTrackTotalSize) {
       lastTotalSizeRef.current = nextTotalSize;
@@ -575,7 +582,8 @@ export function useTimelineFollow(options: UseTimelineFollowOptions): TimelineFo
     if (
       following &&
       canTrackTotalSize &&
-      nextTotalSize !== prevTotalSize
+      nextTotalSize !== prevTotalSize &&
+      el !== null
     ) {
       const target = Math.max(0, el.scrollHeight - el.clientHeight);
       if (target - el.scrollTop > 0.5) {
@@ -596,7 +604,7 @@ export function useTimelineFollow(options: UseTimelineFollowOptions): TimelineFo
       }
     }
 
-    if (el !== null && el.isConnected && el.clientHeight > 0) {
+    if (hasLaidOutViewport) {
       callbacksRef.current.onAnchorChanged(instance, following);
     }
   }, [isFollowing, scrollRef, syncContentHeight, visibleRef]);

@@ -86,7 +86,9 @@ import {
 import { I18nProvider } from '../i18n';
 import { translate } from '@kiki/session-core/i18n';
 import { createConnectedTranscriptFixture } from '../test/connectedTranscriptFixture';
+import { ApiError } from '@kiki/session-core/transport';
 import type { AgentTranscriptResponse, KikiClient } from '../lib/client';
+import { ConnectionContext, type ConnectionValue } from '../state/connection';
 import { revealSubagentCard } from './ActivityHistory';
 import { locateInTimeline, normalizeTurnId, registerTimelineLocator, resetTimelineLocatorsForTests } from '../lib/timelineLocate';
 import { clearToasts, getToasts } from '../lib/toasts';
@@ -11561,6 +11563,155 @@ describe('folding the live turn and what the agent looked at (FOLDING.md)', () =
       expect([...run!.querySelectorAll('[data-media-thumb] img')].map((img) => img.getAttribute('src'))).toEqual([first, second]);
       expect(run?.querySelector('[aria-label="failed"]')).not.toBeNull();
     }
+  });
+
+  it('scopes strip failure cache strictly per session and never freezes transient image_url onerror across remounts or sessions', async () => {
+    const sharedUrl = 'https://example.test/r2-transient-strip.png';
+    const urlBlocks: Block[] = [
+      user,
+      {
+        ...look('url-call'),
+        output: undefined,
+        media: [{ kind: 'image', url: sharedUrl, name: 'transient.png' }],
+      },
+    ];
+
+    const revealRemoteImg = async (rootContainer: HTMLElement): Promise<HTMLImageElement | null> => {
+      const gate = rootContainer.querySelector<HTMLButtonElement>('[data-media-run] [data-media-thumb] [data-markdown-remote-image]');
+      if (gate !== null) {
+        await act(async () => {
+          gate.click();
+          await Promise.resolve();
+        });
+      }
+      return rootContainer.querySelector<HTMLImageElement>('[data-media-run] [data-media-thumb] img');
+    };
+
+    // 1. Session A: image_url fires img.onerror (transient network error reported as 'decode').
+    const sessionA = makeRoot();
+    await renderSettled(
+      sessionA.root,
+      <MediaPreviewProvider sessionId="sess-strip-url-a">
+        {virtualTranscript(transcriptState(urlBlocks, { busy: false }))}
+      </MediaPreviewProvider>,
+    );
+    const imgA = await revealRemoteImg(sessionA.container);
+    expect(imgA?.getAttribute('src')).toBe(sharedUrl);
+    await act(async () => {
+      imgA!.dispatchEvent(new Event('error'));
+      await Promise.resolve();
+    });
+    expect(sessionA.container.querySelectorAll('[data-media-run] [data-media-thumb]')).toHaveLength(0);
+    await act(async () => { sessionA.root.unmount(); });
+
+    // 2. Session B with the SAME image_url must NOT be polluted by Session A's failure.
+    const sessionB = makeRoot();
+    await renderSettled(
+      sessionB.root,
+      <MediaPreviewProvider sessionId="sess-strip-url-b">
+        {virtualTranscript(transcriptState(urlBlocks, { busy: false }))}
+      </MediaPreviewProvider>,
+    );
+    expect(sessionB.container.querySelectorAll('[data-media-run] [data-media-thumb]')).toHaveLength(1);
+    const imgB = await revealRemoteImg(sessionB.container);
+    expect(imgB?.getAttribute('src')).toBe(sharedUrl);
+    await act(async () => { sessionB.root.unmount(); });
+
+    // 3. Remounting Session A itself also retries the ambiguous image_url error (never frozen).
+    const sessionARemount = makeRoot();
+    await renderSettled(
+      sessionARemount.root,
+      <MediaPreviewProvider sessionId="sess-strip-url-a">
+        {virtualTranscript(transcriptState(urlBlocks, { busy: false }))}
+      </MediaPreviewProvider>,
+    );
+    expect(sessionARemount.container.querySelectorAll('[data-media-run] [data-media-thumb]')).toHaveLength(1);
+    expect((await revealRemoteImg(sessionARemount.container))?.getAttribute('src')).toBe(sharedUrl);
+    await act(async () => { sessionARemount.root.unmount(); });
+
+    // 4. Provably permanent local/session 404 'missing' IS cached within the same session (0-bounce remount)
+    //    and strictly isolated from other sessions.
+    const missingPreviewRead = vi.fn(async () => {
+      throw new ApiError({ code: 404, msg: 'Original file not found', data: null });
+    });
+    const connectionValue = {
+      scopeId: 'local',
+      client: {
+        readingOptions: () => ({ timeoutMs: 0 }),
+        readSessionMediaPreviewBytes: missingPreviewRead,
+        readSessionMediaBytes: missingPreviewRead,
+      },
+    } as unknown as ConnectionValue;
+    const missingBlocks: Block[] = [
+      user,
+      {
+        ...look('missing-call'),
+        output: undefined,
+        media: [{ kind: 'image', fileId: 'r2-missing-file-id', name: 'gone.png' }],
+      },
+    ];
+    const sessionC = makeRoot();
+    await renderSettled(
+      sessionC.root,
+      <ConnectionContext.Provider value={connectionValue}>
+        <MediaPreviewProvider sessionId="sess-strip-missing-c">
+          {virtualTranscript(transcriptState(missingBlocks, { busy: false }))}
+        </MediaPreviewProvider>
+      </ConnectionContext.Provider>,
+    );
+    expect(missingPreviewRead).toHaveBeenCalledTimes(1);
+    expect(sessionC.container.querySelectorAll('[data-media-run] [data-media-thumb]')).toHaveLength(0);
+    expect(sessionC.container.querySelector('[data-media-run]')?.textContent).toContain('Original file unavailable');
+    await act(async () => { sessionC.root.unmount(); });
+
+    // Synchronous remount of Session C immediately suppresses the 62px skeleton strip (0-bounce, 0 refetch).
+    missingPreviewRead.mockClear();
+    const sessionCRemount = makeRoot();
+    act(() => {
+      sessionCRemount.root.render(
+        <MemoryRouter>
+          <I18nProvider>
+            <ConnectionContext.Provider value={connectionValue}>
+              <MediaPreviewProvider sessionId="sess-strip-missing-c">
+                {virtualTranscript(transcriptState(missingBlocks, { busy: false }))}
+              </MediaPreviewProvider>
+            </ConnectionContext.Provider>
+          </I18nProvider>
+        </MemoryRouter>,
+      );
+    });
+    expect(missingPreviewRead).not.toHaveBeenCalled();
+    expect(sessionCRemount.container.querySelectorAll('[data-media-run] [data-media-thumb]')).toHaveLength(0);
+    expect(sessionCRemount.container.querySelector('[data-media-run]')?.textContent).toContain('Original file unavailable');
+    await act(async () => { sessionCRemount.root.unmount(); });
+
+    // Session D with the same fileId does NOT inherit Session C's cached missing state on initial render.
+    const pendingRead = vi.fn(() => new Promise<never>(() => {}));
+    const pendingConnection = {
+      scopeId: 'local',
+      client: {
+        readingOptions: () => ({ timeoutMs: 0 }),
+        readSessionMediaPreviewBytes: pendingRead,
+        readSessionMediaBytes: pendingRead,
+      },
+    } as unknown as ConnectionValue;
+    const sessionD = makeRoot();
+    act(() => {
+      sessionD.root.render(
+        <MemoryRouter>
+          <I18nProvider>
+            <ConnectionContext.Provider value={pendingConnection}>
+              <MediaPreviewProvider sessionId="sess-strip-missing-d">
+                {virtualTranscript(transcriptState(missingBlocks, { busy: false }))}
+              </MediaPreviewProvider>
+            </ConnectionContext.Provider>
+          </I18nProvider>
+        </MemoryRouter>,
+      );
+    });
+    expect(sessionD.container.querySelectorAll('[data-media-run] [data-media-thumb]')).toHaveLength(1);
+    expect(sessionD.container.querySelector('[data-media-run]')?.textContent).not.toContain('Original file unavailable');
+    await act(async () => { sessionD.root.unmount(); });
   });
 });
 

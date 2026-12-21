@@ -11,7 +11,7 @@ import {
 import type { LoopRecordedEvent } from '#/agent/contextMemory/loopEventFold';
 import type { ContextMessage } from '#/agent/contextMemory/types';
 import { TurnStarted } from '#/agent/loop/turnEvents';
-import { TurnEnded, TurnPrompt } from '#/agent/loop/turnOps';
+import { TurnEnded, TurnPrompt, turnKey } from '#/agent/loop/turnOps';
 import { PromptSteered } from '#/agent/prompt/promptService';
 import { Event2 } from '#/app/event/event2';
 import { defineState } from '#/state/state';
@@ -94,7 +94,24 @@ export function isBranchWorkCovered(
 }
 
 export const branchCoverageKey = defineState('branch.coverage', (): BranchCoverageState => ({ turnId: 0, workSeq: 0 }))
-  .replayable({ schema: branchCoverageSchema })
+  .replayable({
+    schema: branchCoverageSchema,
+    migrateMissingFromCheckpoint: (readState, context) => {
+      if (context?.isBranch === true) {
+        const turn = readState(turnKey);
+        const noPriorTurns =
+          turn !== undefined &&
+          turn.nextTurnId === 0 &&
+          turn.lastEnded === undefined &&
+          (turn.activeTurnIds === undefined || turn.activeTurnIds.length === 0) &&
+          (turn.openTurnIds === undefined || turn.openTurnIds.length === 0);
+        return noPriorTurns && !context.savedStateNames.has(branchSealedKey.name)
+          ? { turnId: 0, workSeq: 0 }
+          : undefined;
+      }
+      return { turnId: 0, workSeq: 0 };
+    },
+  })
   .on(BranchBase, (state, event) => {
     state.remainingSeedMessages = event.inheritedCount;
   })
@@ -191,9 +208,17 @@ export const branchCoverageKey = defineState('branch.coverage', (): BranchCovera
   });
 
 export const branchToolLockKey = defineState('branch.toolsLocked', () => false)
-  .replayable({ schema: z.boolean() })
+  .replayable({
+    schema: z.boolean(),
+    migrateMissingFromCheckpoint: (_readState, context) =>
+      context?.isBranch === true ? undefined : false,
+  })
   .on(AgentToolLockChanged, (_state, event) => event.locked);
 
 export const branchSealedKey = defineState('branch.sealed', () => false)
-  .replayable({ schema: z.boolean() })
+  .replayable({
+    schema: z.boolean(),
+    migrateMissingFromCheckpoint: (_readState, context) =>
+      context?.isBranch === true ? undefined : false,
+  })
   .on(AgentBranchSealed, (_state, event) => event.sealed);

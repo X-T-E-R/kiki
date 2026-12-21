@@ -54,6 +54,7 @@ function controller(sessionId = 'session-1'): {
     onDidCloseSession: didClose.event,
     onDidArchiveSession: Event.None,
     onDidForkSession: Event.None,
+    onDidReadyPendingEphemeralSave: Event.None,
     create: async () => {
       didCreate.fire({ sessionId, handle, source: 'startup' });
       return handle;
@@ -569,6 +570,7 @@ describe('SessionManager', () => {
       onDidCloseSession: didClose.event,
       onDidArchiveSession: Event.None,
       onDidForkSession: Event.None,
+    onDidReadyPendingEphemeralSave: Event.None,
       create: async () => handle,
       get: () => undefined,
       list: () => [],
@@ -1399,6 +1401,7 @@ describe('SessionManager', () => {
       onDidCloseSession: didClose.event,
       onDidArchiveSession: Event.None,
       onDidForkSession: Event.None,
+    onDidReadyPendingEphemeralSave: Event.None,
       create: async () => {
         next += 1;
         const sessionId = `session-${next}`;
@@ -1468,6 +1471,7 @@ describe('SessionManager', () => {
       onDidCloseSession: didClose.event,
       onDidArchiveSession: Event.None,
       onDidForkSession: Event.None,
+    onDidReadyPendingEphemeralSave: Event.None,
       create: async () => {
         next += 1;
         const sessionId = `session-${next}`;
@@ -1550,6 +1554,7 @@ describe('SessionManager', () => {
       onDidCloseSession: didClose.event,
       onDidArchiveSession: Event.None,
       onDidForkSession: Event.None,
+    onDidReadyPendingEphemeralSave: Event.None,
       create: async ({ sessionId = 'warm' }: { sessionId?: string }) => {
         const handle = { id: sessionId } as unknown as ISessionScopeHandle;
         didCreate.fire({ sessionId, handle, source: 'startup' });
@@ -1614,6 +1619,7 @@ describe('SessionManager', () => {
       onDidCloseSession: didClose.event,
       onDidArchiveSession: Event.None,
       onDidForkSession: Event.None,
+    onDidReadyPendingEphemeralSave: Event.None,
       create: async () => {
         const handle = { id: 'warm' } as unknown as ISessionScopeHandle;
         didCreate.fire({ sessionId: 'warm', handle, source: 'startup' });
@@ -1823,6 +1829,7 @@ describe('SessionManager controller retirement', () => {
             onDidCloseSession: didClose.event,
             onDidArchiveSession: didArchive.event,
             onDidForkSession: Event.None,
+    onDidReadyPendingEphemeralSave: Event.None,
             create: async () => {
               nextSession += 1;
               const sessionId = `session-${nextSession}`;
@@ -1969,6 +1976,7 @@ describe('SessionManager controller retirement', () => {
       onDidCloseSession: didClose.event,
       onDidArchiveSession: Event.None,
       onDidForkSession: Event.None,
+    onDidReadyPendingEphemeralSave: Event.None,
       create: async () => {
         const handle = { id: 'idle-warm' } as unknown as ISessionScopeHandle;
         didCreate.fire({ sessionId: 'idle-warm', handle, source: 'startup' });
@@ -2035,6 +2043,7 @@ describe('SessionManager controller retirement', () => {
       onDidCloseSession: didClose.event,
       onDidArchiveSession: Event.None,
       onDidForkSession: Event.None,
+    onDidReadyPendingEphemeralSave: Event.None,
       create: async () => {
         const handle = { id: 'idle-ext' } as unknown as ISessionScopeHandle;
         didCreate.fire({ sessionId: 'idle-ext', handle, source: 'startup' });
@@ -2123,6 +2132,7 @@ describe('SessionManager controller retirement', () => {
       onDidCloseSession: didClose.event,
       onDidArchiveSession: Event.None,
       onDidForkSession: Event.None,
+    onDidReadyPendingEphemeralSave: Event.None,
       create: async () => {
         createdCount += 1;
         const id = createdCount === 1 ? 'fresh-idle' : 'aged-idle';
@@ -2237,6 +2247,7 @@ describe('SessionManager controller retirement', () => {
       onDidCloseSession: didClose.event,
       onDidArchiveSession: Event.None,
       onDidForkSession: Event.None,
+    onDidReadyPendingEphemeralSave: Event.None,
       create: async () => {
         created += 1;
         const id = created === 1 ? 'polled-idle' : created === 2 ? 'untouched-idle' : 'active-during-poll';
@@ -2326,6 +2337,7 @@ describe('SessionManager controller retirement', () => {
       onDidCloseSession: didClose.event,
       onDidArchiveSession: Event.None,
       onDidForkSession: Event.None,
+    onDidReadyPendingEphemeralSave: Event.None,
       create: async () => {
         const handle = { id: 'idle-rss' } as unknown as ISessionScopeHandle;
         didCreate.fire({ sessionId: 'idle-rss', handle, source: 'startup' });
@@ -2395,6 +2407,7 @@ describe('SessionManager controller retirement', () => {
       onDidCloseSession: didClose.event,
       onDidArchiveSession: Event.None,
       onDidForkSession: Event.None,
+    onDidReadyPendingEphemeralSave: Event.None,
       create: async () => {
         created += 1;
         const id = created === 1 ? 'idle-host-a' : 'idle-host-b';
@@ -2486,6 +2499,7 @@ describe('SessionManager controller retirement', () => {
       onDidCloseSession: didClose.event,
       onDidArchiveSession: Event.None,
       onDidForkSession: Event.None,
+    onDidReadyPendingEphemeralSave: Event.None,
       create: async () => {
         const id = ids[index++]!;
         const emitter = new Emitter<void>();
@@ -2578,6 +2592,7 @@ describe('SessionManager controller retirement', () => {
       onDidCloseSession: didClose.event,
       onDidArchiveSession: Event.None,
       onDidForkSession: Event.None,
+    onDidReadyPendingEphemeralSave: Event.None,
       create: async () => {
         const id = ids[index++]!;
         const handle = { id } as unknown as ISessionScopeHandle;
@@ -2651,6 +2666,7 @@ describe('SessionManager controller retirement', () => {
       onDidCloseSession: didClose.event,
       onDidArchiveSession: Event.None,
       onDidForkSession: Event.None,
+    onDidReadyPendingEphemeralSave: Event.None,
       create: async () => {
         const id = ids[index++]!;
         const handle = { id } as unknown as ISessionScopeHandle;
@@ -2696,6 +2712,59 @@ describe('SessionManager controller retirement', () => {
       }
     } finally {
       perfSpy.mockRestore();
+      vi.useRealTimers();
+      await manager.dispose();
+    }
+  });
+
+  it('disables periodic eviction timer when sweepIntervalMs is 0 while keeping schema and active pins valid', async () => {
+    vi.useFakeTimers();
+    const { SessionResidencyConfigSchema } = await import('#/app/sessionManager/configSection');
+    expect(SessionResidencyConfigSchema.parse({ sweepIntervalMs: 0 })).toMatchObject({ sweepIntervalMs: 0 });
+    const didCreate = new Emitter<SessionCreatedEvent>();
+    const didClose = new Emitter<SessionClosedEvent>();
+    const unload = vi.fn(async () => true);
+    const service = {
+      onWillCreateSession: Event.None,
+      onDidCreateSession: didCreate.event,
+      onWillCloseSession: Event.None,
+      onDidCloseSession: didClose.event,
+      onDidArchiveSession: Event.None,
+      onDidForkSession: Event.None,
+      onDidReadyPendingEphemeralSave: Event.None,
+      create: async () => {
+        const handle = { id: 'session-no-sweep' } as unknown as ISessionScopeHandle;
+        didCreate.fire({ sessionId: 'session-no-sweep', handle, source: 'startup' });
+        return handle;
+      },
+      unload,
+      dispose: () => {},
+    } as unknown as SessionLifecycleService;
+    const workspace = {
+      id: 'workspace-no-sweep',
+      program: { sessionControllerGeneration: 'generation-1', createSessionController: () => service },
+    } as unknown as WorkspaceInstance;
+    const manager = new SessionManager(
+      { acquire: async () => ({ instance: workspace, dispose: () => {} }), get: () => workspace } as unknown as IWorkspaceInstanceManager,
+      { get: async () => ({ workspaceId: workspace.id, cwd: '/workspace' }) } as unknown as ISessionIndex,
+      {
+        ready: Promise.resolve(),
+        get: () => ({ idleTtlMs: 1_000, minIdleMs: 0, maxLiveSessions: 8, sweepIntervalMs: 0 }),
+      } as never,
+      { enabled: () => true } as never,
+    );
+    try {
+      await Promise.resolve();
+      await manager.create({ workDir: '/workspace' });
+      const lease = await manager.acquire('session-no-sweep', 'active-client');
+      await vi.advanceTimersByTimeAsync(10 * 60_000);
+      expect(unload).not.toHaveBeenCalled();
+      expect(lease).toBeDefined();
+      await lease?.dispose();
+      await vi.advanceTimersByTimeAsync(10 * 60_000);
+      expect(unload).not.toHaveBeenCalled();
+      expect(manager.get('session-no-sweep')).toBeDefined();
+    } finally {
       vi.useRealTimers();
       await manager.dispose();
     }

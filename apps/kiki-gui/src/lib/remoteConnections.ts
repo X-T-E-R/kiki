@@ -17,6 +17,7 @@
  */
 
 import { useQuery } from '@tanstack/react-query';
+import { useDeferCatalogQueries } from './bootHydrationGate';
 
 import type { ConnectionsFacade } from '@kiki/klient/http';
 import {
@@ -102,6 +103,7 @@ export function useRemoteConnections(
   options?: { readonly poll?: boolean; readonly staleTime?: number },
 ) {
   const embedMode = useEmbedMode();
+  const deferCatalog = useDeferCatalogQueries();
   const poll = options?.poll !== false;
   return useQuery({
     queryKey: [...remoteConnectionKeys.list(), client?.baseUrl ?? null],
@@ -110,17 +112,17 @@ export function useRemoteConnections(
       return fallbackOnEmbedForbidden(embedMode, () => connectionsApi(client).list(), () => []);
     },
     placeholderData: (previous) => (previous !== undefined && previous.length > 0 ? previous : undefined),
-    enabled: client !== null && client.klient?.rest?.connections !== undefined,
+    enabled: !deferCatalog && client !== null && client.klient?.rest?.connections !== undefined,
     retry: (failureCount, error) => shouldRetryInEmbed(embedMode, error, !isLocalOwnerRequiredError(error) && failureCount < 2),
     refetchInterval: (query) => (
       !poll || isLocalOwnerRequiredError(query.state.error) || (embedMode !== null && isForbiddenHttpError(query.state.error))
         ? false
-        : 8_000
+        : 15_000
     ),
     refetchIntervalInBackground: false,
     refetchOnReconnect: true,
     refetchOnWindowFocus: poll,
-    staleTime: options?.staleTime ?? 5_000,
+    staleTime: options?.staleTime ?? 15_000,
   });
 }
 

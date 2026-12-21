@@ -36,7 +36,7 @@ import { useI18n } from '../../i18n';
 import { useModelPickerMemory } from '#/lib/modelPickerMemory';
 import { pushToast } from '#/lib/toasts';
 import { externalClientsFacade } from '../../lib/externalClients';
-import { useDeferSecondaryBootQueries } from '../../lib/bootHydrationGate';
+import { useDeferCatalogQueries } from '../../lib/bootHydrationGate';
 import { isPeerConnectionSource } from '../../lib/peerAccess';
 import {
   mapExecutorCapabilities,
@@ -338,7 +338,7 @@ export function ExecutionSelect({
   const showSetupNotice = !supportsModelOverride || currentExecutorNeedsSetup;
 
   // External client connections
-  const deferSecondaryBoot = useDeferSecondaryBootQueries();
+  const deferSecondaryBoot = useDeferCatalogQueries();
   const extFacade = useMemo(() => externalClientsFacade(optConnection?.client?.klient), [optConnection?.client]);
   const extClientsQuery = useQuery({
     queryKey: ['external-clients'],

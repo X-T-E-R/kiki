@@ -47,6 +47,19 @@ export function decodeHistorySortedCursor(value: string): HistorySortedCursor {
   return cursor as HistorySortedCursor;
 }
 
+import {
+  HISTORY_NAV_ADAPTIVE_MIN_REMAINING_MS,
+  computeAdaptiveNextBytes,
+  yieldAdaptiveSlice,
+  type EffectiveHistoryScanLimits,
+} from './historyAdaptiveSlice';
+
+export interface HistorySortedPrepareLimits {
+  readonly maxBytes: number;
+  readonly maxRecords: number;
+  readonly timeBudgetMs: number;
+}
+
 interface SortedSearchInput {
   readonly db: HistoryNavigationDb;
   readonly workspace: string;
@@ -59,7 +72,11 @@ interface SortedSearchInput {
   readonly search: HistoryNavSearch;
   readonly maxBytes: number;
   readonly maxRecords: number;
-  readonly prepare: (asOf: number) => Promise<HistoryNavScan>;
+  readonly timeBudgetMs: number;
+  readonly maxAdaptiveBytes: number;
+  readonly adaptive: boolean;
+  readonly scanLimits?: EffectiveHistoryScanLimits;
+  readonly prepare: (asOf: number, limits?: HistorySortedPrepareLimits) => Promise<HistoryNavScan>;
   readonly textOf: (record: Record<string, unknown>, part: HistoryNavRow['part'], selector?: string) => string | undefined;
   readonly refOf: (row: HistoryNavRow, focus: number) => string;
 }
@@ -95,10 +112,42 @@ export async function searchSortedHistory(input: SortedSearchInput): Promise<His
   let recordsRead = 0;
   let preparation: HistoryNavScan | undefined;
   if (saved === undefined || saved.offset < asOf) {
-    preparation = await input.prepare(asOf);
-    bytesRead += preparation.bytesRead;
-    recordsRead += preparation.recordsRead;
-    saved = db.readManifest(input.key);
+    let stepBytes = input.maxBytes;
+    let remainingRecords = input.maxRecords;
+    const deadline = input.adaptive ? performance.now() + input.timeBudgetMs : Number.POSITIVE_INFINITY;
+    for (;;) {
+      input.signal?.throwIfAborted();
+      const beforeOffset = saved?.offset ?? 0;
+      const stepStarted = performance.now();
+      const step = input.adaptive
+        ? await input.prepare(asOf, { maxBytes: stepBytes, maxRecords: remainingRecords, timeBudgetMs: 0 })
+        : await input.prepare(asOf);
+      const stepElapsed = Math.max(0.001, performance.now() - stepStarted);
+      bytesRead += step.bytesRead;
+      recordsRead += step.recordsRead;
+      if (Number.isFinite(remainingRecords)) remainingRecords = Math.max(0, remainingRecords - step.recordsRead);
+      saved = db.readManifest(input.key);
+      preparation = preparation === undefined ? step : {
+        ...step,
+        bytesRead: preparation.bytesRead + step.bytesRead,
+        recordsRead: preparation.recordsRead + step.recordsRead,
+      };
+      if (!input.adaptive) break;
+      if (saved !== undefined && saved.offset >= asOf) break;
+      if (step.incompleteReason !== 'byte_budget') break;
+      if (saved === undefined || saved.offset <= beforeOffset || step.recordsRead === 0) break;
+      if (remainingRecords <= 0) break;
+      if (input.maxAdaptiveBytes !== Number.POSITIVE_INFINITY && bytesRead >= input.maxAdaptiveBytes) break;
+      if (deadline - performance.now() <= HISTORY_NAV_ADAPTIVE_MIN_REMAINING_MS) break;
+      await yieldAdaptiveSlice();
+      input.signal?.throwIfAborted();
+      const remainingMs = deadline - performance.now();
+      const ceiling = input.maxAdaptiveBytes === Number.POSITIVE_INFINITY
+        ? Number.POSITIVE_INFINITY : input.maxAdaptiveBytes - bytesRead;
+      const nextBytes = computeAdaptiveNextBytes(stepBytes, step.bytesRead / stepElapsed, remainingMs, ceiling);
+      if (nextBytes <= 0) break;
+      stepBytes = nextBytes;
+    }
   }
   if (saved !== undefined && saved.offset > asOf) throw new Error('stale_scan_cursor');
   const identity = { v: 2 as const, asOf, fingerprint, proof, incarnation: input.incarnation, requestHash,
@@ -115,7 +164,7 @@ export async function searchSortedHistory(input: SortedSearchInput): Promise<His
     return { complete: false, nextByteOffset: saved?.offset ?? 0, ordinal: saved?.ordinal ?? 0,
       bytesRead, recordsRead, incarnation: input.incarnation, hits: [], ordered: true,
       orderedNext: progressed ? { ...identity, phase: 'prepare' } : undefined,
-      incompleteReason: reason, gaps: [reason] };
+      incompleteReason: reason, gaps: [reason], scanLimits: input.scanLimits };
   }
   const plan = planHistoryQuery(search.query, search.mode);
   const candidate = historySearchCandidate(plan);
@@ -125,8 +174,9 @@ export async function searchSortedHistory(input: SortedSearchInput): Promise<His
   let complete = false;
   const logical = await openLogicalWire(input.wirePath, input.signal);
   const file = logical === undefined ? await open(input.wirePath, 'r') : undefined;
+  const queryByteLimit = input.adaptive ? input.maxAdaptiveBytes : input.maxBytes;
   try {
-    outer: while (bytesRead < input.maxBytes && recordsRead < input.maxRecords) {
+    outer: while (bytesRead < queryByteLimit && recordsRead < input.maxRecords) {
       input.signal?.throwIfAborted();
       const limit = Math.min(64, input.maxRecords - recordsRead);
       const candidates = db.searchRows({ workspace: input.workspace, session: input.session, agent: input.agent,
@@ -140,17 +190,17 @@ export async function searchSortedHistory(input: SortedSearchInput): Promise<His
         input.signal?.throwIfAborted();
         const { row, key, time } = candidate;
         const size = row.anchor.end - row.anchor.start;
-        if (size > input.maxBytes) {
+        if (size > queryByteLimit) {
           gaps.add('record_exceeds_page_budget');
           after = { key, time };
         } else {
           if (size <= 0 || row.anchor.end > asOf) throw new Error('stale_scan_cursor');
           if (buffered === undefined || row.anchor.start < buffered.start || row.anchor.end > buffered.end) {
-            if (size > input.maxBytes - bytesRead) break outer;
+            if (size > queryByteLimit - bytesRead) break outer;
             const at = spans.findIndex(span => span.start === row.anchor.start && span.end === row.anchor.end);
             let first = at;
             let last = at;
-            const maximum = Math.min(1 << 20, input.maxBytes - bytesRead);
+            const maximum = Math.min(1 << 20, queryByteLimit - bytesRead);
             while (first > 0 && last - first + 1 < 128 && spans[first]!.start - spans[first - 1]!.end <= (64 << 10) &&
                 spans[last]!.end - spans[first - 1]!.start <= maximum) first--;
             while (last + 1 < spans.length && last - first + 1 < 128 && spans[last + 1]!.start - spans[last]!.end <= (64 << 10) &&
@@ -188,6 +238,9 @@ export async function searchSortedHistory(input: SortedSearchInput): Promise<His
         if (matches.length >= search.pageSize) break outer;
       }
       if (complete) break;
+      if (!(bytesRead < queryByteLimit && recordsRead < input.maxRecords)) break;
+      await yieldAdaptiveSlice();
+      input.signal?.throwIfAborted();
     }
   } finally {
     logical?.close();
@@ -203,5 +256,5 @@ export async function searchSortedHistory(input: SortedSearchInput): Promise<His
     orderedNext: complete ? undefined : { ...identity, phase: 'query', after,
       skippedOversize: gaps.has('record_exceeds_page_budget') },
     incompleteReason: complete ? gaps.size > 0 ? 'record_exceeds_page_budget' : undefined : 'wire_scan_limit',
-    gaps: [...gaps], hits: matches.map((match) => match.hit) };
+    gaps: [...gaps], hits: matches.map((match) => match.hit), scanLimits: input.scanLimits };
 }

@@ -7,7 +7,7 @@ import { useMemo, useEffect, useRef, useContext } from 'react';
 import { QueryClientContext, QueryObserver } from '@tanstack/react-query';
 import { useOptionalConnection } from '../../state/connection';
 import { OutputLayerClient, type OutputLayerStorage } from '../../lib/outputLayerClient';
-import { useDeferSecondaryBootQueries } from '../../lib/bootHydrationGate';
+import { useDeferCatalogQueries } from '../../lib/bootHydrationGate';
 import type { OutputLayerFacade } from '@kiki/klient/core/facade/output-layer';
 import { outputLayerStore } from './outputLayerStore';
 import type { OutputLayerConfiguration } from './types';
@@ -69,7 +69,7 @@ export function useOutputLayerClient(sessionId?: string): OutputLayerClient | nu
 
   const queryClient = useContext(QueryClientContext);
   const inFlightRef = useRef<Map<string, Promise<OutputLayerConfiguration>>>(new Map());
-  const deferSecondaryBoot = useDeferSecondaryBootQueries();
+  const deferSecondaryBoot = useDeferCatalogQueries();
 
   // Active query observer: refetches on plugin invalidation without polling or fake setQueryData
   useEffect(() => {
@@ -80,7 +80,7 @@ export function useOutputLayerClient(sessionId?: string): OutputLayerClient | nu
       const observer = new QueryObserver(queryClient, {
         queryKey,
         queryFn: () => outputClient.configuration(sessionId ? { sessionId } : undefined),
-        staleTime: 15_000,
+        staleTime: 60_000,
       });
 
       const current = observer.getCurrentResult();

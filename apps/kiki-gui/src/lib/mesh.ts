@@ -113,7 +113,7 @@ export function useSessionMeshLease(
     },
     enabled: canQuery,
     retry: (failureCount, error) => shouldRetryInEmbed(embedMode, error, !isLocalOwnerRequiredError(error) && failureCount < 1),
-    staleTime: 5_000,
+    staleTime: 30_000,
     refetchOnWindowFocus: true,
   });
 }

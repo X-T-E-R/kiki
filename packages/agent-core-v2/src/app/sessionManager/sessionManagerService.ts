@@ -1317,6 +1317,7 @@ export class SessionManager implements ISessionManager {
     await this.config?.ready;
     if (this.disposed || !this.evictionEnabled() || this.evictionTimer !== undefined) return;
     const interval = this.residencyConfig().sweepIntervalMs;
+    if (interval <= 0) return;
     this.evictionTimer = setInterval(() => void this.evictOne().catch(() => undefined), interval);
     this.evictionTimer.unref?.();
   }

@@ -212,11 +212,13 @@ interface ParsedMarkdownSpan {
   readonly urlEnd: number;
 }
 
-function isAsciiWhitespace(code: number): boolean {
+function isAsciiWhitespace(code: number | undefined): boolean {
+  if (code === undefined) return false;
   return code === 32 || code === 9 || code === 10 || code === 13 || code === 12 || code === 11;
 }
 
-function isAsciiPunctuation(code: number): boolean {
+function isAsciiPunctuation(code: number | undefined): boolean {
+  if (code === undefined) return false;
   return (
     (code >= 33 && code <= 47)
     || (code >= 58 && code <= 64)

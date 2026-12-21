@@ -355,10 +355,11 @@ export class ConnectionAudience {
     const controller = terminalOperation ? new AbortController() : undefined;
     audience.signal = controller?.signal;
     peers.set(request, audience); peers.set(request.raw, audience);
+    const passiveOperation = operation.operation === 'spaceSummary';
     const detach = this.admission.attach(peer.id, () => {
       controller?.abort();
       request.raw.destroy(); reply.raw.destroy();
-    });
+    }, passiveOperation ? { passive: true } : undefined);
     reply.raw.once('close', () => {
       detach();
       if (!reply.raw.writableEnded) controller?.abort();

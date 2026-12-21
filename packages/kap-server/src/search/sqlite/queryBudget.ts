@@ -15,8 +15,9 @@ export function queryBudget(budgets: SearchBudgets, deadlineAt = Date.now() + bu
 }
 
 export async function beforeDeadline<T>(work: Promise<T>, deadlineAt: number): Promise<T | undefined> {
+  void work.catch(() => {});
   const remaining = deadlineAt - Date.now();
-  if (remaining <= 0) { void work.catch(() => {}); return undefined; }
+  if (remaining <= 0) return undefined;
   let timer: NodeJS.Timeout | undefined;
   try {
     return await Promise.race([work, new Promise<undefined>((resolve) => {

@@ -28,7 +28,7 @@ import {
 import { errorText } from '@kiki/session-core/i18n';
 import { appendToDraft } from '@kiki/session-core/composer';
 import { readLastSessionId } from '@kiki/session-core/settings';
-import { useDeferSecondaryBootQueries } from '../../lib/bootHydrationGate';
+import { useDeferCatalogQueries } from '../../lib/bootHydrationGate';
 
 import { useI18n } from '../../i18n';
 import { API_CODES, ApiError } from '../../lib/client';
@@ -299,7 +299,7 @@ export function usePluginGuiSlots(scope: PluginGuiSlotScope = {}): {
 } {
   const connection = useSafeOptionalConnection();
   const contextQueryClient = useContext(QueryClientContext);
-  const deferSecondaryBoot = useDeferSecondaryBootQueries();
+  const deferSecondaryBoot = useDeferCatalogQueries();
   const canQueryBroker =
     !deferSecondaryBoot &&
     hasBrokerConnection(connection) &&
@@ -312,7 +312,7 @@ export function usePluginGuiSlots(scope: PluginGuiSlotScope = {}): {
       queryKey: pluginGuiSlotsQueryKey(scopeId, scope),
       queryFn: ({ signal }) => fetchPluginGuiSlots(connection!, scope, signal),
       enabled: canQueryBroker,
-      staleTime: 15_000,
+      staleTime: 60_000,
       retry: false,
     },
     contextQueryClient ?? FALLBACK_QUERY_CLIENT,

@@ -13,6 +13,7 @@ import {
   nativeTheme,
   net,
   Notification,
+  powerMonitor,
   protocol,
   screen,
   session,
@@ -71,6 +72,11 @@ import {
   shouldCreateSystemTray,
 } from '#/main/trayService';
 import {
+  resolveDaemonHealthPollIntervalMs,
+  TrayPollScheduler,
+  type TrayPollOutcome,
+} from '#/main/trayPollScheduler';
+import {
   applyWindowMenuBarPolicy,
   isAllowedRendererNavigation,
   isAllowedRendererPermission,
@@ -95,7 +101,7 @@ import {
   type PersistedWindowState,
 } from '#/main/windowState';
 import { IPC_CHANNELS, IPC_EVENTS } from '#/shared/ipcChannels';
-import type { LocalSpaceSummary } from '#/shared/types';
+import type { DesktopNativePrefs, DesktopSpaceStatus, LocalSpaceSummary } from '#/shared/types';
 
 declare const __KIKI_DESKTOP_BUILD_ID__: string | undefined;
 declare const __KIKI_DESKTOP_CHANNEL__: string | undefined;
@@ -106,7 +112,6 @@ const BASE_APP_ID = 'com.kiki.desktop';
 const APP_NAME = 'Kiki';
 const WINDOW_WIDTH = 1440;
 const WINDOW_HEIGHT = 920;
-const TRAY_POLL_INTERVAL_MS = 5_000;
 const WINDOW_STATE_QUIT_FLUSH_TIMEOUT_MS = 1_000;
 const MAIN_DIR = import.meta.dirname;
 const PRELOAD_PATH = resolve(MAIN_DIR, '../preload/index.cjs');
@@ -208,7 +213,12 @@ if (!singleInstanceLock) {
   let trayActive = false;
   let lastTraySignature = '';
   let lastTrayTooltip = '';
-  let pollTimer: ReturnType<typeof setInterval> | null = null;
+  let lastTrayPollSignature = '';
+  let trayScheduler: TrayPollScheduler | null = null;
+  let daemonHealthTimer: ReturnType<typeof setInterval> | null = null;
+  let prefsDirty = true;
+  let cachedPrefs: DesktopNativePrefs | null = null;
+  let cachedPrefsHomePath = '';
   let quitReleased = false;
   let installingUpdate = false;
   let quitInFlight: Promise<void> | null = null;
@@ -384,9 +394,11 @@ if (!singleInstanceLock) {
   };
 
   const cleanupGlobalUiHandles = (): void => {
-    if (pollTimer !== null) {
-      clearInterval(pollTimer);
-      pollTimer = null;
+    trayScheduler?.stop();
+    trayScheduler = null;
+    if (daemonHealthTimer !== null) {
+      clearInterval(daemonHealthTimer);
+      daemonHealthTimer = null;
     }
     globalShortcut.unregisterAll();
     tray?.destroy();
@@ -666,6 +678,12 @@ if (!singleInstanceLock) {
       activeMacImeResync = macImeResync;
       win.on('focus', () => {
         sendToRenderer(IPC_EVENTS.windowFocus);
+      });
+      win.on('show', () => {
+        trayScheduler?.markDirty();
+      });
+      win.on('hide', () => {
+        trayScheduler?.markDirty();
       });
       win.on('close', (event) => {
         persistCurrentWindowBounds(win);
@@ -1035,15 +1053,20 @@ if (!singleInstanceLock) {
           })
           .catch(() => undefined);
       }
+      prefsDirty = true;
       void refreshTrayMenu(true);
     },
     onLocaleChanged: () => {
+      prefsDirty = true;
       void refreshTrayMenu(true);
     },
   });
 
   daemon.onBackendStage((payload) => {
     sendToRenderer(IPC_EVENTS.backendStage, payload);
+    if (typeof payload === 'object' && (payload.stage === 'ready' || payload.stage === 'failed')) {
+      trayScheduler?.markDirty();
+    }
   });
 
   notifications.onClick((intent) => {
@@ -1107,9 +1130,19 @@ if (!singleInstanceLock) {
     return image;
   };
 
-  const refreshTrayMenu = async (force = false): Promise<void> => {
+  const refreshTrayMenu = async (force = false): Promise<TrayPollOutcome> => {
+    if (force) trayScheduler?.reset();
     const activeSpace = spaces.getActiveSpace();
-    const prefs = await prefsAndUpdates.readPrefs(activeSpace.path);
+    const cached = cachedPrefs;
+    let prefs: DesktopNativePrefs;
+    if (force || prefsDirty || cached === null || cachedPrefsHomePath !== activeSpace.path) {
+      prefs = await prefsAndUpdates.readPrefs(activeSpace.path);
+      cachedPrefs = prefs;
+      cachedPrefsHomePath = activeSpace.path;
+      prefsDirty = false;
+    } else {
+      prefs = cached;
+    }
     closeToTrayCached = prefs.closeToTray;
     activeLocaleCached = prefs.locale;
     const zh = prefs.locale === 'zh';
@@ -1117,10 +1150,12 @@ if (!singleInstanceLock) {
     const autostart = prefsAndUpdates.getAutostart();
 
     let localSpaces: LocalSpaceSummary[] = [];
+    let localStatuses: DesktopSpaceStatus[] = [];
     if (daemon.currentConnection !== null) {
       try {
         const listed = await daemon.listSpacesAndStatuses(activeSpace.homeId);
         localSpaces = listed.spaces;
+        localStatuses = listed.statuses;
         await notifications.reconcileBackgroundSpaceAttention({
           statuses: listed.statuses,
           spaces: listed.spaces,
@@ -1130,10 +1165,29 @@ if (!singleInstanceLock) {
         });
       } catch {
         localSpaces = [];
+        localStatuses = [];
       }
     }
 
-    if (tray === null) return;
+    const active =
+      windowVisible ||
+      localStatuses.some(
+        (status) =>
+          status.pendingCount > 0 ||
+          status.busyCount > 0 ||
+          (status.needsYouSessionIds?.length ?? 0) > 0,
+      );
+    const pollSignature = JSON.stringify({
+      zh,
+      windowVisible,
+      prefs,
+      spaces: localSpaces,
+      statuses: localStatuses,
+    });
+    const changed = pollSignature !== lastTrayPollSignature;
+    lastTrayPollSignature = pollSignature;
+
+    if (tray === null) return { changed, active };
 
     const tooltip = formatTrayTooltip({
       spaces: localSpaces,
@@ -1153,7 +1207,7 @@ if (!singleInstanceLock) {
       autostartEnabled: autostart.enabled,
       spaces: localSpaces,
     });
-    if (!force && signature === lastTraySignature) return;
+    if (!force && signature === lastTraySignature) return { changed, active };
     lastTraySignature = signature;
 
     const template = buildTrayMenuTemplate({
@@ -1217,6 +1271,7 @@ if (!singleInstanceLock) {
       },
     });
     tray.setContextMenu(Menu.buildFromTemplate(template));
+    return { changed, active };
   };
 
   app.on('open-url', (event, rawUrl) => {
@@ -1291,6 +1346,16 @@ if (!singleInstanceLock) {
       createKikiAppProtocolHandler(resolveWebRootDir(), (fileUrl, init) => net.fetch(fileUrl, init)),
     );
     hardenSession();
+    powerMonitor.on('resume', () => {
+      prefsDirty = true;
+      void daemon.checkHealthAndRecoverIfNeeded().catch(() => undefined);
+      trayScheduler?.markDirty();
+    });
+    powerMonitor.on('unlock-screen', () => {
+      prefsDirty = true;
+      void daemon.checkHealthAndRecoverIfNeeded().catch(() => undefined);
+      trayScheduler?.markDirty();
+    });
     if (shouldDisableWindowMenuBar(process.platform)) {
       Menu.setApplicationMenu(null);
     }
@@ -1358,13 +1423,20 @@ if (!singleInstanceLock) {
       }
     }
 
-    pollTimer = setInterval(() => {
-      void daemon
-        .checkHealthAndRecoverIfNeeded()
-        .then(() => refreshTrayMenu(false))
-        .catch(() => undefined);
-    }, TRAY_POLL_INTERVAL_MS);
-    pollTimer.unref?.();
+    trayScheduler = new TrayPollScheduler({
+      poll: () => refreshTrayMenu(false),
+      onError: (error) => {
+        console.warn('[kiki-desktop] tray poll failed:', error);
+      },
+    });
+    trayScheduler.start();
+    const daemonHealthIntervalMs = resolveDaemonHealthPollIntervalMs();
+    if (daemonHealthIntervalMs > 0) {
+      daemonHealthTimer = setInterval(() => {
+        void daemon.checkHealthAndRecoverIfNeeded().catch(() => undefined);
+      }, daemonHealthIntervalMs);
+      daemonHealthTimer.unref?.();
+    }
 
     if (launchArgs.startTrayOnly) {
       await daemon.attachIfRunning();

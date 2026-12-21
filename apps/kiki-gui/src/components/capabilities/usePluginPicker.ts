@@ -77,7 +77,7 @@ const EMPTY_EMBED_PLUGIN_USAGE: PluginUsageResponse = {
   plugins: [],
 };
 
-export function usePluginPicker(sessionId: string | undefined, workspaceId?: string) {
+export function usePluginPicker(sessionId: string | undefined, workspaceId?: string, enabled = true) {
   const { client, scopeId, spaceKey, connectionId } = useConnection();
   const embedMode = useEmbedMode();
   const { t, locale } = useI18n();
@@ -101,8 +101,8 @@ export function usePluginPicker(sessionId: string | undefined, workspaceId?: str
       () => client.getPluginUsage({ workspace_id: workspaceId! }),
       () => EMPTY_EMBED_PLUGIN_USAGE,
     ),
-    enabled: draft && typeof workspaceId === 'string' && workspaceId !== '' && typeof client.getPluginUsage === 'function',
-    staleTime: 5_000,
+    enabled: enabled && draft && typeof workspaceId === 'string' && workspaceId !== '' && typeof client.getPluginUsage === 'function',
+    staleTime: 30_000,
     retry: false,
   });
   // Read by a write that outlives this render, so a late failure is written in
@@ -117,8 +117,8 @@ export function usePluginPicker(sessionId: string | undefined, workspaceId?: str
       () => client.getPluginUsage(target!),
       () => EMPTY_EMBED_PLUGIN_USAGE,
     ),
-    enabled: target !== undefined,
-    staleTime: 5_000,
+    enabled: enabled && target !== undefined,
+    staleTime: 30_000,
     retry: false,
   });
 

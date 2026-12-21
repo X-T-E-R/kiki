@@ -34,6 +34,7 @@ import {
   writeLayoutPreferences,
 } from '@kiki/session-core/settings';
 import { useI18n } from '../../i18n';
+import { useDeferCatalogQueries } from '../../lib/bootHydrationGate';
 import { useLayoutPreferences, usePaneResize } from '../../lib/layoutHooks';
 import { placeSessionPath } from '../../lib/placeRoutes';
 import { pushToast } from '../../lib/toasts';
@@ -320,6 +321,8 @@ export const Rail = memo(function Rail({
   const sameAsCenter = focusedAgentId === surfaceAgentId;
   const isRoutedChildPage = focusedAgentId !== MAIN_AGENT_ID && sameAsCenter;
   const railScrollRef = useRef<HTMLDivElement>(null);
+  const deferCatalog = useDeferCatalogQueries();
+  const railSecondaryReady = !deferCatalog && (state.loaded || state.transcriptReady || state.blocks.length > 0);
 
   const personaAttentionQuery = useQuery(
     {
@@ -327,16 +330,17 @@ export const Rail = memo(function Rail({
       queryFn: () => connection!.client.getPersonaSettings(state.sessionId),
       enabled:
         queryClient !== undefined &&
+        railSecondaryReady &&
         isMainAgent &&
         Boolean(state.sessionId) &&
         typeof connection?.client?.getPersonaSettings === 'function',
-      staleTime: 15_000,
+      staleTime: 30_000,
       retry: false,
     },
     queryClient ?? FALLBACK_QUERY_CLIENT,
   );
   const hasConfigAttention = isMainAgent && personaAttentionQuery.data?.hasUpdate === true;
-  const sessionCron = useSessionCronTasks(state.sessionId, isMainAgent);
+  const sessionCron = useSessionCronTasks(state.sessionId, isMainAgent && railSecondaryReady);
   const activeCronTasks = sessionCron.activeTasks;
 
   const forest = useMemo(
@@ -796,7 +800,7 @@ export const Rail = memo(function Rail({
       <AgentPanelContainer key={`notes:${agentPanelKey}`} state={state} forest={forest} agentId={focusedAgentId} visible={panelSlot.visible} part="notes" />
       {settledTasksHistoryRow}
       <ActivityFeed rootId={focusedAgentId} blocks={state.blocks} forest={deferredForest} onOpenFile={onOpenFile} onOpenAgent={openAgentInRun} />
-      {show.comms && session !== undefined ? <InspectorComms sessionId={session.id} /> : null}
+      {show.comms && railSecondaryReady && session !== undefined ? <InspectorComms sessionId={session.id} /> : null}
     </div>
   );
 

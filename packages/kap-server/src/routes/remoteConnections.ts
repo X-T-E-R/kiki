@@ -24,6 +24,81 @@ import type { MintPluginPanelDocument } from './pluginPanelDocuments';
 
 export const CONNECTION_BROKER_WS = /^\/api\/remote-connections\/([0-9a-f-]{36})\/events(?:\?.*)?$/;
 
+/** Optional timeout and heartbeat overrides for broker transport connections. */
+export interface RemoteConnectionBrokerOptions {
+  readonly handshakeTimeoutMs?: number;
+  readonly pingIntervalMs?: number;
+  readonly staleTimeoutMs?: number;
+  readonly downloadStallTimeoutMs?: number;
+}
+
+/** Effective broker transport timeouts after applying options, environment and observed RTT defaults. */
+export interface BrokerTransportTimeouts {
+  readonly lowLatency: boolean;
+  readonly handshakeTimeoutMs: number;
+  readonly pingIntervalMs: number;
+  readonly staleTimeoutMs: number;
+  readonly downloadStallTimeoutMs: number;
+}
+
+const DEFAULT_BROKER_HANDSHAKE_TIMEOUT_MS = 10_000;
+const MIN_LOW_LATENCY_HANDSHAKE_TIMEOUT_MS = 3_000;
+const MAX_LOW_LATENCY_HANDSHAKE_TIMEOUT_MS = 8_000;
+const LOW_LATENCY_RTT_MS = 250;
+const LOW_LATENCY_HANDSHAKE_RTT_MULTIPLIER = 15;
+const DEFAULT_BROKER_PING_INTERVAL_MS = 15_000;
+const DEFAULT_LOW_LATENCY_PING_INTERVAL_MS = 10_000;
+const DEFAULT_BROKER_STALE_TIMEOUT_MS = 25_000;
+const DEFAULT_LOW_LATENCY_STALE_TIMEOUT_MS = 18_000;
+const STALE_TIMEOUT_SLACK_MS = 5_000;
+const DEFAULT_DOWNLOAD_STALL_TIMEOUT_MS = 30_000;
+const BROKER_HANDSHAKE_TIMEOUT_ENV = 'KIKI_REMOTE_WS_HANDSHAKE_TIMEOUT_MS';
+const BROKER_PING_INTERVAL_ENV = 'KIKI_REMOTE_WS_PING_INTERVAL_MS';
+const BROKER_STALE_TIMEOUT_ENV = 'KIKI_REMOTE_WS_STALE_TIMEOUT_MS';
+const BROKER_DOWNLOAD_STALL_TIMEOUT_ENV = 'KIKI_REMOTE_DOWNLOAD_STALL_TIMEOUT_MS';
+
+function nonNegativeFiniteNumber(value: unknown): number | undefined {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return undefined;
+  return value;
+}
+
+function parseNonNegativeEnv(raw: string | undefined): number | undefined {
+  if (raw === undefined || raw.trim() === '') return undefined;
+  return nonNegativeFiniteNumber(Number(raw));
+}
+
+/** Resolves broker transport timeouts from explicit options, environment overrides and observed connection RTT. */
+export function resolveBrokerTransportTimeouts(input: {
+  readonly rttMs?: number;
+  readonly options?: RemoteConnectionBrokerOptions;
+  readonly env?: Readonly<Record<string, string | undefined>>;
+} = {}): BrokerTransportTimeouts {
+  const rttMs = input.rttMs;
+  const validRttMs = typeof rttMs === 'number' && Number.isFinite(rttMs) && rttMs > 0 ? rttMs : undefined;
+  const lowLatency = validRttMs !== undefined && validRttMs < LOW_LATENCY_RTT_MS;
+  const env = input.env ?? process.env;
+  const options = input.options;
+  const handshakeDefault = lowLatency && validRttMs !== undefined
+    ? Math.min(MAX_LOW_LATENCY_HANDSHAKE_TIMEOUT_MS, Math.max(MIN_LOW_LATENCY_HANDSHAKE_TIMEOUT_MS, Math.round(validRttMs * LOW_LATENCY_HANDSHAKE_RTT_MULTIPLIER)))
+    : DEFAULT_BROKER_HANDSHAKE_TIMEOUT_MS;
+  const handshakeTimeoutMs = nonNegativeFiniteNumber(options?.handshakeTimeoutMs)
+    ?? parseNonNegativeEnv(env[BROKER_HANDSHAKE_TIMEOUT_ENV])
+    ?? handshakeDefault;
+  const pingIntervalMs = nonNegativeFiniteNumber(options?.pingIntervalMs)
+    ?? parseNonNegativeEnv(env[BROKER_PING_INTERVAL_ENV])
+    ?? (lowLatency ? DEFAULT_LOW_LATENCY_PING_INTERVAL_MS : DEFAULT_BROKER_PING_INTERVAL_MS);
+  const staleBaseMs = lowLatency ? DEFAULT_LOW_LATENCY_STALE_TIMEOUT_MS : DEFAULT_BROKER_STALE_TIMEOUT_MS;
+  const staleDefaultMs = Math.max(pingIntervalMs + STALE_TIMEOUT_SLACK_MS, staleBaseMs);
+  const rawStaleTimeoutMs = nonNegativeFiniteNumber(options?.staleTimeoutMs)
+    ?? parseNonNegativeEnv(env[BROKER_STALE_TIMEOUT_ENV])
+    ?? staleDefaultMs;
+  const staleTimeoutMs = rawStaleTimeoutMs === 0 ? 0 : pingIntervalMs > 0 ? Math.max(rawStaleTimeoutMs, pingIntervalMs) : rawStaleTimeoutMs;
+  const downloadStallTimeoutMs = nonNegativeFiniteNumber(options?.downloadStallTimeoutMs)
+    ?? parseNonNegativeEnv(env[BROKER_DOWNLOAD_STALL_TIMEOUT_ENV])
+    ?? DEFAULT_DOWNLOAD_STALL_TIMEOUT_MS;
+  return { lowLatency, handshakeTimeoutMs, pingIntervalMs, staleTimeoutMs, downloadStallTimeoutMs };
+}
+
 function isBrokerTimeoutError(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
   if (error.name === 'TimeoutError') return true;
@@ -71,7 +146,7 @@ function attachWebSharedConnection(request: object, id: string, manager: RemoteC
   if (!isWebSharedRecord(record, web)) throw new AdmissionError(403, 'connection_not_shared');
   return web!.attachConnection(id, close);
 }
-export function registerRemoteConnectionRoutes(app: FastifyInstance, admission: ConnectionAdmission, manager: RemoteConnectionManager, serverId: string, getOwnerToken: () => string, ssh?: SshRemoteConnector, hooks: { current?: PairingHooks } = {}, web?: WebAccess, tlsFingerprint: () => string | undefined = () => undefined, mintPanelDocument?: MintPluginPanelDocument, x25519Recipient: () => string | undefined = () => undefined, peerRequests?: WeakSet<IncomingMessage>, relayTunnel?: RelayTunnelService, p2pCoordinator?: P2pCoordinator): WebSocketServer {
+export function registerRemoteConnectionRoutes(app: FastifyInstance, admission: ConnectionAdmission, manager: RemoteConnectionManager, serverId: string, getOwnerToken: () => string, ssh?: SshRemoteConnector, hooks: { current?: PairingHooks } = {}, web?: WebAccess, tlsFingerprint: () => string | undefined = () => undefined, mintPanelDocument?: MintPluginPanelDocument, x25519Recipient: () => string | undefined = () => undefined, peerRequests?: WeakSet<IncomingMessage>, relayTunnel?: RelayTunnelService, p2pCoordinator?: P2pCoordinator, options?: RemoteConnectionBrokerOptions): WebSocketServer {
   const pairingLimit = new PairingRateLimit();
   const requireLocalOwner = (req: object): void => {
     if (webPrincipal(req) !== undefined || peerAudience(req) !== undefined) {
@@ -578,9 +653,11 @@ export function registerRemoteConnectionRoutes(app: FastifyInstance, admission: 
         stream?.destroy(err);
         reply.raw.destroy();
       });
-      if (!manager.get(id).purposes.includes('gui')) throw new AdmissionError(403, 'gui_connection_required');
+      const record = manager.get(id);
+      if (!record.purposes.includes('gui')) throw new AdmissionError(403, 'gui_connection_required');
       const lease = manager.lease(id, controller.signal); release = () => lease.release();
       const response = await manager.forward(id, input, lease.signal);
+      const stallTimeoutMs = resolveBrokerTransportTimeouts({ rttMs: record.rttMs, options }).downloadStallTimeoutMs;
       for (const name of ['etag', 'content-range', 'accept-ranges', 'content-disposition', 'cache-control']) { const value = response.headers.get(name); if (value !== null) reply.header(name, value); }
       if (response.status === 304 || response.status === 204) { cleanup(); return await reply.code(response.status).send(); }
       if (response.body === null) throw new AdmissionError(502, 'empty_download');
@@ -590,8 +667,13 @@ export function registerRemoteConnectionRoutes(app: FastifyInstance, admission: 
         try {
           let total = 0;
           for (;;) {
-            let timer: ReturnType<typeof setTimeout> | undefined;
-            const next = await Promise.race([bodyReader.read(), new Promise<never>((_, reject) => { timer = setTimeout(() => { controller.abort(); reject(new AdmissionError(504, 'download_stalled')); }, 30000); })]).finally(() => { if (timer !== undefined) clearTimeout(timer); });
+            let next: ReadableStreamReadResult<Uint8Array>;
+            if (stallTimeoutMs > 0) {
+              let timer: ReturnType<typeof setTimeout> | undefined;
+              next = await Promise.race([bodyReader.read(), new Promise<never>((_, reject) => { timer = setTimeout(() => { controller.abort(); reject(new AdmissionError(504, 'download_stalled')); }, stallTimeoutMs); })]).finally(() => { if (timer !== undefined) clearTimeout(timer); });
+            } else {
+              next = await bodyReader.read();
+            }
             if (next.done) break;
             total += next.value.byteLength;
             if (input.operation === 'mediaPreview' && total > MEDIA_PREVIEW_MAX_BYTES) throw new AdmissionError(413, 'preview_budget_exceeded');
@@ -609,11 +691,11 @@ export function registerRemoteConnectionRoutes(app: FastifyInstance, admission: 
     }
   });
   const wss = new WebSocketServer({ noServer: true, maxPayload: BROKER_WS_MESSAGE_BYTES });
-  wss.on('connection', (socket, request) => { void brokerSocket(socket, request, manager, web).catch(() => socket.close(4001, 'connection unavailable')); });
+  wss.on('connection', (socket, request) => { void brokerSocket(socket, request, manager, web, options).catch(() => socket.close(4001, 'connection unavailable')); });
   app.addHook('preClose', async () => { admission.closeAll(); for (const socket of wss.clients) socket.terminate(); wss.close(); await manager.close(); });
   return wss;
 }
-async function brokerSocket(local: WebSocket, request: IncomingMessage, manager: RemoteConnectionManager, web?: WebAccess): Promise<void> {
+async function brokerSocket(local: WebSocket, request: IncomingMessage, manager: RemoteConnectionManager, web?: WebAccess, options?: RemoteConnectionBrokerOptions): Promise<void> {
   const id = CONNECTION_BROKER_WS.exec(request.url ?? '')?.[1]; if (id === undefined) { local.close(1008); return; }
   const browser = webPrincipal(request) !== undefined;
   if (browser) {
@@ -652,10 +734,11 @@ async function brokerSocket(local: WebSocket, request: IncomingMessage, manager:
   try {
     const { record, transport, credential } = await manager.connect(id, lease.signal);
     if (local.readyState !== WebSocket.OPEN || lease.signal.aborted || manager.credentialEpoch(id) !== epoch) return;
+    const timeouts = resolveBrokerTransportTimeouts({ rttMs: record.rttMs, options });
     const url = new URL('/api/klient/events', transport.endpoint); url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
     requirePinnedTls(url, record.pinnedFingerprint);
     const agent = record.pinnedFingerprint === undefined ? undefined : pooledPinnedAgent(transport.endpoint, record.pinnedFingerprint);
-    remote = new WebSocket(url, [`kimi-code.bearer.${credential.ownerToken}`], { agent, headers: { 'x-kiki-connection-grant': credential.grant }, maxPayload: 0, perMessageDeflate: resolveWsPerMessageDeflate(), followRedirects: false, handshakeTimeout: 12_000 });
+    remote = new WebSocket(url, [`kimi-code.bearer.${credential.ownerToken}`], { agent, headers: { 'x-kiki-connection-grant': credential.grant }, maxPayload: 0, perMessageDeflate: resolveWsPerMessageDeflate(), followRedirects: false, handshakeTimeout: timeouts.handshakeTimeoutMs });
     const target = remote;
     let lastPeerAliveAt = Date.now();
     let awaitingPong = false;
@@ -676,19 +759,21 @@ async function brokerSocket(local: WebSocket, request: IncomingMessage, manager:
       }
       manager.notePeerSuccess(id, epoch);
       local.resume();
-      pingTimer = setInterval(() => {
-        if (target.readyState !== WebSocket.OPEN || lease.signal.aborted) return;
-        if (awaitingPong && Date.now() - lastPeerAliveAt > 25_000) {
-          manager.recordTransportStrike(id, new AdmissionError(502, 'event_transport_timeout'), epoch);
-          target.terminate();
-          local.close(1012, 'upstream heartbeat timeout');
-          cleanup();
-          return;
-        }
-        awaitingPong = true;
-        try { target.ping(); } catch {}
-      }, 15_000);
-      pingTimer.unref();
+      if (timeouts.pingIntervalMs > 0) {
+        pingTimer = setInterval(() => {
+          if (target.readyState !== WebSocket.OPEN || lease.signal.aborted) return;
+          if (awaitingPong && timeouts.staleTimeoutMs > 0 && Date.now() - lastPeerAliveAt > timeouts.staleTimeoutMs) {
+            manager.recordTransportStrike(id, new AdmissionError(502, 'event_transport_timeout'), epoch);
+            target.terminate();
+            local.close(1012, 'upstream heartbeat timeout');
+            cleanup();
+            return;
+          }
+          awaitingPong = true;
+          try { target.ping(); } catch {}
+        }, timeouts.pingIntervalMs);
+        pingTimer.unref();
+      }
     });
     target.on('pong', () => {
       lastPeerAliveAt = Date.now();

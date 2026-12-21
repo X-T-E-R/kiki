@@ -20,6 +20,7 @@ export {
   type HttpSocketCloseCause,
   type HttpSocketDiagnostic,
 } from './channel.js';
+export type { HttpSessionViewOptions } from './session-view.js';
 export type {
   HttpRestBinaryFile,
   HttpRestConfigPatch,

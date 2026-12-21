@@ -975,7 +975,7 @@ async function bootServer(shutdownController: AbortController, opts: ServerStart
   let imPreparation: Promise<import('./services/imSession/bridge').ImSessionBridge> | undefined;
   let imCleanup: (() => Promise<void>) | undefined;
   let imFactoryCleanupReported = false;
-  let imSessionTimer: ReturnType<typeof setInterval> | undefined;
+  let imInteractionCleanup: (() => void) | undefined;
   let idleTimer: NodeJS.Timeout | undefined;
   let authMonitor: NodeJS.Timeout | undefined;
   let resolveClosed!: () => void;
@@ -1049,7 +1049,8 @@ async function bootServer(shutdownController: AbortController, opts: ServerStart
         },
       ) },
       { run: async () => {
-        if (imSessionTimer !== undefined) clearInterval(imSessionTimer);
+        imInteractionCleanup?.();
+        imInteractionCleanup = undefined;
         await withBoundedShutdownStep(async () => {
           try { await imPreparation; }
           catch (error) {
@@ -1316,8 +1317,79 @@ async function bootServer(shutdownController: AbortController, opts: ServerStart
   startupPhases['im_notifications_ms'] = Math.round(performance.now() - imNotificationsStarted);
   const startedImSessions = imSessions;
   notifications.setSceneSuppressor((input) => startedImSessions.suppressChannel(input));
+  let imInteractionScheduler: ImInteractionSyncScheduler | undefined;
+  const imInteractionWakeMethods = new Set<string>([
+    'setPolicy', 'paste', 'upsertInstance', 'setListening', 'removeInstance', 'updateBinding', 'removeBinding',
+    'confirm', 'dismiss', 'reconcileAdapters', 'seedInstances', 'setServiceDesk', 'setNotificationChannel',
+    'removeNotificationChannel',
+  ]);
+  const imRouteBridge = new Proxy(startedImSessions, {
+    get(target, prop) {
+      const value: unknown = Reflect.get(target, prop, target);
+      if (typeof value !== 'function') return value;
+      const bound = (value as (...args: unknown[]) => unknown).bind(target);
+      if (typeof prop === 'string' && imInteractionWakeMethods.has(prop)) {
+        return (...args: unknown[]) => {
+          const result = bound(...args);
+          if (result instanceof Promise) {
+            return result.finally(() => { imInteractionScheduler?.wake(); });
+          }
+          imInteractionScheduler?.wake();
+          return result;
+        };
+      }
+      return bound;
+    },
+  });
+  const startImInteractionSync = (): void => {
+    if (imInteractionScheduler !== undefined) return;
+    const intervals = resolveImInteractionSyncIntervals(opts.env ?? process.env);
+    const scheduler = new ImInteractionSyncScheduler({
+      sync: () => startedImSessions.syncInteractions(),
+      isPromptActive: () => hasEngagedImInteractionSession(core, startedImSessions),
+      baseIntervalMs: intervals.baseIntervalMs,
+      maxIntervalMs: intervals.maxIntervalMs,
+      onError: (error) => { logger.warn({ error }, 'IM interaction sync failed'); },
+    });
+    imInteractionScheduler = scheduler;
+    const manager = core.accessor.get(ISessionManager);
+    const watchers = new Map<string, { dispose(): void | Promise<void> }>();
+    const watchSession = (sessionId: string): void => {
+      if (watchers.has(sessionId)) return;
+      const session = manager.get(sessionId);
+      if (session === undefined) return;
+      watchers.set(sessionId, session.accessor.get(ISessionActivityView).onDidChange(() => { scheduler.wake(); }));
+    };
+    const unwatchSession = (sessionId: string): void => {
+      void watchers.get(sessionId)?.dispose();
+      watchers.delete(sessionId);
+    };
+    for (const session of manager.list()) watchSession(session.id);
+    const created = manager.onDidCreateSession?.(({ sessionId }) => {
+      watchSession(sessionId);
+      scheduler.wake();
+    });
+    const closed = manager.onDidCloseSession?.(({ sessionId }) => {
+      unwatchSession(sessionId);
+      scheduler.wake();
+    });
+    const archived = manager.onDidArchiveSession?.(({ sessionId }) => {
+      unwatchSession(sessionId);
+      scheduler.wake();
+    });
+    imInteractionCleanup = () => {
+      scheduler.stop();
+      for (const watcher of watchers.values()) void watcher.dispose();
+      watchers.clear();
+      void created?.dispose();
+      void closed?.dispose();
+      void archived?.dispose();
+    };
+    scheduler.start();
+  };
   void firstView.after.then(() => {
-    imSessionTimer = setInterval(() => { void startedImSessions.syncInteractions().catch((error: unknown) => logger.warn({ error }, 'IM interaction sync failed')); }, 2_000);
+    if (shutdownController.signal.aborted) return;
+    startImInteractionSync();
   });
   const startedNotifications = notifications;
   core.accessor.get(IPluginHostService).attachOutboundIm({
@@ -1439,7 +1511,7 @@ async function bootServer(shutdownController: AbortController, opts: ServerStart
     allowExternalHostDocumentPaths: opts.sshManaged !== true && opts.disableAuth !== true,
     guiStore,
     notifications,
-    imSessions,
+    imSessions: imRouteBridge,
     providerQuota,
     externalClients: core.accessor.get(IFlagService).enabled(EXTERNAL_CLIENT_FLAG_ID) ? externalClients : undefined,
     themesDir: join(homeDir, 'themes'),
@@ -2385,7 +2457,7 @@ async function bootServer(shutdownController: AbortController, opts: ServerStart
           session.accessor.get(ISessionActivityView).state(),
           session.accessor.get(ISessionInteractionService).listPending('user_tool').length,
         ));
-      if (web.status().enabled || leaseRegistry.activeCount() > 0 || admission.activeCount() > 0 || remoteConnections.activeCount() > 0 || wssKlient.activeLocalCount() > 0 || busy) {
+      if (web.status().enabled || leaseRegistry.activeCount() > 0 || admission.interactiveActiveCount() > 0 || remoteConnections.interactiveActiveCount() > 0 || wssKlient.activeLocalCount() > 0 || busy) {
         idleSince = Date.now();
         return;
       }
@@ -2511,6 +2583,153 @@ async function bootServer(shutdownController: AbortController, opts: ServerStart
 
 export function idleExitBlocked(activity: { readonly busy: boolean; readonly pendingInteraction: string }, pendingUserTools: number): boolean {
   return activity.busy || activity.pendingInteraction !== 'none' || pendingUserTools > 0;
+}
+
+export interface ImInteractionSyncSchedulerOptions {
+  readonly sync: () => Promise<void>;
+  readonly isPromptActive: () => boolean | Promise<boolean>;
+  readonly baseIntervalMs: number;
+  readonly maxIntervalMs: number;
+  readonly onError?: (error: unknown) => void;
+}
+
+export function resolveImInteractionSyncIntervals(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): { readonly baseIntervalMs: number; readonly maxIntervalMs: number } {
+  const baseIntervalMs = runtimeEnvMs(env['KIKI_IM_INTERACTION_SYNC_INTERVAL_MS'], 2_000);
+  const configuredMax = runtimeEnvMs(env['KIKI_IM_INTERACTION_SYNC_MAX_INTERVAL_MS'], 30_000);
+  return { baseIntervalMs, maxIntervalMs: Math.max(baseIntervalMs, configuredMax) };
+}
+
+function runtimeEnvMs(raw: string | undefined, fallback: number): number {
+  if (raw === undefined) return fallback;
+  const trimmed = raw.trim();
+  if (trimmed === '') return fallback;
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed) || parsed < 0) return fallback;
+  return Math.floor(parsed);
+}
+
+export class ImInteractionSyncScheduler {
+  private timer: ReturnType<typeof setTimeout> | undefined;
+  private running = false;
+  private dirty = false;
+  private stopped = false;
+  private idlePasses = 0;
+  private resetAfterPass = false;
+  private readonly baseIntervalMs: number;
+  private readonly maxIntervalMs: number;
+  private readonly sync: () => Promise<void>;
+  private readonly isPromptActive: () => boolean | Promise<boolean>;
+  private readonly onError: ((error: unknown) => void) | undefined;
+
+  constructor(options: ImInteractionSyncSchedulerOptions) {
+    this.sync = options.sync;
+    this.isPromptActive = options.isPromptActive;
+    this.baseIntervalMs = Math.max(0, Math.floor(options.baseIntervalMs));
+    this.maxIntervalMs = Math.max(this.baseIntervalMs, Math.floor(options.maxIntervalMs));
+    this.onError = options.onError;
+  }
+
+  start(): void {
+    if (this.stopped) return;
+    this.idlePasses = 0;
+    if (this.baseIntervalMs <= 0) return;
+    this.schedule(this.baseIntervalMs);
+  }
+
+  wake(): void {
+    if (this.stopped) return;
+    this.idlePasses = 0;
+    this.resetAfterPass = true;
+    if (this.running) {
+      this.dirty = true;
+      return;
+    }
+    this.schedule(0);
+  }
+
+  stop(): void {
+    this.stopped = true;
+    this.dirty = false;
+    if (this.timer !== undefined) {
+      clearTimeout(this.timer);
+      this.timer = undefined;
+    }
+  }
+
+  private nextDelayMs(): number {
+    if (this.baseIntervalMs <= 0) return 0;
+    if (this.idlePasses <= 0) return this.baseIntervalMs;
+    const factor = 2 ** Math.min(this.idlePasses, 16);
+    return Math.min(this.maxIntervalMs, this.baseIntervalMs * factor);
+  }
+
+  private schedule(delayMs: number): void {
+    if (this.stopped) return;
+    if (this.timer !== undefined) clearTimeout(this.timer);
+    this.timer = setTimeout(() => {
+      this.timer = undefined;
+      void this.run();
+    }, delayMs);
+    this.timer.unref?.();
+  }
+
+  private async run(): Promise<void> {
+    if (this.stopped || this.running) return;
+    this.running = true;
+    try {
+      for (;;) {
+        this.dirty = false;
+        const forceReset = this.resetAfterPass;
+        this.resetAfterPass = false;
+        let active = false;
+        try {
+          active = await this.isPromptActive();
+        } catch (error) {
+          active = true;
+          this.onError?.(error);
+        }
+        try {
+          await this.sync();
+        } catch (error) {
+          active = true;
+          this.onError?.(error);
+        }
+        if (this.stopped) return;
+        if (active || forceReset) this.idlePasses = 0;
+        else this.idlePasses += 1;
+        if (this.dirty) continue;
+        if (this.baseIntervalMs <= 0) return;
+        this.schedule(this.nextDelayMs());
+        return;
+      }
+    } finally {
+      this.running = false;
+    }
+  }
+}
+
+async function hasEngagedImInteractionSession(
+  core: Scope,
+  bridge: import('./services/imSession/bridge').ImSessionBridge,
+): Promise<boolean> {
+  const activeSessionIds = new Set<string>();
+  for (const session of core.accessor.get(ISessionManager).list()) {
+    const state = session.accessor.get(ISessionActivityView).state();
+    if (state.busy || state.executing === true || state.pendingInteraction !== 'none') {
+      activeSessionIds.add(session.id);
+    }
+  }
+  if (activeSessionIds.size === 0) return false;
+  const snapshot = await bridge.snapshot();
+  if (!snapshot.policy.allowed) return false;
+  return snapshot.bindings.some((binding) => {
+    if (!binding.enabled || binding.pending_reanchor === true) return false;
+    if (!binding.mobile_interactions || binding.output_enabled === false) return false;
+    if (binding.session_id === undefined || !activeSessionIds.has(binding.session_id)) return false;
+    return binding.session_enabled ?? snapshot.policy.default_enabled;
+  });
 }
 
 async function resolveSeatWorkspacePath(

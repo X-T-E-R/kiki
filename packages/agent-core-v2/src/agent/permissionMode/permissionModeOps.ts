@@ -43,7 +43,11 @@ export const permissionModeCeilingKey = defineState(
   'permissionMode.ceiling',
   (): PermissionMode | null => null,
 )
-  .replayable({ schema: z.custom<PermissionMode | null>() })
+  .replayable({
+    schema: z.custom<PermissionMode | null>(),
+    migrateMissingFromCheckpoint: (readState) =>
+      readState(permissionModeKey) === undefined ? undefined : null,
+  })
   .on(PermissionSetModeCeiling, (_s, e) => e.ceiling);
 
 export const permissionModeExternalOverrideKey = defineState(

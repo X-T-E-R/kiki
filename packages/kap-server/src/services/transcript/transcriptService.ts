@@ -3368,6 +3368,7 @@ export class TranscriptService {
     let flight = this.coldSnapshotFlights.get(key);
     if (flight !== undefined && !flight.controller.signal.aborted) this.coldReadsShared += 1;
     if (flight === undefined || flight.controller.signal.aborted) {
+      signal?.throwIfAborted();
       const controller = new AbortController();
       let created!: ColdSnapshotFlight;
       const promise = Promise.resolve()
@@ -3376,6 +3377,7 @@ export class TranscriptService {
           created.settled = true;
           if (this.coldSnapshotFlights.get(key) === created) this.coldSnapshotFlights.delete(key);
         });
+      void promise.catch(() => undefined);
       created = { controller, promise, waiters: 0, settled: false };
       flight = created;
       this.coldSnapshotFlights.set(key, flight);
@@ -3856,6 +3858,7 @@ export class TranscriptService {
       }
       return shared;
     }
+    signal.throwIfAborted();
     const controller = new AbortController();
     let created!: ColdWindowFlight;
     const promise = Promise.resolve()
@@ -3880,6 +3883,7 @@ export class TranscriptService {
         created.settled = true;
         if (this.coldWindowFlights.get(flightKey) === created) this.coldWindowFlights.delete(flightKey);
       });
+    void promise.catch(() => undefined);
     created = { controller, promise, waiters: 0, settled: false };
     flight = created;
     this.coldWindowFlights.set(flightKey, flight);
@@ -4944,7 +4948,9 @@ export class TranscriptService {
     const startChunkRead = (pos: number): { start: number; promise: Promise<Uint8Array> } | undefined => {
       if (pos <= floor) return undefined;
       const chunkStart = Math.max(floor, pos - FIRST_SCREEN_CHUNK_BYTES);
-      return { start: chunkStart, promise: opened.readAt(chunkStart, pos - chunkStart) };
+      const promise = opened.readAt(chunkStart, pos - chunkStart);
+      void promise.catch(() => undefined);
+      return { start: chunkStart, promise };
     };
     let pendingRead = startChunkRead(position);
     let chunksRead = 0;
@@ -6398,6 +6404,7 @@ export class TranscriptService {
     let flight = this.coldTodosFlights.get(key);
     if (flight !== undefined && !flight.controller.signal.aborted) this.coldReadsShared += 1;
     if (flight === undefined || flight.controller.signal.aborted) {
+      signal?.throwIfAborted();
       const controller = new AbortController();
       let created!: ColdTodosFlight;
       const promise = Promise.resolve()
@@ -6406,6 +6413,7 @@ export class TranscriptService {
           created.settled = true;
           if (this.coldTodosFlights.get(key) === created) this.coldTodosFlights.delete(key);
         });
+      void promise.catch(() => undefined);
       created = { controller, promise, waiters: 0, settled: false };
       flight = created;
       this.coldTodosFlights.set(key, flight);
@@ -6666,6 +6674,7 @@ export class TranscriptService {
     if (flight !== undefined && !flight.controller.signal.aborted) {
       return this.awaitWireReceiptVerification(flight, signal);
     }
+    signal?.throwIfAborted();
     const controller = new AbortController();
     let created!: WireReceiptVerificationFlight;
     const promise = Promise.resolve()
@@ -6676,6 +6685,7 @@ export class TranscriptService {
           this.verifiedWireReceiptFlights.delete(key);
         }
       });
+    void promise.catch(() => undefined);
     created = { controller, promise, waiters: 0, settled: false };
     this.verifiedWireReceiptFlights.set(key, created);
     return this.awaitWireReceiptVerification(created, signal);
@@ -6812,7 +6822,9 @@ export class TranscriptService {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const expired = new Promise<false>((resolve) => { timer = setTimeout(() => { resolve(false); }, LIVE_EPOCH_VERIFY_WAIT_MS); });
-      const verified = await Promise.race([wire.verifyTranscriptLiveEpoch(), expired]);
+      const verification = wire.verifyTranscriptLiveEpoch();
+      void verification.catch(() => undefined);
+      const verified = await Promise.race([verification, expired]);
       return verified && this.live.get(sessionId) === entry &&
         session?.accessor.get(IAgentLifecycleService).get(agentId) === agent;
     } catch {

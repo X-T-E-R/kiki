@@ -287,6 +287,8 @@ export function MediaPreviewProvider({
   const [agentBlocksVersion, setAgentBlocksVersion] = useState(0);
   const galleryAgentIdRef = useRef<string | null>(null);
   galleryAgentIdRef.current = gallery === null ? null : gallery.agentId;
+  const sessionViewStateRef = useRef(sessionViewState);
+  sessionViewStateRef.current = sessionViewState;
   const registeredImages = useRef<{ client: unknown; sessionId?: string; agentId: string; images: Map<string, GalleryImage> }>({ client: clientIdentity, sessionId, agentId: snapshotAgentId, images: new Map() });
   if (registeredImages.current.client !== clientIdentity || registeredImages.current.sessionId !== sessionId || registeredImages.current.agentId !== snapshotAgentId) {
     registeredImages.current = { client: clientIdentity, sessionId, agentId: snapshotAgentId, images: new Map() };
@@ -332,8 +334,9 @@ export function MediaPreviewProvider({
     const id = galleryImageId(item, agentId);
     if (id === undefined) return [];
     const registeredBlocks = latestAgentBlocks(registeredAgentBlocks.current.blocksByAgent.get(agentId));
-    const fallbackBlocks = agentId === snapshotAgentId && sessionViewState?.sessionId === sessionId
-      ? sessionViewState?.blocks
+    const currentSessionViewState = sessionViewStateRef.current;
+    const fallbackBlocks = agentId === snapshotAgentId && currentSessionViewState?.sessionId === sessionId
+      ? currentSessionViewState?.blocks
       : undefined;
     const blocks = registeredBlocks ?? fallbackBlocks;
     return resolveGalleryImages({
@@ -346,7 +349,7 @@ export function MediaPreviewProvider({
       isAllowedRemoteUrl: (url, approved) =>
         remoteImageUrl(url, clientIdentity?.baseUrl) === undefined || url === item.url || (url !== undefined && approved.has(url)),
     });
-  }, [clientIdentity, cwd, sessionId, snapshotAgentId, sessionViewState]);
+  }, [clientIdentity, cwd, sessionId, snapshotAgentId]);
   const openGalleryImage = useCallback((item: MediaRef, agentId?: string, initialSrc?: string, occurrenceId?: string) => {
     const effectiveAgentId = agentId ?? snapshotAgentId;
     const id = galleryImageId(item, effectiveAgentId);
@@ -987,6 +990,7 @@ export function MediaPreviewProvider({
   }, [ownsShellPreviewHost, unregisterShellPreviewHost, shellPreviewOwner]);
 
   const stableGalleryImagesRef = useRef<readonly GalleryImage[]>([]);
+  const gallerySessionBlocks = gallery !== null ? sessionViewState?.blocks : undefined;
   const activeGallery = useMemo(() => {
     if (
       gallery === null ||
@@ -997,6 +1001,7 @@ export function MediaPreviewProvider({
       return null;
     }
     void agentBlocksVersion;
+    void gallerySessionBlocks;
     const liveImages = imagesFor(gallery.targetItem, gallery.agentId);
     const liveSelected = gallery.selectedOccurrenceId !== undefined
       ? liveImages.findIndex((entry) => entry.occurrenceId === gallery.selectedOccurrenceId)
@@ -1013,7 +1018,7 @@ export function MediaPreviewProvider({
       return gallery;
     }
     return null;
-  }, [gallery, clientIdentity, sessionId, snapshotAgentId, imagesFor, agentBlocksVersion]);
+  }, [gallery, clientIdentity, sessionId, snapshotAgentId, imagesFor, agentBlocksVersion, gallerySessionBlocks]);
   const activeGalleryRef = useRef(activeGallery);
   activeGalleryRef.current = activeGallery;
   const handleSelectGallery = useCallback((selected: number) => {

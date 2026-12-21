@@ -6,7 +6,9 @@ import { TranscriptDetailProvider } from '../transcriptDetail';
 import type { AgentTimelineActions } from './useAgentTimeline';
 import type { AgentWorkspaceTarget } from './useAgentWorkspaceCore';
 
+const EMPTY_TRAY_ITEMS: readonly (ApprovalBlock | QuestionBlock)[] = [];
 const EMPTY_TRAY_AGENT_NAMES: ReadonlyMap<string, string> = new Map();
+const EMPTY_PENDING_REFS: readonly ({ readonly kind: 'approval'; readonly id: string } | { readonly kind: 'question'; readonly id: string })[] = [];
 const INLINE_INTERACTION_PLACEMENT: InteractionPlacement = { inTray: false };
 
 export function useInteractionTray({ sessionId, agentId }: AgentWorkspaceTarget, controller: SessionController | null,
@@ -15,15 +17,33 @@ export function useInteractionTray({ sessionId, agentId }: AgentWorkspaceTarget,
     { enabled: boolean } & Pick<ComponentProps<typeof NeedsYouTray>, 'permissionMode' | 'onChangePermissionMode' | 'onRequestBatchResolve'>,
 ) {
   const trayRef = useRef<NeedsYouTrayHandle>(null);
-  const trayItems = useMemo(
-    () => !enabled ? [] : state.blocks.filter(
-      (block): block is ApprovalBlock | QuestionBlock =>
+  const prevTrayItemsRef = useRef<readonly (ApprovalBlock | QuestionBlock)[]>(EMPTY_TRAY_ITEMS);
+  const trayItems = useMemo(() => {
+    if (!enabled) {
+      prevTrayItemsRef.current = EMPTY_TRAY_ITEMS;
+      return EMPTY_TRAY_ITEMS;
+    }
+    let next: (ApprovalBlock | QuestionBlock)[] | undefined;
+    for (const block of state.blocks) {
+      if (
         ((block.kind === 'approval' && block.resolution === undefined) ||
-        (block.kind === 'question' && block.outcome === undefined)) &&
-        (agentId === MAIN_AGENT_ID || block.originAgentId === agentId),
-    ),
-    [agentId, enabled, state.blocks],
-  );
+          (block.kind === 'question' && block.outcome === undefined)) &&
+        (agentId === MAIN_AGENT_ID || block.originAgentId === agentId)
+      ) {
+        (next ??= []).push(block);
+      }
+    }
+    if (next === undefined) {
+      prevTrayItemsRef.current = EMPTY_TRAY_ITEMS;
+      return EMPTY_TRAY_ITEMS;
+    }
+    const prev = prevTrayItemsRef.current;
+    if (prev.length === next.length && prev.every((item, index) => item === next[index])) {
+      return prev;
+    }
+    prevTrayItemsRef.current = next;
+    return next;
+  }, [agentId, enabled, state.blocks]);
   const trayAgentNames = useMemo(() => {
     if (trayItems.length === 0 || forest === undefined) return EMPTY_TRAY_AGENT_NAMES;
     const names = new Map<string, string>();
@@ -74,7 +94,7 @@ export function useInteractionTray({ sessionId, agentId }: AgentWorkspaceTarget,
   ), [trayItems, trayAgentNames, reviewRequest?.seq, actions.resolveApproval, actions.answerQuestion, actions.dismissQuestion, handleBatchResolve,
     agentId, controller, state.detailLoads, state.contentRefs, sessionId, permissionMode, handlePermissionChange]);
   const pendingInteractionRefs = useMemo(
-    () => [
+    () => trayItems.length === 0 ? EMPTY_PENDING_REFS : [
       ...trayItems
         .filter((item): item is ApprovalBlock => item.kind === 'approval')
         .map((item) => ({ kind: 'approval' as const, id: item.request.approval_id })),

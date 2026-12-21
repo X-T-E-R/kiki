@@ -1,4 +1,6 @@
 /* oxlint-disable typescript-eslint/no-unsafe-declaration-merging, eslint-plugin-import/namespace -- Event2 class+payload-interface declaration merging is the sanctioned event-declaration idiom. */
+import { setImmediate as yieldToEventLoop } from 'node:timers/promises';
+
 import { isDraft, original } from 'immer';
 import { z } from 'zod';
 
@@ -11,9 +13,9 @@ import {
 } from '#/agent/contextMemory/contextEvents';
 import { isUndoAnchorOrigin } from '#/agent/contextMemory/conversationTime';
 import type { PromptOrigin } from '#/agent/contextMemory/types';
-import { Event2, type SerializedEvent2 } from '#/app/event/event2';
+import { event2FromRecord, Event2, type Event2Class, type SerializedEvent2 } from '#/app/event/event2';
 import type { ContentPart } from '#/kosong/contract/message';
-import { defineState } from '#/state/state';
+import { defineState, type ReplayCheckpointUpgradeContext } from '#/state/state';
 
 import { ExternalActivity, ExternalText } from '#/agent/execution/externalClientEvents';
 import type { TurnInterruptReason } from './turnEvents';
@@ -235,6 +237,327 @@ function appendTurnIdField(
   pushUniqueTurnId(existing, turnId, silent);
 }
 
+const LEGACY_TURN_RECOVERY_CHUNK_BYTES = 4 * 1024 * 1024;
+const LEGACY_TURN_RECOVERY_MAX_BYTES = 64 * 1024 * 1024;
+
+function hasValidHeldCancelledTurns(state: Partial<TurnModelState>): state is Partial<TurnModelState> & { readonly heldCancelledTurns: Readonly<Record<number, true>> } {
+  return (
+    Object.hasOwn(state, 'heldCancelledTurns') &&
+    typeof state.heldCancelledTurns === 'object' &&
+    state.heldCancelledTurns !== null
+  );
+}
+
+function hasValidOpenTurnIds(state: Partial<TurnModelState>): state is Partial<TurnModelState> & { readonly openTurnIds: readonly number[] } {
+  return Object.hasOwn(state, 'openTurnIds') && Array.isArray(state.openTurnIds);
+}
+
+const turnCheckpointSchema: z.ZodType<TurnModelState> = z.custom<TurnModelState>((value) => {
+  if (typeof value !== 'object' || value === null) return false;
+  const candidate = value as Partial<TurnModelState>;
+  if (candidate.lastEnded?.reason === 'failed' && !Object.hasOwn(candidate.lastEnded, 'error')) {
+    return false;
+  }
+  return hasValidHeldCancelledTurns(candidate) && hasValidOpenTurnIds(candidate);
+});
+
+const turnRecoveryClasses: readonly Event2Class<any, any>[] = [
+  ContextAppendLoopEvent,
+  TurnPrompt,
+  ExternalActivity,
+  TurnSteer,
+  ContextUndo,
+  ContextApplyCompaction,
+  ContextClear,
+  TurnCancel,
+  TurnEnded,
+];
+
+const turnRecoveryClassByType = new Map<string, Event2Class<any, any>>(
+  turnRecoveryClasses.map((cls) => [cls.type, cls]),
+);
+
+const turnRecoveryTypeNeedles = turnRecoveryClasses.map((cls) => `"${cls.type}"`);
+
+function foldTurnEvents(initial: TurnModelState, events: readonly Event2<any>[]): TurnModelState {
+  let state: MutableTurnModelState = {
+    nextTurnId: initial.nextTurnId,
+    cancelledTurnIds: [...initial.cancelledTurnIds],
+    heldCancelledTurns: { ...initial.heldCancelledTurns },
+    authorizedInputTurnId: initial.authorizedInputTurnId,
+    anchorTurnIds: [...initial.anchorTurnIds],
+    activeTurnIds: initial.activeTurnIds === undefined ? undefined : [...initial.activeTurnIds],
+    openTurnIds: initial.openTurnIds === undefined ? undefined : [...initial.openTurnIds],
+    recoveryTurnId: initial.recoveryTurnId,
+    lastEnded: initial.lastEnded,
+  };
+  const noop = (): void => {};
+  const silentCtx = {
+    silent: true,
+    checkpoint: noop,
+    clearCheckpoints: noop,
+    undoToCheckpoint: noop,
+    emit: noop,
+  };
+  for (const event of events) {
+    const cls = event.constructor as Event2Class<any, any>;
+    const fold = turnKey.replayable.folds.get(cls);
+    if (fold === undefined) continue;
+    const next = fold(state, event, silentCtx);
+    if (next !== undefined) state = ensureMutableTurnState(next, true);
+  }
+  return state;
+}
+
+function parseRelevantTurnLines(buf: Buffer): Event2<any>[] | undefined {
+  if (buf.byteLength === 0) return [];
+  const text = buf.toString('utf8');
+  const lines = text.split('\n');
+  const events: Event2<any>[] = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    const rawLine = lines[i]!;
+    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+    if (line.length === 0) continue;
+    let maybeRelevant = false;
+    for (let j = 0; j < turnRecoveryTypeNeedles.length; j += 1) {
+      if (line.includes(turnRecoveryTypeNeedles[j]!)) {
+        maybeRelevant = true;
+        break;
+      }
+    }
+    if (!maybeRelevant) continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      return undefined;
+    }
+    if (typeof parsed !== 'object' || parsed === null) return undefined;
+    const record = parsed as { readonly type?: unknown; readonly time?: number } & Record<string, unknown>;
+    if (typeof record.type !== 'string') continue;
+    const cls = turnRecoveryClassByType.get(record.type);
+    if (cls === undefined) continue;
+    const event = event2FromRecord(cls, record as { readonly type: string; readonly time?: number } & Record<string, unknown>);
+    if (event === undefined) return undefined;
+    events.push(event);
+  }
+  return events;
+}
+
+function isProvenAuthorizedCompletion(events: readonly Event2<any>[], endedIndex: number): boolean {
+  const ended = events[endedIndex];
+  if (!(ended instanceof TurnEnded) || ended.reason !== 'completed') return false;
+  const targetTurnId = ended.turnId;
+  for (let i = endedIndex - 1; i >= 0; i -= 1) {
+    const ev = events[i]!;
+    if (ev instanceof TurnEnded && ev.turnId === targetTurnId) return false;
+    if ((ev instanceof TurnPrompt || ev instanceof TurnSteer) && isUndoAnchorOrigin(ev.origin)) {
+      return ev.turnId === targetTurnId;
+    }
+  }
+  return false;
+}
+
+function postBarrierLoopEventsIndependent(events: readonly Event2<any>[], barrierIndex: number): boolean {
+  const openedAfterBarrier = new Set<number>();
+  for (let i = barrierIndex + 1; i < events.length; i += 1) {
+    const ev = events[i]!;
+    if (ev instanceof TurnPrompt && ev.turnId !== undefined) {
+      openedAfterBarrier.add(ev.turnId);
+    } else if (ev instanceof ExternalActivity) {
+      openedAfterBarrier.add(ev.turnId);
+    } else if (ev instanceof TurnEnded) {
+      return true;
+    } else if (ev instanceof ContextAppendLoopEvent) {
+      if (ev.event.type === 'tool.result' || ev.event.turnId === undefined) continue;
+      const turnId = Number.parseInt(ev.event.turnId, 10);
+      if (Number.isInteger(turnId) && !openedAfterBarrier.has(turnId)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+function tryProveLegacyTurnState(
+  candidate: TurnModelState,
+  suffixEvents: readonly Event2<any>[],
+  fromZero: boolean,
+  hasHeld: boolean,
+  hasOpen: boolean,
+): TurnModelState | undefined {
+  if (fromZero) {
+    const replayed = foldTurnEvents(turnKey.initial(), suffixEvents);
+    if (replayed.nextTurnId !== candidate.nextTurnId) return undefined;
+    return {
+      ...candidate,
+      heldCancelledTurns: hasHeld ? candidate.heldCancelledTurns : replayed.heldCancelledTurns,
+      authorizedInputTurnId: hasHeld ? candidate.authorizedInputTurnId : replayed.authorizedInputTurnId,
+      openTurnIds: hasOpen ? candidate.openTurnIds : (replayed.openTurnIds ?? []),
+      recoveryTurnId: hasOpen ? candidate.recoveryTurnId : replayed.recoveryTurnId,
+    };
+  }
+
+  for (const ev of suffixEvents) {
+    if (ev instanceof TurnPrompt && (ev.turnId === undefined || !Number.isInteger(ev.turnId))) {
+      return undefined;
+    }
+  }
+
+  let heldCancelledTurns = candidate.heldCancelledTurns;
+  let authorizedInputTurnId = candidate.authorizedInputTurnId;
+  if (!hasHeld) {
+    let barrierIndex = -1;
+    for (let i = suffixEvents.length - 1; i >= 0; i -= 1) {
+      if (isProvenAuthorizedCompletion(suffixEvents, i)) {
+        barrierIndex = i;
+        break;
+      }
+    }
+    if (barrierIndex === -1) return undefined;
+    const heldSeed: TurnModelState = {
+      ...turnKey.initial(),
+      nextTurnId: candidate.nextTurnId,
+    };
+    const tailTurnEvents = suffixEvents
+      .slice(barrierIndex + 1)
+      .filter((ev) => ev instanceof TurnPrompt || ev instanceof TurnSteer || ev instanceof TurnEnded);
+    const replayedHeld = foldTurnEvents(heldSeed, tailTurnEvents);
+    heldCancelledTurns = replayedHeld.heldCancelledTurns;
+    authorizedInputTurnId = replayedHeld.authorizedInputTurnId;
+  }
+
+  let openTurnIds = candidate.openTurnIds;
+  let recoveryTurnId = candidate.recoveryTurnId;
+  if (!hasOpen) {
+    let resetIndex = -1;
+    for (let i = suffixEvents.length - 1; i >= 0; i -= 1) {
+      const ev = suffixEvents[i]!;
+      if (ev instanceof ContextApplyCompaction || ev instanceof ContextClear) {
+        resetIndex = i;
+        break;
+      }
+    }
+    if (resetIndex === -1) return undefined;
+    let startIndex = -1;
+    for (let i = resetIndex - 1; i >= 0; i -= 1) {
+      const ev = suffixEvents[i]!;
+      if (ev instanceof ContextUndo) break;
+      if (ev instanceof TurnEnded) {
+        startIndex = i;
+        break;
+      }
+    }
+    if (startIndex === -1 && postBarrierLoopEventsIndependent(suffixEvents, resetIndex)) {
+      startIndex = resetIndex;
+    }
+    if (startIndex === -1) return undefined;
+    const openSeed: TurnModelState = {
+      ...turnKey.initial(),
+      nextTurnId: candidate.nextTurnId,
+    };
+    const replayedOpen = foldTurnEvents(openSeed, suffixEvents.slice(startIndex));
+    openTurnIds = replayedOpen.openTurnIds ?? [];
+    recoveryTurnId = replayedOpen.recoveryTurnId;
+  }
+
+  return {
+    ...candidate,
+    heldCancelledTurns,
+    authorizedInputTurnId,
+    openTurnIds,
+    recoveryTurnId,
+  };
+}
+
+/**
+ * Reconstructs missing `heldCancelledTurns` / `openTurnIds` for a pre-upgrade `turn`
+ * checkpoint by scanning backwards from the verified checkpoint byte offset until
+ * exact canonical reset barriers (or byte 0) prove equivalence. Fails closed (`undefined`)
+ * whenever equivalence cannot be proven within the bounded backward scan.
+ */
+export async function upgradeLegacyTurnCheckpoint(
+  raw: unknown,
+  context: ReplayCheckpointUpgradeContext,
+): Promise<TurnModelState | undefined> {
+  if (typeof raw !== 'object' || raw === null) return undefined;
+  const candidate = raw as Partial<TurnModelState>;
+  if (
+    !Number.isInteger(candidate.nextTurnId) ||
+    (candidate.nextTurnId ?? -1) < 0 ||
+    !Array.isArray(candidate.cancelledTurnIds) ||
+    !Array.isArray(candidate.anchorTurnIds)
+  ) {
+    return undefined;
+  }
+  if (candidate.lastEnded?.reason === 'failed' && !Object.hasOwn(candidate.lastEnded, 'error')) {
+    return undefined;
+  }
+  const hasHeld = hasValidHeldCancelledTurns(candidate);
+  const hasOpen = hasValidOpenTurnIds(candidate);
+  if (hasHeld && hasOpen) return candidate as TurnModelState;
+  if (!Number.isSafeInteger(context.offset) || context.offset < 0) return undefined;
+
+  let end = context.offset;
+  let scanned = 0;
+  let carryPrefix: Buffer = Buffer.alloc(0);
+  let suffixEvents: Event2<any>[] = [];
+
+  if (end === 0) {
+    return tryProveLegacyTurnState(candidate as TurnModelState, [], true, hasHeld, hasOpen);
+  }
+
+  while (end > 0 && scanned < LEGACY_TURN_RECOVERY_MAX_BYTES) {
+    const budgetRemaining = LEGACY_TURN_RECOVERY_MAX_BYTES - scanned;
+    const step = Math.min(LEGACY_TURN_RECOVERY_CHUNK_BYTES, budgetRemaining, end);
+    const start = end - step;
+    const chunk = await context.readJournalRange(start, end);
+    if (chunk === undefined || chunk.byteLength !== step) return undefined;
+
+    const combined = carryPrefix.byteLength > 0 ? Buffer.concat([chunk, carryPrefix]) : chunk;
+    let completeBuf: Buffer;
+    if (start > 0) {
+      const firstNewline = combined.indexOf(0x0a);
+      if (firstNewline === -1) {
+        carryPrefix = combined;
+        scanned += step;
+        end = start;
+        await yieldToEventLoop();
+        continue;
+      }
+      carryPrefix = Buffer.from(combined.subarray(0, firstNewline));
+      completeBuf = combined.subarray(firstNewline + 1);
+    } else {
+      carryPrefix = Buffer.alloc(0);
+      completeBuf = combined;
+    }
+
+    const parsedChunk = parseRelevantTurnLines(completeBuf);
+    if (parsedChunk === undefined) return undefined;
+    if (parsedChunk.length > 0) {
+      suffixEvents = suffixEvents.length === 0 ? parsedChunk : [...parsedChunk, ...suffixEvents];
+    }
+
+    scanned += step;
+    end = start;
+
+    const proven = tryProveLegacyTurnState(
+      candidate as TurnModelState,
+      suffixEvents,
+      end === 0,
+      hasHeld,
+      hasOpen,
+    );
+    if (proven !== undefined) return proven;
+
+    if (end > 0 && scanned < LEGACY_TURN_RECOVERY_MAX_BYTES) {
+      await yieldToEventLoop();
+    }
+  }
+
+  return undefined;
+}
+
 export const turnKey = defineState(
   'turn',
   (): TurnModelState => ({
@@ -247,12 +570,8 @@ export const turnKey = defineState(
   }),
 ).replayable({
   directSilentFold: true,
-  schema: z.custom<TurnModelState>().refine(
-    (state) => Object.hasOwn(state, 'heldCancelledTurns') &&
-      Object.hasOwn(state, 'openTurnIds') &&
-      Array.isArray(state.openTurnIds) &&
-      (state.lastEnded?.reason !== 'failed' || Object.hasOwn(state.lastEnded, 'error')),
-  ),
+  schema: turnCheckpointSchema,
+  upgradeLegacyCheckpoint: upgradeLegacyTurnCheckpoint,
 })
   .on(ContextAppendLoopEvent, (s, e, ctx) => {
     const { event } = e;

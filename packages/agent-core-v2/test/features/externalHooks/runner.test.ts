@@ -1,9 +1,14 @@
+import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
 import { PassThrough, Readable, Writable } from 'node:stream';
 
 import { describe, expect, it, vi } from 'vitest';
 
 import {
   buildHookSpawnOptions,
+  deriveHookId,
+  parseDirectNodeCommand,
   resolveHookEnvOverrides,
   runHook,
 } from '#/features/externalHooks/internal/runHook';
@@ -24,7 +29,7 @@ describe('runHook process runner', () => {
     );
 
     expect(result.action).toBe('allow');
-    expect(result.stdout?.replace(/\r\n/g, '\n').trim()).toBe('ok');
+    expect(result.stdout?.replaceAll(/\r\n/g, '\n').trim()).toBe('ok');
   });
 
   it('parses stdout JSON message into a hook result message', async () => {
@@ -641,5 +646,150 @@ describe('buildHookSpawnOptions (Windows console-window regression)', () => {
       Path: 'C:\\Windows\\System32;C:\\Users\\example\\.kiki\\bin\\node-shim',
       KIKI_SEA_EXEC: 'C:\\Standalone\\kiki.exe',
     });
+  });
+});
+
+describe('Direct node hook spawn, compile cache, and whitelist diagnostics', () => {
+  it('preserves strict per-session process isolation even when static ESM dependencies read process.env at module init', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'kiki-hook-iso-'));
+    const cacheDir = join(dir, 'compile-cache');
+    const helperPath = join(dir, 'helper.mjs');
+    const entryPath = join(dir, 'entry.mjs');
+    try {
+      await writeFile(helperPath, 'export const CAPTURED_LABEL = process.env.TEST_LABEL ?? "unset";\n');
+      await writeFile(
+        entryPath,
+        [
+          'import { CAPTURED_LABEL } from "./helper.mjs";',
+          'process.stdout.write(JSON.stringify({ message: `${process.pid}|${CAPTURED_LABEL}|${process.env.NODE_COMPILE_CACHE ?? ""}` }));',
+        ].join('\n'),
+      );
+      const command = 'node entry.mjs';
+      const labels = ['orange', 'blue', 'green', 'red'];
+      const seenLabels: string[] = [];
+      const seenPids = new Set<string>();
+      for (const label of labels) {
+        const result = await runHook(hostProcess, command, { session_id: label }, {
+          cwd: dir,
+          env: { TEST_LABEL: label },
+          timeout: 5,
+          nodeCompileCacheDir: cacheDir,
+        });
+        expect(result.action).toBe('allow');
+        const [pid, captured, usedCache] = (result.message ?? '').split('|');
+        expect(pid).toBeTruthy();
+        seenPids.add(pid!);
+        seenLabels.push(captured ?? '');
+        expect(usedCache).toBe(cacheDir);
+      }
+      expect(seenLabels).toEqual(labels);
+      expect(seenPids.size).toBe(labels.length);
+    } finally {
+      await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  }, 30_000);
+
+  it('parses shell-free node commands for direct spawn, falls back on shell syntax, and respects NODE_COMPILE_CACHE overrides', () => {
+    const nodeDir = dirname(process.execPath);
+    const parsed = parseDirectNodeCommand(
+      'node "${KIKI_PLUGIN_ROOT}/hook.mjs" --flag',
+      { KIKI_PLUGIN_ROOT: '/plugins/a', PATH: nodeDir },
+      { baseEnv: { PATH: nodeDir } },
+    );
+    expect(parsed).toEqual({
+      execPath: process.execPath,
+      args: ['/plugins/a/hook.mjs', '--flag'],
+    });
+    if (process.platform === 'win32') {
+      const winBackslashParsed = parseDirectNodeCommand(
+        'node "${KIKI_PLUGIN_ROOT}\\hook.mjs"',
+        { KIKI_PLUGIN_ROOT: 'C:\\Users\\example\\plugin', PATH: nodeDir },
+        { baseEnv: { PATH: nodeDir } },
+      );
+      expect(winBackslashParsed).toEqual({
+        execPath: process.execPath,
+        args: ['C:\\Users\\example\\plugin\\hook.mjs'],
+      });
+    }
+    expect(parseDirectNodeCommand('node hook.mjs && echo hi', { PATH: nodeDir }, { baseEnv: { PATH: nodeDir } })).toBeUndefined();
+    expect(parseDirectNodeCommand('node hook.mjs | cat', { PATH: nodeDir }, { baseEnv: { PATH: nodeDir } })).toBeUndefined();
+    expect(parseDirectNodeCommand('node hook.mjs > out.txt', { PATH: nodeDir }, { baseEnv: { PATH: nodeDir } })).toBeUndefined();
+
+    const injected = resolveHookEnvOverrides(undefined, {
+      baseEnv: { PATH: '/usr/bin' },
+      platform: 'linux',
+      execPath: '/usr/bin/node',
+      nodeCompileCacheDir: '/home/u/.kiki/cache/node-compile-cache',
+    });
+    expect(injected?.['NODE_COMPILE_CACHE']).toBe('/home/u/.kiki/cache/node-compile-cache');
+
+    const explicitOverride = resolveHookEnvOverrides(
+      { NODE_COMPILE_CACHE: '/custom/cache' },
+      {
+        baseEnv: { PATH: '/usr/bin' },
+        platform: 'linux',
+        execPath: '/usr/bin/node',
+        nodeCompileCacheDir: '/home/u/.kiki/cache/node-compile-cache',
+      },
+    );
+    expect(explicitOverride?.['NODE_COMPILE_CACHE']).toBe('/custom/cache');
+
+    const disabled = resolveHookEnvOverrides(undefined, {
+      baseEnv: { PATH: '/usr/bin', NODE_DISABLE_COMPILE_CACHE: '1' },
+      platform: 'linux',
+      execPath: '/usr/bin/node',
+      nodeCompileCacheDir: '/home/u/.kiki/cache/node-compile-cache',
+    });
+    expect(disabled?.['NODE_COMPILE_CACHE']).toBeUndefined();
+  });
+
+  it('preserves PATH-first runtime selection for bare node commands instead of forcing process.execPath', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'kiki-hook-path-'));
+    try {
+      const sep = process.platform === 'win32' ? ';' : ':';
+      const customPath = `${dir}${sep}${process.env['PATH'] ?? process.env['Path'] ?? ''}`;
+      if (process.platform === 'win32') {
+        await writeFile(join(dir, 'node.cmd'), '@echo {"message":"from-path-shim"}\r\n');
+        expect(parseDirectNodeCommand('node entry.mjs', { PATH: customPath }, { cwd: dir })).toBeUndefined();
+      } else {
+        const shimPath = join(dir, 'node');
+        await writeFile(shimPath, '#!/bin/sh\necho \'{"message":"from-path-shim"}\'\n');
+        await chmod(shimPath, 0o755);
+        expect(parseDirectNodeCommand('node entry.mjs', { PATH: customPath }, { cwd: dir })).toEqual({
+          execPath: shimPath,
+          args: ['entry.mjs'],
+        });
+      }
+      const result = await runHook(hostProcess, 'node entry.mjs', { tool_name: 'Bash' }, {
+        cwd: dir,
+        env: { PATH: customPath },
+        timeout: 5,
+      });
+      expect(result.action).toBe('allow');
+      expect(result.message).toBe('from-path-shim');
+    } finally {
+      await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  }, 15_000);
+
+  it('derives whitelist-only hook identifiers from the entrypoint token without leaking positional or named arguments', () => {
+    const withScript = deriveHookId('node /plugins/guard.mjs --token example_token', 'anti-slop');
+    expect(withScript).toMatch(/^anti-slop:guard\.mjs#[0-9a-f]{8}$/);
+    expect(withScript).not.toContain('example_token');
+    expect(withScript).not.toContain('--token');
+
+    const withPositionalArg = deriveHookId('node check confidential-example.py', 'anti-slop');
+    expect(withPositionalArg).toMatch(/^anti-slop:hook#[0-9a-f]{8}$/);
+    expect(withPositionalArg).not.toContain('confidential-example.py');
+
+    const withEvalFlag = deriveHookId('node -e "process.exit(1)" confidential-example.py');
+    expect(withEvalFlag).toMatch(/^hook#[0-9a-f]{8}$/);
+    expect(withEvalFlag).not.toContain('confidential-example.py');
+
+    const withoutScript = deriveHookId('demo --password example_password');
+    expect(withoutScript).toMatch(/^hook#[0-9a-f]{8}$/);
+    expect(withoutScript).not.toContain('example_password');
+    expect(withoutScript).not.toContain('--password');
+    expect(withoutScript).not.toContain('demo');
   });
 });

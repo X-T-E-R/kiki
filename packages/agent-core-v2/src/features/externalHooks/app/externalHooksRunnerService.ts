@@ -1,3 +1,5 @@
+import path from 'node:path';
+
 import { ref, type LiveRef } from '#/_base/di/instantiation';
 import { Disposable } from '#/_base/di/lifecycle';
 import { toErrorMessage } from '#/_base/errors/errorMessage';
@@ -19,9 +21,10 @@ import {
 } from './externalHooksRunner';
 import {
   blockDecision,
+  filterMatchedIndexedHooks,
   indexHooks,
   isEffectiveHookBlock,
-  runMatchedHooks,
+  runPreMatchedHooks,
 } from '../internal/matchHooks';
 import type { HookRunCallbacks, IndexedHookDef } from '../internal/matchHooks';
 import type { HookBlockDecision, HookDef, HookResult } from '../internal/types';
@@ -128,16 +131,22 @@ export class ExternalHooksRunnerService extends Disposable implements IExternalH
       if (result.action === 'block' && !isEffectiveHookBlock(result)) {
         this.logRef?.current?.warn(`${event} hook failed; failing open`, {
           event,
+          ...(result.hookId === undefined ? {} : { hookId: result.hookId }),
+          ...(result.pluginId === undefined ? {} : { pluginId: result.pluginId }),
+          stage: result.timedOut === true ? 'timeout' : result.exitCode === undefined ? 'spawn' : 'exit',
           exitCode: result.exitCode,
           timedOut: result.timedOut,
-          reason: result.reason,
+          ...(result.durationMs === undefined ? {} : { durationMs: result.durationMs }),
         });
       } else if (result.cleanupError !== undefined) {
         this.logRef?.current?.warn(`${event} hook cleanup failed`, {
           event,
+          ...(result.hookId === undefined ? {} : { hookId: result.hookId }),
+          ...(result.pluginId === undefined ? {} : { pluginId: result.pluginId }),
+          stage: 'cleanup',
           exitCode: result.exitCode,
           timedOut: result.timedOut,
-          reason: result.cleanupError,
+          ...(result.durationMs === undefined ? {} : { durationMs: result.durationMs }),
         });
       }
     }
@@ -161,8 +170,8 @@ export class ExternalHooksRunnerService extends Disposable implements IExternalH
       }
       return workspaceId;
     };
-    let byEvent = this.byEvent;
-    reportFailClosed((byEvent.get(event) ?? []).some((entry) => entry.hook.failClosed === true));
+    let candidates = this.byEvent.get(event) ?? [];
+    reportFailClosed(candidates.some((entry) => entry.hook.failClosed === true));
     if (args.additionalHooks !== undefined) {
       const extra = await args.additionalHooks();
       if (extra.length > 0) {
@@ -174,30 +183,45 @@ export class ExternalHooksRunnerService extends Disposable implements IExternalH
             error: message,
           });
         });
-        byEvent = new Map([[event, [...byEvent.get(event) ?? [], ...additional.get(event) ?? []]]]);
-        reportFailClosed((byEvent.get(event) ?? []).some((entry) => entry.hook.failClosed === true));
+        const extraForEvent = additional.get(event) ?? [];
+        if (extraForEvent.length > 0) {
+          candidates = [...candidates, ...extraForEvent];
+          reportFailClosed(candidates.some((entry) => entry.hook.failClosed === true));
+        }
       }
     }
-    if (this.usage?.enabled() && (byEvent.get(event) ?? []).some((entry) => entry.hook.pluginId !== undefined)) {
+    const matchedCandidates = filterMatchedIndexedHooks(candidates, args.matcherValue);
+    if (matchedCandidates.length === 0) {
+      reportFailClosed(false);
+      return { results: [], hasFailClosed: false };
+    }
+    let filtered = matchedCandidates;
+    reportFailClosed(filtered.some((entry) => entry.hook.failClosed === true));
+    if (this.usage?.enabled() && filtered.some((entry) => entry.hook.pluginId !== undefined)) {
       const resolvedWorkspaceId = await resolveWorkspaceId();
       if (args.sessionId !== undefined && this.sessions !== undefined && resolvedWorkspaceId === undefined) {
-        const hooks = (byEvent.get(event) ?? []).filter((indexed) => indexed.hook.pluginId === undefined);
-        byEvent = new Map([[event, hooks]]);
+        filtered = filtered.filter((indexed) => indexed.hook.pluginId === undefined);
       } else {
-        const hooks = await Promise.all((byEvent.get(event) ?? []).map(async (indexed) =>
+        const hooks = await Promise.all(filtered.map(async (indexed) =>
           indexed.hook.pluginId === undefined || await this.usage!.allows(
             resolvedWorkspaceId,
             indexed.hook.pluginId,
             args.sessionId,
           ) ? indexed : undefined));
-        byEvent = new Map([[event, hooks.filter((indexed) => indexed !== undefined)]]);
+        filtered = hooks.filter((indexed) => indexed !== undefined);
       }
-      reportFailClosed((byEvent.get(event) ?? []).some((entry) => entry.hook.failClosed === true));
+      reportFailClosed(filtered.some((entry) => entry.hook.failClosed === true));
     }
-    const hasFailClosed = (byEvent.get(event) ?? []).some((entry) => entry.hook.failClosed === true);
-    const results = await runMatchedHooks(
+    if (filtered.length === 0) {
+      return { results: [], hasFailClosed: false };
+    }
+    const hasFailClosed = filtered.some((entry) => entry.hook.failClosed === true);
+    const cacheRoot = typeof this.bootstrap.cacheDir === 'string' && this.bootstrap.cacheDir.length > 0
+      ? path.join(this.bootstrap.cacheDir, 'node-compile-cache')
+      : undefined;
+    const results = await runPreMatchedHooks(
       this.hostProcess,
-      byEvent,
+      filtered,
       event,
       {
         cwd: args.cwd ?? this.bootstrap.cwd,
@@ -208,6 +232,7 @@ export class ExternalHooksRunnerService extends Disposable implements IExternalH
         },
       },
       this.callbacks,
+      cacheRoot === undefined ? undefined : { nodeCompileCacheDir: cacheRoot },
     );
     return { results, hasFailClosed };
   }

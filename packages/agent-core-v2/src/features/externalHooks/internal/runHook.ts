@@ -1,11 +1,13 @@
 import { type SpawnOptionsWithoutStdio } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { accessSync, constants as fsConstants, existsSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
 
 import { bundledWindowsToolchainCandidates, mergeChildEnv } from '@kiki/kaos/exec-env';
 import { z } from 'zod';
 
+import { HostProcessService } from '#/os/backends/node-local/hostProcessService';
 import { ensureKikiNodeShimSync } from '#/os/backends/node-local/kikiCliPath';
 import { type IHostProcess, IHostProcessService } from '#/os/interface/hostProcess';
 import { toErrorMessage } from '#/_base/errors/errorMessage';
@@ -20,6 +22,314 @@ export interface RunHookOptions {
   readonly env?: Record<string, string>;
   readonly signal?: AbortSignal;
   readonly failClosed?: boolean;
+  readonly pluginId?: string;
+  readonly hookId?: string;
+  readonly nodeCompileCacheDir?: string;
+}
+
+const SAFE_BASENAME_RE = /^[A-Za-z0-9._-]+$/;
+const KNOWN_SCRIPT_EXT_RE = /\.(?:mjs|js|cjs|sh|bash|ps1|py|cmd)$/i;
+const INTERPRETER_BASENAMES = new Set([
+  'node',
+  'node.exe',
+  'python',
+  'python.exe',
+  'python3',
+  'python3.exe',
+  'sh',
+  'sh.exe',
+  'bash',
+  'bash.exe',
+  'pwsh',
+  'pwsh.exe',
+  'powershell',
+  'powershell.exe',
+  'cmd',
+  'cmd.exe',
+]);
+const POSIX_SHELL_META_RE = /[|&;<>()$`!*?~#\r\n]/;
+const WIN_SHELL_META_RE = /[|&;<>()$`!*?~#%^'\r\n]/;
+const DEFAULT_WIN_PATHEXT = '.COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC';
+
+function safeScriptBasename(token: string): string | undefined {
+  if (token.startsWith('-') || token.includes('=')) return undefined;
+  if (!KNOWN_SCRIPT_EXT_RE.test(token)) return undefined;
+  const base = path.basename(token);
+  return base.length > 0 && base.length <= 64 && SAFE_BASENAME_RE.test(base) ? base : undefined;
+}
+
+function extractSafeScriptLabel(command: string): string | undefined {
+  const tokens = tokenizeLeadingTokens(command);
+  const first = tokens[0];
+  if (first === undefined || first.startsWith('-') || first.includes('=')) return undefined;
+  const firstBase = path.basename(first).toLowerCase();
+  if (INTERPRETER_BASENAMES.has(firstBase)) {
+    const entry = tokens[1];
+    if (entry === undefined) return undefined;
+    return safeScriptBasename(entry);
+  }
+  return safeScriptBasename(first);
+}
+
+function tokenizeLeadingTokens(command: string): string[] {
+  const tokens: string[] = [];
+  let current = '';
+  let quote: '"' | "'" | undefined;
+  for (let i = 0; i < command.length && tokens.length < 2; i += 1) {
+    const ch = command[i]!;
+    if (quote !== undefined) {
+      if (ch === quote) quote = undefined;
+      else current += ch;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === ' ' || ch === '\t') {
+      if (current.length > 0) {
+        tokens.push(current);
+        current = '';
+      }
+      continue;
+    }
+    current += ch;
+  }
+  if (current.length > 0 && tokens.length < 2) tokens.push(current);
+  return tokens;
+}
+
+/** Builds a safe whitelist diagnostic identifier for a hook without including command-line arguments. */
+export function deriveHookId(command: string, pluginId?: string): string {
+  const hash = createHash('sha256').update(command).digest('hex').slice(0, 8);
+  const label = extractSafeScriptLabel(command) ?? 'hook';
+  const base = `${label}#${hash}`;
+  return pluginId !== undefined && pluginId.length > 0 ? `${pluginId}:${base}` : base;
+}
+
+export interface DirectNodeCommand {
+  readonly execPath: string;
+  readonly args: readonly string[];
+}
+
+export interface DirectNodeResolveContext {
+  readonly cwd?: string;
+  readonly baseEnv?: Readonly<Record<string, string | undefined>>;
+  readonly platform?: NodeJS.Platform;
+  readonly execPath?: string;
+}
+
+function isNodeExecutable(execPath: string, isWin: boolean): boolean {
+  const pathImpl = isWin ? path.win32 : path.posix;
+  const base = pathImpl.basename(execPath).toLowerCase();
+  return base === 'node' || (isWin && base === 'node.exe');
+}
+
+function isExistingFile(candidate: string): boolean {
+  try {
+    return statSync(candidate).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function isPosixExecutableFile(candidate: string): boolean {
+  try {
+    if (!statSync(candidate).isFile()) return false;
+    accessSync(candidate, fsConstants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function resolveBareNodeExecutable(
+  token: string,
+  envOverrides: Readonly<Record<string, string>> | undefined,
+  context: DirectNodeResolveContext,
+): string | undefined {
+  const platform = context.platform ?? process.platform;
+  const isWin = platform === 'win32';
+  const baseEnv = context.baseEnv ?? process.env;
+  const rawPath = findPathEntry(envOverrides, isWin)?.value ?? findPathEntry(baseEnv, isWin)?.value ?? '';
+  const sep = isWin ? ';' : ':';
+  const effectiveCwd = context.cwd ?? process.cwd();
+
+  if (isWin) {
+    const rawPathExt =
+      getEnvValue(envOverrides, 'PATHEXT', true) ??
+      getEnvValue(baseEnv, 'PATHEXT', true) ??
+      DEFAULT_WIN_PATHEXT;
+    const pathExts = rawPathExt
+      .split(';')
+      .map((ext) => ext.trim())
+      .filter((ext) => ext.length > 0);
+    const hasExplicitExe = token.toLowerCase() === 'node.exe';
+    const dirs = [
+      effectiveCwd,
+      ...rawPath
+        .split(sep)
+        .map((entry) => entry.trim().replace(/^"(.*)"$/, '$1'))
+        .filter((entry) => entry.length > 0),
+    ];
+    for (const dir of dirs) {
+      if (hasExplicitExe) {
+        const candidate = path.win32.join(dir, 'node.exe');
+        if (isExistingFile(candidate)) return candidate;
+        continue;
+      }
+      for (const ext of pathExts) {
+        const lowerExt = ext.toLowerCase();
+        const suffix = lowerExt.startsWith('.') ? lowerExt : `.${lowerExt}`;
+        const candidate = path.win32.join(dir, `node${suffix}`);
+        if (!isExistingFile(candidate)) continue;
+        return suffix === '.exe' ? candidate : undefined;
+      }
+    }
+    return undefined;
+  }
+
+  const segments = rawPath.split(sep);
+  for (const segment of segments) {
+    const dir = segment.length === 0 ? effectiveCwd : segment;
+    const candidate = path.posix.join(dir, 'node');
+    if (isPosixExecutableFile(candidate)) return candidate;
+  }
+  return undefined;
+}
+
+function resolveDirectNodeExecPath(
+  token: string,
+  envOverrides: Readonly<Record<string, string>> | undefined,
+  context: DirectNodeResolveContext,
+): string | undefined {
+  const platform = context.platform ?? process.platform;
+  const isWin = platform === 'win32';
+  const hostExecPath = context.execPath ?? process.execPath;
+  const normalized = isWin ? token.toLowerCase() : token;
+  if (normalized === 'node' || (isWin && normalized === 'node.exe')) {
+    return resolveBareNodeExecutable(token, envOverrides, context);
+  }
+  const resolvedHost = isWin ? hostExecPath.toLowerCase() : hostExecPath;
+  if (normalized === resolvedHost && isNodeExecutable(hostExecPath, isWin)) {
+    return hostExecPath;
+  }
+  return undefined;
+}
+
+function expandPluginRootVars(
+  command: string,
+  envOverrides: Readonly<Record<string, string>> | undefined,
+  baseEnv: Readonly<Record<string, string | undefined>>,
+  isWin: boolean,
+): string {
+  let next = command;
+  const kikiRoot = envOverrides?.['KIKI_PLUGIN_ROOT'] ?? baseEnv['KIKI_PLUGIN_ROOT'];
+  if (kikiRoot !== undefined) {
+    next = next.replaceAll('${KIKI_PLUGIN_ROOT}', kikiRoot);
+    if (isWin) {
+      next = next.replaceAll('%KIKI_PLUGIN_ROOT%', kikiRoot);
+    }
+  }
+  const claudeRoot = envOverrides?.['CLAUDE_PLUGIN_ROOT'] ?? baseEnv['CLAUDE_PLUGIN_ROOT'];
+  if (claudeRoot !== undefined) {
+    next = next.replaceAll('${CLAUDE_PLUGIN_ROOT}', claudeRoot);
+    if (isWin) {
+      next = next.replaceAll('%CLAUDE_PLUGIN_ROOT%', claudeRoot);
+    }
+  }
+  return next;
+}
+
+function tokenizeSimpleCommand(command: string, isWin: boolean): string[] | undefined {
+  const metaRe = isWin ? WIN_SHELL_META_RE : POSIX_SHELL_META_RE;
+  const tokens: string[] = [];
+  let current = '';
+  let hasToken = false;
+  let quote: '"' | "'" | undefined;
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i]!;
+    if (quote !== undefined) {
+      if (ch === quote) {
+        quote = undefined;
+        continue;
+      }
+      if (quote === '"' && ch === '\\') {
+        const next = command[i + 1];
+        if (isWin) {
+          if (next === undefined || next === '"' || next === '\\') return undefined;
+          current += ch;
+          continue;
+        }
+        if (next === undefined) return undefined;
+        if (next === '"' || next === '\\' || next === '$' || next === '`') {
+          current += next;
+          i += 1;
+          continue;
+        }
+      }
+      if (quote === '"' && (ch === '$' || ch === '`' || (isWin && (ch === '%' || ch === '!')))) {
+        return undefined;
+      }
+      current += ch;
+      continue;
+    }
+    if (ch === '"' || (!isWin && ch === "'")) {
+      quote = ch;
+      hasToken = true;
+      continue;
+    }
+    if (ch === ' ' || ch === '\t') {
+      if (hasToken) {
+        tokens.push(current);
+        current = '';
+        hasToken = false;
+      }
+      continue;
+    }
+    if (metaRe.test(ch)) return undefined;
+    if (ch === '\\' && !isWin) {
+      const next = command[i + 1];
+      if (next === undefined) return undefined;
+      current += next;
+      hasToken = true;
+      i += 1;
+      continue;
+    }
+    current += ch;
+    hasToken = true;
+  }
+  if (quote !== undefined) return undefined;
+  if (hasToken) tokens.push(current);
+  return tokens.length > 0 ? tokens : undefined;
+}
+
+/** Parses an unambiguous shell-free `node ...` command for direct `shell: false` spawning while preserving shell `PATH` runtime resolution. */
+export function parseDirectNodeCommand(
+  command: string,
+  envOverrides: Readonly<Record<string, string>> | undefined,
+  context: DirectNodeResolveContext = {},
+): DirectNodeCommand | undefined {
+  const platform = context.platform ?? process.platform;
+  const isWin = platform === 'win32';
+  const baseEnv = context.baseEnv ?? process.env;
+  const expanded = expandPluginRootVars(command, envOverrides, baseEnv, isWin).trim();
+  if (expanded.length === 0) return undefined;
+  const tokens = tokenizeSimpleCommand(expanded, isWin);
+  if (tokens === undefined || tokens.length < 2) return undefined;
+  const execPath = resolveDirectNodeExecPath(tokens[0]!, envOverrides, context);
+  if (execPath === undefined) return undefined;
+  return { execPath, args: tokens.slice(1) };
+}
+
+function formatSafeSpawnError(error: unknown): string {
+  if (typeof error === 'object' && error !== null) {
+    const code = (error as { code?: unknown }).code;
+    if (typeof code === 'string' && /^[A-Za-z0-9._-]+$/.test(code)) {
+      return `Hook process spawn failed (${code})`;
+    }
+  }
+  return 'Hook process spawn failed';
 }
 
 export interface HookEnvContext {
@@ -29,6 +339,7 @@ export interface HookEnvContext {
   readonly homeDir?: string;
   readonly pathExists?: (candidate: string) => boolean;
   readonly ensureNodeShimDir?: (kikiHome: string, seaExecutable: string) => string | undefined;
+  readonly nodeCompileCacheDir?: string;
 }
 
 export function resolveHookEnvOverrides(
@@ -59,6 +370,18 @@ export function resolveHookEnvOverrides(
     baseEnv['CLAUDE_PLUGIN_ROOT'] === undefined
   ) {
     extraEnv['CLAUDE_PLUGIN_ROOT'] = pluginRoot;
+  }
+
+  const compileCacheDir = context.nodeCompileCacheDir?.trim();
+  if (
+    compileCacheDir !== undefined &&
+    compileCacheDir.length > 0 &&
+    !hasEnvKey(overrides, 'NODE_COMPILE_CACHE', isWindows) &&
+    !hasEnvKey(baseEnv, 'NODE_COMPILE_CACHE', isWindows) &&
+    getEnvValue(overrides, 'NODE_DISABLE_COMPILE_CACHE', isWindows) !== '1' &&
+    getEnvValue(baseEnv, 'NODE_DISABLE_COMPILE_CACHE', isWindows) !== '1'
+  ) {
+    extraEnv['NODE_COMPILE_CACHE'] = compileCacheDir;
   }
 
   const appendIfMissing = (candidate: string): void => {
@@ -206,6 +529,34 @@ export function buildHookSpawnOptions(
   };
 }
 
+function hasEnvKey(
+  env: Readonly<Record<string, string | undefined>> | undefined,
+  name: string,
+  isWindows: boolean,
+): boolean {
+  if (env === undefined) return false;
+  if (!isWindows) return env[name] !== undefined;
+  const target = name.toLowerCase();
+  for (const [key, value] of Object.entries(env)) {
+    if (value !== undefined && key.toLowerCase() === target) return true;
+  }
+  return false;
+}
+
+function getEnvValue(
+  env: Readonly<Record<string, string | undefined>> | undefined,
+  name: string,
+  isWindows: boolean,
+): string | undefined {
+  if (env === undefined) return undefined;
+  if (!isWindows) return env[name];
+  const target = name.toLowerCase();
+  for (const [key, value] of Object.entries(env)) {
+    if (value !== undefined && key.toLowerCase() === target) return value;
+  }
+  return undefined;
+}
+
 function findPathEntry(
   env: Readonly<Record<string, string | undefined>> | undefined,
   isWindows: boolean,
@@ -298,20 +649,47 @@ export async function runHook(
   input: Record<string, unknown>,
   options: RunHookOptions,
 ): Promise<HookResult> {
+  const startedAt = Date.now();
   const failClosed = options.failClosed;
+  const hookId = options.hookId ?? deriveHookId(command, options.pluginId);
+  const pluginId = options.pluginId;
+  const withDiagnostics = (result: HookResult): HookResult => ({
+    ...result,
+    hookId,
+    pluginId,
+    durationMs: Date.now() - startedAt,
+  });
+
+  const envOverrides = resolveHookEnvOverrides(options.env, {
+    nodeCompileCacheDir: options.nodeCompileCacheDir,
+  });
+  const timeoutMs = timeoutSeconds(options.timeout) * 1000;
+  const inputJson = JSON.stringify(input);
+  const directNode = hostProcess instanceof HostProcessService
+    ? parseDirectNodeCommand(command, envOverrides, { cwd: options.cwd })
+    : undefined;
+
   let proc: IHostProcess;
   try {
-    const envOverrides = resolveHookEnvOverrides(options.env);
-    const effectiveCommand = translateWindowsPluginRootVars(command, envOverrides);
-    proc = await hostProcess.spawn(effectiveCommand, [], {
-      shell: true,
-      ownedProcessTree: true,
-      cwd: options.cwd,
-      env: envOverrides,
-    });
+    if (directNode !== undefined) {
+      proc = await hostProcess.spawn(directNode.execPath, [...directNode.args], {
+        shell: false,
+        ownedProcessTree: true,
+        cwd: options.cwd,
+        env: envOverrides,
+      });
+    } else {
+      const effectiveCommand = translateWindowsPluginRootVars(command, envOverrides);
+      proc = await hostProcess.spawn(effectiveCommand, [], {
+        shell: true,
+        ownedProcessTree: true,
+        cwd: options.cwd,
+        env: envOverrides,
+      });
+    }
   } catch (error) {
-    const message = toErrorMessage(error);
-    return blockResult({ message, reason: message, stderr: message, failClosed });
+    const message = formatSafeSpawnError(error);
+    return withDiagnostics(blockResult({ message, reason: message, stderr: message, failClosed }));
   }
 
   return new Promise<HookResult>((resolve) => {
@@ -319,7 +697,6 @@ export async function runHook(
     const stderrBuf = new BoundedHookStream(HOOK_MAX_STREAM_BYTES);
     const activity = createStreamActivityTracker();
     let settled = false;
-    const timeoutMs = timeoutSeconds(options.timeout) * 1000;
 
     const cleanup = (): void => {
       clearTimeout(timeout);
@@ -340,25 +717,10 @@ export async function runHook(
       try { await proc.dispose(); }
       catch (error) { errors.push(error); }
       if (errors.length > 0) {
-        const diagnostic = `Hook process cleanup failed: ${errors.map((error) => JSON.stringify(toErrorPayload(error))).join('; ')}`;
-        const combinedStderr = [result.stderr, diagnostic].filter(Boolean).join('\n');
-        if (isExplicitHookBlock(result) || (result.action === 'allow' && failClosed !== true)) {
-          resolve({ ...result, cleanupError: diagnostic, stderr: combinedStderr });
-          return;
-        }
-        const reason = result.reason?.trim() ? `${result.reason.trim()}; ${diagnostic}` : diagnostic;
-        resolve({
-          ...result,
-          action: 'block',
-          structuredOutput: undefined,
-          cleanupError: diagnostic,
-          reason,
-          message: result.message?.trim() ? result.message : diagnostic,
-          stderr: combinedStderr,
-        });
+        resolve(withDiagnostics(applyCleanupErrors(result, errors, failClosed)));
         return;
       }
-      resolve(result);
+      resolve(withDiagnostics(result));
     };
 
     const handleStreamData = (
@@ -451,8 +813,30 @@ export async function runHook(
     }
 
     proc.stdin.on('error', () => {});
-    proc.stdin.end(JSON.stringify(input));
+    proc.stdin.end(inputJson);
   });
+}
+
+function applyCleanupErrors(
+  result: HookResult,
+  errors: readonly unknown[],
+  failClosed?: boolean,
+): HookResult {
+  const diagnostic = `Hook process cleanup failed: ${errors.map((error) => JSON.stringify(toErrorPayload(error))).join('; ')}`;
+  const combinedStderr = [result.stderr, diagnostic].filter(Boolean).join('\n');
+  if (isExplicitHookBlock(result) || (result.action === 'allow' && failClosed !== true)) {
+    return { ...result, cleanupError: diagnostic, stderr: combinedStderr };
+  }
+  const reason = result.reason?.trim() ? `${result.reason.trim()}; ${diagnostic}` : diagnostic;
+  return {
+    ...result,
+    action: 'block',
+    structuredOutput: undefined,
+    cleanupError: diagnostic,
+    reason,
+    message: result.message?.trim() ? result.message : diagnostic,
+    stderr: combinedStderr,
+  };
 }
 
 function timeoutSeconds(timeout: number): number {

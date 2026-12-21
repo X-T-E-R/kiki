@@ -25,7 +25,7 @@
  *     text (disabled `reference` skills explain themselves instead).
  */
 
-import { useCallback, useDeferredValue, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, useTransition, type DragEvent, type FocusEvent, type KeyboardEvent, type ReactNode } from 'react';
+import { memo, useCallback, useDeferredValue, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, useTransition, type DragEvent, type FocusEvent, type KeyboardEvent, type ReactNode } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useFsSearchFeed, type FsSearchFeedSearch } from '../lib/fsSearchFeed';
 import { fallbackOnEmbedForbidden, shouldRetryInEmbed, useEmbedMode } from '../embed/embedContext';
@@ -558,7 +558,7 @@ export function isSpecialSyntaxEdit(
  * reaches `view_attach` immediately without paying for 20+ composer hooks and
  * catalog queries ahead of the conversation's own messages.
  */
-export function Composer(props: Parameters<typeof ComposerFull>[0]) {
+export const Composer = memo(function Composer(props: Parameters<typeof ComposerFull>[0]) {
   const deferSecondaryBoot = useDeferSecondaryBootQueries();
   const { t } = useI18n();
   if (
@@ -599,7 +599,7 @@ export function Composer(props: Parameters<typeof ComposerFull>[0]) {
     );
   }
   return <ComposerFull {...props} />;
-}
+});
 
 function ComposerFull({
   busy,
@@ -695,6 +695,7 @@ function ComposerFull({
   statusNotice,
   engine,
   sendTimingDefault,
+  secondaryQueriesReady = true,
 }: {
   busy: boolean;
   /**
@@ -1051,6 +1052,12 @@ function ComposerFull({
    * the composer.
    */
   engine?: ComposerEngine;
+  /**
+   * Secondary per-session capability/picker queries (frozen menu, skills, plugin
+   * slots, SSH, plugin/MCP usage) wait until the conversation's first timeline
+   * frame is ready so session switches do not saturate HTTP/1.1 connections.
+   */
+  secondaryQueriesReady?: boolean;
 }) {
   const annotations = useSubscribedAnnotations(annotationStore, annotationsProp);
   const quoteItems = quotes ?? (quote === undefined || quote === null ? [] : [{ id: 'legacy-quote', quote }]);
@@ -1418,7 +1425,9 @@ function ComposerFull({
   const isBranch = variant === 'branch' || variant === 'branch-embedded';
   const centerChrome = isMain || variant === 'branch';
   const branchWritable = isBranch && !disabled && !messageEditing && !queueEditing;
-  const ssh = useComposerSsh(sessionId, centerChrome && !vscodeRuntime);
+  const deferSecondaryBoot = useDeferCatalogQueries();
+  const secondaryReady = !deferSecondaryBoot && secondaryQueriesReady;
+  const ssh = useComposerSsh(sessionId, centerChrome && !vscodeRuntime && secondaryReady);
   const [localGoalArmed, setLocalGoalArmed] = useState(false);
   // Run shape: Normal / Plan / Goal are one exclusive choice. A live session
   // owns goal mode (onChangeGoalMode); the /new draft arms it locally and
@@ -1566,6 +1575,7 @@ function ComposerFull({
   const modelsQuery = useQuery({
     queryKey: ['models'],
     queryFn: () => fallbackOnEmbedForbidden(embedMode, () => client.listModels(), () => ({ items: [] })),
+    enabled: !deferSecondaryBoot,
     staleTime: 60_000,
     retry: (failureCount, error) => shouldRetryInEmbed(embedMode, error, retryCatalog(failureCount, error)),
     retryDelay: catalogRetryDelay,
@@ -1577,7 +1587,7 @@ function ComposerFull({
   const frozenMenuQuery = useQuery({
     queryKey: ['agentCapabilities', { session_id: sessionId, agent_id: agentId }],
     queryFn: () => client.getAgentCapabilities({ session_id: sessionId!, agent_id: agentId }),
-    enabled: sessionId !== undefined,
+    enabled: secondaryReady && sessionId !== undefined,
     staleTime: 30_000,
     retry: retryCatalog,
     retryDelay: catalogRetryDelay,
@@ -1632,7 +1642,6 @@ function ComposerFull({
 
   // The effective catalog validates selections without erasing them on an
   // unavailable server or directory; the picker remains a recovery path.
-  const deferSecondaryBoot = useDeferCatalogQueries();
   const agentProfilesQuery = useQuery({
     queryKey: agentProfileCatalogQueryKey(agentProfileCatalogMode),
     queryFn: () => fallbackOnEmbedForbidden(
@@ -1915,12 +1924,12 @@ function ComposerFull({
       : workspaceId !== undefined
         ? client.listWorkspaceSkills(workspaceId)
         : client.listDraftSkills(skillCwd),
-    enabled: !deferSecondaryBoot && skillCatalogReady,
+    enabled: secondaryReady && skillCatalogReady,
     staleTime: 60_000,
     retry: false,
   });
   const skills = useMemo(() => skillsQuery.data?.skills ?? [], [skillsQuery.data?.skills]);
-  const pluginGuiSlots = usePluginGuiSlots({ sessionId, workspaceId });
+  const pluginGuiSlots = usePluginGuiSlots({ sessionId, workspaceId, enabled: secondaryReady });
   const pluginPromptInsertRef = useRef<(request: PluginPromptInsertRequest, replace?: boolean) => boolean>(() => false);
   const insertHere = useCallback((request: PluginPromptInsertRequest) => pluginPromptInsertRef.current(request), []);
   const localInsert = isMain ? undefined : insertHere;
@@ -1930,8 +1939,8 @@ function ComposerFull({
     : pluginGuiSlots.slots.filter(slot => !('action' in slot) || slot.action?.kind !== 'invoke_plugin_route'),
   [isMain, pluginGuiSlots.slots]);
   const { execute: executePluginSlotAction, busyKey: pluginSlotBusyKey } = useExecutePluginSlotAction(localInsert);
-  const pluginPick = usePluginPicker(sessionId, workspaceId);
-  const mcpPick = useMcpPicker(sessionId);
+  const pluginPick = usePluginPicker(sessionId, workspaceId, secondaryReady);
+  const mcpPick = useMcpPicker(sessionId, secondaryReady);
   const externalEngine = execution !== undefined && execution.executor !== undefined && execution.executor !== '' && execution.executor !== 'native'
     ? engineLabel(execution.executor, execution.executor, executorCatalog)
     : undefined;

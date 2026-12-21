@@ -49,6 +49,7 @@ import {
   type ConnectionPathSnapshot,
   type RelayPolicy,
   type RemoteConnection,
+  type SpaceSummary,
   type SshConnectionRegisterInput,
   type SshRemoteProfile,
 } from '@kiki/protocol';
@@ -80,6 +81,11 @@ export interface PeerHandshakeMetadata {
   readonly relayEndpoints?: readonly string[];
   readonly bootEpoch?: string;
 }
+function summaryComparableKey(summary: SpaceSummary): string {
+  const { as_of: _asOf, ...comparable } = summary;
+  return JSON.stringify(comparable);
+}
+
 const VERIFIED_HANDSHAKE_TTL_MS = 60_000;
 const VERIFIED_HANDSHAKE_MAX_AGE_MS = 15 * 60_000;
 const SUMMARY_PERSIST_INTERVAL_MS = 5 * 60_000;
@@ -100,7 +106,10 @@ const RTT_HISTORY_MAX_SAMPLES = 20;
 const STABLE_RETRY_RESET_MS = 30_000;
 const RECONNECT_LADDER_MS = [0, 1_000, 2_000, 4_000, 8_000, 15_000] as const;
 const CONNECT_FAILURE_COOLDOWN_MS = [2_500, 5_000, 10_000] as const;
-const WAKE_CHECK_INTERVAL_MS = 5_000;
+const WAKE_CHECK_ACTIVE_INTERVAL_MS = 5_000;
+const WAKE_CHECK_HEALTHY_INTERVAL_MS = 15_000;
+const SUMMARY_POLL_INTERVAL_MS = 5_000;
+const SUMMARY_POLL_MAX_INTERVAL_MS = 30_000;
 const WAKE_DRIFT_THRESHOLD_MS = 10_000;
 const NETIF_DEBOUNCE_MS = 300;
 const NETIF_MAX_DEBOUNCE_MS = 1_000;
@@ -223,6 +232,16 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 
 function isRecoverableSshConnectAdmissionError(error: unknown): error is AdmissionError {
   return error instanceof AdmissionError && (error.status >= 500 || error.reason === 'ssh_remote_not_running');
+}
+
+function envDurationMs(name: string): number | undefined {
+  const raw = process.env[name];
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (trimmed === '') return undefined;
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed) || parsed < 0) return undefined;
+  return Math.floor(parsed);
 }
 
 function isHealthyState(state: RemoteConnection['state']): boolean {
@@ -353,13 +372,20 @@ export class RemoteConnectionManager {
   private readonly active = new Map<string, Set<AbortController>>();
   private readonly path: string;
   private tail: Promise<unknown> = Promise.resolve();
-  private summaryTimer?: ReturnType<typeof setInterval>;
-  private wakeTimer?: ReturnType<typeof setInterval>;
+  private summaryTimer?: ReturnType<typeof setTimeout>;
+  private wakeTimer?: ReturnType<typeof setTimeout>;
   private netDebounceTimer?: ReturnType<typeof setTimeout>;
+  private timersStarted = false;
+  private wakeArmedIntervalMs = 0;
+  private summaryIntervalMs = SUMMARY_POLL_INTERVAL_MS;
+  private summaryMaxIntervalMs = SUMMARY_POLL_MAX_INTERVAL_MS;
+  private wakeCheckIntervalOverrideMs: number | undefined;
+  private readonly summaryBackoffMs = new Map<string, number>();
   private netDebounceFirstAt = 0;
   private lastWakeTickMonotonic = 0;
   private lastNetIfFingerprint = '';
   private readonly inflightSummaryIds = new Set<string>();
+  private readonly inflightSummaryPromises = new Map<string, Promise<void>>();
   private inflightHealthySummaries = 0;
   private inflightRecoverySummaries = 0;
   private stopped = false;
@@ -695,6 +721,7 @@ export class RemoteConnectionManager {
     evictPinnedAgent();
     this.connectCooldowns.clear();
     this.p2pCooldownUntil.clear();
+    this.summaryBackoffMs.clear();
     const now = Date.now();
     for (const record of this.records) {
       if (!record.enabled || record.state === 'authentication_required' || record.state === 'identity_changed' || record.state === 'disabled') continue;
@@ -705,6 +732,7 @@ export class RemoteConnectionManager {
         this.lastSummaryAttempt.delete(record.id);
       }
     }
+    this.scheduleWakeCheck();
     void this.pollSummaries().catch((error: unknown) => {
       this.logger?.warn({ err: error }, 'remote connection wake poll failed');
     });
@@ -713,26 +741,93 @@ export class RemoteConnectionManager {
   notifyNetworkOrWakeChange(): void {
     this.applyNetworkOrWakeRecovery();
   }
-  start(): void {
-    const poll = (): void => {
-      void this.pollSummaries().catch((error: unknown) => {
+  private isSummaryCandidate(record: RemoteConnection): boolean {
+    return record.enabled
+      && record.purposes.includes('gui')
+      && record.backgroundSummary
+      && record.state !== 'authentication_required'
+      && record.state !== 'identity_changed'
+      && record.state !== 'disabled';
+  }
+  private summaryPollIntervalMs(id: string): number {
+    return this.summaryBackoffMs.get(id) ?? this.summaryIntervalMs;
+  }
+  private scheduleNextSummaryPoll(): void {
+    if (this.summaryTimer !== undefined) {
+      clearTimeout(this.summaryTimer);
+      this.summaryTimer = undefined;
+    }
+    if (!this.timersStarted || this.stopped || this.summaryIntervalMs <= 0) return;
+    const now = Date.now();
+    let earliestDueAt: number | undefined;
+    for (const record of this.records) {
+      if (!this.isSummaryCandidate(record)) continue;
+      if (this.inflightSummaryIds.has(record.id)) continue;
+      const lastAttempt = this.lastSummaryAttempt.get(record.id) ?? 0;
+      const interval = this.summaryPollIntervalMs(record.id);
+      const dueAt = isHealthyState(record.state)
+        ? (lastAttempt > 0 ? lastAttempt + interval : now + interval)
+        : (record.nextRetryAt ?? (lastAttempt > 0 ? lastAttempt + interval : now + interval));
+      if (earliestDueAt === undefined || dueAt < earliestDueAt) earliestDueAt = dueAt;
+    }
+    if (earliestDueAt === undefined) return;
+    const minRetryDelay = Math.min(1_000, this.summaryIntervalMs);
+    const delay = Math.max(minRetryDelay, earliestDueAt - now);
+    this.summaryTimer = setTimeout(() => {
+      this.summaryTimer = undefined;
+      if (this.stopped) return;
+      void this.pollSummaries({ respectSchedule: true }).catch((error: unknown) => {
         this.logger?.warn({ err: error }, 'remote connection summary poll failed');
       });
-    };
-    this.summaryTimer = setInterval(poll, 1_000);
-    this.summaryTimer.unref();
-    this.lastWakeTickMonotonic = performance.now();
-    this.lastNetIfFingerprint = networkInterfaceFingerprint();
-    this.wakeTimer = setInterval(() => {
-      if (this.stopped) return;
-      const nowMono = performance.now();
-      const driftMs = nowMono - this.lastWakeTickMonotonic;
-      this.lastWakeTickMonotonic = nowMono;
-      if (driftMs > WAKE_DRIFT_THRESHOLD_MS) {
-        this.lastNetIfFingerprint = networkInterfaceFingerprint();
-        this.applyNetworkOrWakeRecovery();
-        return;
+    }, delay);
+    this.summaryTimer.unref?.();
+  }
+  private resolveWakeCheckIntervalMs(): number {
+    if (this.wakeCheckIntervalOverrideMs !== undefined) return this.wakeCheckIntervalOverrideMs;
+    const active = this.records.some((record) => record.enabled && (record.state === 'reconnecting' || record.state === 'offline'));
+    return active ? WAKE_CHECK_ACTIVE_INTERVAL_MS : WAKE_CHECK_HEALTHY_INTERVAL_MS;
+  }
+  private scheduleWakeCheck(): void {
+    if (!this.timersStarted || this.stopped) {
+      if (this.wakeTimer !== undefined) {
+        clearTimeout(this.wakeTimer);
+        this.wakeTimer = undefined;
+        this.wakeArmedIntervalMs = 0;
       }
+      return;
+    }
+    const hasEnabled = this.records.some((record) => record.enabled);
+    const interval = hasEnabled ? this.resolveWakeCheckIntervalMs() : 0;
+    if (interval <= 0) {
+      if (this.wakeTimer !== undefined) {
+        clearTimeout(this.wakeTimer);
+        this.wakeTimer = undefined;
+      }
+      this.wakeArmedIntervalMs = 0;
+      return;
+    }
+    if (this.wakeTimer !== undefined) {
+      if (this.wakeArmedIntervalMs === interval) return;
+      clearTimeout(this.wakeTimer);
+      this.wakeTimer = undefined;
+      this.lastWakeTickMonotonic = performance.now();
+    }
+    this.wakeArmedIntervalMs = interval;
+    this.wakeTimer = setTimeout(() => this.runWakeCheckTick(), interval);
+    this.wakeTimer.unref?.();
+  }
+  private runWakeCheckTick(): void {
+    this.wakeTimer = undefined;
+    if (this.stopped) return;
+    const nowMono = performance.now();
+    const driftMs = nowMono - this.lastWakeTickMonotonic;
+    this.lastWakeTickMonotonic = nowMono;
+    const interval = this.wakeArmedIntervalMs;
+    this.wakeArmedIntervalMs = 0;
+    if (driftMs > Math.max(WAKE_DRIFT_THRESHOLD_MS, interval * 2)) {
+      this.lastNetIfFingerprint = networkInterfaceFingerprint();
+      this.applyNetworkOrWakeRecovery();
+    } else {
       const nextFingerprint = networkInterfaceFingerprint();
       if (nextFingerprint !== this.lastNetIfFingerprint) {
         this.lastNetIfFingerprint = nextFingerprint;
@@ -748,23 +843,58 @@ export class RemoteConnectionManager {
         }, delay);
         this.netDebounceTimer.unref?.();
       }
-    }, WAKE_CHECK_INTERVAL_MS);
-    this.wakeTimer.unref();
-    poll();
+    }
+    this.scheduleWakeCheck();
   }
-  async pollSummaries(): Promise<void> {
+  private noteSummaryScheduleDirty(id?: string): void {
+    if (id === undefined) this.summaryBackoffMs.clear();
+    else this.summaryBackoffMs.delete(id);
+    this.scheduleNextSummaryPoll();
+    this.scheduleWakeCheck();
+  }
+  start(): void {
+    this.summaryIntervalMs = envDurationMs('KIKI_REMOTE_SUMMARY_INTERVAL_MS') ?? SUMMARY_POLL_INTERVAL_MS;
+    this.summaryMaxIntervalMs = Math.max(
+      this.summaryIntervalMs > 0 ? this.summaryIntervalMs : SUMMARY_POLL_MAX_INTERVAL_MS,
+      envDurationMs('KIKI_REMOTE_SUMMARY_MAX_INTERVAL_MS') ?? SUMMARY_POLL_MAX_INTERVAL_MS,
+    );
+    this.wakeCheckIntervalOverrideMs = envDurationMs('KIKI_REMOTE_WAKE_CHECK_INTERVAL_MS');
+    this.timersStarted = true;
+    this.lastWakeTickMonotonic = performance.now();
+    this.lastNetIfFingerprint = networkInterfaceFingerprint();
+    this.scheduleWakeCheck();
+    if (this.summaryIntervalMs > 0) {
+      void this.pollSummaries({ respectSchedule: true }).catch((error: unknown) => {
+        this.logger?.warn({ err: error }, 'remote connection summary poll failed');
+      });
+    } else {
+      this.scheduleNextSummaryPoll();
+    }
+  }
+  async pollSummaries(options?: { readonly respectSchedule?: boolean }): Promise<void> {
     if (this.stopped) return;
     const now = Date.now();
+    const respectSchedule = options?.respectSchedule === true;
+    const inflightToAwait: Promise<void>[] = [];
     const due = this.records
       .filter((r) => {
-        if (this.inflightSummaryIds.has(r.id)) return false;
         if (!r.enabled || !r.purposes.includes('gui') || !r.backgroundSummary) return false;
         if (r.state === 'authentication_required' || r.state === 'identity_changed' || r.state === 'disabled') return false;
+        if (this.inflightSummaryIds.has(r.id)) {
+          if (!respectSchedule) {
+            const pending = this.inflightSummaryPromises.get(r.id);
+            if (pending !== undefined) inflightToAwait.push(pending);
+          }
+          return false;
+        }
+        const interval = this.summaryPollIntervalMs(r.id);
         if (isHealthyState(r.state)) {
-          return now - (this.lastSummaryAttempt.get(r.id) ?? 0) >= 5_000;
+          if (!respectSchedule) return this.summaryIntervalMs <= 0 || now - (this.lastSummaryAttempt.get(r.id) ?? 0) >= this.summaryIntervalMs;
+          return now - (this.lastSummaryAttempt.get(r.id) ?? 0) >= interval;
         }
         if (r.nextRetryAt !== undefined) return now >= r.nextRetryAt;
-        return now - (this.lastSummaryAttempt.get(r.id) ?? 0) >= 5_000;
+        if (!respectSchedule) return true;
+        return now - (this.lastSummaryAttempt.get(r.id) ?? 0) >= interval;
       });
     const healthyQueue = due.filter((r) => isHealthyState(r.state));
     const recoveryQueue = due
@@ -785,6 +915,7 @@ export class RemoteConnectionManager {
       }
       let succeeded = false;
       try {
+        const previousSummaryKey = record.summary === undefined ? undefined : summaryComparableKey(record.summary.value);
         const startedAt = performance.now();
         const response = await this.forward(record.id, { operation: 'spaceSummary' }, lease.signal);
         const bodyDeadline = AbortSignal.any([lease.signal, AbortSignal.timeout(SPACE_SUMMARY_FORWARD_TIMEOUT_MS)]);
@@ -804,13 +935,29 @@ export class RemoteConnectionManager {
           bootEpoch: parsedSummary.bootEpoch,
         });
         this.notePeerSuccess(record.id, epoch, rttMs);
-        if (isHealthyState(previousState) && record.state === previousState) {
+        const stableHealthy = isHealthyState(previousState) && record.state === previousState;
+        if (stableHealthy) {
           succeeded = true;
+          const summaryUnchanged = previousSummaryKey !== undefined && previousSummaryKey === summaryComparableKey(parsedSummary);
+          if (summaryUnchanged) {
+            const prior = this.summaryBackoffMs.get(record.id);
+            const next = prior === undefined
+              ? this.summaryIntervalMs
+              : Math.min(this.summaryMaxIntervalMs, prior * 2);
+            this.summaryBackoffMs.set(record.id, next);
+          } else {
+            this.summaryBackoffMs.delete(record.id);
+          }
+        } else {
+          this.summaryBackoffMs.delete(record.id);
         }
       } catch (error) {
+        this.summaryBackoffMs.delete(record.id);
         if (!lease.signal.aborted && !this.isCooldownHit(error) && !this.isPendingSshOpenTimeout(record.id, error)) {
           this.recordTransportStrike(record.id, error, epoch);
         }
+      } finally {
+        this.lastSummaryAttempt.set(record.id, Date.now());
       }
       if (succeeded && Date.now() - this.lastDiskPersistAt >= SUMMARY_PERSIST_INTERVAL_MS) {
         try {
@@ -837,22 +984,30 @@ export class RemoteConnectionManager {
           this.inflightSummaryIds.add(record.id);
           if (isHealthyLane) this.inflightHealthySummaries += 1;
           else this.inflightRecoverySummaries += 1;
-          try {
-            await pollOne(record);
-          } finally {
+          const task = pollOne(record).finally(() => {
             this.inflightSummaryIds.delete(record.id);
+            if (this.inflightSummaryPromises.get(record.id) === task) {
+              this.inflightSummaryPromises.delete(record.id);
+            }
             if (isHealthyLane) this.inflightHealthySummaries = Math.max(0, this.inflightHealthySummaries - 1);
             else this.inflightRecoverySummaries = Math.max(0, this.inflightRecoverySummaries - 1);
-          }
+          });
+          this.inflightSummaryPromises.set(record.id, task);
+          await task;
         }
       };
       await Promise.all(Array.from({ length: workers }, () => runWorker()));
     };
 
-    await Promise.all([
-      runLane(healthyQueue, true),
-      runLane(recoveryQueue, false),
-    ]);
+    try {
+      await Promise.all([
+        runLane(healthyQueue, true),
+        runLane(recoveryQueue, false),
+        ...inflightToAwait,
+      ]);
+    } finally {
+      this.scheduleNextSummaryPoll();
+    }
   }
   readonly secrets: ConnectionSecretStore;
   constructor(homeDir: string, readonly identity: ConnectionIdentity, readonly ssh?: ConnectionSshConnector, private readonly resolveLocal?: (localSpaceId: string, target: ConnectionIdentity, signal: AbortSignal) => Promise<Omit<ConnectionTransport, 'id'>>, private readonly logger?: { warn(obj: Record<string, unknown>, msg: string): void }, readonly ccpTunnel?: CcpTunnelConnector) {
@@ -1172,6 +1327,7 @@ export class RemoteConnectionManager {
         await writePrivateFile(this.path, JSON.stringify(this.records));
         this.lastDiskPersistAt = Date.now();
         this.persistedSummaryRevision = Math.max(this.persistedSummaryRevision, revision);
+        this.noteSummaryScheduleDirty();
         for (const listener of this.changeListeners) listener({ reason: 'updated' });
       }
     });
@@ -1252,6 +1408,7 @@ export class RemoteConnectionManager {
       if (routesChanged) {
         this.summaryRevision += 1;
       }
+      this.noteSummaryScheduleDirty(id);
     }
     return routesChanged || bootChanged;
   }
@@ -1442,6 +1599,9 @@ export class RemoteConnectionManager {
         );
       }
       this.syncRecordCandidates(saved);
+      this.summaryBackoffMs.delete(saved.id);
+      this.lastSummaryAttempt.delete(saved.id);
+      this.noteSummaryScheduleDirty(saved.id);
       for (const listener of this.changeListeners) listener({ reason: reason ?? (existing === undefined ? 'created' : 'updated'), connection_id: saved.id });
       return { ...saved };
     });
@@ -1610,11 +1770,35 @@ export class RemoteConnectionManager {
     if (this.stopped) return leaseCount;
     return leaseCount + this.records.filter((r) => r.enabled && r.backgroundSummary && !['authentication_required', 'identity_changed'].includes(r.state)).length;
   }
+  interactiveActiveCount(): number {
+    const summarySignals = new Set<AbortSignal>();
+    for (const lease of this.summaryLeases.values()) summarySignals.add(lease.signal);
+    let count = 0;
+    for (const controllers of this.active.values()) {
+      for (const controller of controllers) {
+        if (summarySignals.has(controller.signal)) continue;
+        count += 1;
+      }
+    }
+    for (const controllers of this.bridgeActive.values()) count += controllers.size;
+    return count;
+  }
   async close(): Promise<void> {
     this.stopped = true;
-    if (this.summaryTimer !== undefined) clearInterval(this.summaryTimer);
-    if (this.wakeTimer !== undefined) clearInterval(this.wakeTimer);
-    if (this.netDebounceTimer !== undefined) clearTimeout(this.netDebounceTimer);
+    this.timersStarted = false;
+    if (this.summaryTimer !== undefined) {
+      clearTimeout(this.summaryTimer);
+      this.summaryTimer = undefined;
+    }
+    if (this.wakeTimer !== undefined) {
+      clearTimeout(this.wakeTimer);
+      this.wakeTimer = undefined;
+    }
+    if (this.netDebounceTimer !== undefined) {
+      clearTimeout(this.netDebounceTimer);
+      this.netDebounceTimer = undefined;
+    }
+    this.summaryBackoffMs.clear();
     for (const id of new Set([...this.active.keys(), ...this.bridgeActive.keys(), ...this.summaryLeases.keys()])) this.stop(id);
     this.verified.clear();
     this.failureStrikes.clear();
@@ -1697,8 +1881,10 @@ export class RemoteConnectionManager {
       }
       if (record.state !== nextState) {
         record.state = nextState;
+        this.noteSummaryScheduleDirty(id);
         void this.change(async () => undefined, { reason: 'state_changed', connection_id: id }).catch(() => {});
       } else if (previousState === 'offline' || previousState === 'reconnecting') {
+        this.noteSummaryScheduleDirty(id);
         void this.change(async () => undefined, { reason: 'state_changed', connection_id: id }).catch(() => {});
       }
       if (transportOverride === undefined) {
@@ -1735,6 +1921,9 @@ export class RemoteConnectionManager {
     record.retryAttempt = nextAttempt;
     record.nextRetryAt = now + computeReconnectDelayMs(nextAttempt - 1);
     record.lastError = error instanceof Error ? error.message : 'connection_failed';
+    this.summaryBackoffMs.delete(id);
+    this.scheduleNextSummaryPoll();
+    this.scheduleWakeCheck();
     if (previousState !== 'reconnecting') {
       void this.change(async () => undefined, { reason: 'state_changed', connection_id: id }).catch(() => {});
     }
@@ -1901,6 +2090,7 @@ export class RemoteConnectionManager {
     const reason = error instanceof Error ? error.message : 'connection_failed'; record.lastError = reason;
     record.state = error instanceof AdmissionError && error.reason === 'identity_changed' ? 'identity_changed'
       : error instanceof AdmissionError && error.status === 401 ? 'authentication_required' : 'offline';
+    this.summaryBackoffMs.delete(id);
     if (record.state !== 'offline') {
       delete record.nextRetryAt;
       evictPinnedAgent(record.endpoint, record.pinnedFingerprint);
@@ -1917,6 +2107,7 @@ export class RemoteConnectionManager {
     const changeEvent = record.state !== previousState
       ? { reason: 'state_changed' as const, connection_id: id }
       : undefined;
+    this.noteSummaryScheduleDirty(id);
     void this.change(async () => undefined, changeEvent).catch(() => {});
   }
   async forward(
@@ -2298,6 +2489,7 @@ export class RemoteConnectionManager {
       this.lastDiskPersistAt = Date.now();
       this.persistedSummaryRevision = Math.max(this.persistedSummaryRevision, revision);
       const resolved = typeof change === 'function' ? change(value) : change;
+      this.noteSummaryScheduleDirty(resolved?.connection_id);
       if (resolved !== undefined) {
         for (const listener of this.changeListeners) listener(resolved);
       }

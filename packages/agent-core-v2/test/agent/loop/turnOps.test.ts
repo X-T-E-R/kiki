@@ -15,6 +15,8 @@ import {
   TurnEnded,
   turnKey,
   TurnPrompt,
+  TurnSteer,
+  upgradeLegacyTurnCheckpoint,
   type TurnModelState,
 } from '#/agent/loop/turnOps';
 
@@ -225,5 +227,161 @@ describe('TurnEnded serialization', () => {
     };
     expect(turnKey.replayable.schema.safeParse(legacyCheckpoint).success).toBe(false);
     expect(turnKey.replayable.schema.safeParse({ ...legacyCheckpoint, openTurnIds: [] }).success).toBe(true);
+  });
+
+  it('strictly rejects legacy turn checkpoints lacking heldCancelledTurns or openTurnIds in schema', () => {
+    const legacyQuiescent = {
+      nextTurnId: 1194,
+      cancelledTurnIds: [],
+      anchorTurnIds: [],
+      lastEnded: { turnId: 1193, reason: 'completed' as const, durationMs: 100 },
+    };
+    expect(turnKey.replayable.schema.safeParse(legacyQuiescent).success).toBe(false);
+    expect(
+      turnKey.replayable.schema.safeParse({ ...legacyQuiescent, heldCancelledTurns: {} }).success,
+    ).toBe(false);
+    expect(
+      turnKey.replayable.schema.safeParse({ ...legacyQuiescent, openTurnIds: [] }).success,
+    ).toBe(false);
+  });
+
+  it('reconstructs exact heldCancelledTurns and openTurnIds from journal history for the cancelled-then-autonomous-compacted counterexample', async () => {
+    const records = [
+      new TurnPrompt({ turnId: 0, input: [], origin: { kind: 'user' } }).serialize(),
+      new TurnEnded({ turnId: 0, reason: 'cancelled' }).serialize(),
+      new TurnPrompt({ turnId: 1, input: [], origin: { kind: 'system_trigger', name: 'goal_continuation' } }).serialize(),
+      new TurnEnded({ turnId: 1, reason: 'completed' }).serialize(),
+      new ContextApplyCompaction({ summary: 'summary', compactedCount: 2 }).serialize(),
+    ];
+    const journal = Buffer.from(records.map((r) => JSON.stringify(r)).join('\n') + '\n', 'utf8');
+    const legacyRaw = {
+      nextTurnId: 2,
+      cancelledTurnIds: [],
+      anchorTurnIds: [],
+      lastEnded: { turnId: 1, reason: 'completed' as const },
+    };
+
+    const upgraded = await upgradeLegacyTurnCheckpoint(legacyRaw, {
+      offset: journal.byteLength,
+      readJournalRange: async (start, end) => journal.subarray(start, end),
+    });
+
+    expect(upgraded).toBeDefined();
+    expect(upgraded?.heldCancelledTurns).toEqual({ 0: true });
+    expect(upgraded?.openTurnIds).toEqual([]);
+    expect(turnKey.replayable.schema.safeParse(upgraded).success).toBe(true);
+  });
+
+  it('proves heldCancelledTurns from a suffix authorized-completion barrier without reading prior bytes and fails closed when no barrier exists', async () => {
+    const paddingPrefix = Buffer.from(`${JSON.stringify({ type: 'usage.recorded', pad: 'x'.repeat(1024) })}\n`.repeat(20), 'utf8');
+    const suffixRecords = [
+      new TurnPrompt({ turnId: 10, input: [], origin: { kind: 'task', taskId: 't10', status: 'completed', notificationId: 'n10' } }).serialize(),
+      new TurnSteer({ turnId: 10, input: [], origin: { kind: 'user' } }).serialize(),
+      new TurnEnded({ turnId: 10, reason: 'completed' }).serialize(),
+      new TurnPrompt({ turnId: 11, input: [], origin: { kind: 'user' } }).serialize(),
+      new TurnEnded({ turnId: 11, reason: 'cancelled' }).serialize(),
+      new TurnPrompt({ turnId: 12, input: [], origin: { kind: 'system_trigger', name: 'goal_continuation' } }).serialize(),
+      new TurnEnded({ turnId: 12, reason: 'completed' }).serialize(),
+      new ContextApplyCompaction({ summary: 's', compactedCount: 4 }).serialize(),
+    ];
+    const suffixBuf = Buffer.from(suffixRecords.map((r) => JSON.stringify(r)).join('\n') + '\n', 'utf8');
+    const fullBuf = Buffer.concat([paddingPrefix, suffixBuf]);
+    const legacyRaw = {
+      nextTurnId: 13,
+      cancelledTurnIds: [],
+      anchorTurnIds: [],
+      lastEnded: { turnId: 12, reason: 'completed' as const },
+    };
+
+    let readStart = fullBuf.byteLength;
+    const upgraded = await upgradeLegacyTurnCheckpoint(legacyRaw, {
+      offset: fullBuf.byteLength,
+      readJournalRange: async (start, end) => {
+        readStart = Math.min(readStart, start);
+        if (start === 0) return Buffer.concat([Buffer.from('{"type":"noise"}\n'), fullBuf.subarray(17, end)]);
+        return fullBuf.subarray(start, end);
+      },
+    });
+    expect(upgraded?.heldCancelledTurns).toEqual({ 11: true });
+    expect(upgraded?.openTurnIds).toEqual([]);
+
+    const unprovable = await upgradeLegacyTurnCheckpoint(legacyRaw, {
+      offset: 70 * 1024 * 1024,
+      readJournalRange: async (start, end) => Buffer.alloc(end - start, 0x0a),
+    });
+    expect(unprovable).toBeUndefined();
+  });
+
+  it.each([0, 5 * 1024 * 1024 + 128])('preserves recoveryTurnId across legacy turn checkpoint upgrade (prefixBytes=%i) so completing recovery clears prior open turns', async (prefixBytes) => {
+    const events = [
+      new TurnPrompt({ turnId: 0, input: [], origin: { kind: 'user' } }),
+      new TurnEnded({ turnId: 0, reason: 'completed' }),
+      new ContextApplyCompaction({ summary: 'compacted', compactedCount: 1 }),
+      new TurnPrompt({ turnId: 1, input: [], origin: { kind: 'user' } }),
+      new TurnPrompt({ turnId: 2, input: [], origin: { kind: 'system_trigger', name: 'interruption_recovery' } }),
+    ];
+    let canonical = turnKey.initial();
+    for (const ev of events) {
+      canonical = fold(canonical, ev);
+    }
+    expect(canonical.openTurnIds).toEqual([1, 2]);
+    expect(canonical.recoveryTurnId).toBe(2);
+
+    const legacyRaw = {
+      nextTurnId: canonical.nextTurnId,
+      cancelledTurnIds: [...canonical.cancelledTurnIds],
+      heldCancelledTurns: { ...canonical.heldCancelledTurns },
+      authorizedInputTurnId: canonical.authorizedInputTurnId,
+      anchorTurnIds: [...canonical.anchorTurnIds],
+      activeTurnIds: [...(canonical.activeTurnIds ?? [])],
+      lastEnded: canonical.lastEnded,
+    };
+
+    const suffixBuf = Buffer.from(events.map((ev) => JSON.stringify(ev.serialize())).join('\n') + '\n', 'utf8');
+    const padLine = Buffer.from(`${JSON.stringify({ type: 'usage.recorded', pad: 'x'.repeat(2048) })}\n`, 'utf8');
+    const padCount = prefixBytes === 0 ? 0 : Math.ceil(prefixBytes / padLine.byteLength);
+    const totalPrefixBytes = padCount * padLine.byteLength;
+    const totalOffset = totalPrefixBytes + suffixBuf.byteLength;
+
+    let minReadStart = totalOffset;
+    const upgraded = await upgradeLegacyTurnCheckpoint(legacyRaw, {
+      offset: totalOffset,
+      readJournalRange: async (start, end) => {
+        minReadStart = Math.min(minReadStart, start);
+        const out = Buffer.alloc(end - start);
+        let pos = start;
+        let outPos = 0;
+        if (pos < totalPrefixBytes) {
+          const prefixEnd = Math.min(end, totalPrefixBytes);
+          while (pos < prefixEnd) {
+            const lineOffset = pos % padLine.byteLength;
+            const take = Math.min(prefixEnd - pos, padLine.byteLength - lineOffset);
+            padLine.copy(out, outPos, lineOffset, lineOffset + take);
+            pos += take;
+            outPos += take;
+          }
+        }
+        if (pos < end) {
+          const suffixStart = pos - totalPrefixBytes;
+          const take = end - pos;
+          suffixBuf.copy(out, outPos, suffixStart, suffixStart + take);
+        }
+        return out;
+      },
+    });
+
+    expect(upgraded).toBeDefined();
+    if (prefixBytes > 0) {
+      expect(minReadStart).toBeGreaterThan(0);
+    }
+    expect(upgraded?.openTurnIds).toEqual([1, 2]);
+    expect(upgraded?.recoveryTurnId).toBe(2);
+
+    const canonicalAfterEnd = fold(canonical, new TurnEnded({ turnId: 2, reason: 'completed' }));
+    const upgradedAfterEnd = fold(upgraded!, new TurnEnded({ turnId: 2, reason: 'completed' }));
+    expect(upgradedAfterEnd.openTurnIds).toEqual([]);
+    expect(upgradedAfterEnd.recoveryTurnId).toBeUndefined();
+    expect(hasUnfinishedTurn(upgradedAfterEnd)).toBe(false);
+    expect(upgradedAfterEnd).toEqual(canonicalAfterEnd);
   });
 });

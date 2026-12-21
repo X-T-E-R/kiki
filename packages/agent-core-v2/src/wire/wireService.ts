@@ -19,7 +19,14 @@ import {
   type AppendLogSourceRevision,
   IAppendLogStore,
 } from '#/persistence/interface/appendLogStore';
-import { COLD_SEGMENT_HEAD_BYTES, coldManifestKey, logicalByteSize, readLogicalBytes } from '#/persistence/coldSegmentLog';
+import {
+  COLD_SEGMENT_HEAD_BYTES,
+  coldManifestKey,
+  logicalByteSize,
+  readLogicalBytes,
+  verifyColdSegments,
+  type ColdLogicalReadOptions,
+} from '#/persistence/coldSegmentLog';
 import { readJsonLinesAsync } from '#/persistence/jsonLines';
 import { IFileSystemStorageService, StorageError, StorageErrors, type StorageReadRange } from '#/persistence/interface/storage';
 import {
@@ -178,6 +185,7 @@ export class WireService extends Service implements IWireService {
 
   async seal(ownsFreshSessionLock?: () => boolean): Promise<void> {
     this.freshInitialization = undefined;
+    await verifyColdSegments(this.storage, this.wireScope, AGENT_WIRE_RECORD_KEY);
     let truncation: AppendLogTruncation | undefined;
     const generation = this.journalGeneration;
     const record = await this.readFirstRecord((info) => {
@@ -1243,17 +1251,20 @@ export class WireService extends Service implements IWireService {
 
   private async journalHeadHash(): Promise<string> {
     const hash = createHash('sha256');
-    for await (const chunk of this.journalBytes({
-      start: 0,
-      end: JOURNAL_HEAD_HASH_BYTES - 1,
-    })) {
+    for await (const chunk of this.journalBytes(
+      {
+        start: 0,
+        end: JOURNAL_HEAD_HASH_BYTES - 1,
+      },
+      { verifyAllSegments: true },
+    )) {
       hash.update(chunk);
     }
     return hash.digest('hex').slice(0, JOURNAL_HEAD_HASH_HEX_LENGTH);
   }
 
-  private journalBytes(range?: StorageReadRange): AsyncIterable<Uint8Array> {
-    return readLogicalBytes(this.storage, this.wireScope, AGENT_WIRE_RECORD_KEY, range);
+  private journalBytes(range?: StorageReadRange, options?: ColdLogicalReadOptions): AsyncIterable<Uint8Array> {
+    return readLogicalBytes(this.storage, this.wireScope, AGENT_WIRE_RECORD_KEY, range, options);
   }
 
   private journalSize(): Promise<number | undefined> {

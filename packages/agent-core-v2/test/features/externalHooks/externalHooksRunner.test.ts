@@ -1,5 +1,7 @@
 import { realpathSync } from 'node:fs';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 import type { ILogService } from '#/_base/log/log';
 import type { ContentPart } from '#/kosong/contract/message';
@@ -239,7 +241,7 @@ describe('ExternalHooksRunnerService', () => {
 
     const results = await runner.trigger('Stop', { inputData: {} });
     expect(results).toHaveLength(2);
-    expect(new Set(results.map((result) => result.stdout?.replace(/\r\n/g, '\n').trim()))).toEqual(
+    expect(new Set(results.map((result) => result.stdout?.replaceAll(/\r\n/g, '\n').trim()))).toEqual(
       new Set([realpathSync(process.cwd()), realpathSync(tmpdir())]),
     );
   });
@@ -573,6 +575,117 @@ describe('ExternalHooksRunnerService', () => {
       ).resolves.toEqual([]);
     } finally {
       await runner.dispose();
+    }
+  });
+
+  it('short-circuits unmatched hooks before workspace lookup, usage check, or directory resolution', async () => {
+    const sessionLookup = vi.fn(async () => ({ workspaceId: 'ws-1' }));
+    const usageAllows = vi.fn(async () => true);
+    const getDirectories = vi.fn(() => ({ cwd: '/tmp', processCwd: '/tmp' }));
+    const runner = makeHookRunner([], {
+      pluginHooks: [
+        { pluginId: 'guard', event: 'PreToolUse', matcher: 'Bash', command: nodeCommand('process.exit(0);'), timeout: 5 },
+      ],
+      usage: { enabled: () => true, allows: usageAllows } as unknown as IPluginUsageService,
+      sessions: { get: sessionLookup } as unknown as ISessionIndex,
+    });
+    try {
+      const results = await runner.trigger('PreToolUse', {
+        sessionId: 'session-1',
+        matcherValue: 'Read',
+        getDirectories,
+      });
+      expect(results).toEqual([]);
+      expect(sessionLookup).not.toHaveBeenCalled();
+      expect(usageAllows).not.toHaveBeenCalled();
+      expect(getDirectories).not.toHaveBeenCalled();
+    } finally {
+      await runner.dispose();
+    }
+  });
+
+  it('projects whitelist-only hook warning diagnostics without leaking command arguments', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'kiki-hook-pos-'));
+    await writeFile(join(dir, 'check'), 'process.exit(1);\n');
+    const warn = vi.fn();
+    const runner = makeHookRunner([], {
+      cwd: dir,
+      pluginHooks: [
+        {
+          pluginId: 'diag-plugin',
+          event: 'PostToolUse',
+          matcher: 'Bash',
+          command: `${nodeCommand('process.exit(1);')} -- --token example_token`,
+          timeout: 5,
+        },
+        {
+          pluginId: 'missing-plugin',
+          event: 'PostToolUse',
+          matcher: 'Edit',
+          command: 'nonexistent-hook-cli-xyz --password example_password',
+          timeout: 5,
+        },
+        {
+          pluginId: 'pos-plugin',
+          event: 'PreToolUse',
+          matcher: 'Read',
+          command: 'node check confidential-example.py',
+          cwd: dir,
+          timeout: 5,
+        },
+      ],
+      log: { warn, info: vi.fn(), debug: vi.fn(), error: vi.fn(), trace: vi.fn() } as unknown as ILogService,
+    });
+    try {
+      const bashResults = await runner.trigger('PostToolUse', { matcherValue: 'Bash' });
+      expect(bashResults).toHaveLength(1);
+      const editResults = await runner.trigger('PostToolUse', { matcherValue: 'Edit' });
+      expect(editResults).toHaveLength(1);
+      const readResults = await runner.trigger('PreToolUse', { matcherValue: 'Read' });
+      expect(readResults).toHaveLength(1);
+
+      expect(warn).toHaveBeenCalledWith(
+        'PostToolUse hook failed; failing open',
+        expect.objectContaining({
+          event: 'PostToolUse',
+          pluginId: 'diag-plugin',
+          hookId: expect.stringMatching(/^diag-plugin:hook#[0-9a-f]{8}$/),
+          stage: 'exit',
+          exitCode: 1,
+          durationMs: expect.any(Number),
+        }),
+      );
+      expect(warn).toHaveBeenCalledWith(
+        'PostToolUse hook failed; failing open',
+        expect.objectContaining({
+          event: 'PostToolUse',
+          pluginId: 'missing-plugin',
+          hookId: expect.stringMatching(/^missing-plugin:hook#[0-9a-f]{8}$/),
+        }),
+      );
+      expect(warn).toHaveBeenCalledWith(
+        'PreToolUse hook failed; failing open',
+        expect.objectContaining({
+          event: 'PreToolUse',
+          pluginId: 'pos-plugin',
+          hookId: expect.stringMatching(/^pos-plugin:hook#[0-9a-f]{8}$/),
+          stage: 'exit',
+          exitCode: 1,
+        }),
+      );
+      const serializedCalls = JSON.stringify(warn.mock.calls);
+      expect(serializedCalls).not.toContain('example_token');
+      expect(serializedCalls).not.toContain('example_password');
+      expect(serializedCalls).not.toContain('confidential-example.py');
+      expect(serializedCalls).not.toContain('--token');
+      expect(serializedCalls).not.toContain('--password');
+      for (const [, payload] of warn.mock.calls) {
+        expect(payload).not.toHaveProperty('command');
+        expect(payload).not.toHaveProperty('reason');
+      }
+    } finally {
+      await runner.dispose();
+      await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
   });
 });

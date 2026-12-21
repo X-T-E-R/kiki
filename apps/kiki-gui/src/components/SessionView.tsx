@@ -6,7 +6,7 @@
  */
 
 import { randomUuid } from '@kiki/session-core/util';
-import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
+import { lazy, memo, Suspense, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { Popover } from '@base-ui/react/popover';
 import { replaceEqualDeep, useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query';
@@ -3299,6 +3299,7 @@ const SessionWorkspace = memo(function SessionWorkspace({
       return undefined;
     },
     getNextPageParam: (page) => page.has_more ? page.next_cursor : undefined,
+    staleTime: 30_000,
     enabled: embedMode === null,
     refetchInterval: (query) =>
       wsStatus === 'open'
@@ -5798,6 +5799,7 @@ boundExecution,
             needsYou={composerNeedsYou}
             statusNotice={composerStatusNotice}
             engine={composerEngine}
+            secondaryQueriesReady={state.loaded || state.transcriptReady}
           />
         </ContextBreakdownProvider>
       ),
@@ -5808,6 +5810,7 @@ boundExecution,
     selectedAgentId,
     seatPhase,
     state.loaded,
+    state.transcriptReady,
     state.resyncing,
     state.resyncFailed,
     state.contextBreakdown,
@@ -6050,10 +6053,12 @@ boundExecution,
     state, timelineState, sessionSendReady, handleResyncRetry, showRecoveryHoldBar, recoveryHoldCount, recoveryPending,
     handleRecoveryConfirm, handleClearQueue, locale, handleRestoreArchivedSession, t, handleRefreshSessionSaved,
   ]);
+  const deferredRailState = useDeferredValue(state);
+  const deferredRailForest = useDeferredValue(forest);
   const mainRailNode = useMemo(() => (
     controller !== null && railOpen ? (
       <WorkspaceInspector
-        controller={controller} sessionState={state} state={state} forest={forest} className="app-rail open"
+        controller={controller} sessionState={deferredRailState} state={deferredRailState} forest={deferredRailForest} className="app-rail open"
         surfaceAgentId={MAIN_AGENT_ID} focusedAgentId={focusedAgentId}
         onCancelTask={handleCancelTask} onStopAgentTask={stopAgentTask}
         onOpenSubagent={openAgent} onClose={closeRail}
@@ -6064,7 +6069,7 @@ boundExecution,
       />
     ) : null
   ), [
-    controller, railOpen, state, forest, focusedAgentId,
+    controller, railOpen, deferredRailState, deferredRailForest, focusedAgentId,
     handleCancelTask, stopAgentTask, openAgent, closeRail, inspectSurface, openFileInPreview,
     reviewPending, searchSubagents, trayItems, mainTimelineActions.resolveApproval,
   ]);

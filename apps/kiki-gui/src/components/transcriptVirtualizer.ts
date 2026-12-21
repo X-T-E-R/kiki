@@ -84,6 +84,10 @@ function markTranscriptScrolling(scroll: HTMLElement | null): void {
   if (scroll !== null) activeScrollUntil.set(scroll, performance.now() + 160);
 }
 
+function isTranscriptScrolling(scroll: HTMLElement | null): boolean {
+  return scroll !== null && (activeScrollUntil.get(scroll) ?? 0) > performance.now();
+}
+
 function hasLiveResizeObserver(instance: TranscriptVirtualizer, element?: Element | null): boolean {
   const win = instance.targetWindow
     ?? instance.scrollElement?.ownerDocument?.defaultView
@@ -175,6 +179,7 @@ export function measureTranscriptRow(
         instance.itemSizeCache.set(rawKey, size);
       }
       provisionalRowKeys.get(instance)?.delete(rawKey);
+      if (cached !== undefined) return cached;
     }
   }
   if (size > 0) return size;
@@ -360,12 +365,52 @@ export function installTranscriptAnchoring(
   let pendingProseResizeKey: VirtualItem['key'] | undefined;
   let pendingAboveResizeDelta = 0;
   let anchorRaf: number | undefined;
+  let textRangeTimer: ReturnType<typeof setTimeout> | undefined;
+  let scrollSettleTimer: ReturnType<typeof setTimeout> | undefined;
 
   const cancelAnchorRaf = () => {
     if (anchorRaf !== undefined && typeof cancelAnimationFrame === 'function') {
       cancelAnimationFrame(anchorRaf);
       anchorRaf = undefined;
     }
+  };
+
+  const cancelTextRangeTimer = () => {
+    if (textRangeTimer !== undefined) {
+      clearTimeout(textRangeTimer);
+      textRangeTimer = undefined;
+    }
+  };
+
+  const cancelScrollSettleTimer = () => {
+    if (scrollSettleTimer !== undefined) {
+      clearTimeout(scrollSettleTimer);
+      scrollSettleTimer = undefined;
+    }
+  };
+
+  const scheduleDeferredTextRangeCapture = () => {
+    cancelTextRangeTimer();
+    if (disposed || anchor === undefined || anchor.textRange !== undefined) return;
+    const captured = anchor;
+    textRangeTimer = setTimeout(() => {
+      textRangeTimer = undefined;
+      if (
+        disposed ||
+        anchor !== captured ||
+        anchor.textRange !== undefined ||
+        stick.isFollowing() ||
+        scroll === null ||
+        !scroll.isConnected ||
+        !anchor.row.isConnected ||
+        scroll.clientHeight <= 0
+      ) {
+        return;
+      }
+      const target = anchor.prose !== undefined && anchor.prose.isConnected ? anchor.prose : anchor.row;
+      const viewportRect = scroll.getBoundingClientRect();
+      anchor.textRange = captureTextRangeAnchor(target, viewportRect.top, viewportRect.bottom, cssZoomFactor());
+    }, 120);
   };
 
   const cancelWidthReflowFreeze = () => {
@@ -375,7 +420,9 @@ export function installTranscriptAnchoring(
     widthReflowFreeze = undefined;
   };
 
-  const captureProseAnchor = () => {
+  const captureProseAnchor = (captureOptions?: { readonly includeTextRange?: boolean }) => {
+    cancelScrollSettleTimer();
+    cancelTextRangeTimer();
     anchor = undefined;
     pendingAboveResizeDelta = 0;
     if (
@@ -413,26 +460,34 @@ export function installTranscriptAnchoring(
     }
     if (bestRow === undefined) return;
     const { key, row, box } = bestRow;
-    const prose = [...row.querySelectorAll<HTMLElement>(PROSE_ANCHOR_SELECTOR)].find((element) => {
+    let prose: HTMLElement | undefined;
+    let proseRect: DOMRect | undefined;
+    for (const element of row.querySelectorAll<HTMLElement>(PROSE_ANCHOR_SELECTOR)) {
+      if (element.textContent === '') continue;
       const rect = element.getBoundingClientRect();
-      return (
-        element.textContent !== '' &&
-        rect.height > 0 &&
-        rect.bottom > viewportRect.top &&
-        rect.top < viewportRect.bottom
-      );
-    });
-    const textRange = captureTextRangeAnchor(prose ?? row, viewportRect.top, viewportRect.bottom, zoom);
+      if (rect.height > 0 && rect.bottom > viewportRect.top && rect.top < viewportRect.bottom) {
+        prose = element;
+        proseRect = rect;
+        break;
+      }
+    }
+    const includeTextRange = captureOptions?.includeTextRange !== false;
+    const textRange = includeTextRange
+      ? captureTextRangeAnchor(prose ?? row, viewportRect.top, viewportRect.bottom, zoom)
+      : undefined;
     anchor = {
       key,
       row,
       prose,
-      inset: prose === undefined ? 0 : (prose.getBoundingClientRect().top - box.top) / zoom,
-      proseScreenOffset: prose === undefined ? undefined : (prose.getBoundingClientRect().top - viewportRect.top) / zoom,
+      inset: proseRect === undefined ? 0 : (proseRect.top - box.top) / zoom,
+      proseScreenOffset: proseRect === undefined ? undefined : (proseRect.top - viewportRect.top) / zoom,
       rowScreenOffset: (box.top - viewportRect.top) / zoom,
       textRange,
       scrollTop: scroll.scrollTop,
     };
+    if (!includeTextRange) {
+      scheduleDeferredTextRangeCapture();
+    }
   };
 
   const reconcileWidthReflowAnchor = (): number => {
@@ -540,6 +595,31 @@ export function installTranscriptAnchoring(
     });
   };
 
+  const scheduleSettledAnchorCapture = () => {
+    cancelScrollSettleTimer();
+    cancelAnchorRaf();
+    if (disposed) return;
+    scrollSettleTimer = setTimeout(() => {
+      scrollSettleTimer = undefined;
+      if (disposed || stick.isFollowing()) return;
+      captureProseAnchor({ includeTextRange: true });
+      scheduleFallbackAnchorCapture();
+    }, 120);
+  };
+
+  const handleScrollEnd = () => {
+    if (disposed || scrollSettleTimer === undefined) return;
+    cancelScrollSettleTimer();
+    if (!stick.isFollowing()) {
+      captureProseAnchor({ includeTextRange: true });
+      scheduleFallbackAnchorCapture();
+    }
+  };
+  const liveRo = hasLiveResizeObserver(instance, scroll);
+  if (liveRo) {
+    scroll?.addEventListener('scrollend', handleScrollEnd, { passive: true });
+  }
+
   const handleNavigation = (nav: TimelineNavigation) => {
     if (disposed) return;
     if (ownsViewport) {
@@ -603,11 +683,20 @@ export function installTranscriptAnchoring(
         }
         return;
       }
-      // Capture immediately on scroll delivery (no 120ms blind window) so a
-      // late-loading image arriving right after scroll input stays anchored.
-      captureProseAnchor();
-      // If the spanning row was not mounted yet during a fast jump, retry once
-      // on the next animation frame without overwriting an already-valid anchor.
+      if (liveRo) {
+        // Under live ResizeObserver (real browsers), never force synchronous
+        // clientHeight / DOMRect / querySelectorAll walks inside the scroll
+        // event hot path. Invalidate the stale anchor and capture once scrolling
+        // settles (scrollend or 120ms idle) or on demand before a width reflow.
+        cancelTextRangeTimer();
+        anchor = undefined;
+        pendingProseResizeKey = undefined;
+        scheduleSettledAnchorCapture();
+        return;
+      }
+      // In non-RO environments (jsdom tests), capture the lightweight row/prose
+      // anchor immediately while deferring TreeWalker text-range sampling.
+      captureProseAnchor({ includeTextRange: false });
       scheduleFallbackAnchorCapture();
     }
   };
@@ -656,6 +745,13 @@ export function installTranscriptAnchoring(
   const unsubNav = viewport?.subscribe(handleNavigation);
   const unsubFollowReleased = viewport?.onFollowReleased(() => {
     if (disposed) return;
+    if (liveRo && isTranscriptScrolling(scroll)) {
+      cancelTextRangeTimer();
+      anchor = undefined;
+      pendingProseResizeKey = undefined;
+      scheduleSettledAnchorCapture();
+      return;
+    }
     captureProseAnchor();
     scheduleFallbackAnchorCapture();
   });
@@ -737,9 +833,22 @@ export function installTranscriptAnchoring(
       stick.isFollowing() ||
       scroll === null ||
       instance.scrollElement !== scroll ||
-      !scroll.isConnected ||
-      scroll.clientHeight <= 0
+      !scroll.isConnected
     ) {
+      return 0;
+    }
+    // Fast pure-JS exit before touching `scroll.clientHeight` or `scroll.scrollTop`:
+    // during ordinary scroll frames where neither the anchored prose row nor any
+    // row above it resized (and no programmatic resize write is pending),
+    // compensation is a no-op and must not trigger a synchronous forced layout.
+    if (
+      resizedKey === undefined &&
+      aboveResizeDelta === 0 &&
+      !(viewport?.hasPendingProgrammaticResize?.() ?? false)
+    ) {
+      return 0;
+    }
+    if ((instance.scrollRect?.height ?? 0) <= 0 && scroll.clientHeight <= 0) {
       return 0;
     }
     const atCapturedScrollTop = Math.abs(scroll.scrollTop - anchor.scrollTop) <= 0.5;
@@ -789,7 +898,12 @@ export function installTranscriptAnchoring(
       if (disposed) return;
       disposed = true;
       cancelAnchorRaf();
+      cancelTextRangeTimer();
+      cancelScrollSettleTimer();
       cancelWidthReflowFreeze();
+      if (liveRo) {
+        scroll?.removeEventListener('scrollend', handleScrollEnd);
+      }
       ownerWindow?.removeEventListener('resize', handleWindowResize);
       unsubNav?.();
       unsubFollowReleased?.();
@@ -896,6 +1010,16 @@ export function observeRowMutations(
   };
 }
 
+export interface ReconcileMountedRowsOptions {
+  /**
+   * When true and a native `ResizeObserver` is active, skip forced synchronous
+   * measurement during active scrolling so TanStack's native post-layout
+   * pre-paint `ResizeObserver` batch owns newly mounted rows without mid-frame
+   * layout thrashing.
+   */
+  readonly deferWhileScrolling?: boolean;
+}
+
 /**
  * Re-read connected mounted rows (or a mutated subset) in a single read pass
  * before applying batched virtualizer resizes so DOM writes never interleave
@@ -904,34 +1028,26 @@ export function observeRowMutations(
 export function reconcileMountedRows(
   instance: TranscriptVirtualizer,
   subset?: readonly HTMLDivElement[],
+  options?: ReconcileMountedRowsOptions,
 ): boolean {
   const scroll = instance.scrollElement;
   if (scroll instanceof HTMLElement && !scroll.isConnected) return false;
   const liveRo = hasLiveResizeObserver(instance, scroll);
+  if (
+    options?.deferWhileScrolling === true &&
+    liveRo &&
+    subset === undefined &&
+    (instance.isScrolling || isTranscriptScrolling(scroll))
+  ) {
+    return false;
+  }
   const provisional = provisionalRowKeys.get(instance);
-  if (scroll instanceof HTMLElement && scroll.clientHeight === 0) return false;
-  const updates: { index: number; key: VirtualItem['key']; size: number }[] = [];
-  const collectRow = (
-    element: HTMLDivElement,
-    index: number,
-    key: VirtualItem['key'],
-    cached: number | undefined,
-  ) => {
-    const size = readRowHeight(element);
-    if (size <= 0) return;
-    const baseline = cached ?? instance.measurementsCache?.[index]?.size ?? instance.options.estimateSize(index);
-    if (Math.abs(baseline - size) > 0.5) {
-      updates.push({ index, key, size });
-      return;
-    }
-    // TanStack's `resizeItem` skips `itemSizeCache.set` when `delta === 0`;
-    // record exact-estimate measurements directly so steady-state commits never
-    // re-read layout or misclassify later expansions as `firstMeasure: true`.
-    if (cached === undefined) {
-      instance.itemSizeCache.set(key, size);
-    }
-    provisional?.delete(key);
-  };
+  const candidates: {
+    element: HTMLDivElement;
+    index: number;
+    key: VirtualItem['key'];
+    cached: number | undefined;
+  }[] = [];
   if (subset !== undefined) {
     for (const element of subset) {
       if (!element.isConnected) continue;
@@ -940,7 +1056,7 @@ export function reconcileMountedRows(
       const key = instance.options.getItemKey(index);
       const domKey = element.dataset['rowKey'];
       if (domKey !== undefined && domKey !== String(key)) continue;
-      collectRow(element, index, key, instance.itemSizeCache.get(key));
+      candidates.push({ element, index, key, cached: instance.itemSizeCache.get(key) });
     }
   } else {
     for (const [key, element] of instance.elementsCache) {
@@ -954,22 +1070,51 @@ export function reconcileMountedRows(
       // measured row; skip already-measured rows so only newly mounted unmeasured
       // or provisional rows are measured in a single batched pre-paint read pass.
       if (liveRo && cached !== undefined && !(provisional?.has(key) ?? false)) continue;
-      collectRow(element, index, key, cached);
+      candidates.push({ element, index, key, cached });
     }
+  }
+  if (candidates.length === 0) return false;
+  if (scroll instanceof HTMLElement && scroll.clientHeight === 0) return false;
+  const updates: { index: number; key: VirtualItem['key']; size: number }[] = [];
+  for (const { element, index, key, cached } of candidates) {
+    const size = readRowHeight(element);
+    if (size <= 0) continue;
+    const baseline = cached ?? instance.measurementsCache?.[index]?.size ?? instance.options.estimateSize(index);
+    if (Math.abs(baseline - size) > 0.5) {
+      updates.push({ index, key, size });
+      continue;
+    }
+    // TanStack's `resizeItem` skips `itemSizeCache.set` when `delta === 0`;
+    // record exact-estimate measurements directly so steady-state commits never
+    // re-read layout or misclassify later expansions as `firstMeasure: true`.
+    if (cached === undefined) {
+      instance.itemSizeCache.set(key, size);
+    }
+    provisional?.delete(key);
   }
   if (updates.length > 0) {
     if (updates.length > 1) {
       updates.sort((left, right) => left.index - right.index);
-    }
-    if (updates.length > 1) {
-      // Suppress intermediate `onChange` notifications so `Transcript`'s
-      // `onChange` (which writes `list.style.height` and reads `scrollHeight`)
-      // runs once for the entire reconciled batch instead of N interleaved layouts.
+      // Suppress intermediate `onChange` notifications and coalesce multiple
+      // `scrollToFn` adjustments across newly mounted rows into at most ONE
+      // merged scrollTop write + ONE height sync before paint.
       const savedOnChange = instance.options.onChange;
+      const savedScrollToFn = instance.options.scrollToFn;
+      let initialScrollOffset: number | undefined;
+      let totalScrollAdjustments = 0;
+      let lastScrollBehavior: ScrollBehavior | undefined;
       instance.options.onChange = () => {};
+      instance.options.scrollToFn = (offset, scrollOptions) => {
+        if (initialScrollOffset === undefined) {
+          initialScrollOffset = offset;
+        }
+        totalScrollAdjustments += scrollOptions.adjustments ?? 0;
+        if (scrollOptions.behavior !== undefined) {
+          lastScrollBehavior = scrollOptions.behavior;
+        }
+      };
       try {
-        for (let i = 0; i < updates.length - 1; i += 1) {
-          const update = updates[i]!;
+        for (const update of updates) {
           const prevOffset = instance.scrollOffset ?? 0;
           instance.resizeItem(update.index, update.size);
           if (!instance.itemSizeCache.has(update.key)) {
@@ -988,13 +1133,20 @@ export function reconcileMountedRows(
         } else {
           delete (instance.options as { onChange?: unknown }).onChange;
         }
+        if (savedScrollToFn !== undefined) {
+          instance.options.scrollToFn = savedScrollToFn;
+        } else {
+          delete (instance.options as { scrollToFn?: unknown }).scrollToFn;
+        }
       }
-      const last = updates.at(-1)!;
-      instance.resizeItem(last.index, last.size);
-      if (!instance.itemSizeCache.has(last.key)) {
-        instance.itemSizeCache.set(last.key, last.size);
+      if (initialScrollOffset !== undefined && Math.abs(totalScrollAdjustments) > 0.5) {
+        savedScrollToFn?.(
+          initialScrollOffset,
+          { adjustments: totalScrollAdjustments, behavior: lastScrollBehavior },
+          instance,
+        );
       }
-      provisional?.delete(last.key);
+      savedOnChange?.(instance, false);
     } else {
       const only = updates[0]!;
       instance.resizeItem(only.index, only.size);

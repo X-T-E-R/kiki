@@ -254,6 +254,7 @@ import { Markdown } from './Markdown';
 import { AgentRefResolutionProvider } from './AgentRefChip';
 import { RenderedImageScope, useRenderedImageTargets } from './markdown/renderedImages';
 import { MediaPart, MediaPartList, useActiveDraftKey, type MediaFailureKind } from './mediaParts';
+import { mediaOutcomeKey } from './imageActions';
 import { basenameOf, extractToolOutputMedia, toolResultMedia, type MediaRef } from '@kiki/session-core/composer/media';
 import { matchesMediaRef } from './mediaGallery';
 import { MediaGalleryOrder, useMediaPreview } from './mediaPreviewContext';
@@ -334,6 +335,39 @@ const PresenceLine = lazyComponent(() => import('./message/MessageTimelineRows')
 const InboundCommRow = lazyComponent(() => import('./timeline/TimelineCommRow').then((m) => m.InboundCommRow));
 const MessageInboundCommRow = lazyComponent(() => import('./timeline/TimelineCommRow').then((m) => m.MessageInboundCommRow));
 const MessageOutboundToolCommRow = lazyComponent(() => import('./timeline/TimelineCommRow').then((m) => m.MessageOutboundToolCommRow));
+
+let coreTimelineRowModulesPreloaded = false;
+function preloadCoreTimelineRowModules(): void {
+  if (coreTimelineRowModulesPreloaded) return;
+  coreTimelineRowModulesPreloaded = true;
+  void SubagentGroupRow.preload();
+  void SubagentEndedRow.preload();
+  void SubagentCard.preload();
+  void SubagentEventRow.preload();
+  void ShellMessage.preload();
+  void SystemReminderMessage.preload();
+  void PlainSystemMessage.preload();
+  void SkillMessage.preload();
+  void Notice.preload();
+  void ToolCard.preload();
+  void ExecutorNoteRow.preload();
+  void TurnExecutionBadge.preload();
+  void InboundCommRow.preload();
+  void MessageInboundCommRow.preload();
+  void MessageOutboundToolCommRow.preload();
+  void ExternalTextRow.preload();
+  void KikiHookRow.preload();
+  void BridgedOriginRow.preload();
+  void ModelSwitchNotice.preload();
+  void TimelineErrorCallout.preload();
+  void PeerThreadSource.preload();
+  void MessageRow.preload();
+  void SpeakerHead.preload();
+  void ActivitySummaryRow.preload();
+  void HandoffRow.preload();
+  void OutcomeLine.preload();
+  void PresenceLine.preload();
+}
 
 if (import.meta.env.MODE === 'test') {
   await Promise.all([
@@ -2659,6 +2693,35 @@ type TranscriptRowProps = {
  * only the row whose block actually changed.
  */
 const TRANSCRIPT_MEDIA_STRIP_MAX = 6;
+const STRIP_MEDIA_FAILURE_CACHE_MAX = 512;
+const STRIP_MEDIA_FAILURE_CACHE = new Map<string, MediaFailureKind>();
+
+function stripMediaFailureCacheKey(sessionId: string | undefined, entry: { readonly key: string; readonly item: MediaRef }): string | undefined {
+  if (sessionId === undefined || sessionId === '') return undefined;
+  const identity = mediaOutcomeKey({
+    sessionId,
+    url: entry.item.url,
+    fileId: entry.item.fileId,
+    path: entry.item.path,
+  }) ?? entry.key;
+  return `${sessionId}\0${identity}`;
+}
+
+function rememberPermanentStripFailure(cacheKey: string | undefined, kind: MediaFailureKind): void {
+  // Only cache provably permanent missing local/session files (`missing`).
+  // Never freeze ambiguous `img.onerror` (`decode`) or `transient` failures
+  // across remounts or across sessions.
+  if (cacheKey === undefined || kind !== 'missing') return;
+  if (STRIP_MEDIA_FAILURE_CACHE.has(cacheKey)) {
+    STRIP_MEDIA_FAILURE_CACHE.set(cacheKey, kind);
+    return;
+  }
+  if (STRIP_MEDIA_FAILURE_CACHE.size >= STRIP_MEDIA_FAILURE_CACHE_MAX) {
+    const oldest = STRIP_MEDIA_FAILURE_CACHE.keys().next().value;
+    if (oldest !== undefined) STRIP_MEDIA_FAILURE_CACHE.delete(oldest);
+  }
+  STRIP_MEDIA_FAILURE_CACHE.set(cacheKey, kind);
+}
 
 function mediaRunEntries(run: MediaRun, agentId: string) {
   return run.members.flatMap((tool) => {
@@ -2690,10 +2753,20 @@ const TranscriptMediaRunRow = memo(function TranscriptMediaRunRow({
   superseded?: boolean;
 }) {
   const { t, tp, locale } = useI18n();
-  const [stripFailures, setStripFailures] = useState<Readonly<Record<string, MediaFailureKind>>>({});
+  const previewSessionId = useMediaPreview()?.sessionId;
   const items = mediaRunEntries(run, agentId);
   const latest = run.latest;
   const shown = latest ? items : items.slice(0, TRANSCRIPT_MEDIA_STRIP_MAX);
+  const [stripFailures, setStripFailures] = useState<Readonly<Record<string, MediaFailureKind>>>(() => {
+    if (latest || previewSessionId === undefined || previewSessionId === '') return {};
+    const initial: Record<string, MediaFailureKind> = {};
+    for (const entry of shown) {
+      const cacheKey = stripMediaFailureCacheKey(previewSessionId, entry);
+      const cached = cacheKey === undefined ? undefined : STRIP_MEDIA_FAILURE_CACHE.get(cacheKey);
+      if (cached !== undefined) initial[entry.key] = cached;
+    }
+    return initial;
+  });
   const more = items.length - shown.length;
   const names = items.map((entry) => entry.name).join(', ');
   const failed = run.members.some((tool) => tool.status === 'error' || tool.isError === true);
@@ -2747,6 +2820,7 @@ const TranscriptMediaRunRow = memo(function TranscriptMediaRunRow({
                 size={latest ? 'preview' : 'strip'}
                 galleryIndex={entry.index}
                 onStripFailure={!latest ? (kind) => {
+                  rememberPermanentStripFailure(stripMediaFailureCacheKey(previewSessionId, entry), kind);
                   setStripFailures((prev) => (prev[entry.key] === kind ? prev : { ...prev, [entry.key]: kind }));
                 } : undefined}
               />
@@ -4278,9 +4352,25 @@ const TranscriptBody = memo(function TranscriptBody({
     },
     onViewportWidthResize: handleViewportWidthResize,
     onAnchorChanged: (instance, following) => {
-      viewportAnchorRef.current = captureTranscriptAnchor(instance, false, virtualNodesRef.current, following);
+      const modelAnchor = captureTranscriptAnchor(instance, false, virtualNodesRef.current, following);
+      viewportAnchorRef.current = modelAnchor;
       const el = scrollRef.current;
       if (el !== null && el.isConnected && instance.scrollElement === el) {
+        if (instance.isScrolling) {
+          // Avoid per-frame querySelectorAll + getBoundingClientRect() walks
+          // during active scrolling; refresh exact DOM anchor once scroll settles.
+          navViewportAnchorRef.current = modelAnchor;
+          const cachedHeight = instance.scrollRect?.height ?? 0;
+          if (cachedHeight > 0) {
+            lastLaidOutScrollTopRef.current = instance.scrollOffset ?? el.scrollTop;
+            const cachedWidth = instance.scrollRect?.width ?? 0;
+            if (cachedWidth > 0) {
+              viewportWidthRef.current = cachedWidth;
+              lastLaidOutViewportWidthRef.current = cachedWidth;
+            }
+          }
+          return;
+        }
         navViewportAnchorRef.current = captureTranscriptAnchor(instance, true, virtualNodesRef.current, following);
         if (el.clientHeight > 0) {
           lastLaidOutScrollTopRef.current = el.scrollTop;
@@ -4460,6 +4550,9 @@ const TranscriptBody = memo(function TranscriptBody({
     }
   }, [virtualizer]);
   useEffect(() => {
+    preloadCoreTimelineRowModules();
+  }, []);
+  useEffect(() => {
     activeTranscriptMedia.updateVisibleRange(virtualizer.range);
   }, [activeTranscriptMedia.updateVisibleRange, virtualizer.range?.startIndex, virtualizer.range?.endIndex]);
 
@@ -4541,6 +4634,9 @@ const TranscriptBody = memo(function TranscriptBody({
   useLayoutEffect(() => {
     if (!loaded || loadError !== undefined || !visible || scrollRef.current === null) return;
     const scroll = scrollRef.current;
+    // Measure only newly mounted unmeasured/provisional rows once before paint
+    // with batched scrollTop compensation so flex-col never paints a torn frame;
+    // already-measured rows are skipped in O(1) with zero layout reads.
     reconcileMountedRows(virtualizer);
     syncContentHeight(virtualizer);
     // Re-sync the frozen width-reflow reading anchor (or pending intra-row prose
@@ -4740,7 +4836,7 @@ const TranscriptBody = memo(function TranscriptBody({
       if (mediaFrame !== null) return;
       mediaFrame = requestAnimationFrame(() => {
         mediaFrame = null;
-        if (element.isConnected) reconcileMountedRows(virtualizer);
+        if (element.isConnected) reconcileMountedRows(virtualizer, undefined, { deferWhileScrolling: true });
       });
     };
     element.addEventListener('load', onMediaSettled, true);
@@ -4806,7 +4902,16 @@ const TranscriptBody = memo(function TranscriptBody({
   useLayoutEffect(() => {
     if (!loaded || loadError !== undefined || !visible || scrollElement === null || scrollRef.current === null) return;
     const scroll = scrollRef.current;
-    const actualWidth = scroll.clientWidth;
+    // Prefer TanStack Virtualizer's ResizeObserver-maintained viewport width
+    // (or the last RO-observed width) so mounting/streaming rows in this layout
+    // effect do not trigger a synchronous forced layout via `scroll.clientWidth`.
+    const roWidth = Math.round(virtualizer.scrollRect?.width ?? 0);
+    const actualWidth =
+      roWidth > 0
+        ? roWidth
+        : viewportWidthRef.current > 0
+          ? viewportWidthRef.current
+          : scroll.clientWidth;
     if (actualWidth > 0) {
       viewportWidthRef.current = actualWidth;
       lastLaidOutViewportWidthRef.current = actualWidth;

@@ -6,7 +6,7 @@ import type { ExecutorCatalogItem } from '@kiki/protocol';
 import { isNativeExecutor, NATIVE_EXECUTOR, profileExecutor } from '@kiki/session-core/composer';
 
 import { fallbackOnEmbedForbidden, useEmbedMode } from '../../../embed/embedContext';
-import { useDeferSecondaryBootQueries } from '../../../lib/bootHydrationGate';
+import { useDeferCatalogQueries } from '../../../lib/bootHydrationGate';
 import type { ExecutorCheckResult, NamedAgentProfile } from '../../../lib/client';
 import { useConnection } from '../../../state/connection';
 
@@ -30,7 +30,7 @@ export function useExecutorCatalog(): readonly ExecutorCatalogItem[] {
 export function useExecutorCatalogQuery() {
   const { client, scopeId, meta } = useConnection();
   const embedMode = useEmbedMode();
-  const deferSecondaryBoot = useDeferSecondaryBootQueries();
+  const deferSecondaryBoot = useDeferCatalogQueries();
   return useQuery({
     queryKey: executorCatalogQueryKey(scopeId, meta?.server_id),
     queryFn: () => fallbackOnEmbedForbidden(embedMode, () => client.listExecutors(), () => ({ items: [] })),
