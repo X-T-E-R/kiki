@@ -3784,3 +3784,54 @@ describe('private session draft & hidden-persona linkage', () => {
   });
 });
 
+describe('remote virtual alias catalog completeness', () => {
+  it('keeps selectionReady true and submits creation when an older remote degrades modelAliases for a default virtual alias', async () => {
+    scope.id = 'remote-1';
+    scope.spaceKey = 'remote-space';
+    scope.connectionId = '2b6c3f1a-7d2e-4b3f-8c4f-3a1b2c3d4e50';
+    client.listWorkspaceCatalog.mockResolvedValue({
+      items: [{ id: 'ws-remote', root: '/Users/alice/project', name: 'project', last_used_at: 1 }],
+    });
+    client.listNamedAgentProfiles.mockResolvedValue({
+      items: [{ name: 'agent', source: 'builtin', main: true, disabled: false, routes: [] }],
+    });
+    client.getConfig.mockResolvedValue({ default_model: 'ds' });
+    client.listModels.mockResolvedValue({
+      items: [{ id: 'ds-b', provider_id: 'fixture', remote_id: 'ds-b', max_context_size: 128000 }],
+      aliases: [],
+      aliasesComplete: false,
+    });
+
+    await renderDraft({ initialWorkspaceId: 'ws-remote' });
+    const state = await settleDraft((value) => value.targetReady && !value.agentProfileCatalogPending && value.inheritedDefault === 'ds');
+    expect(state.selectionReady).toBe(true);
+
+    await act(async () => { await state.send('Hello old remote', []); });
+    expect(client.createSession).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps selectionReady false and blocks creation when the alias catalog is complete and excludes the default model', async () => {
+    scope.id = 'remote-1';
+    scope.spaceKey = 'remote-space';
+    scope.connectionId = '2b6c3f1a-7d2e-4b3f-8c4f-3a1b2c3d4e50';
+    client.listWorkspaceCatalog.mockResolvedValue({
+      items: [{ id: 'ws-remote', root: '/Users/alice/project', name: 'project', last_used_at: 1 }],
+    });
+    client.listNamedAgentProfiles.mockResolvedValue({
+      items: [{ name: 'agent', source: 'builtin', main: true, disabled: false, routes: [] }],
+    });
+    client.getConfig.mockResolvedValue({ default_model: 'ds' });
+    client.listModels.mockResolvedValue({
+      items: [{ id: 'ds-b', provider_id: 'fixture', remote_id: 'ds-b', max_context_size: 128000 }],
+      aliases: [],
+    });
+
+    await renderDraft({ initialWorkspaceId: 'ws-remote' });
+    const state = await settleDraft((value) => value.targetReady && !value.agentProfileCatalogPending && value.inheritedDefault === 'ds');
+    expect(state.selectionReady).toBe(false);
+
+    await act(async () => { await state.send('Should stay blocked', []); });
+    expect(client.createSession).not.toHaveBeenCalled();
+  });
+});
+

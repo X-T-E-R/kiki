@@ -779,6 +779,27 @@ export class NativeChildPromptConflictError extends NativeChildPromptSendError {
   }
 }
 
+export type ClientListModelsResponse = ListModelsResponse & {
+  readonly aliasesComplete?: boolean;
+};
+
+function isUnsupportedModelAliasesError(error: unknown): boolean {
+  if (!(error instanceof RPCError)) return false;
+  if (
+    error.code === 400
+    || error.code === 403
+    || error.code === 404
+    || error.code === 501
+    || error.code === 40001
+    || error.code === 40301
+    || error.code === 40401
+  ) {
+    return true;
+  }
+  return error.code === 40101
+    && (error.message === 'local_owner_required' || error.message === 'unknown_connection_operation');
+}
+
 export function isDefinitivePromptRejection(error: unknown): boolean {
   const cause = error instanceof NativeChildPromptSendError ? error.cause : error;
   return cause instanceof ApiError && cause.code === 40001;
@@ -1563,9 +1584,10 @@ export class KikiClient {
     return this.klient.terminal.closeTerminal(sessionId, terminalId);
   }
 
-  listModels(): Promise<ListModelsResponse> {
+  listModels(): Promise<ClientListModelsResponse> {
     return this.run(async () => {
       const restAliases = this.klient.rest?.modelAliases;
+      let aliasesComplete = true;
       const [items, aliases] = await Promise.all([
         this.klient.global.kosong.listModels(),
         restAliases === undefined
@@ -1573,14 +1595,17 @@ export class KikiClient {
           : restAliases.list().then(
               (response) => response.items,
               (error: unknown) => {
-                if (error instanceof RPCError && (error.code === 404 || error.code === 403 || error.code === 40401)) {
+                if (isUnsupportedModelAliasesError(error)) {
+                  aliasesComplete = false;
                   return [];
                 }
                 throw error;
               },
             ),
       ]);
-      return { items: [...items], aliases: [...aliases] };
+      return aliasesComplete
+        ? { items: [...items], aliases: [...aliases] }
+        : { items: [...items], aliases: [], aliasesComplete: false };
     });
   }
 

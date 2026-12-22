@@ -536,6 +536,8 @@ describe('paired peer surface parity and host boundaries', () => {
     expect(matchConnectionOperation('GET', '/plugins/gui-slots')?.operation).toBe('pluginGuiSlots');
     expect(matchConnectionOperation('GET', '/output-layer/configuration')?.operation).toBe('outputLayerConfiguration');
     expect(matchConnectionOperation('POST', '/output-layer/stream')?.operation).toBe('outputLayerStream');
+    expect(matchConnectionOperation('GET', '/model-aliases')?.operation).toBe('modelAliases');
+    expect(matchConnectionOperation('GET', '/model-aliases/fast')).toEqual({ operation: 'modelAlias', params: { aliasName: 'fast' } });
 
     for (const method of ['read', 'pause', 'resume', 'cancelPause']) {
       expect(isPeerProcedureAllowed({ service: 'sessionExecutionControl', method })).toBe(true);
@@ -545,6 +547,15 @@ describe('paired peer surface parity and host boundaries', () => {
     expect(matchConnectionOperation('POST', '/gui/shortcuts/reset')).toBeUndefined();
     expect(matchConnectionOperation('PATCH', '/sessions/session-1/agents/main/context-strategy')?.operation).toBe('contextStrategyUpdate');
     expect(matchConnectionOperation('PUT', '/output-layer/configuration')).toBeUndefined();
+    expect(matchConnectionOperation('GET', '/model-routing-scripts')).toBeUndefined();
+    expect(matchConnectionOperation('POST', '/model-aliases')).toBeUndefined();
+    expect(matchConnectionOperation('PATCH', '/model-aliases/fast')).toBeUndefined();
+    expect(matchConnectionOperation('DELETE', '/model-aliases/fast')).toBeUndefined();
+    expect(matchConnectionOperation('GET', '/skills')).toBeUndefined();
+    expect(matchConnectionOperation('GET', '/agents/references')).toBeUndefined();
+    expect(matchConnectionOperation('GET', '/executors/codex/models')).toBeUndefined();
+    expect(matchConnectionOperation('POST', '/agent-profiles/file-preview')).toBeUndefined();
+    expect(matchConnectionOperation('POST', '/executors/codex/models:refresh')).toBeUndefined();
     expect(matchConnectionOperation('GET', '/quotas/harness')).toBeUndefined();
     expect(matchConnectionOperation('GET', '/ssh/hosts')).toBeUndefined();
     expect(matchConnectionOperation('GET', '/im/sessions')).toBeUndefined();
@@ -1082,6 +1093,60 @@ describe('paired peer surface parity and host boundaries', () => {
       }
     } finally {
       writeSpy.mockRestore();
+      await manager.close();
+      await admission.close();
+      peer.closeAllConnections();
+      await new Promise<void>((resolve) => peer.close(() => resolve()));
+    }
+  });
+
+  it('passes through 403 local_owner_required from an older peer without invalidating the connection', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'kiki-peer-403-compat-')); homes.push(home);
+    const tls = await loadPeerTlsIdentity(home);
+    const admission = new ConnectionAdmission(join(home, 'target'), identity('target'));
+    const manager = new RemoteConnectionManager(join(home, 'source'), identity('source'));
+    const peer = createHttpsServer(tls, (req, res) => {
+      void (async () => {
+        if (req.url === '/api/remote-connections/pair/claim') {
+          const chunks: Buffer[] = []; for await (const chunk of req) chunks.push(Buffer.from(chunk));
+          const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { code: string; source: ReturnType<typeof identity>; sourceLabel: string };
+          const claimed = await admission.claimPair(body.code, body.source, body.sourceLabel, false);
+          res.setHeader('content-type', 'application/json');
+          res.end(JSON.stringify({ code: 0, data: { target: claimed.target, targetLabel: 'Old Peer', grantId: claimed.grantId, revision: claimed.revision, peerToken: claimed.peerToken } }));
+          return;
+        }
+        if (req.url === '/api/remote-connections/handshake') {
+          const proof = admission.inspectHandshakeProof({ nonce: String(req.headers['x-kiki-handshake-nonce']), proof: String(req.headers['x-kiki-handshake-proof']), grantId: String(req.headers['x-kiki-handshake-grant']) });
+          if (proof !== undefined) { res.setHeader('x-kiki-handshake-status', proof.status); res.setHeader('x-kiki-handshake-proof', proof.proof); }
+          res.setHeader('content-type', 'application/json');
+          res.end(JSON.stringify({ code: 0, data: { identity: admission.identity, serverId: 'peer', inboundEnabled: true } }));
+          return;
+        }
+        if (req.url === '/api/model-aliases') {
+          res.statusCode = 403;
+          res.setHeader('content-type', 'application/json');
+          res.end(JSON.stringify({ code: 40101, msg: 'local_owner_required', data: null }));
+          return;
+        }
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify({ code: 0, data: { ok: true } }));
+      })().catch((error) => res.destroy(error));
+    });
+    peer.listen(0, '127.0.0.1'); await once(peer, 'listening');
+    const address = peer.address(); if (address === null || typeof address === 'string') throw new Error('No peer address');
+    const endpoint = `https://127.0.0.1:${address.port}`;
+    try {
+      const paired = await pairOutbound(manager, { endpoint, code: (await admission.createPairCode()).code, backgroundSummary: false, requestBridge: false }, undefined);
+      const lease = manager.lease(paired.id);
+      try {
+        const res = await manager.forward(paired.id, { operation: 'modelAliases' }, lease.signal);
+        expect(res.status).toBe(403);
+        await expect(res.json()).resolves.toEqual({ code: 40101, msg: 'local_owner_required', data: null });
+        expect(manager.get(paired.id).state).toBe('online');
+      } finally {
+        lease.release();
+      }
+    } finally {
       await manager.close();
       await admission.close();
       peer.closeAllConnections();

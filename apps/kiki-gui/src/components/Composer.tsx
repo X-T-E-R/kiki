@@ -1875,7 +1875,12 @@ function ComposerFull({
   const invalidProfile = validateProfile && (catalogProfile === undefined
     ? agentProfilesQuery.isSuccess && agentProfilesQuery.data.complete !== false
     : !isConversationProfile(catalogProfile));
-  const invalidModel = !externalExecution && engine === undefined && modelsQuery.isSuccess && validatingModel !== undefined && selectedModel === undefined;
+  const invalidModel = !externalExecution
+    && engine === undefined
+    && modelsQuery.isSuccess
+    && modelsQuery.data?.aliasesComplete !== false
+    && validatingModel !== undefined
+    && selectedModel === undefined;
   const invalidEffort = !externalExecution && engine === undefined && modelsQuery.isSuccess && selectedModel !== undefined
     && effort !== undefined && !catalogModelSupportsEffort(selectedModel, effort);
   const isExternalClient = execution?.external_connection_id !== undefined;

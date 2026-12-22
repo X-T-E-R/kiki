@@ -709,8 +709,12 @@ export function useNewSessionDraft({
   const selectedProfile = execution.profile_file !== undefined
     ? fileProfile
     : agentProfilesQuery.data?.items.find((item) => item.name === agentProfile);
-  const modelProjectionState = projectedProfileModelState(selectedProfile, modelsQuery.data?.items ?? [], effectiveModel, 'main');
-  const catalogItem = effectiveModel === undefined ? undefined : resolveCatalogModel(modelsQuery.data?.items ?? [], effectiveModel);
+  const effectiveAlias = effectiveModel === undefined
+    ? undefined
+    : modelsQuery.data?.aliases?.find((alias) => alias.name === effectiveModel);
+  const resolvedEffectiveModel = effectiveAlias?.primary_model ?? effectiveAlias?.targets[0]?.model ?? effectiveModel;
+  const modelProjectionState = projectedProfileModelState(selectedProfile, modelsQuery.data?.items ?? [], resolvedEffectiveModel, 'main');
+  const catalogItem = resolvedEffectiveModel === undefined ? undefined : resolveCatalogModel(modelsQuery.data?.items ?? [], resolvedEffectiveModel);
   const supportedEfforts = catalogItem?.support_efforts;
   const profileEffort = selectedProfile !== undefined && profileExecutor(selectedProfile) === execution.executor
     ? profileThinkingDefault(selectedProfile, effectiveModel, modelsQuery.data?.items ?? []) : undefined;
@@ -899,7 +903,7 @@ export function useNewSessionDraft({
     || invalidFile || invalidProfile
     || (nativeExecution && !(fromFile && execution.executor !== NATIVE_EXECUTOR) && (
       modelProjectionState === 'blocked'
-      || (modelsQuery.isSuccess && effectiveModel !== undefined && catalogItem === undefined)
+      || (modelsQuery.isSuccess && modelsQuery.data?.aliasesComplete !== false && effectiveModel !== undefined && catalogItem === undefined)
       || (effectiveEffort !== undefined && catalogItem !== undefined && !supportedEfforts?.includes(effectiveEffort))
     ));
 

@@ -74,7 +74,11 @@ afterAll(() => {
   vi.unstubAllGlobals();
 });
 
-async function renderComposer() {
+async function renderComposer(overrides?: {
+  readonly value?: string;
+  readonly serverDefaultModel?: string;
+  readonly onSend?: () => void;
+}) {
   const container = document.createElement('div');
   document.body.append(container);
   containers.push(container);
@@ -88,13 +92,13 @@ async function renderComposer() {
           <I18nProvider>
             <MemoryRouter>
               <Composer
-                busy={false} disabled={false} value="" onChange={() => {}}
-                model={undefined} defaultModel={undefined} serverDefaultModel="fixture/kiki-pro"
+                busy={false} disabled={false} value={overrides?.value ?? ''} onChange={() => {}}
+                model={undefined} defaultModel={undefined} serverDefaultModel={overrides?.serverDefaultModel ?? 'fixture/kiki-pro'}
                 modelSource="server-default" agentProfileCatalogMode={{ mode: 'global' }}
                 permissionMode="manual" planMode={false} efforts={undefined} effort={undefined}
                 attachments={[]} onChangeAttachments={() => {}} onChangeModel={() => {}}
                 onChangePermissionMode={() => {}} onChangePlanMode={() => {}} onChangeEffort={() => {}}
-                onSend={() => {}}
+                onSend={overrides?.onSend ?? (() => {})}
               />
             </MemoryRouter>
           </I18nProvider>
@@ -135,5 +139,35 @@ describe('Composer target in a remote space', () => {
     const container = await renderComposer();
     await act(async () => { await Promise.resolve(); });
     expect(target(container)).toBeNull();
+  });
+
+  it('does not block sending an unverified virtual alias when an older remote degrades modelAliases', async () => {
+    connection.connectionId = REMOTE_ID;
+    listModels.mockResolvedValue({
+      items: [{ id: 'ds-b', provider_id: 'fixture', remote_id: 'ds-b', max_context_size: 128000 }],
+      aliases: [],
+      aliasesComplete: false,
+    });
+    const onSend = vi.fn();
+    const container = await renderComposer({ value: 'hello', serverDefaultModel: 'ds', onSend });
+    await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+    expect(container.querySelector('[data-selection-diagnostic]')).toBeNull();
+    const sendButton = container.querySelector<HTMLButtonElement>('button[data-send-ready]');
+    expect(sendButton).not.toBeNull();
+    expect(sendButton?.disabled).toBe(false);
+  });
+
+  it('still blocks an unknown model when the alias catalog is complete and does not contain it', async () => {
+    connection.connectionId = REMOTE_ID;
+    listModels.mockResolvedValue({
+      items: [{ id: 'ds-b', provider_id: 'fixture', remote_id: 'ds-b', max_context_size: 128000 }],
+      aliases: [],
+    });
+    const container = await renderComposer({ value: 'hello', serverDefaultModel: 'ds' });
+    await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+    const diagnostic = container.querySelector('[data-selection-diagnostic]');
+    expect(diagnostic).not.toBeNull();
+    expect(diagnostic?.textContent).toContain('ds');
+    expect(container.querySelector('button[data-send-ready]')).toBeNull();
   });
 });

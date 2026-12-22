@@ -90,6 +90,8 @@ REST fileUpload: POST /files
 REST file: GET /files/{fileId}
 REST tools: GET /tools
 REST models: GET /models
+REST modelAliases: GET /model-aliases
+REST modelAlias: GET /model-aliases/{aliasName}
 REST providers: GET /providers
 REST auth: GET /auth
 REST configRead: GET /config

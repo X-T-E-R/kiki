@@ -1867,6 +1867,46 @@ describe('fixed connection transport error normalization', () => {
       expect(fetchMock).toHaveBeenCalledOnce();
     } finally { await client.close(); }
   });
+  it('routes safe model-alias reads through the connection broker while rejecting host-only, unscoped draft, and mutating routes with 40301', async () => {
+    const brokerCalls: Array<{ operation: string; params?: Record<string, string>; query?: Record<string, string | string[]> }> = [];
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      expect(input).toBe(`http://example.test/api/remote-connections/${connectionId}/call`);
+      const body = jsonRequestBody(init?.body) as { operation: string; params?: Record<string, string>; query?: Record<string, string | string[]> };
+      brokerCalls.push(body);
+      switch (body.operation) {
+        case 'modelAliases':
+          return envelope({ items: [] });
+        case 'modelAlias':
+          return envelope({ name: 'fast', targets: [], revision: 'rev-1' });
+        default:
+          throw new Error(`unexpected operation: ${body.operation}`);
+      }
+    });
+    const client = createConnectionKlient({ endpoint: 'http://example.test', token: 'local-capability', connectionId, fetch: fetchMock });
+    try {
+      await expect(client.rest!.modelAliases.list()).resolves.toEqual({ items: [] });
+      await expect(client.rest!.modelAliases.get('fast')).resolves.toMatchObject({ name: 'fast' });
+      expect(brokerCalls.map(({ operation, params, query }) => ({ operation, params, query }))).toEqual([
+        { operation: 'modelAliases', params: {}, query: {} },
+        { operation: 'modelAlias', params: { aliasName: 'fast' }, query: {} },
+      ]);
+      const callsBeforeDenied = fetchMock.mock.calls.length;
+      for (const denied of [
+        () => client.rest!.modelRoutingScripts.list(),
+        () => client.rest!.modelAliases.create({ name: 'fast', targets: [{ model: 'openai/gpt-5' }] }),
+        () => client.rest!.skills.list(),
+        () => client.rest!.agents.referenceCandidates({ session_id: 'session-1', agent_id: 'main' }),
+        () => client.rest!.executors.getModels('codex'),
+        () => client.rest!.executors.refreshModels('codex'),
+        () => client.rest!.agents.previewFile({ path: '/etc/passwd' }),
+      ]) {
+        const caught: unknown = await denied().catch((error: unknown) => error);
+        expect(caught).toBeInstanceOf(RPCError);
+        expect(caught).toMatchObject({ code: 40301, message: 'Operation is not available to a remote space' });
+      }
+      expect(fetchMock).toHaveBeenCalledTimes(callsBeforeDenied);
+    } finally { await client.close(); }
+  });
 });
 
 

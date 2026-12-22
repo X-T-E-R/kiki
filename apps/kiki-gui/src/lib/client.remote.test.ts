@@ -60,4 +60,114 @@ describe('remote space transport', () => {
     expect(() => createRemoteSpaceClient({ endpoint: 'http://source.example.test', token: 'source-token', connectionId: 'bad-id' })).toThrow('Invalid connectionId');
     expect(fetchMock).not.toHaveBeenCalled();
   });
+
+  it('fetches model aliases through the broker operation alongside remote models', async () => {
+    const modelItem = {
+      id: 'openai/gpt-5',
+      remote_id: 'gpt-5',
+      provider_id: 'openai',
+      display_name: 'GPT-5',
+      capabilities: ['tool_use'],
+    };
+    const aliasItem = {
+      name: 'fast',
+      targets: [{ model: 'openai/gpt-5' }],
+      primary_model: 'openai/gpt-5',
+      revision: 'rev-1',
+    };
+    const operations: string[] = [];
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (input, init) => {
+      expect(input instanceof Request ? input.url : input.toString()).toBe(`http://source.example.test/api/remote-connections/${connectionId}/call`);
+      const body = JSON.parse(init?.body as string) as { operation: string; body?: { calls?: Array<{ id: string }> } };
+      operations.push(body.operation);
+      if (body.operation === 'modelAliases') return reply({ items: [aliasItem] });
+      if (body.operation === 'procedureBatch') {
+        const id = body.body?.calls?.[0]?.id ?? '1';
+        return new Response(`${JSON.stringify({ id, envelope: { code: 0, msg: 'success', data: [modelItem] } })}\n`, {
+          status: 200,
+          headers: { 'content-type': 'application/x-ndjson; charset=utf-8' },
+        });
+      }
+      if (body.operation === 'procedure') return reply([modelItem]);
+      throw new Error(`unexpected broker operation: ${body.operation}`);
+    }));
+    const client = createRemoteSpaceClient({ endpoint: 'http://source.example.test', token: 'source-token', connectionId });
+    try {
+      const result = await client.listModels();
+      expect(result).toEqual({ items: [modelItem], aliases: [aliasItem] });
+      expect(result.aliasesComplete).not.toBe(false);
+      expect(operations).toContain('modelAliases');
+    } finally { await client.klient.close(); }
+  });
+
+  it.each([
+    { label: '40301 local_owner_required', status: 403, code: 40301, msg: 'local_owner_required' },
+    { label: '40101 local_owner_required', status: 403, code: 40101, msg: 'local_owner_required' },
+    { label: '40101 unknown_connection_operation', status: 400, code: 40101, msg: 'unknown_connection_operation' },
+    { label: '404 route missing', status: 404, code: 404, msg: 'Not Found' },
+    { label: '40401 route missing', status: 404, code: 40401, msg: 'not_found' },
+    { label: '400 unknown_connection_operation', status: 400, code: 400, msg: 'unknown_connection_operation' },
+    { label: '40001 unknown_connection_operation', status: 400, code: 40001, msg: 'unknown_connection_operation' },
+    { label: '501 unimplemented', status: 501, code: 501, msg: 'Not Implemented' },
+  ])('falls back to empty aliases when an older remote rejects modelAliases with $label', async ({ status, code, msg }) => {
+    const modelItem = {
+      id: 'openai/gpt-5',
+      remote_id: 'gpt-5',
+      provider_id: 'openai',
+      display_name: 'GPT-5',
+      capabilities: ['tool_use'],
+    };
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (_input, init) => {
+      const body = JSON.parse(init?.body as string) as { operation: string; body?: { calls?: Array<{ id: string }> } };
+      if (body.operation === 'modelAliases') {
+        return Response.json({ code, msg, data: null }, { status });
+      }
+      if (body.operation === 'procedureBatch') {
+        const id = body.body?.calls?.[0]?.id ?? '1';
+        return new Response(`${JSON.stringify({ id, envelope: { code: 0, msg: 'success', data: [modelItem] } })}\n`, {
+          status: 200,
+          headers: { 'content-type': 'application/x-ndjson; charset=utf-8' },
+        });
+      }
+      if (body.operation === 'procedure') return reply([modelItem]);
+      throw new Error(`unexpected broker operation: ${body.operation}`);
+    }));
+    const client = createRemoteSpaceClient({ endpoint: 'http://source.example.test', token: 'source-token', connectionId });
+    try {
+      await expect(client.listModels()).resolves.toEqual({ items: [modelItem], aliases: [], aliasesComplete: false });
+    } finally { await client.klient.close(); }
+  });
+
+  it.each([
+    { label: '401 Unauthorized', status: 401, code: 401, msg: 'Unauthorized' },
+    { label: '40101 Unauthorized', status: 401, code: 40101, msg: 'Unauthorized' },
+    { label: '500 Internal Server Error', status: 500, code: 500, msg: 'Internal Server Error' },
+  ])('rethrows non-compatibility errors from modelAliases ($label)', async ({ status, code, msg }) => {
+    const modelItem = {
+      id: 'openai/gpt-5',
+      remote_id: 'gpt-5',
+      provider_id: 'openai',
+      display_name: 'GPT-5',
+      capabilities: ['tool_use'],
+    };
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (_input, init) => {
+      const body = JSON.parse(init?.body as string) as { operation: string; body?: { calls?: Array<{ id: string }> } };
+      if (body.operation === 'modelAliases') {
+        return Response.json({ code, msg, data: null }, { status });
+      }
+      if (body.operation === 'procedureBatch') {
+        const id = body.body?.calls?.[0]?.id ?? '1';
+        return new Response(`${JSON.stringify({ id, envelope: { code: 0, msg: 'success', data: [modelItem] } })}\n`, {
+          status: 200,
+          headers: { 'content-type': 'application/x-ndjson; charset=utf-8' },
+        });
+      }
+      if (body.operation === 'procedure') return reply([modelItem]);
+      throw new Error(`unexpected broker operation: ${body.operation}`);
+    }));
+    const client = createRemoteSpaceClient({ endpoint: 'http://source.example.test', token: 'source-token', connectionId });
+    try {
+      await expect(client.listModels()).rejects.toMatchObject({ code, message: `${msg} (code ${code})` });
+    } finally { await client.klient.close(); }
+  });
 });
