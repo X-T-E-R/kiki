@@ -241,11 +241,18 @@ export async function mcpResultToExecutableOutput(
     part.type === 'text' ? part.text.trim().length > 0 : true,
   );
   const structuredExtras: Record<string, unknown> = {};
-  if (result.structuredContent !== undefined &&
-      (options.preserveStructuredContent === true || !hasUsableContent)) {
+  if (
+    result.structuredContent !== undefined &&
+    result.structuredContent !== null &&
+    (options.preserveStructuredContent === true || !hasUsableContent)
+  ) {
     structuredExtras['structuredContent'] = result.structuredContent;
   }
-  if (result._meta !== undefined) {
+  if (
+    typeof result._meta === 'object' &&
+    result._meta !== null &&
+    !Array.isArray(result._meta)
+  ) {
     const meta = stripReservedMetaKeys(result._meta);
     if (meta !== undefined) {
       structuredExtras['_meta'] = sanitizeMetaValue(meta);

@@ -24,12 +24,12 @@ import {
 
 import {
   buildRequestOptions,
+  callMcpTool,
   KIMI_MCP_CLIENT_NAME,
   KIMI_MCP_CLIENT_VERSION,
   MCP_LIVENESS_PROBE_TIMEOUT_MS,
   McpToolsListChanged,
   listAllMcpTools,
-  toMcpToolResult,
   type UnexpectedCloseListener,
   type UnexpectedCloseReason,
 } from './client-shared';
@@ -274,10 +274,17 @@ export class StdioMcpClient implements MCPClient {
       this.activeElicitation = context;
       this.activeElicitationSignal = signal === undefined ? this.elicitationLifetime.signal : AbortSignal.any([signal, this.elicitationLifetime.signal]);
     }
-    const work = this.client.callTool({ name, arguments: args, _meta: context?.meta }, undefined,
-      buildRequestOptions(this.toolCallTimeoutMs, this.computerControl ? undefined : signal)).then((result) => {
+    const params =
+      context?.meta === undefined
+        ? { name, arguments: args }
+        : { name, arguments: args, _meta: context.meta };
+    const work = callMcpTool(
+      this.client,
+      params,
+      buildRequestOptions(this.toolCallTimeoutMs, this.computerControl ? undefined : signal),
+    ).then((result) => {
       if (computerOwner === owner && !this.closed) computerOwner = undefined;
-      return toMcpToolResult(result);
+      return result;
     }).finally(() => { this.activeElicitation = undefined; this.activeElicitationSignal = undefined; this.elicitationCallActive = false; });
     return signal === undefined || !this.computerControl ? work : abortable(work, signal);
   }
@@ -433,18 +440,18 @@ class RuntimeStdioTransport implements Transport {
         if (!exited || (this.ownedProcessTree && process.platform === 'win32')) {
           try {
             await child.kill('SIGTERM');
-          } catch (cause) {
+          } catch (error) {
             throw new Error2(ErrorCodes.MCP_COMPUTER_STOP_UNCONFIRMED,
-              'Computer driver cleanup failed; occupancy is retained', { cause });
+              'Computer driver cleanup failed; occupancy is retained', { error });
           }
           if (!(await exitedWithin(child, 2_000))) {
             let exitedAfterForceKill = false;
             if (process.platform !== 'win32') {
               try {
                 await child.kill('SIGKILL');
-              } catch (cause) {
+              } catch (error) {
                 throw new Error2(ErrorCodes.MCP_COMPUTER_STOP_UNCONFIRMED,
-                  'Computer driver cleanup failed; occupancy is retained', { cause });
+                  'Computer driver cleanup failed; occupancy is retained', { error });
               }
               exitedAfterForceKill = await exitedWithin(child, 2_000);
             }

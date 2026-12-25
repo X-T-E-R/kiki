@@ -8,12 +8,13 @@ import type { ServerCapabilities } from '@modelcontextprotocol/sdk/types.js';
 
 import {
   buildRequestOptions,
+  callMcpTool,
+  createPermissiveJsonRpcFetch,
   KIMI_MCP_CLIENT_NAME,
   KIMI_MCP_CLIENT_VERSION,
   MCP_LIVENESS_PROBE_TIMEOUT_MS,
   McpToolsListChanged,
   listAllMcpTools,
-  toMcpToolResult,
   type UnexpectedCloseListener,
   type UnexpectedCloseReason,
 } from './client-shared';
@@ -86,7 +87,9 @@ export class HttpMcpClient implements MCPClient {
     this.staticHeaders = headers;
     this.oauthProvider = options.oauthProvider;
     this.fetchFn = oauthFetch;
-    const transportFetch = this.createAffinityTransportFetch(oauthFetch);
+    const transportFetch = createPermissiveJsonRpcFetch(
+      this.createAffinityTransportFetch(oauthFetch),
+    );
     this.transport = new StreamableHTTPClientTransport(endpointUrl, {
       requestInit: headers !== undefined ? { headers } : undefined,
       fetch: transportFetch,
@@ -175,12 +178,10 @@ export class HttpMcpClient implements MCPClient {
       context.affinityId.trim().length > 0
         ? context.affinityId.trim()
         : undefined;
-    const invoke = () => this.client.callTool(params, undefined, requestOptions);
-    const result =
-      affinityId !== undefined
-        ? await this.affinityStore.run({ affinityId }, invoke)
-        : await invoke();
-    return toMcpToolResult(result);
+    const invoke = () => callMcpTool(this.client, params, requestOptions);
+    return affinityId !== undefined
+      ? this.affinityStore.run({ affinityId }, invoke)
+      : invoke();
   }
 
   async ping(signal?: AbortSignal): Promise<void> {

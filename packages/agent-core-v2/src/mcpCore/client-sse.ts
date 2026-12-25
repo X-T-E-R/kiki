@@ -7,12 +7,13 @@ import type { ServerCapabilities } from '@modelcontextprotocol/sdk/types.js';
 
 import {
   buildRequestOptions,
+  callMcpTool,
+  createPermissiveJsonRpcFetch,
   KIMI_MCP_CLIENT_NAME,
   KIMI_MCP_CLIENT_VERSION,
   MCP_LIVENESS_PROBE_TIMEOUT_MS,
   McpToolsListChanged,
   listAllMcpTools,
-  toMcpToolResult,
   type UnexpectedCloseListener,
   type UnexpectedCloseReason,
 } from './client-shared';
@@ -51,7 +52,9 @@ export class SseMcpClient implements MCPClient {
 
     this.transport = new SSEClientTransport(new URL(config.url), {
       requestInit: headers !== undefined ? { headers } : undefined,
-      fetch: createMcpOAuthFetch(options.oauthProvider, options.fetch),
+      fetch: createPermissiveJsonRpcFetch(
+        createMcpOAuthFetch(options.oauthProvider, options.fetch),
+      ),
       authProvider: options.oauthProvider,
     });
     this.client = new Client({
@@ -121,12 +124,11 @@ export class SseMcpClient implements MCPClient {
     context?: MCPToolCallContext,
   ): Promise<MCPToolResult> {
     const requestOptions = buildRequestOptions(this.toolCallTimeoutMs, signal);
-    const result = await this.client.callTool(
-      context?.meta === undefined ? { name, arguments: args } : { name, arguments: args, _meta: context.meta },
-      undefined,
-      requestOptions,
-    );
-    return toMcpToolResult(result);
+    const params =
+      context?.meta === undefined
+        ? { name, arguments: args }
+        : { name, arguments: args, _meta: context.meta };
+    return callMcpTool(this.client, params, requestOptions);
   }
 
   async ping(signal?: AbortSignal): Promise<void> {

@@ -6,7 +6,14 @@ import { ErrorCode, McpError, ToolListChangedNotificationSchema } from '@modelco
 import type { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { z } from 'zod';
 
-import type { MCPClient, MCPContentBlock, MCPToolAnnotations, MCPToolDefinition, MCPToolResult } from './types';
+import type {
+  MCPClient,
+  MCPContentBlock,
+  MCPEmbeddedResourceContents,
+  MCPToolAnnotations,
+  MCPToolDefinition,
+  MCPToolResult,
+} from './types';
 
 export const CODEX_APPS_BINDING_RESET_CODE = 'codex_apps_binding_reset';
 
@@ -175,26 +182,244 @@ export function buildRequestOptions(
 }
 
 const PermissiveToolAnnotationsSchema = z.looseObject({
-  title: z.string().optional(),
-  readOnlyHint: z.boolean().optional(),
-  destructiveHint: z.boolean().optional(),
-  idempotentHint: z.boolean().optional(),
-  openWorldHint: z.boolean().optional(),
+  title: z.string().nullable().optional(),
+  readOnlyHint: z.boolean().nullable().optional(),
+  destructiveHint: z.boolean().nullable().optional(),
+  idempotentHint: z.boolean().nullable().optional(),
+  openWorldHint: z.boolean().nullable().optional(),
 });
 
 const PermissiveListedToolSchema = z.looseObject({
   name: z.string(),
-  description: z.string().optional(),
+  description: z.string().nullable().optional(),
   inputSchema: z.record(z.string(), z.unknown()),
   outputSchema: z.unknown().optional(),
-  annotations: PermissiveToolAnnotationsSchema.optional(),
-  _meta: z.record(z.string(), z.unknown()).optional(),
+  annotations: PermissiveToolAnnotationsSchema.nullable().optional(),
+  _meta: z.record(z.string(), z.unknown()).nullable().optional(),
 });
 
 const PermissiveListToolsResultSchema = z.looseObject({
   tools: z.array(PermissiveListedToolSchema),
-  nextCursor: z.string().optional(),
+  nextCursor: z.string().nullable().optional(),
 });
+
+const NULLABLE_OPTIONAL_RESOURCE_KEYS = ['mimeType', 'text', 'blob', '_meta'] as const;
+
+const NULLABLE_OPTIONAL_BLOCK_KEYS = [
+  'text',
+  'data',
+  'mimeType',
+  'uri',
+  'name',
+  'title',
+  'description',
+  'size',
+  'annotations',
+  '_meta',
+  'resource',
+] as const;
+
+const PermissiveEmbeddedResourceSchema = z
+  .looseObject({
+    uri: z.string(),
+    mimeType: z.string().nullable().optional(),
+    text: z.string().nullable().optional(),
+    blob: z.string().nullable().optional(),
+    _meta: z.record(z.string(), z.unknown()).nullable().optional(),
+  })
+  .transform((resource) => {
+    let normalized: Record<string, unknown> | undefined;
+    for (const key of NULLABLE_OPTIONAL_RESOURCE_KEYS) {
+      if (resource[key] === null) {
+        normalized ??= { ...resource };
+        delete normalized[key];
+      }
+    }
+    return (normalized ?? resource) as MCPEmbeddedResourceContents;
+  });
+
+const PermissiveContentBlockSchema = z
+  .looseObject({
+    type: z.string(),
+    text: z.string().nullable().optional(),
+    data: z.string().nullable().optional(),
+    mimeType: z.string().nullable().optional(),
+    uri: z.string().nullable().optional(),
+    name: z.string().nullable().optional(),
+    title: z.string().nullable().optional(),
+    description: z.string().nullable().optional(),
+    size: z.number().nullable().optional(),
+    annotations: z.unknown().optional(),
+    _meta: z.record(z.string(), z.unknown()).nullable().optional(),
+    resource: PermissiveEmbeddedResourceSchema.nullable().optional(),
+  })
+  .transform((block) => {
+    let normalized: Record<string, unknown> | undefined;
+    for (const key of NULLABLE_OPTIONAL_BLOCK_KEYS) {
+      if (block[key] === null) {
+        normalized ??= { ...block };
+        delete normalized[key];
+      }
+    }
+    return (normalized ?? block) as MCPContentBlock;
+  });
+
+export const PermissiveCallToolResultSchema = z
+  .looseObject({
+    content: z.array(PermissiveContentBlockSchema).nullable().optional(),
+    structuredContent: z.unknown().optional(),
+    isError: z.boolean().nullable().optional(),
+    _meta: z.record(z.string(), z.unknown()).nullable().optional(),
+    toolResult: z.unknown().optional(),
+  })
+  .transform((result) => {
+    if (Object.hasOwn(result, 'toolResult') && result.content === undefined) {
+      return result;
+    }
+    return {
+      ...result,
+      content: result.content ?? [],
+      structuredContent: result.structuredContent === null ? undefined : result.structuredContent,
+      isError: result.isError === null ? undefined : result.isError,
+      _meta: result._meta === null ? undefined : result._meta,
+    };
+  });
+
+export interface McpToolCallParams {
+  readonly name: string;
+  readonly arguments: Record<string, unknown>;
+  readonly _meta?: Record<string, unknown>;
+}
+
+function stripNullMetaFromJsonRpcMessage(value: unknown): boolean {
+  if (Array.isArray(value)) {
+    let changed = false;
+    for (const item of value) {
+      if (stripNullMetaFromJsonRpcMessage(item)) changed = true;
+    }
+    return changed;
+  }
+  if (typeof value !== 'object' || value === null) return false;
+  const record = value as Record<string, unknown>;
+  let changed = false;
+  for (const field of ['result', 'params'] as const) {
+    const nested = record[field];
+    if (typeof nested === 'object' && nested !== null && !Array.isArray(nested)) {
+      const nestedRecord = nested as Record<string, unknown>;
+      if (Object.hasOwn(nestedRecord, '_meta') && nestedRecord['_meta'] === null) {
+        delete nestedRecord['_meta'];
+        changed = true;
+      }
+    }
+  }
+  return changed;
+}
+
+export function sanitizeJsonRpcPayloadText(raw: string): string {
+  if (!raw.includes('"_meta"')) return raw;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!stripNullMetaFromJsonRpcMessage(parsed)) return raw;
+    return JSON.stringify(parsed);
+  } catch {
+    return raw;
+  }
+}
+
+function sanitizeSseLine(line: string): string {
+  if (!line.startsWith('data:') || !line.includes('"_meta"')) return line;
+  const body = line.slice(5);
+  const leadingSpace = body.startsWith(' ') ? ' ' : '';
+  const payload = leadingSpace.length > 0 ? body.slice(1) : body;
+  const sanitized = sanitizeJsonRpcPayloadText(payload);
+  return sanitized === payload ? line : `data:${leadingSpace}${sanitized}`;
+}
+
+function createSanitizingSseBody(
+  body: ReadableStream<Uint8Array>,
+): ReadableStream<Uint8Array> {
+  const decoder = new TextDecoder();
+  const encoder = new TextEncoder();
+  let pending = '';
+  return body.pipeThrough(
+    new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, controller) {
+        pending += decoder.decode(chunk, { stream: true });
+        let newlineIdx = pending.indexOf('\n');
+        let out = '';
+        while (newlineIdx !== -1) {
+          const rawLine = pending.slice(0, newlineIdx);
+          pending = pending.slice(newlineIdx + 1);
+          const hasCr = rawLine.endsWith('\r');
+          const line = hasCr ? rawLine.slice(0, -1) : rawLine;
+          out += `${sanitizeSseLine(line)}${hasCr ? '\r\n' : '\n'}`;
+          newlineIdx = pending.indexOf('\n');
+        }
+        if (out.length > 0) {
+          controller.enqueue(encoder.encode(out));
+        }
+      },
+      flush(controller) {
+        pending += decoder.decode();
+        if (pending.length > 0) {
+          const hasCr = pending.endsWith('\r');
+          const line = hasCr ? pending.slice(0, -1) : pending;
+          controller.enqueue(encoder.encode(`${sanitizeSseLine(line)}${hasCr ? '\r' : ''}`));
+          pending = '';
+        }
+      },
+    }),
+  );
+}
+
+export function createPermissiveJsonRpcFetch(
+  baseFetch?: typeof fetch,
+): typeof fetch {
+  const underlying = baseFetch ?? fetch;
+  return async (input, init) => {
+    const response = await underlying(input, init);
+    if (!response.ok || response.status === 202 || response.status === 204) {
+      return response;
+    }
+    const contentType = response.headers.get('content-type')?.toLowerCase() ?? '';
+    if (contentType.includes('application/json')) {
+      const raw = await response.text();
+      const sanitized = sanitizeJsonRpcPayloadText(raw);
+      const headers = new Headers(response.headers);
+      headers.delete('content-length');
+      headers.delete('content-encoding');
+      return new Response(sanitized, {
+        status: response.status,
+        statusText: response.statusText,
+        headers,
+      });
+    }
+    if (contentType.includes('text/event-stream') && response.body !== null) {
+      const headers = new Headers(response.headers);
+      headers.delete('content-length');
+      headers.delete('content-encoding');
+      return new Response(createSanitizingSseBody(response.body), {
+        status: response.status,
+        statusText: response.statusText,
+        headers,
+      });
+    }
+    return response;
+  };
+}
+
+export async function callMcpTool(
+  client: Pick<Client, 'request'>,
+  params: McpToolCallParams,
+  options?: McpRequestOptions,
+): Promise<MCPToolResult> {
+  const result = await client.request(
+    { method: 'tools/call', params },
+    PermissiveCallToolResultSchema,
+    options,
+  );
+  return toMcpToolResult(result);
+}
 
 type McpToolListClient =
   | Pick<Client, 'request'>
@@ -223,7 +448,7 @@ export async function listAllMcpTools(
             requestOptions,
           );
     tools.push(...result.tools.map(toMcpToolDefinition));
-    cursor = result.nextCursor;
+    cursor = result.nextCursor ?? undefined;
     if (cursor !== undefined) {
       if (seenCursors.has(cursor)) {
         throw new McpError(ErrorCode.InvalidRequest, 'MCP tools/list returned a repeated pagination cursor');
@@ -234,12 +459,36 @@ export async function listAllMcpTools(
   return tools;
 }
 
+interface SdkListedToolAnnotations {
+  readonly readOnlyHint?: boolean | null;
+  readonly destructiveHint?: boolean | null;
+  readonly idempotentHint?: boolean | null;
+  readonly openWorldHint?: boolean | null;
+}
+
 interface SdkListedTool {
   readonly name: string;
-  readonly description?: string;
+  readonly description?: string | null;
   readonly inputSchema: Record<string, unknown>;
-  readonly annotations?: MCPToolAnnotations;
-  readonly _meta?: Record<string, unknown>;
+  readonly annotations?: SdkListedToolAnnotations | null;
+  readonly _meta?: Record<string, unknown> | null;
+}
+
+function normalizeListedAnnotations(
+  raw: SdkListedToolAnnotations | null | undefined,
+): MCPToolAnnotations | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  const out: {
+    readOnlyHint?: boolean;
+    destructiveHint?: boolean;
+    idempotentHint?: boolean;
+    openWorldHint?: boolean;
+  } = {};
+  if (typeof raw.readOnlyHint === 'boolean') out.readOnlyHint = raw.readOnlyHint;
+  if (typeof raw.destructiveHint === 'boolean') out.destructiveHint = raw.destructiveHint;
+  if (typeof raw.idempotentHint === 'boolean') out.idempotentHint = raw.idempotentHint;
+  if (typeof raw.openWorldHint === 'boolean') out.openWorldHint = raw.openWorldHint;
+  return Object.keys(out).length > 0 ? out : undefined;
 }
 
 export function toMcpToolDefinition(tool: SdkListedTool): MCPToolDefinition {
@@ -247,11 +496,12 @@ export function toMcpToolDefinition(tool: SdkListedTool): MCPToolDefinition {
     typeof tool._meta === 'object' && tool._meta !== null && !Array.isArray(tool._meta)
       ? tool._meta
       : undefined;
+  const annotations = normalizeListedAnnotations(tool.annotations);
   return {
     name: tool.name,
     description: tool.description ?? '',
     inputSchema: tool.inputSchema,
-    ...(tool.annotations !== undefined ? { annotations: tool.annotations } : {}),
+    ...(annotations !== undefined ? { annotations } : {}),
     ...(meta !== undefined ? { _meta: meta } : {}),
   };
 }
@@ -337,9 +587,10 @@ export function toMcpToolResult(result: unknown): MCPToolResult {
       return {
         content: capMcpContentBlocks(typed.content as MCPToolResult['content']),
         isError: typed.isError === true,
-        structuredContent: typed.structuredContent,
+        structuredContent:
+          typed.structuredContent === null ? undefined : typed.structuredContent,
         _meta:
-          typeof typed._meta === 'object' && typed._meta !== null
+          typeof typed._meta === 'object' && typed._meta !== null && !Array.isArray(typed._meta)
             ? (typed._meta as Record<string, unknown>)
             : undefined,
       };
