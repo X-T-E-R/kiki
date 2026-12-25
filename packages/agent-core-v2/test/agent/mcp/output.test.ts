@@ -1,20 +1,31 @@
 import { ContentBlockSchema } from '@modelcontextprotocol/sdk/types.js';
 import type { ContentPart } from '#/kosong/contract/message';
 import { Jimp } from 'jimp';
-import { mkdtemp, readFile, rm, unlink } from 'node:fs/promises';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { mkdir, mkdtemp, readdir, readFile, rm, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { extname, join, resolve } from 'node:path';
+import { gzipSync } from 'node:zlib';
 import { describe, expect, test, vi } from 'vitest';
 
 import type { ITelemetryService, TelemetryProperties } from '#/app/telemetry/telemetry';
-import { convertMCPContentBlock, mcpResultToExecutableOutput } from '#/agent/mcp/output';
+import {
+  convertMCPContentBlock,
+  MCP_RESOURCE_LINK_DEFAULT_MAX_BYTES,
+  MCP_RESOURCE_LINK_DEFAULT_TIMEOUT_MS,
+  mcpResultToExecutableOutput,
+} from '#/agent/mcp/output';
 import type {
   ISessionMediaStore,
   SessionMediaMaterializeInput,
 } from '#/agent/media/sessionMediaStore';
+import { ScopedMediaStore } from '#/agent/media/sessionMediaStoreService';
 import { createMcpTool } from '#/agent/mcp/tools/mcp';
 import { StdioMcpClient } from '#/mcpCore/client-stdio';
 import { HostProcessService } from '#/os/backends/node-local/hostProcessService';
+import { JsonAtomicDocumentStore } from '#/persistence/backends/node-fs/atomicDocumentStore';
+import { FileStorageService } from '#/persistence/backends/node-fs/fileStorageService';
 import { FakeRuntime } from '#/runtime/fakeRuntime';
 import { hostProcessPathClass } from '../../mcpCore/stubs';
 import type { MCPClient, MCPContentBlock, MCPToolResult } from '#/mcpCore/types';
@@ -1183,5 +1194,1059 @@ describe('mcpResultToExecutableOutput — omitted attachment preservation', () =
     expect(out.note).toBeUndefined();
     expect(out.truncated).toBeUndefined();
     expect((out.output as ContentPart[]).some((part) => part.type === 'image_url')).toBe(true);
+  });
+});
+
+function buildMinimalWavBytes(pcmPayloadBytes: number): Buffer {
+  const header = Buffer.alloc(44);
+  header.write('RIFF', 0, 'ascii');
+  header.writeUInt32LE(36 + pcmPayloadBytes, 4);
+  header.write('WAVE', 8, 'ascii');
+  header.write('fmt ', 12, 'ascii');
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20);
+  header.writeUInt16LE(1, 22);
+  header.writeUInt32LE(24000, 24);
+  header.writeUInt32LE(48000, 28);
+  header.writeUInt16LE(2, 32);
+  header.writeUInt16LE(16, 34);
+  header.write('data', 36, 'ascii');
+  header.writeUInt32LE(pcmPayloadBytes, 40);
+  const pcm = Buffer.alloc(pcmPayloadBytes);
+  for (let index = 0; index < pcmPayloadBytes; index += 1) {
+    pcm[index] = (index * 31 + 17) & 0xff;
+  }
+  return Buffer.concat([header, pcm]);
+}
+
+async function withLoopbackHttpServer<T>(
+  handler: (req: IncomingMessage, res: ServerResponse) => void,
+  run: (baseUrl: string) => Promise<T>,
+): Promise<T> {
+  const server = createServer(handler);
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      server.off('error', reject);
+      resolve();
+    });
+  });
+  const { port } = server.address() as AddressInfo;
+  try {
+    return await run(`http://127.0.0.1:${String(port)}`);
+  } finally {
+    await new Promise<void>((resolve) => {
+      server.close(() => {
+        resolve();
+      });
+      server.closeAllConnections?.();
+    });
+  }
+}
+
+async function withDiskMediaStore<T>(
+  run: (ctx: {
+    readonly store: ISessionMediaStore;
+    readonly mediaDir: string;
+  }) => Promise<T>,
+): Promise<T> {
+  const homeDir = await mkdtemp(join(tmpdir(), 'mcp-resource-link-'));
+  const sessionScope = 'sessions/s1';
+  const mediaScope = `${sessionScope}/media`;
+  const mediaDir = join(homeDir, 'sessions', 's1', 'media');
+  await mkdir(mediaDir, { recursive: true });
+  const storage = new FileStorageService(homeDir);
+  const documents = new JsonAtomicDocumentStore(storage);
+  const store = new ScopedMediaStore(mediaScope, storage, documents, undefined, sessionScope);
+  try {
+    return await run({ store, mediaDir });
+  } finally {
+    await rm(homeDir, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
+  }
+}
+
+describe('mcpResultToExecutableOutput — resource_link remote downloads', () => {
+  test('exposes generous default limits supporting 180s lossless WAV downloads', () => {
+    expect(MCP_RESOURCE_LINK_DEFAULT_MAX_BYTES).toBeGreaterThanOrEqual(128 * 1024 * 1024);
+    expect(MCP_RESOURCE_LINK_DEFAULT_TIMEOUT_MS).toBeGreaterThanOrEqual(120_000);
+  });
+
+  test('never places non-HTTP(S) sediment:// URIs into media parts without download metadata', async () => {
+    const wavBlock = assertValidMcpBlock({
+      type: 'resource_link',
+      uri: 'sediment://file_00000000audio',
+      mimeType: 'audio/wav',
+      name: 'music-30s-abcdef123456.wav',
+    });
+    const syncPart = convertMCPContentBlock(wavBlock);
+    expect(syncPart.type).toBe('text');
+    expect((syncPart as { text: string }).text).not.toContain('sediment://');
+    expect((syncPart as { text: string }).text).toContain('music-30s-abcdef123456.wav');
+
+    const out = await mcpResultToExecutableOutput(
+      result([wavBlock]),
+      'mcp__codex_apps__sound_generate_audio',
+    );
+    expect(typeof out.output).toBe('string');
+    expect(out.output).not.toContain('sediment://');
+    expect(out.output).toContain('music-30s-abcdef123456.wav');
+  });
+
+  test('downloads and materializes codex_apps WAV and companion .dat blocks bit-for-bit onto disk', async () => {
+    const wavBytes = buildMinimalWavBytes(16_384);
+    const datBytes = Buffer.from(Array.from({ length: 4_096 }, (_, index) => (index * 73 + 5) & 0xff));
+    const observedHeaders: Array<{ readonly url: string | undefined; readonly cookie: string | undefined }> = [];
+
+    await withDiskMediaStore(async ({ store, mediaDir }) => {
+      await withLoopbackHttpServer(
+        (req, res) => {
+          observedHeaders.push({ url: req.url, cookie: req.headers.cookie });
+          if (req.url?.startsWith('/files/audio.wav')) {
+            res.writeHead(200, {
+              'content-type': 'application/octet-stream',
+              'content-length': String(wavBytes.length),
+            });
+            res.write(wavBytes.subarray(0, 4096));
+            res.write(wavBytes.subarray(4096, 12288));
+            res.end(wavBytes.subarray(12288));
+            return;
+          }
+          if (req.url?.startsWith('/files/latents.dat')) {
+            res.writeHead(200, {
+              'content-type': 'application/octet-stream',
+              'content-length': String(datBytes.length),
+            });
+            res.end(datBytes);
+            return;
+          }
+          res.writeHead(404);
+          res.end('not found');
+        },
+        async (baseUrl) => {
+          const out = await mcpResultToExecutableOutput(
+            result([
+              {
+                type: 'resource_link',
+                uri: 'sediment://file_00000000wav',
+                mimeType: 'audio/wav',
+                name: 'music-30s-abcdef123456.wav',
+                size: wavBytes.length,
+                _meta: {
+                  'openai/downloadUrl': `${baseUrl}/files/audio.wav?se=2026-12-26T00:00:00Z&sig=SECRET_WAV_SIG`,
+                },
+              },
+              {
+                type: 'resource_link',
+                uri: 'sediment://file_00000000dat',
+                mimeType: 'application/octet-stream',
+                name: 'music-30s-abcdef123456.dat',
+                size: datBytes.length,
+                _meta: {
+                  'openai/downloadUrl': `${baseUrl}/files/latents.dat?se=2026-12-26T00:00:00Z&sig=SECRET_DAT_SIG`,
+                },
+              },
+            ]),
+            'mcp__codex_apps__sound_generate_audio',
+            { attachmentStore: store, providerType: 'openai-responses' },
+          );
+
+          expect(out.isError).toBeUndefined();
+          expect(out.truncated).toBeUndefined();
+          expect(observedHeaders).toHaveLength(2);
+          expect(observedHeaders.every((entry) => entry.cookie === undefined)).toBe(true);
+
+          const parts = out.output as ContentPart[];
+          const audioParts = parts.filter((part) => part.type === 'audio_url');
+          expect(audioParts).toHaveLength(1);
+          const audioPart = audioParts[0]!;
+          if (audioPart.type !== 'audio_url') throw new Error('expected audio_url part');
+          expect(audioPart.audioUrl.url.startsWith('kimi-file://f_mcp_')).toBe(true);
+          expect(audioPart.audioUrl.url).not.toContain('sediment://');
+          expect(audioPart.audioUrl.name).toBe('music-30s-abcdef123456.wav');
+          expect(audioPart.audioUrl.mimeType).toBe('audio/wav');
+          expect(audioPart.audioUrl.size).toBe(wavBytes.length);
+
+          const datTextPart = parts.find(
+            (part) => part.type === 'text' && part.text.includes('music-30s-abcdef123456.dat'),
+          );
+          expect(datTextPart?.type).toBe('text');
+          if (datTextPart?.type !== 'text') throw new Error('expected dat text part');
+          expect(datTextPart.attachment?.name).toBe('music-30s-abcdef123456.dat');
+          expect(datTextPart.attachment?.size).toBe(datBytes.length);
+          expect(datTextPart.resourceLink?.uri).toBe(
+            `kimi-file://${datTextPart.attachment!.fileId}`,
+          );
+          expect(datTextPart.resourceLink?.uri).not.toContain('sediment://');
+
+          const text = joinedText(out.output);
+          expect(text).not.toContain('sediment://');
+          expect(text).not.toContain('SECRET_WAV_SIG');
+          expect(text).not.toContain('SECRET_DAT_SIG');
+          expect(out.note).toBeDefined();
+          expect(out.note).not.toContain('sediment://');
+          expect(out.note).not.toContain('SECRET_WAV_SIG');
+          expect(out.note).not.toContain('SECRET_DAT_SIG');
+          expect(out.spill?.suffix).not.toContain('sediment://');
+          expect(out.spill?.suffix).not.toContain('SECRET_WAV_SIG');
+          expect(out.spill?.suffix).not.toContain('SECRET_DAT_SIG');
+
+          const savedPaths = [...text.matchAll(/MCP resource_link saved at: ("(?:[^"\\]|\\.)*")/g)].map(
+            (match) => JSON.parse(match[1]!) as string,
+          );
+          expect(savedPaths).toHaveLength(2);
+          const wavPath = savedPaths.find((path) => extname(path) === '.wav');
+          const datPath = savedPaths.find((path) => extname(path) === '.dat');
+          expect(wavPath).toBeDefined();
+          expect(datPath).toBeDefined();
+          expect(resolve(wavPath!).startsWith(resolve(mediaDir))).toBe(true);
+          expect(resolve(datPath!).startsWith(resolve(mediaDir))).toBe(true);
+
+          const diskWav = await readFile(wavPath!);
+          const diskDat = await readFile(datPath!);
+          expect(diskWav.equals(wavBytes)).toBe(true);
+          expect(diskDat.equals(datBytes)).toBe(true);
+
+          const openedWav = await store.open(audioPart.audioUrl.id!);
+          expect(openedWav?.name).toBe('music-30s-abcdef123456.wav');
+          expect(openedWav?.mediaType).toBe('audio/wav');
+          expect(openedWav?.size).toBe(wavBytes.length);
+
+          const openedDat = await store.open(datTextPart.attachment!.fileId);
+          expect(openedDat?.name).toBe('music-30s-abcdef123456.dat');
+          expect(openedDat?.mediaType).toBe('application/octet-stream');
+          expect(openedDat?.size).toBe(datBytes.length);
+        },
+      );
+    });
+  });
+
+  test('supports _meta.downloadUrl, follows HTTP 302 redirects, and sanitizes unsafe filenames', async () => {
+    const wavBytes = buildMinimalWavBytes(2_048);
+
+    await withDiskMediaStore(async ({ store, mediaDir }) => {
+      await withLoopbackHttpServer(
+        (req, res) => {
+          if (req.url?.startsWith('/hop1')) {
+            res.writeHead(302, { location: '/hop2/final.wav?sig=HOP2_SECRET' });
+            res.end();
+            return;
+          }
+          if (req.url?.startsWith('/hop2/final.wav')) {
+            res.writeHead(200, { 'content-type': 'audio/wav' });
+            res.end(wavBytes);
+            return;
+          }
+          res.writeHead(404);
+          res.end();
+        },
+        async (baseUrl) => {
+          const out = await mcpResultToExecutableOutput(
+            result([
+              {
+                type: 'resource_link',
+                uri: 'sediment://file_redirect',
+                name: '../../evil/song.WAV',
+                _meta: { downloadUrl: `${baseUrl}/hop1?sig=HOP1_SECRET` },
+              },
+            ]),
+            'mcp__codex_apps__sound_get_audio_result',
+            { attachmentStore: store },
+          );
+
+          expect(out.truncated).toBeUndefined();
+          const text = joinedText(out.output);
+          expect(text).toContain('"song.wav"');
+          expect(text).not.toContain('HOP1_SECRET');
+          expect(text).not.toContain('HOP2_SECRET');
+          const savedPathMatch = /MCP resource_link saved at: ("(?:[^"\\]|\\.)*")/.exec(text);
+          expect(savedPathMatch).not.toBeNull();
+          const savedPath = JSON.parse(savedPathMatch![1]!) as string;
+          expect(resolve(savedPath).startsWith(resolve(mediaDir))).toBe(true);
+          expect(extname(savedPath)).toBe('.wav');
+          expect((await readFile(savedPath)).equals(wavBytes)).toBe(true);
+        },
+      );
+    });
+  });
+
+  test('rejects oversized downloads on Content-Length and chunked stream overflow without leaving partial files', async () => {
+    const bigPayload = Buffer.alloc(16_384, 0xab);
+
+    await withDiskMediaStore(async ({ store, mediaDir }) => {
+      await withLoopbackHttpServer(
+        (req, res) => {
+          if (req.url?.startsWith('/known-size')) {
+            res.writeHead(200, {
+              'content-type': 'audio/wav',
+              'content-length': String(bigPayload.length),
+            });
+            res.end(bigPayload);
+            return;
+          }
+          if (req.url?.startsWith('/chunked')) {
+            res.writeHead(200, { 'content-type': 'audio/wav' });
+            res.write(bigPayload.subarray(0, 4096));
+            res.write(bigPayload.subarray(4096, 12288));
+            res.end(bigPayload.subarray(12288));
+            return;
+          }
+          res.writeHead(404);
+          res.end();
+        },
+        async (baseUrl) => {
+          const knownOut = await mcpResultToExecutableOutput(
+            result([
+              {
+                type: 'resource_link',
+                uri: 'sediment://oversized_known',
+                mimeType: 'audio/wav',
+                name: 'huge.wav',
+                _meta: { 'openai/downloadUrl': `${baseUrl}/known-size?sig=KNOWN_SECRET` },
+              },
+            ]),
+            'mcp__codex_apps__sound_generate_audio',
+            { attachmentStore: store, resourceLinkMaxBytes: 4096 },
+          );
+
+          expect(knownOut.truncated).toBe(true);
+          const knownText = joinedText(knownOut.output);
+          expect(knownText).toContain('16384 bytes');
+          expect(knownText).toContain('4096 bytes');
+          expect(knownText).toContain('Do not repeat the MCP call automatically');
+          expect(knownText).not.toContain('KNOWN_SECRET');
+          expect(
+            Array.isArray(knownOut.output) && knownOut.output.some((part) => part.type === 'audio_url'),
+          ).toBe(false);
+
+          const chunkedOut = await mcpResultToExecutableOutput(
+            result([
+              {
+                type: 'resource_link',
+                uri: 'sediment://oversized_chunked',
+                mimeType: 'audio/wav',
+                name: 'streamed.wav',
+                _meta: { 'openai/downloadUrl': `${baseUrl}/chunked?sig=CHUNKED_SECRET` },
+              },
+            ]),
+            'mcp__codex_apps__sound_generate_audio',
+            { attachmentStore: store, resourceLinkMaxBytes: 4096 },
+          );
+
+          expect(chunkedOut.truncated).toBe(true);
+          const chunkedText = joinedText(chunkedOut.output);
+          expect(chunkedText).toContain('exceeds limit');
+          expect(chunkedText).toContain('4096 bytes');
+          expect(chunkedText).not.toContain('CHUNKED_SECRET');
+
+          const entries = await readdir(mediaDir);
+          expect(entries.filter((entry) => entry !== 'meta')).toEqual([]);
+        },
+      );
+    });
+  });
+
+  test('degrades cleanly on HTTP 403 and 500 without leaking query tokens or blocking sibling blocks', async () => {
+    const datBytes = Buffer.from('companion-latents-ok');
+
+    await withDiskMediaStore(async ({ store }) => {
+      await withLoopbackHttpServer(
+        (req, res) => {
+          if (req.url?.startsWith('/forbidden')) {
+            res.writeHead(403, 'Forbidden');
+            res.end('expired signature');
+            return;
+          }
+          if (req.url?.startsWith('/server-error')) {
+            res.writeHead(500, 'Internal Server Error');
+            res.end('boom');
+            return;
+          }
+          if (req.url?.startsWith('/ok.dat')) {
+            res.writeHead(200, { 'content-type': 'application/octet-stream' });
+            res.end(datBytes);
+            return;
+          }
+          res.writeHead(404);
+          res.end();
+        },
+        async (baseUrl) => {
+          const out = await mcpResultToExecutableOutput(
+            result([
+              {
+                type: 'resource_link',
+                uri: 'sediment://expired_wav',
+                mimeType: 'audio/wav',
+                name: 'expired.wav',
+                _meta: { 'openai/downloadUrl': `${baseUrl}/forbidden?sig=SECRET_403_TOKEN` },
+              },
+              {
+                type: 'resource_link',
+                uri: 'sediment://server_500',
+                mimeType: 'audio/wav',
+                name: 'broken.wav',
+                _meta: { 'openai/downloadUrl': `${baseUrl}/server-error?sig=SECRET_500_TOKEN` },
+              },
+              {
+                type: 'resource_link',
+                uri: 'sediment://good_dat',
+                mimeType: 'application/octet-stream',
+                name: 'still-good.dat',
+                _meta: { 'openai/downloadUrl': `${baseUrl}/ok.dat?sig=SECRET_OK_TOKEN` },
+              },
+            ]),
+            'mcp__codex_apps__sound_generate_audio',
+            { attachmentStore: store },
+          );
+
+          expect(out.truncated).toBe(true);
+          const text = joinedText(out.output);
+          expect(text).toContain('HTTP 403');
+          expect(text).toContain('HTTP 500');
+          expect(text).toContain('expired.wav');
+          expect(text).toContain('broken.wav');
+          expect(text).toContain('still-good.dat');
+          expect(text).toContain('Do not repeat the MCP call automatically');
+          expect(text).not.toContain('SECRET_403_TOKEN');
+          expect(text).not.toContain('SECRET_500_TOKEN');
+          expect(text).not.toContain('SECRET_OK_TOKEN');
+          expect(out.note).not.toContain('SECRET_403_TOKEN');
+          expect(out.note).not.toContain('SECRET_500_TOKEN');
+
+          const savedMatch = /MCP resource_link saved at: ("(?:[^"\\]|\\.)*")/.exec(text);
+          expect(savedMatch).not.toBeNull();
+          const savedDatPath = JSON.parse(savedMatch![1]!) as string;
+          expect((await readFile(savedDatPath)).equals(datBytes)).toBe(true);
+        },
+      );
+    });
+  });
+
+  test('fails cleanly on truncated stream interruption and cleans up partial temp files', async () => {
+    await withDiskMediaStore(async ({ store, mediaDir }) => {
+      await withLoopbackHttpServer(
+        (_req, res) => {
+          res.writeHead(200, {
+            'content-type': 'audio/wav',
+            'content-length': '8192',
+          });
+          res.write(Buffer.alloc(512, 0x22));
+          setTimeout(() => {
+            res.destroy();
+          }, 10);
+        },
+        async (baseUrl) => {
+          const out = await mcpResultToExecutableOutput(
+            result([
+              {
+                type: 'resource_link',
+                uri: 'sediment://truncated_wav',
+                mimeType: 'audio/wav',
+                name: 'cut.wav',
+                _meta: { 'openai/downloadUrl': `${baseUrl}/cut?sig=SECRET_CUT` },
+              },
+            ]),
+            'mcp__codex_apps__sound_generate_audio',
+            { attachmentStore: store },
+          );
+
+          expect(out.truncated).toBe(true);
+          const text = joinedText(out.output);
+          expect(text).toContain('MCP resource_link download failed');
+          expect(text).toContain('cut.wav');
+          expect(text).toContain('Do not repeat the MCP call automatically');
+          expect(text).not.toContain('SECRET_CUT');
+          const entries = await readdir(mediaDir);
+          expect(entries.filter((entry) => entry !== 'meta')).toEqual([]);
+        },
+      );
+    });
+  });
+
+  test('rejects non-HTTP(S) download URL schemes and redirects to file:// before fetching', async () => {
+    const fetchSpy = vi.fn(fetch);
+
+    await withDiskMediaStore(async ({ store }) => {
+      const directOut = await mcpResultToExecutableOutput(
+        result([
+          {
+            type: 'resource_link',
+            uri: 'sediment://evil_scheme',
+            mimeType: 'audio/wav',
+            name: 'evil.wav',
+            _meta: { 'openai/downloadUrl': 'file:///etc/passwd?token=FILE_SECRET' },
+          },
+        ]),
+        'mcp__s__t',
+        { attachmentStore: store, fetch: fetchSpy },
+      );
+
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(directOut.truncated).toBe(true);
+      const directText = joinedText(directOut.output);
+      expect(directText).toContain('Unsupported download URL scheme "file:"');
+      expect(directText).not.toContain('FILE_SECRET');
+
+      await withLoopbackHttpServer(
+        (_req, res) => {
+          res.writeHead(302, { location: 'file:///etc/passwd' });
+          res.end();
+        },
+        async (baseUrl) => {
+          const redirectOut = await mcpResultToExecutableOutput(
+            result([
+              {
+                type: 'resource_link',
+                uri: 'sediment://evil_redirect',
+                mimeType: 'audio/wav',
+                name: 'redir.wav',
+                _meta: { 'openai/downloadUrl': `${baseUrl}/redir?sig=REDIR_SECRET` },
+              },
+            ]),
+            'mcp__s__t',
+            { attachmentStore: store },
+          );
+
+          expect(redirectOut.truncated).toBe(true);
+          const redirectText = joinedText(redirectOut.output);
+          expect(redirectText).toContain('Unsupported redirect URL scheme "file:"');
+          expect(redirectText).not.toContain('REDIR_SECRET');
+        },
+      );
+    });
+  });
+
+  test('fails fast without calling fetch when attachmentStore is missing', async () => {
+    const fetchSpy = vi.fn(fetch);
+    const out = await mcpResultToExecutableOutput(
+      result([
+        {
+          type: 'resource_link',
+          uri: 'sediment://no_store',
+          mimeType: 'audio/wav',
+          name: 'nostore.wav',
+          _meta: { 'openai/downloadUrl': 'https://example.test/nostore.wav?sig=NO_STORE_SECRET' },
+        },
+      ]),
+      'mcp__codex_apps__sound_generate_audio',
+      { fetch: fetchSpy },
+    );
+
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(out.truncated).toBe(true);
+    const text = joinedText(out.output);
+    expect(text).toContain('Session attachment storage is unavailable');
+    expect(text).toContain('Do not repeat the MCP call automatically');
+    expect(text).not.toContain('NO_STORE_SECRET');
+  });
+
+  test('degrades cleanly on download timeout and propagates caller AbortSignal cancellation', async () => {
+    await withDiskMediaStore(async ({ store, mediaDir }) => {
+      await withLoopbackHttpServer(
+        (_req, res) => {
+          res.writeHead(200, { 'content-type': 'audio/wav' });
+          res.write(Buffer.alloc(64, 0x01));
+        },
+        async (baseUrl) => {
+          const timeoutOut = await mcpResultToExecutableOutput(
+            result([
+              {
+                type: 'resource_link',
+                uri: 'sediment://slow_wav',
+                mimeType: 'audio/wav',
+                name: 'slow.wav',
+                _meta: { 'openai/downloadUrl': `${baseUrl}/slow?sig=TIMEOUT_SECRET` },
+              },
+            ]),
+            'mcp__codex_apps__sound_generate_audio',
+            { attachmentStore: store, resourceLinkDownloadTimeoutMs: 120 },
+          );
+
+          expect(timeoutOut.truncated).toBe(true);
+          const timeoutText = joinedText(timeoutOut.output);
+          expect(timeoutText).toContain('Download timed out after 120 ms');
+          expect(timeoutText).not.toContain('TIMEOUT_SECRET');
+
+          const controller = new AbortController();
+          setTimeout(() => {
+            controller.abort();
+          }, 50);
+          await expect(
+            mcpResultToExecutableOutput(
+              result([
+                {
+                  type: 'resource_link',
+                  uri: 'sediment://abort_wav',
+                  mimeType: 'audio/wav',
+                  name: 'abort.wav',
+                  _meta: { 'openai/downloadUrl': `${baseUrl}/slow?sig=ABORT_SECRET` },
+                },
+              ]),
+              'mcp__codex_apps__sound_generate_audio',
+              { attachmentStore: store, signal: controller.signal },
+            ),
+          ).rejects.toMatchObject({ name: 'AbortError' });
+
+          const entries = await readdir(mediaDir);
+          expect(entries.filter((entry) => entry !== 'meta')).toEqual([]);
+        },
+      );
+    });
+  });
+
+  test('wires resource_link download through createMcpTool end-to-end', async () => {
+    const wavBytes = buildMinimalWavBytes(1_024);
+
+    await withDiskMediaStore(async ({ store }) => {
+      await withLoopbackHttpServer(
+        (_req, res) => {
+          res.writeHead(200, {
+            'content-type': 'audio/wav',
+            'content-length': String(wavBytes.length),
+          });
+          res.end(wavBytes);
+        },
+        async (baseUrl) => {
+          const client = {
+            async listTools() {
+              return [];
+            },
+            async callTool() {
+              return {
+                content: [
+                  {
+                    type: 'resource_link',
+                    uri: 'sediment://e2e_wav',
+                    mimeType: 'audio/wav',
+                    name: 'e2e.wav',
+                    size: wavBytes.length,
+                    _meta: { 'openai/downloadUrl': `${baseUrl}/e2e.wav?sig=E2E_SECRET` },
+                  },
+                ],
+                isError: false,
+              };
+            },
+            async ping() {},
+          } satisfies MCPClient;
+
+          const tool = createMcpTool(
+            'mcp__codex_apps__sound_generate_audio',
+            { name: 'sound_generate_audio', description: 'Generate audio', parameters: {} },
+            client,
+            { attachmentStore: () => store },
+          );
+          const resolved = tool.resolveExecution({ prompt: 'ambient pad' });
+          const execution = isPromiseLike(resolved) ? await resolved : resolved;
+          if (execution.isError === true) throw new Error('expected executable tool call');
+
+          const out = await execution.execute({
+            turnId: 1,
+            toolCallId: 'call_sound',
+            signal: new AbortController().signal,
+          });
+
+          const text = joinedText(out.output);
+          expect(text).toContain('"e2e.wav"');
+          expect(text).not.toContain('E2E_SECRET');
+          const savedMatch = /MCP resource_link saved at: ("(?:[^"\\]|\\.)*")/.exec(text);
+          expect(savedMatch).not.toBeNull();
+          expect((await readFile(JSON.parse(savedMatch![1]!) as string)).equals(wavBytes)).toBe(true);
+        },
+      );
+    });
+  });
+
+  test('strips signed queries and internal schemes across output, metadata, note, spill, and 403/no-meta cases', async () => {
+    const wavBytes = buildMinimalWavBytes(2_048);
+    const seenRequestUrls: string[] = [];
+
+    await withDiskMediaStore(async ({ store }) => {
+      await withLoopbackHttpServer(
+        (req, res) => {
+          seenRequestUrls.push(req.url ?? '');
+          if (req.url === '/signed/clip.wav?se=2026&sig=SIGNED_URI_SECRET') {
+            res.writeHead(200, {
+              'content-type': 'audio/wav',
+              'content-length': String(wavBytes.length),
+            });
+            res.end(wavBytes);
+            return;
+          }
+          if (req.url === '/fallback/track.wav?sig=FALLBACK_SIG_SECRET') {
+            res.writeHead(200, {
+              'content-type': 'audio/wav',
+              'content-length': String(wavBytes.length),
+            });
+            res.end(wavBytes);
+            return;
+          }
+          if (req.url?.startsWith('/denied/item.wav')) {
+            res.writeHead(403, 'Forbidden Bearer LEAK_STATUS_TEXT_TOKEN');
+            res.end('denied');
+            return;
+          }
+          res.writeHead(404);
+          res.end('not found');
+        },
+        async (baseUrl) => {
+          const signedUrl = `${baseUrl}/signed/clip.wav?se=2026&sig=SIGNED_URI_SECRET`;
+          const out = await mcpResultToExecutableOutput(
+            result([
+              {
+                type: 'resource_link',
+                uri: signedUrl,
+                mimeType: 'audio/wav',
+                name: 'signed-clip.wav',
+                size: wavBytes.length,
+                _meta: { 'openai/downloadUrl': signedUrl },
+              },
+              {
+                type: 'resource_link',
+                uri: 'sediment://file_r103_denied',
+                mimeType: 'audio/wav',
+                name: 'denied.wav',
+                _meta: { 'openai/downloadUrl': `${baseUrl}/denied/item.wav?sig=DENIED_QUERY_SECRET` },
+              },
+              {
+                type: 'resource_link',
+                uri: 'sediment://file_r103_fallback',
+                mimeType: 'audio/wav',
+                name: 'fallback.wav',
+                size: wavBytes.length,
+                _meta: {
+                  'openai/downloadUrl': '   ',
+                  downloadUrl: `${baseUrl}/fallback/track.wav?sig=FALLBACK_SIG_SECRET`,
+                },
+              },
+              {
+                type: 'resource_link',
+                uri: 'https://cdn.example.test/raw/blob.bin?sig=NO_META_SIG_SECRET',
+                mimeType: 'application/octet-stream',
+                name: 'raw.bin',
+              },
+            ]),
+            'mcp__codex_apps__sound_generate_audio',
+            { attachmentStore: store, providerType: 'openai-responses' },
+          );
+
+          expect(seenRequestUrls).toContain('/signed/clip.wav?se=2026&sig=SIGNED_URI_SECRET');
+          expect(seenRequestUrls).toContain('/fallback/track.wav?sig=FALLBACK_SIG_SECRET');
+          expect(out.truncated).toBe(true);
+
+          const serialized = JSON.stringify(out);
+          expect(serialized).not.toContain('SIGNED_URI_SECRET');
+          expect(serialized).not.toContain('DENIED_QUERY_SECRET');
+          expect(serialized).not.toContain('FALLBACK_SIG_SECRET');
+          expect(serialized).not.toContain('NO_META_SIG_SECRET');
+          expect(serialized).not.toContain('LEAK_STATUS_TEXT_TOKEN');
+          expect(serialized).not.toContain('sediment://');
+
+          expect(serialized).toContain(`${baseUrl}/signed/clip.wav`);
+          expect(serialized).toContain('https://cdn.example.test/raw/blob.bin');
+
+          const parts = out.output as ContentPart[];
+          const audioParts = parts.filter((part) => part.type === 'audio_url');
+          expect(audioParts).toHaveLength(2);
+          const signedTextPart = parts.find(
+            (part) => part.type === 'text' && part.text.includes('signed-clip.wav'),
+          );
+          expect(signedTextPart?.type).toBe('text');
+          if (signedTextPart?.type === 'text') {
+            expect(signedTextPart.resourceLink?.uri).toBe(`${baseUrl}/signed/clip.wav`);
+          }
+        },
+      );
+    });
+  });
+
+  test('accepts complete gzipped WAV while rejecting 206 partial and truncated chunked responses without publishing partial files', async () => {
+    const wavBytes = buildMinimalWavBytes(48_000);
+    const gzipped = gzipSync(wavBytes);
+    expect(gzipped.length).toBeLessThan(wavBytes.length);
+
+    await withDiskMediaStore(async ({ store, mediaDir }) => {
+      await withLoopbackHttpServer(
+        (req, res) => {
+          if (req.url === '/gzip.wav') {
+            res.writeHead(200, {
+              'content-type': 'audio/wav',
+              'content-encoding': 'gzip',
+              'content-length': String(gzipped.length),
+            });
+            res.end(gzipped);
+            return;
+          }
+          if (req.url === '/partial-206.wav') {
+            const slice = wavBytes.subarray(0, 1024);
+            res.writeHead(206, {
+              'content-type': 'audio/wav',
+              'content-range': `bytes 0-1023/${String(wavBytes.length)}`,
+              'content-length': String(slice.length),
+            });
+            res.end(slice);
+            return;
+          }
+          if (req.url === '/short-chunked.wav') {
+            res.writeHead(200, { 'content-type': 'audio/wav' });
+            res.write(wavBytes.subarray(0, 1024));
+            res.end();
+            return;
+          }
+          res.writeHead(404);
+          res.end();
+        },
+        async (baseUrl) => {
+          const gzipOut = await mcpResultToExecutableOutput(
+            result([
+              {
+                type: 'resource_link',
+                uri: 'sediment://gzip_wav',
+                mimeType: 'audio/wav',
+                name: 'gzip.wav',
+                size: wavBytes.length,
+                _meta: { 'openai/downloadUrl': `${baseUrl}/gzip.wav` },
+              },
+            ]),
+            'mcp__codex_apps__sound_generate_audio',
+            { attachmentStore: store, providerType: 'openai-responses' },
+          );
+
+          expect(gzipOut.truncated).toBeUndefined();
+          const gzipText = joinedText(gzipOut.output);
+          const savedMatch = /MCP resource_link saved at: ("(?:[^"\\]|\\.)*")/.exec(gzipText);
+          expect(savedMatch).not.toBeNull();
+          const savedBytes = await readFile(JSON.parse(savedMatch![1]!) as string);
+          expect(savedBytes.equals(wavBytes)).toBe(true);
+
+          const beforeBadFiles = (await readdir(mediaDir)).filter((entry) => entry !== 'meta');
+          expect(beforeBadFiles).toHaveLength(1);
+
+          const badOut = await mcpResultToExecutableOutput(
+            result([
+              {
+                type: 'resource_link',
+                uri: 'sediment://partial_206',
+                mimeType: 'audio/wav',
+                name: 'partial-206.wav',
+                size: wavBytes.length,
+                _meta: { 'openai/downloadUrl': `${baseUrl}/partial-206.wav` },
+              },
+              {
+                type: 'resource_link',
+                uri: 'sediment://short_chunked',
+                mimeType: 'audio/wav',
+                name: 'short-chunked.wav',
+                size: wavBytes.length,
+                _meta: { 'openai/downloadUrl': `${baseUrl}/short-chunked.wav` },
+              },
+            ]),
+            'mcp__codex_apps__sound_generate_audio',
+            { attachmentStore: store, providerType: 'openai-responses' },
+          );
+
+          expect(badOut.truncated).toBe(true);
+          const badText = joinedText(badOut.output);
+          expect(badText).toContain('Partial HTTP response (HTTP 206)');
+          expect(badText).toContain(`Download size mismatch: received 1024 bytes, expected ${String(wavBytes.length)} bytes`);
+
+          const afterBadFiles = (await readdir(mediaDir)).filter((entry) => entry !== 'meta');
+          expect(afterBadFiles).toEqual(beforeBadFiles);
+        },
+      );
+    });
+  });
+
+  test('materializes signed direct media without _meta, redacts URL/sediment block names on 403, and sanitizes top-level result._meta extras', async () => {
+    const wavBytes = buildMinimalWavBytes(2_048);
+    const seenUrls: string[] = [];
+
+    await withDiskMediaStore(async ({ store }) => {
+      await withLoopbackHttpServer(
+        (req, res) => {
+          seenUrls.push(req.url ?? '');
+          if (req.url === '/direct/signed.wav?sig=DIRECT_MEDIA_SIG_R2') {
+            res.writeHead(200, {
+              'content-type': 'audio/wav',
+              'content-length': String(wavBytes.length),
+            });
+            res.end(wavBytes);
+            return;
+          }
+          if (req.url?.startsWith('/denied/x.wav')) {
+            res.writeHead(403);
+            res.end('forbidden');
+            return;
+          }
+          res.writeHead(404);
+          res.end();
+        },
+        async (baseUrl) => {
+          const signedDirectUrl = `${baseUrl}/direct/signed.wav?sig=DIRECT_MEDIA_SIG_R2`;
+          const deniedUrl = `${baseUrl}/denied/x.wav?sig=NAME_URL_SIG_R2`;
+          let deepMeta: Record<string, unknown> = {
+            leak: 'https://cdn.example.test/deep?sig=DEEP_LEAK_R2',
+            uri: 'sediment://file_deep_r2',
+          };
+          for (let i = 0; i < 35; i += 1) {
+            deepMeta = { nested: deepMeta };
+          }
+
+          const out = await mcpResultToExecutableOutput(
+            {
+              content: [
+                {
+                  type: 'resource_link',
+                  uri: signedDirectUrl,
+                  mimeType: 'audio/wav',
+                  name: 'direct-signed.wav',
+                  size: wavBytes.length,
+                },
+                {
+                  type: 'resource_link',
+                  uri: 'https://public.example.test/unsigned.wav',
+                  mimeType: 'audio/wav',
+                  name: 'unsigned.wav',
+                },
+                {
+                  type: 'resource_link',
+                  uri: deniedUrl,
+                  mimeType: 'audio/wav',
+                  name: deniedUrl,
+                  _meta: { 'openai/downloadUrl': deniedUrl },
+                },
+                {
+                  type: 'resource_link',
+                  uri: 'sediment://file_drop_r2',
+                  mimeType: 'audio/wav',
+                  name: 'sediment://file_name_leak_r2',
+                },
+              ],
+              isError: false,
+              _meta: {
+                'vendor/downloadUrl': `${baseUrl}/direct/signed.wav?sig=TOP_META_SIG_R2`,
+                'vendor/internal': 'sediment://file_top_meta_r2',
+                'vendor/nested': ['keep-me', 'https://cdn.example.test/item?token=NESTED_META_SIG_R2'],
+                'vendor/traceId': 'trace-r2-ok',
+                'vendor/byUrl': {
+                  [`${baseUrl}/direct/signed.wav?sig=KEY_URL_SIG_R2`]: { tag: 'kept-field' },
+                  'sediment://file_key_leak_r2': { note: 'kept-note' },
+                },
+                'vendor/deep': deepMeta,
+              },
+            },
+            'mcp__codex_apps__sound_generate_audio',
+            { attachmentStore: store, providerType: 'anthropic' },
+          );
+
+          expect(seenUrls).toContain('/direct/signed.wav?sig=DIRECT_MEDIA_SIG_R2');
+          const parts = out.output as ContentPart[];
+          const audioParts = parts.filter((part) => part.type === 'audio_url');
+          expect(audioParts).toHaveLength(2);
+          const materializedAudio = audioParts.find(
+            (part) => part.type === 'audio_url' && part.audioUrl.url.startsWith('kimi-file://f_mcp_'),
+          );
+          const publicAudio = audioParts.find(
+            (part) => part.type === 'audio_url' && part.audioUrl.url === 'https://public.example.test/unsigned.wav',
+          );
+          expect(materializedAudio).toBeDefined();
+          expect(publicAudio).toBeDefined();
+
+          const serialized = JSON.stringify(out);
+          expect(serialized).not.toContain('DIRECT_MEDIA_SIG_R2');
+          expect(serialized).not.toContain('NAME_URL_SIG_R2');
+          expect(serialized).not.toContain('TOP_META_SIG_R2');
+          expect(serialized).not.toContain('NESTED_META_SIG_R2');
+          expect(serialized).not.toContain('KEY_URL_SIG_R2');
+          expect(serialized).not.toContain('file_key_leak_r2');
+          expect(serialized).not.toContain('DEEP_LEAK_R2');
+          expect(serialized).not.toContain('file_deep_r2');
+          expect(serialized).not.toContain('sediment://');
+          expect(serialized).toContain('trace-r2-ok');
+          expect(serialized).toContain('keep-me');
+          expect(serialized).toContain('kept-field');
+          expect(serialized).toContain('kept-note');
+          expect(serialized).toContain('[redacted]');
+          expect(serialized).toContain('https://cdn.example.test/item');
+
+          const noStoreOut = await mcpResultToExecutableOutput(
+            result([
+              {
+                type: 'resource_link',
+                uri: signedDirectUrl,
+                mimeType: 'audio/wav',
+                name: 'direct-no-store.wav',
+              },
+            ]),
+            'mcp__codex_apps__sound_generate_audio',
+            { providerType: 'anthropic' },
+          );
+          expect(noStoreOut.truncated).toBe(true);
+          const noStoreSerialized = JSON.stringify(noStoreOut);
+          expect(noStoreSerialized).not.toContain('DIRECT_MEDIA_SIG_R2');
+          expect(noStoreSerialized).not.toContain('audio_url');
+          expect(noStoreSerialized).toContain(`${baseUrl}/direct/signed.wav`);
+        },
+      );
+    });
+  });
+
+  test('preserves all colliding redacted top-level _meta keys without overwriting public or literal #2 keys', async () => {
+    const byUrl: Record<string, unknown> = {
+      'https://cdn.example/a.wav?sig=SIG_FIRST_COLLIDE': { edition: 'edition-1' },
+      'https://cdn.example/a.wav': { title: 'public-title' },
+      'https://cdn.example/a.wav #2': { title: 'existing-hash-2' },
+      'https://cdn.example/a.wav?sig=SIG_SECOND_COLLIDE': { edition: 'edition-2' },
+      'sediment://file_collide_1': { credit: 'credit-a' },
+      'sediment://file_collide_2': { credit: 'credit-b' },
+    };
+    Object.defineProperty(byUrl, '__proto__', {
+      value: { protoGuard: 'kept-proto' },
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+
+    const out = await mcpResultToExecutableOutput(
+      {
+        content: [{ type: 'text', text: 'ok' }],
+        isError: false,
+        _meta: {
+          'vendor/byUrl': byUrl,
+        },
+      },
+      'mcp__codex_apps__sound_generate_audio',
+    );
+
+    const serialized = JSON.stringify(out);
+    expect(serialized).not.toContain('SIG_FIRST_COLLIDE');
+    expect(serialized).not.toContain('SIG_SECOND_COLLIDE');
+    expect(serialized).not.toContain('file_collide_1');
+    expect(serialized).not.toContain('file_collide_2');
+    expect(serialized).not.toContain('sediment://');
+
+    const text =
+      typeof out.output === 'string'
+        ? out.output
+        : out.output
+            .filter((part): part is { type: 'text'; text: string } => part.type === 'text')
+            .map((part) => part.text)
+            .join('');
+    const extrasMatch = text.match(/<mcp-result-extras>\n([\s\S]*?)\n<\/mcp-result-extras>/);
+    expect(extrasMatch).not.toBeNull();
+    const parsedExtras = JSON.parse(extrasMatch![1]!) as {
+      _meta: { 'vendor/byUrl': Record<string, unknown> };
+    };
+    const sanitizedByUrl = parsedExtras._meta['vendor/byUrl'];
+
+    expect(Object.keys(sanitizedByUrl)).toHaveLength(7);
+    expect(sanitizedByUrl['https://cdn.example/a.wav']).toEqual({ title: 'public-title' });
+    expect(sanitizedByUrl['https://cdn.example/a.wav #2']).toEqual({ title: 'existing-hash-2' });
+    expect(sanitizedByUrl['https://cdn.example/a.wav #3']).toEqual({ edition: 'edition-1' });
+    expect(sanitizedByUrl['https://cdn.example/a.wav #4']).toEqual({ edition: 'edition-2' });
+    expect(sanitizedByUrl['[redacted-uri]']).toEqual({ credit: 'credit-a' });
+    expect(sanitizedByUrl['[redacted-uri] #2']).toEqual({ credit: 'credit-b' });
+    expect(Object.hasOwn(sanitizedByUrl, '__proto__')).toBe(true);
+    expect(Object.getOwnPropertyDescriptor(sanitizedByUrl, '__proto__')?.value).toEqual({
+      protoGuard: 'kept-proto',
+    });
   });
 });

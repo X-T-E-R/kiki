@@ -199,6 +199,8 @@ describe('global MCP configuration (persisted user entries)', () => {
         name: 'docs',
         transport: 'http',
         url: 'https://example.test/mcp',
+        filesUrl: 'https://example.test/files',
+        affinityScope: 'agent',
         auth: 'oauth',
       });
 
@@ -207,12 +209,52 @@ describe('global MCP configuration (persisted user entries)', () => {
           name: 'docs',
           transport: 'http',
           url: 'https://example.test/mcp',
+          filesUrl: 'https://example.test/files',
+          affinityScope: 'agent',
           auth: 'oauth',
           source: 'global',
           origin: toPosix(join(homeDir, 'mcp.json')),
           mutable: true,
         },
       ]);
+      await expect(readMcpConfig(homeDir)).resolves.toMatchObject({
+        mcpServers: {
+          docs: {
+            transport: 'http',
+            url: 'https://example.test/mcp',
+            filesUrl: 'https://example.test/files',
+            affinityScope: 'agent',
+            auth: 'oauth',
+          },
+        },
+      });
+      await expect(
+        harness.updateMcpServer({
+          name: 'docs',
+          transport: 'http',
+          url: 'https://example.test/mcp',
+          filesUrl: 'file:///etc/passwd',
+        }),
+      ).rejects.toThrow();
+      await expect(
+        harness.updateMcpServer({
+          name: 'docs',
+          transport: 'http',
+          url: 'https://example.test/mcp',
+          affinityScope: 'workspace' as unknown as 'agent',
+        }),
+      ).rejects.toThrow();
+      await harness.updateMcpServer({
+        name: 'docs',
+        transport: 'http',
+        url: 'https://example.test/mcp',
+        affinityScope: '   ' as unknown as 'agent',
+      });
+      const clearedList = await harness.listMcpServers();
+      expect(clearedList[0]?.transport).toBe('http');
+      if (clearedList[0]?.transport === 'http') {
+        expect(clearedList[0].affinityScope).toBeUndefined();
+      }
     } finally {
       await harness.close();
     }

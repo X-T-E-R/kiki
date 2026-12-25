@@ -6,7 +6,10 @@ export type McpServerConfigView =
       readonly envKeys?: readonly string[];
       readonly computerServeReady?: boolean;
     })
-  | (Omit<Exclude<McpServerConfig, { readonly transport: 'stdio' }>, 'headers'> & {
+  | (Omit<Extract<McpServerConfig, { readonly transport: 'http' }>, 'headers'> & {
+      readonly headerKeys?: readonly string[];
+    })
+  | (Omit<Extract<McpServerConfig, { readonly transport: 'sse' }>, 'headers'> & {
       readonly headerKeys?: readonly string[];
     });
 

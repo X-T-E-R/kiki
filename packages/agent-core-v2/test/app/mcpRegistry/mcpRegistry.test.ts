@@ -600,4 +600,58 @@ describe('McpRegistryService space inheritance', () => {
 
     expect(entries.map((entry) => entry.name)).toEqual(['spaceOnly']);
   });
+
+  it('isolates an invalid filesUrl in inherited base-home mcp.json under strict queries while keeping valid base entries read-only and rejecting corrupt JSON', async () => {
+    const baseConfigPath = join(baseHome, 'mcp.json');
+    const initialBasePayload = {
+      mcpServers: {
+        badBase: {
+          transport: 'http',
+          url: 'https://bad-base.example.test/mcp',
+          filesUrl: 'invalid-url',
+        },
+        goodBase: {
+          transport: 'stdio',
+          command: 'base-cmd',
+        },
+      },
+    };
+    await writeJson(baseConfigPath, initialBasePayload);
+    const untrustedCwd = mkdtempSync(join(tmpdir(), 'kimi-mcp-registry-r2-untrusted-'));
+    tempDirs.push(untrustedCwd);
+
+    ({ store, registry } = build(baseHome));
+    await store.add({
+      name: 'goodSpace',
+      transport: 'http',
+      url: 'https://space.example.test/mcp',
+    });
+
+    const strictNoCwd = await registry.list({ strict: true });
+    expect(strictNoCwd.map((entry) => entry.name).toSorted()).toEqual(['goodBase', 'goodSpace']);
+    expect(strictNoCwd.find((entry) => entry.name === 'goodBase')).toMatchObject({
+      mutable: false,
+      origin: baseConfigPath,
+    });
+
+    const strictUntrusted = await registry.list({ cwd: untrustedCwd, strict: true });
+    expect(strictUntrusted.map((entry) => entry.name).toSorted()).toEqual(['goodBase', 'goodSpace']);
+
+    await store.update({
+      name: 'goodSpace',
+      transport: 'http',
+      url: 'https://space-updated.example.test/mcp',
+    });
+    expect(await store.get('goodSpace')).toMatchObject({
+      url: 'https://space-updated.example.test/mcp',
+    });
+
+    const baseAfterRaw = JSON.parse(await new HostFileSystem().readText(baseConfigPath)) as unknown;
+    expect(baseAfterRaw).toEqual(initialBasePayload);
+
+    await writeFile(baseConfigPath, '{not json', 'utf8');
+    await expect(registry.list({ strict: true })).rejects.toMatchObject({
+      code: ErrorCodes.CONFIG_INVALID,
+    });
+  });
 });

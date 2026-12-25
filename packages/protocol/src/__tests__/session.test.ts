@@ -335,3 +335,116 @@ describe('sessionForkSchema', () => {
     });
   });
 });
+
+describe('sessionCreateSchema mcp_servers filesUrl', () => {
+  it('preserves optional filesUrl on HTTP MCP server entries and rejects invalid URLs', () => {
+    const valid = {
+      metadata: { cwd: '/tmp/test' },
+      mcp_servers: {
+        codex_apps: {
+          transport: 'http' as const,
+          url: 'https://gateway.example.test/backend-api/ps/mcp',
+          filesUrl: 'https://gateway.example.test/backend-api/files',
+        },
+      },
+    };
+    expect(sessionCreateSchema.parse(valid)).toEqual(valid);
+    expect(
+      sessionCreateSchema.safeParse({
+        ...valid,
+        mcp_servers: {
+          codex_apps: {
+            ...valid.mcp_servers.codex_apps,
+            filesUrl: 'not-a-url',
+          },
+        },
+      }).success,
+    ).toBe(false);
+    for (const nonHttp of ['file:///etc/passwd', 'javascript:alert(1)', 'sediment://file_1']) {
+      expect(
+        sessionCreateSchema.safeParse({
+          ...valid,
+          mcp_servers: {
+            codex_apps: {
+              ...valid.mcp_servers.codex_apps,
+              filesUrl: nonHttp,
+            },
+          },
+        }).success,
+      ).toBe(false);
+    }
+    for (const blank of ['', '   ']) {
+      const parsed = sessionCreateSchema.parse({
+        ...valid,
+        mcp_servers: {
+          codex_apps: {
+            ...valid.mcp_servers.codex_apps,
+            filesUrl: blank,
+          },
+        },
+      });
+      const entry = parsed.mcp_servers?.['codex_apps'];
+      expect(entry?.transport).toBe('http');
+      if (entry?.transport === 'http') {
+        expect(entry.filesUrl).toBeUndefined();
+      }
+    }
+  });
+
+  it('preserves optional affinityScope on HTTP MCP server entries, clears blanks, and rejects invalid scopes', () => {
+    for (const scope of ['agent', 'session'] as const) {
+      const valid = {
+        metadata: { cwd: '/tmp/test' },
+        mcp_servers: {
+          codex_apps: {
+            transport: 'http' as const,
+            url: 'https://gateway.example.test/backend-api/ps/mcp',
+            affinityScope: scope,
+          },
+        },
+      };
+      expect(sessionCreateSchema.parse(valid)).toEqual(valid);
+    }
+    for (const blank of ['', '   ']) {
+      const parsed = sessionCreateSchema.parse({
+        metadata: { cwd: '/tmp/test' },
+        mcp_servers: {
+          codex_apps: {
+            transport: 'http' as const,
+            url: 'https://gateway.example.test/backend-api/ps/mcp',
+            affinityScope: blank,
+          },
+        },
+      });
+      const entry = parsed.mcp_servers?.['codex_apps'];
+      expect(entry?.transport).toBe('http');
+      if (entry?.transport === 'http') {
+        expect(entry.affinityScope).toBeUndefined();
+      }
+    }
+    expect(
+      sessionCreateSchema.safeParse({
+        metadata: { cwd: '/tmp/test' },
+        mcp_servers: {
+          codex_apps: {
+            transport: 'http',
+            url: 'https://gateway.example.test/backend-api/ps/mcp',
+            affinityScope: 'workspace',
+          },
+        },
+      }).success,
+    ).toBe(false);
+    expect(
+      sessionCreateSchema.safeParse({
+        metadata: { cwd: '/tmp/test' },
+        mcp_servers: {
+          sse_server: {
+            transport: 'sse',
+            url: 'https://gateway.example.test/sse',
+            affinityScope: 'agent',
+          },
+        },
+      }).success,
+    ).toBe(false);
+  });
+});

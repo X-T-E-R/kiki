@@ -278,6 +278,33 @@ export const sessionSchema = /* @__PURE__ */ z.object({
 
 export type Session = z.infer<typeof sessionSchema>;
 
+function isHttpUrlString(raw: string): boolean {
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
+const optionalSessionHttpFilesUrlSchema = /* @__PURE__ */ z
+  .string()
+  .transform((raw) => (raw.trim().length === 0 ? undefined : raw))
+  .pipe(
+    z
+      .string()
+      .url()
+      .refine(isHttpUrlString, { message: 'URL must use http:// or https://' })
+      .optional(),
+  )
+  .optional();
+
+const optionalSessionHttpAffinityScopeSchema = /* @__PURE__ */ z
+  .string()
+  .transform((raw) => (raw.trim().length === 0 ? undefined : raw))
+  .pipe(z.enum(['agent', 'session']).optional())
+  .optional();
+
 export const sessionMcpServerCommonShape = {
   enabled: z.boolean().optional(),
   startupTimeoutMs: z.number().int().min(1).max(2_147_483_647).optional(),
@@ -301,6 +328,8 @@ export const sessionMcpServerStdioConfigSchema = /* @__PURE__ */ z.object({
 export const sessionMcpServerHttpConfigSchema = /* @__PURE__ */ z.object({
   transport: z.literal('http'),
   url: z.string().url(),
+  filesUrl: optionalSessionHttpFilesUrlSchema,
+  affinityScope: optionalSessionHttpAffinityScopeSchema,
   headers: z.record(z.string(), z.string()).optional(),
   auth: z.literal('oauth').optional(),
   bearerTokenEnvVar: z.string().min(1).optional(),

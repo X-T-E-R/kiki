@@ -83,6 +83,9 @@ function klientMcpServer(config: McpServerConfig, name: string): GlobalMcpServer
       disabledTools,
     };
   }
+  if (config.transport === 'http') {
+    return { ...config, name, enabledTools, disabledTools };
+  }
   return { ...config, name, enabledTools, disabledTools };
 }
 

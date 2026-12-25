@@ -14,7 +14,11 @@ import { capabilityStepSchema, capabilityStatusSchema } from '../src/contract/gl
 
 import { pluginManifestSchema } from '../src/contract/global/plugins.js';
 import { oAuthFlowSnapshotSchema, oAuthMethodStatusSchema } from '../src/contract/global/auth.js';
-import { mcpServerAuthFlowHandleSchema } from '../src/contract/global/mcpManagement.js';
+import {
+  globalMcpServerConfigSchema,
+  mcpServerAuthFlowHandleSchema,
+  mcpServerConfigDataSchema,
+} from '../src/contract/global/mcpManagement.js';
 import { createSessionOptionsSchema } from '../src/contract/session/lifecycle.js';
 import {
   activateSkillPayloadSchema,
@@ -541,4 +545,108 @@ it('preserves assistant media part identity and legacy text deltas at the client
   expect(schema.parse(media)).toEqual(media);
   const legacy = { type: 'assistant.delta', turnId: 1, delta: 'hello' };
   expect(schema.parse(legacy)).toEqual(legacy);
+});
+
+describe('HTTP MCP filesUrl contract', () => {
+  it('preserves optional filesUrl across global MCP management, redacted config data, and session create options', () => {
+    const filesUrl = 'https://gateway.example.test/backend-api/files';
+    const httpServer = {
+      name: 'codex_apps',
+      transport: 'http' as const,
+      url: 'https://gateway.example.test/backend-api/ps/mcp',
+      filesUrl,
+    };
+    expect(globalMcpServerConfigSchema.parse(httpServer)).toEqual(httpServer);
+    const redacted = {
+      transport: 'http' as const,
+      url: httpServer.url,
+      filesUrl,
+      headerKeys: ['Authorization'],
+    };
+    expect(mcpServerConfigDataSchema.parse(redacted)).toEqual(redacted);
+    const sessionInput = {
+      workDir: '/tmp/project',
+      mcpServers: {
+        codex_apps: {
+          transport: 'http' as const,
+          url: httpServer.url,
+          filesUrl,
+        },
+      },
+    };
+    expect(createSessionOptionsSchema.parse(sessionInput)).toEqual(sessionInput);
+    for (const nonHttp of ['file:///etc/passwd', 'javascript:alert(1)', 'sediment://file_1']) {
+      expect(
+        globalMcpServerConfigSchema.safeParse({ ...httpServer, filesUrl: nonHttp }).success,
+      ).toBe(false);
+    }
+    for (const blank of ['', '   ']) {
+      const parsedGlobal = globalMcpServerConfigSchema.parse({ ...httpServer, filesUrl: blank });
+      expect(parsedGlobal.transport).toBe('http');
+      if (parsedGlobal.transport === 'http') {
+        expect(parsedGlobal.filesUrl).toBeUndefined();
+      }
+      const parsedSession = createSessionOptionsSchema.parse({
+        ...sessionInput,
+        mcpServers: {
+          codex_apps: { ...sessionInput.mcpServers.codex_apps, filesUrl: blank },
+        },
+      });
+      const parsedEntry = parsedSession.mcpServers?.['codex_apps'];
+      expect(parsedEntry?.transport).toBe('http');
+      if (parsedEntry?.transport === 'http') {
+        expect(parsedEntry.filesUrl).toBeUndefined();
+      }
+    }
+  });
+
+  it('preserves optional affinityScope across global MCP management, redacted config data, and session create options', () => {
+    for (const affinityScope of ['agent', 'session'] as const) {
+      const httpServer = {
+        name: 'codex_apps',
+        transport: 'http' as const,
+        url: 'https://gateway.example.test/backend-api/ps/mcp',
+        affinityScope,
+      };
+      expect(globalMcpServerConfigSchema.parse(httpServer)).toEqual(httpServer);
+      const redacted = {
+        transport: 'http' as const,
+        url: httpServer.url,
+        affinityScope,
+        headerKeys: ['Authorization'],
+      };
+      expect(mcpServerConfigDataSchema.parse(redacted)).toEqual(redacted);
+      const sessionInput = {
+        workDir: '/tmp/project',
+        mcpServers: {
+          codex_apps: {
+            transport: 'http' as const,
+            url: httpServer.url,
+            affinityScope,
+          },
+        },
+      };
+      expect(createSessionOptionsSchema.parse(sessionInput)).toEqual(sessionInput);
+    }
+    for (const blank of ['', '   ']) {
+      const parsedGlobal = globalMcpServerConfigSchema.parse({
+        name: 'codex_apps',
+        transport: 'http',
+        url: 'https://gateway.example.test/backend-api/ps/mcp',
+        affinityScope: blank,
+      });
+      expect(parsedGlobal.transport).toBe('http');
+      if (parsedGlobal.transport === 'http') {
+        expect(parsedGlobal.affinityScope).toBeUndefined();
+      }
+    }
+    expect(
+      globalMcpServerConfigSchema.safeParse({
+        name: 'codex_apps',
+        transport: 'http',
+        url: 'https://gateway.example.test/backend-api/ps/mcp',
+        affinityScope: 'workspace',
+      }).success,
+    ).toBe(false);
+  });
 });

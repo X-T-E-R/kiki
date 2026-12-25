@@ -74,9 +74,27 @@ export function mcpConfigFromDraft(draft: McpEditorDraft): McpServerConfig {
     throw new Error('st.mcp.urlInvalid');
   }
   const sameTarget = original !== undefined && original.transport === draft.transport && original.url === url;
+  if (draft.transport === 'http') {
+    const kept =
+      sameTarget && original.transport === 'http'
+        ? {
+            ...(original.filesUrl !== undefined ? { filesUrl: original.filesUrl } : {}),
+            ...(original.affinityScope !== undefined ? { affinityScope: original.affinityScope } : {}),
+          }
+        : {};
+    return {
+      ...mcpCommonConfig(original),
+      ...kept,
+      transport: 'http',
+      url,
+      headers: parseMcpLines(draft.headers, 'headers'),
+      bearerTokenEnvVar: draft.bearerTokenEnvVar.trim() || undefined,
+      auth: sameTarget ? draft.auth : undefined,
+    };
+  }
   return {
     ...mcpCommonConfig(original),
-    transport: draft.transport,
+    transport: 'sse',
     url,
     headers: parseMcpLines(draft.headers, 'headers'),
     bearerTokenEnvVar: draft.bearerTokenEnvVar.trim() || undefined,

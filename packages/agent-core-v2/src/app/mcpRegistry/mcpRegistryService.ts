@@ -63,6 +63,7 @@ export class McpRegistryService implements IMcpRegistryService {
           baseHomeDir: this.inheritedHomeDir,
           baseSelection: resolveSpaceMcpBaseSelection(this.bootstrap),
           tolerant: !strict,
+          skipInvalidEntries: strict,
         });
         for (const warning of detailed.warnings) {
           this.logRef.current?.warn(`mcp registry degraded: ${warning}`);
@@ -102,7 +103,11 @@ export class McpRegistryService implements IMcpRegistryService {
 
   private async pushUserEntries(out: McpRegistryEntry[], strict: boolean): Promise<void> {
     if (strict) {
-      for (const server of await this.store.list()) {
+      const entries =
+        this.store.listValid !== undefined
+          ? await this.store.listValid()
+          : await this.store.list();
+      for (const server of entries) {
         const { name, ...config } = server;
         out.push({
           name,
@@ -159,8 +164,15 @@ export class McpRegistryService implements IMcpRegistryService {
   private async pushInheritedEntries(out: McpRegistryEntry[], strict: boolean): Promise<void> {
     if (this.inheritedHomeDir === undefined) return;
     const basePath = join(resolveKikiHome(this.inheritedHomeDir), 'mcp.json');
+    const strictWarnings: string[] = [];
     const layer = strict
-      ? { servers: await loadMcpJsonLayer(this.fs, basePath), warnings: [] }
+      ? {
+          servers: await loadMcpJsonLayer(this.fs, basePath, {
+            skipInvalidEntries: true,
+            warnings: strictWarnings,
+          }),
+          warnings: strictWarnings,
+        }
       : await loadMcpJsonLayerTolerant(this.fs, basePath);
     for (const warning of layer.warnings) {
       this.logRef.current?.warn(`mcp registry degraded: ${warning}`);

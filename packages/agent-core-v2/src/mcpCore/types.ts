@@ -1,9 +1,15 @@
 import type { ElicitRequest, ElicitResult } from '@modelcontextprotocol/sdk/types.js';
 import { ErrorCodes, Error2 } from '#/errors';
+import type { McpAffinityScope } from './config-schema';
 
 export interface MCPToolCallContext {
   readonly meta?: Record<string, unknown>;
   readonly elicit?: (request: ElicitRequest['params'], signal: AbortSignal) => Promise<ElicitResult>;
+  readonly affinityId?: string;
+}
+
+export interface MCPFileUploadCallContext {
+  readonly affinityId?: string;
 }
 
 export interface MCPEmbeddedResourceContents {
@@ -20,6 +26,11 @@ export interface MCPContentBlock {
   data?: string;
   mimeType?: string;
   uri?: string;
+  name?: string;
+  title?: string;
+  description?: string;
+  size?: number;
+  _meta?: Record<string, unknown>;
   resource?: MCPEmbeddedResourceContents;
   [key: string]: unknown;
 }
@@ -43,6 +54,14 @@ export interface MCPToolDefinition {
   description: string;
   inputSchema: unknown;
   annotations?: MCPToolAnnotations;
+  _meta?: Record<string, unknown>;
+}
+
+export interface MCPFileUploadContext {
+  readonly filesUrl: string;
+  readonly headers?: Readonly<Record<string, string>>;
+  readonly sessionId?: string;
+  readonly fetch?: typeof fetch;
 }
 
 export interface MCPClient {
@@ -55,6 +74,10 @@ export interface MCPClient {
     context?: MCPToolCallContext,
   ): Promise<MCPToolResult>;
   ping(signal?: AbortSignal): Promise<void>;
+  getFileUploadContext?(
+    callContext?: MCPFileUploadCallContext,
+  ): Promise<MCPFileUploadContext | undefined> | MCPFileUploadContext | undefined;
+  getAffinityScope?(): McpAffinityScope | undefined;
 }
 
 export function assertMcpInputSchema(

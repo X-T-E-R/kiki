@@ -1,4 +1,4 @@
-import { chmod, mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer, type Server } from 'node:http';
 import { once } from 'node:events';
 import { join, resolve } from 'node:path';
@@ -1128,5 +1128,388 @@ describe('space bridge zero-workspace pairing, telemetry, and remote tool federa
     expect(await racingCall).toMatchObject({ status: 404, reason: 'remote_tool_not_found' });
     const afterList = await listExportedTools(server.core, undefined, { materializeCold: true });
     expect(afterList.tools.some((tool) => tool.remoteName === 'mcp__slow_stub__ping')).toBe(false);
+  }, 30_000);
+
+  it('forwards remote-scoped X-Mcp-Affinity-Id only for HTTP MCP servers with affinityScope and formats 409 codex_apps_binding_reset', async () => {
+    const root = await mkdtemp(join(process.cwd(), '.tmp', 'kiki-mcp-remote-affinity-'));
+    roots.push(root);
+    const homeDir = join(root, 'home');
+    await mkdir(homeDir, { recursive: true });
+
+    const observed: {
+      readonly path: string;
+      readonly method: string;
+      readonly affinityId: string | undefined;
+      readonly meta: unknown;
+    }[] = [];
+    let failMode: 'none' | 'binding-reset' | 'http-503' = 'none';
+    let affinityCallCount = 0;
+    const remoteAuthSecret = 'sk-remote-f01-secret-7744';
+
+    const mcpHttpServer = createServer((req, res) => {
+      void (async () => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      if (req.method === 'GET') {
+        res.writeHead(405);
+        res.end();
+        return;
+      }
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      }
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+        id?: number | string;
+        method?: string;
+        params?: { name?: string; arguments?: Record<string, unknown>; _meta?: unknown };
+      };
+      const rawAffinity = req.headers['x-mcp-affinity-id'];
+      const affinityId = typeof rawAffinity === 'string' ? rawAffinity : undefined;
+      observed.push({
+        path: url.pathname,
+        method: body.method ?? 'unknown',
+        affinityId,
+        meta: body.params?._meta,
+      });
+
+      if (body.method === 'initialize') {
+        res.writeHead(200, {
+          'content-type': 'application/json',
+          'mcp-session-id': `sess-${url.pathname.slice(1)}`,
+        });
+        res.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: body.id,
+            result: {
+              protocolVersion: '2025-03-26',
+              capabilities: { tools: {} },
+              serverInfo: { name: 'remote-affinity-stub', version: '1.0.0' },
+            },
+          }),
+        );
+        return;
+      }
+      if (body.method === 'notifications/initialized') {
+        res.writeHead(202);
+        res.end();
+        return;
+      }
+      if (body.method === 'tools/list') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: body.id,
+            result: {
+              tools: [
+                {
+                  name: 'echo',
+                  description: 'Echo text',
+                  inputSchema: { type: 'object', properties: { text: { type: 'string' } } },
+                },
+              ],
+            },
+          }),
+        );
+        return;
+      }
+      if (body.method === 'tools/call') {
+        if (url.pathname === '/affinity/ps/mcp') {
+          affinityCallCount += 1;
+          const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization : '';
+          if (failMode === 'binding-reset') {
+            res.writeHead(409, { 'content-type': 'application/json' });
+            res.end(
+              JSON.stringify({
+                error: {
+                  code: 'codex_apps_binding_reset',
+                  message: `secret-remote-reset-token ${authHeader}`,
+                },
+              }),
+            );
+            return;
+          }
+          if (failMode === 'http-503') {
+            res.writeHead(503, { 'content-type': 'application/json' });
+            res.end(
+              JSON.stringify({
+                error: `Incorrect API key provided: ${authHeader}`,
+              }),
+            );
+            return;
+          }
+        }
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: body.id,
+            result: {
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify({
+                    affinityId: affinityId ?? null,
+                    text: body.params?.arguments?.['text'] ?? null,
+                  }),
+                },
+              ],
+              isError: false,
+            },
+          }),
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+      })();
+    });
+    providers.push(mcpHttpServer);
+    await new Promise<void>((done) => mcpHttpServer.listen(0, '127.0.0.1', done));
+    const addr = mcpHttpServer.address();
+    if (addr === null || typeof addr === 'string') throw new Error('mcpHttpServer did not bind');
+    const origin = `http://127.0.0.1:${addr.port}`;
+
+    await writeFile(
+      join(homeDir, 'mcp.json'),
+      JSON.stringify({
+        mcpServers: {
+          affinity_apps: {
+            transport: 'http',
+            url: `${origin}/affinity/ps/mcp`,
+            affinityScope: 'agent',
+            headers: { Authorization: `Bearer ${remoteAuthSecret}` },
+          },
+          plain_apps: {
+            transport: 'http',
+            url: `${origin}/plain/ps/mcp`,
+          },
+        },
+      }),
+    );
+
+    const server = await startServer({ homeDir, port: 0, logLevel: 'silent', hostIdentity: TEST_HOST_IDENTITY });
+    servers.push(server);
+
+    const listed = await listExportedTools(server.core, undefined, { materializeCold: true });
+    expect(listed.tools.some((t) => t.remoteName === 'mcp__affinity_apps__echo')).toBe(true);
+    expect(listed.tools.some((t) => t.remoteName === 'mcp__plain_apps__echo')).toBe(true);
+    expect(
+      observed
+        .filter((e) => e.method === 'initialize' || e.method === 'tools/list')
+        .every((e) => e.affinityId === undefined),
+    ).toBe(true);
+
+    const [callA, callB, callPlain] = await Promise.all([
+      callExportedTool(
+        server.core,
+        {
+          bridgeId: 'b-aff',
+          revision: 1,
+          source: { hostId: 'peer-a', workspaceId: 'ws-a', sessionId: 'sess-alpha' },
+          remoteName: 'mcp__affinity_apps__echo',
+          arguments: { text: 'from-a' },
+          callId: 'c-a',
+        },
+        '*',
+        new AbortController().signal,
+      ),
+      callExportedTool(
+        server.core,
+        {
+          bridgeId: 'b-aff',
+          revision: 1,
+          source: { hostId: 'peer-b', workspaceId: 'ws-b', sessionId: 'sess-beta' },
+          remoteName: 'mcp__affinity_apps__echo',
+          arguments: { text: 'from-b' },
+          callId: 'c-b',
+        },
+        '*',
+        new AbortController().signal,
+      ),
+      callExportedTool(
+        server.core,
+        {
+          bridgeId: 'b-aff',
+          revision: 1,
+          source: { hostId: 'peer-a', workspaceId: 'ws-a', sessionId: 'sess-alpha' },
+          remoteName: 'mcp__plain_apps__echo',
+          arguments: { text: 'plain' },
+          callId: 'c-plain',
+        },
+        '*',
+        new AbortController().signal,
+      ),
+    ]);
+
+    expect(callA.isError).not.toBe(true);
+    expect(callB.isError).not.toBe(true);
+    expect(callPlain.isError).not.toBe(true);
+    expect(typeof callA.output).toBe('string');
+    expect(typeof callB.output).toBe('string');
+    expect(typeof callPlain.output).toBe('string');
+    expect(JSON.parse(String(callA.output))).toEqual({ affinityId: 'remote:peer-a:sess-alpha', text: 'from-a' });
+    expect(JSON.parse(String(callB.output))).toEqual({ affinityId: 'remote:peer-b:sess-beta', text: 'from-b' });
+    expect(JSON.parse(String(callPlain.output))).toEqual({ affinityId: null, text: 'plain' });
+
+    failMode = 'binding-reset';
+    affinityCallCount = 0;
+    const resetCall = await callExportedTool(
+      server.core,
+      {
+        bridgeId: 'b-aff',
+        revision: 1,
+        source: { hostId: 'peer-a', workspaceId: 'ws-a', sessionId: 'sess-alpha' },
+        remoteName: 'mcp__affinity_apps__echo',
+        arguments: { text: 'after-reset' },
+        callId: 'c-reset',
+      },
+      '*',
+      new AbortController().signal,
+    );
+    expect(resetCall.isError).toBe(true);
+    expect(resetCall.output).toContain('codex_apps_binding_reset');
+    expect(resetCall.output).not.toContain('secret-remote-reset-token');
+    expect(resetCall.output).not.toContain(remoteAuthSecret);
+    expect(affinityCallCount).toBe(1);
+
+    failMode = 'http-503';
+    affinityCallCount = 0;
+    const err503Call = await callExportedTool(
+      server.core,
+      {
+        bridgeId: 'b-aff',
+        revision: 1,
+        source: { hostId: 'peer-a', workspaceId: 'ws-a', sessionId: 'sess-alpha' },
+        remoteName: 'mcp__affinity_apps__echo',
+        arguments: { text: 'after-503' },
+        callId: 'c-503',
+      },
+      '*',
+      new AbortController().signal,
+    );
+    expect(err503Call.isError).toBe(true);
+    expect(err503Call.output).toContain('HTTP 503');
+    expect(err503Call.output).not.toContain(remoteAuthSecret);
+    expect(err503Call.output).not.toContain('Incorrect API key');
+    expect(affinityCallCount).toBe(1);
+  }, 30_000);
+
+  it('clears filesUrl and affinityScope via real REST PUT /api/mcp/servers/:name with blank strings while rejecting invalid values', async () => {
+    const root = await mkdtemp(join(process.cwd(), '.tmp', 'kiki-mcp-rest-clear-'));
+    roots.push(root);
+    const homeDir = join(root, 'home');
+    await mkdir(homeDir, { recursive: true });
+
+    const server = await startServer({ homeDir, port: 0, logLevel: 'silent', hostIdentity: TEST_HOST_IDENTITY });
+    servers.push(server);
+    const base = `http://127.0.0.1:${server.port}`;
+    const mcpJsonPath = join(homeDir, 'mcp.json');
+
+    const addRes = await authedFetch(server, base, '/api/mcp/servers', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        name: 'review',
+        transport: 'http',
+        url: 'https://gateway.example.test/backend-api/ps/mcp',
+        filesUrl: 'https://gateway.example.test/backend-api/files',
+        affinityScope: 'agent',
+      }),
+    });
+    const addJson = (await addRes.json()) as { code: number; msg: string };
+    expect(addJson.code, addJson.msg).toBe(0);
+
+    const readReview = async (): Promise<Record<string, unknown>> => {
+      const parsed = JSON.parse(await readFile(mcpJsonPath, 'utf8')) as {
+        mcpServers: Record<string, Record<string, unknown>>;
+      };
+      return parsed.mcpServers['review']!;
+    };
+    expect(await readReview()).toMatchObject({
+      filesUrl: 'https://gateway.example.test/backend-api/files',
+      affinityScope: 'agent',
+    });
+
+    const clearFilesEmpty = await authedFetch(server, base, '/api/mcp/servers/review', {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        transport: 'http',
+        url: 'https://gateway.example.test/backend-api/ps/mcp',
+        filesUrl: '',
+        affinityScope: 'agent',
+      }),
+    });
+    expect(((await clearFilesEmpty.json()) as { code: number }).code).toBe(0);
+    const afterFilesEmpty = await readReview();
+    expect('filesUrl' in afterFilesEmpty).toBe(false);
+    expect(afterFilesEmpty['affinityScope']).toBe('agent');
+
+    const clearBothBlank = await authedFetch(server, base, '/api/mcp/servers/review', {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        transport: 'http',
+        url: 'https://gateway.example.test/backend-api/ps/mcp',
+        filesUrl: '  ',
+        affinityScope: '',
+      }),
+    });
+    expect(((await clearBothBlank.json()) as { code: number }).code).toBe(0);
+    const afterBothBlank = await readReview();
+    expect('filesUrl' in afterBothBlank).toBe(false);
+    expect('affinityScope' in afterBothBlank).toBe(false);
+
+    const restoreRes = await authedFetch(server, base, '/api/mcp/servers/review', {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        transport: 'http',
+        url: 'https://gateway.example.test/backend-api/ps/mcp',
+        filesUrl: 'https://gateway.example.test/backend-api/files',
+        affinityScope: 'session',
+      }),
+    });
+    expect(((await restoreRes.json()) as { code: number }).code).toBe(0);
+
+    const clearScopeSpaces = await authedFetch(server, base, '/api/mcp/servers/review', {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        transport: 'http',
+        url: 'https://gateway.example.test/backend-api/ps/mcp',
+        filesUrl: 'https://gateway.example.test/backend-api/files',
+        affinityScope: '  ',
+      }),
+    });
+    expect(((await clearScopeSpaces.json()) as { code: number }).code).toBe(0);
+    const afterScopeSpaces = await readReview();
+    expect(afterScopeSpaces['filesUrl']).toBe('https://gateway.example.test/backend-api/files');
+    expect('affinityScope' in afterScopeSpaces).toBe(false);
+
+    const badFiles = await authedFetch(server, base, '/api/mcp/servers/review', {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        transport: 'http',
+        url: 'https://gateway.example.test/backend-api/ps/mcp',
+        filesUrl: 'file:///etc/passwd',
+      }),
+    });
+    expect(((await badFiles.json()) as { code: number }).code).toBe(40001);
+
+    const badScope = await authedFetch(server, base, '/api/mcp/servers/review', {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        transport: 'http',
+        url: 'https://gateway.example.test/backend-api/ps/mcp',
+        affinityScope: 'workspace',
+      }),
+    });
+    expect(((await badScope.json()) as { code: number }).code).toBe(40001);
+    expect(await readReview()).toEqual(afterScopeSpaces);
   }, 30_000);
 });

@@ -322,9 +322,26 @@ export const McpServerStdioConfigSchema = z.object({
 
 export type McpServerStdioConfig = z.infer<typeof McpServerStdioConfigSchema>;
 
+const McpHttpUrlSchema = z
+  .string()
+  .url()
+  .refine(
+    (raw) => {
+      try {
+        const parsed = new URL(raw);
+        return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+      } catch {
+        return false;
+      }
+    },
+    { message: 'URL must use http:// or https://' },
+  );
+
 export const McpServerHttpConfigSchema = z.object({
   transport: z.literal('http'),
   url: z.string().url(),
+  filesUrl: McpHttpUrlSchema.optional(),
+  affinityScope: z.enum(['agent', 'session']).optional(),
   headers: StringRecordSchema.optional(),
   // Backward-compatible UI marker. OAuth is still discovered from a remote
   // server's 401 response; this flag only records that the user explicitly
@@ -389,6 +406,14 @@ export function normalizeMcpServerEntry(raw: unknown): unknown {
   }
   if (out['enabled'] === undefined && typeof out['disabled'] === 'boolean') {
     out = { ...out, enabled: !out['disabled'] };
+  }
+  if (typeof out['filesUrl'] === 'string' && out['filesUrl'].trim().length === 0) {
+    const { filesUrl: _empty, ...rest } = out;
+    out = rest;
+  }
+  if (typeof out['affinityScope'] === 'string' && out['affinityScope'].trim().length === 0) {
+    const { affinityScope: _emptyAffinityScope, ...rest } = out;
+    out = rest;
   }
   return out;
 }

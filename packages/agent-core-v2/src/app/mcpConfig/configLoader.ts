@@ -49,6 +49,7 @@ export interface LoadMcpServersInput {
    * the strict contract (any invalid input throws `config.invalid`).
    */
   readonly tolerant?: boolean;
+  readonly skipInvalidEntries?: boolean;
 }
 export interface SpaceMcpBaseSelection {
   readonly follow: boolean;
@@ -82,8 +83,9 @@ export async function loadMcpServers(
 export async function loadMcpJsonLayer(
   fs: IHostFileSystem,
   filePath: string,
+  options?: { readonly skipInvalidEntries?: boolean; readonly warnings?: string[] },
 ): Promise<Record<string, McpServerConfig>> {
-  return readMcpJson(fs, filePath);
+  return readMcpJson(fs, filePath, options);
 }
 
 /** Tolerant variant of {@link loadMcpJsonLayer} for runtime paths: read/parse
@@ -134,7 +136,12 @@ export async function loadMcpServersDetailed(
 ): Promise<LoadMcpServersDetailedResult> {
   const paths = await resolveMcpJsonPaths(input);
   const warnings: string[] = [];
-  const options: ReadMcpJsonOptions = input.tolerant === true ? { tolerant: true, warnings } : {};
+  const options: ReadMcpJsonOptions =
+    input.tolerant === true
+      ? { tolerant: true, warnings }
+      : input.skipInvalidEntries === true
+        ? { skipInvalidEntries: true, warnings }
+        : {};
   const baseLayers: readonly [path: string, servers: Record<string, McpServerConfig>][] =
     paths.base === undefined ? [] : [[paths.base, selectSpaceMcpBase(await readMcpJson(input.fs, paths.base, options), input.baseSelection)]];
   const layers: readonly [path: string, servers: Record<string, McpServerConfig>][] =
@@ -163,6 +170,7 @@ export async function loadMcpServersDetailed(
 interface ReadMcpJsonOptions {
   readonly stdioCwdBase?: string;
   readonly tolerant?: boolean;
+  readonly skipInvalidEntries?: boolean;
   readonly warnings?: string[];
 }
 
@@ -207,8 +215,9 @@ async function readMcpJson(
     throw new Error2(ErrorCodes.CONFIG_INVALID, `Invalid JSON in ${filePath}`);
   }
 
+  const skipInvalid = tolerant || options.skipInvalidEntries === true;
   try {
-    return normalizeMcpServers(parseMcpJsonServers(data, tolerant ? warn : undefined), options);
+    return normalizeMcpServers(parseMcpJsonServers(data, skipInvalid ? warn : undefined), options);
   } catch (error: unknown) {
     if (tolerant) {
       warn('invalid MCP server config; skipping this layer');

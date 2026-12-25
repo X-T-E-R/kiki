@@ -1,9 +1,28 @@
 import { z } from 'zod';
 
+import { isHttpUrl } from './url-redaction';
+
 const StringRecordSchema = z.record(z.string(), z.string());
+const McpHttpUrlSchema = z.string().url().refine(isHttpUrl, {
+  message: 'URL must use http:// or https://',
+});
 
 export const MAX_MCP_TIMEOUT_MS = 2_147_483_647;
 export const McpTimeoutMsSchema = z.number().int().min(1).max(MAX_MCP_TIMEOUT_MS);
+export const McpAffinityScopeSchema = z.enum(['agent', 'session']);
+export type McpAffinityScope = z.infer<typeof McpAffinityScopeSchema>;
+
+const OptionalMcpHttpFilesUrlSchema = z
+  .string()
+  .transform((raw) => (raw.trim().length === 0 ? undefined : raw))
+  .pipe(McpHttpUrlSchema.optional())
+  .optional();
+
+const OptionalMcpAffinityScopeSchema = z
+  .string()
+  .transform((raw) => (raw.trim().length === 0 ? undefined : raw))
+  .pipe(McpAffinityScopeSchema.optional())
+  .optional();
 
 const McpServerCommonFields = {
   enabled: z.boolean().optional(),
@@ -29,6 +48,8 @@ export type McpServerStdioConfig = z.infer<typeof McpServerStdioConfigSchema>;
 export const McpServerHttpConfigSchema = z.object({
   transport: z.literal('http'),
   url: z.string().url(),
+  filesUrl: OptionalMcpHttpFilesUrlSchema,
+  affinityScope: OptionalMcpAffinityScopeSchema,
   headers: StringRecordSchema.optional(),
   auth: z.literal('oauth').optional(),
   bearerTokenEnvVar: z.string().min(1).optional(),
@@ -87,6 +108,14 @@ export function normalizeMcpServerEntry(raw: unknown): unknown {
   }
   if (out['enabled'] === undefined && typeof out['disabled'] === 'boolean') {
     out = { ...out, enabled: !out['disabled'] };
+  }
+  if (typeof out['filesUrl'] === 'string' && out['filesUrl'].trim().length === 0) {
+    const { filesUrl: _empty, ...rest } = out;
+    out = rest;
+  }
+  if (typeof out['affinityScope'] === 'string' && out['affinityScope'].trim().length === 0) {
+    const { affinityScope: _emptyAffinityScope, ...rest } = out;
+    out = rest;
   }
   return out;
 }

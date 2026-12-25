@@ -1037,7 +1037,7 @@ export class AgentMcpService extends Service implements IAgentMcpService {
       return { registered: [], collisions: [] };
     }
     const callAdmission = this.gateSessionCall(serverName, computer, admitCall);
-    const annotationsByName = new Map(rawTools.map((raw) => [raw.name, raw.annotations]));
+    const rawToolByName = new Map(rawTools.map((raw) => [raw.name, raw]));
     const qualifiedNames: string[] = [];
     const collisions: McpToolCollision[] = [];
     const seenInThisCall = new Map<string, string>();
@@ -1083,7 +1083,11 @@ export class AgentMcpService extends Service implements IAgentMcpService {
             providerType: () => this.profile.getModelProviderType(),
             computerControl: computer,
             computerUsagePreference: () => this.configService.get<ComputerConfig>(COMPUTER_CONFIG_SECTION)?.usagePreference ?? 'avoid',
-            annotations: annotationsByName.get(tool.name),
+            annotations: rawToolByName.get(tool.name)?.annotations,
+            rawTool: rawToolByName.get(tool.name),
+            cwd: () => this.workspaceCwd(),
+            runtime: () => this.runtime.current,
+            workspace: () => this.workspace.current,
             reconnect: (signal) => this.reconnectForToolCall(serverName, client, signal),
             isRemoved: () =>
               this.mcpHandle.connectionManager.get(serverName)?.status === 'removed',

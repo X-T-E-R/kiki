@@ -182,6 +182,76 @@ describe('McpManagementService', () => {
     await management.updateServer(server);
   });
 
+  it('preserves optional filesUrl across addServer, updateServer, getServer, and disk persistence', async () => {
+    const initial: GlobalMcpServerConfig = {
+      name: 'codex-apps',
+      transport: 'http',
+      url: 'https://gateway.example.test/backend-api/ps/mcp',
+      filesUrl: 'https://gateway.example.test/backend-api/files',
+      headers: { Authorization: 'Bearer fixture-token' },
+    };
+    await management.addServer(initial);
+    expect((await management.getServer('codex-apps')).config).toMatchObject({
+      transport: 'http',
+      url: initial.url,
+      filesUrl: initial.filesUrl,
+      headerKeys: ['Authorization'],
+    });
+    await management.updateServer({
+      ...initial,
+      headers: { Authorization: 'Bearer fixture-token-2' },
+    });
+    expect(await store.get('codex-apps')).toMatchObject({
+      transport: 'http',
+      url: initial.url,
+      filesUrl: initial.filesUrl,
+      headers: { Authorization: 'Bearer fixture-token-2' },
+    });
+    expect((await management.getServer('codex-apps')).config).toMatchObject({
+      filesUrl: initial.filesUrl,
+    });
+
+    await storage.write(
+      CONFIG_SCOPE,
+      CONFIG_KEY,
+      textEncoder.encode(
+        JSON.stringify({
+          mcpServers: {
+            'codex-apps': {
+              transport: 'http',
+              url: initial.url,
+              filesUrl: initial.filesUrl,
+            },
+            broken: {
+              transport: 'http',
+              url: 'https://broken.example.test/mcp',
+              filesUrl: 'not-a-valid-url',
+            },
+          },
+        }),
+      ),
+    );
+    await management.updateServer({
+      name: 'codex-apps',
+      transport: 'http',
+      url: 'https://new-target.example.test/mcp',
+    });
+    const afterRebind = await store.get('codex-apps');
+    expect(afterRebind.transport).toBe('http');
+    if (afterRebind.transport === 'http') {
+      expect(afterRebind.url).toBe('https://new-target.example.test/mcp');
+      expect(afterRebind.filesUrl).toBeUndefined();
+    }
+    const persisted = JSON.parse(
+      new TextDecoder().decode(await storage.read(CONFIG_SCOPE, CONFIG_KEY)),
+    ) as { mcpServers: Record<string, Record<string, unknown>> };
+    expect(persisted.mcpServers['broken']).toEqual({
+      transport: 'http',
+      url: 'https://broken.example.test/mcp',
+      filesUrl: 'not-a-valid-url',
+    });
+  });
+
   it('round-trips foreign fields and disable aliases while replacing local fields through management', async () => {
     const shared = { type: 'stdio', disabled: true, autoApprove: ['list'], headers: { custom: 'foreign' }, vendor: { args: ['foreign'] } };
     const neighbor = { type: 'streamable-http', url: 'https://example.test/mcp', disabled: false, custom: 42 };

@@ -8,6 +8,32 @@
 import { z } from 'zod';
 
 const stringRecordSchema = /* @__PURE__ */ z.record(z.string(), z.string());
+const httpUrlSchema = /* @__PURE__ */ z
+  .string()
+  .url()
+  .refine(
+    (raw) => {
+      try {
+        const parsed = new URL(raw);
+        return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+      } catch {
+        return false;
+      }
+    },
+    { message: 'URL must use http:// or https://' },
+  );
+
+const optionalHttpFilesUrlSchema = /* @__PURE__ */ z
+  .string()
+  .transform((raw) => (raw.trim().length === 0 ? undefined : raw))
+  .pipe(httpUrlSchema.optional())
+  .optional();
+
+const optionalHttpAffinityScopeSchema = /* @__PURE__ */ z
+  .string()
+  .transform((raw) => (raw.trim().length === 0 ? undefined : raw))
+  .pipe(z.enum(['agent', 'session']).optional())
+  .optional();
 
 export const mcpTimeoutMsSchema = /* @__PURE__ */ z.number().int().min(1).max(2_147_483_647);
 
@@ -33,6 +59,8 @@ export const mcpServerStdioConfigSchema = /* @__PURE__ */ z.object({
 export const mcpServerHttpConfigSchema = /* @__PURE__ */ z.object({
   transport: z.literal('http'),
   url: z.string().url(),
+  filesUrl: optionalHttpFilesUrlSchema,
+  affinityScope: optionalHttpAffinityScopeSchema,
   headers: stringRecordSchema.optional(),
   auth: z.literal('oauth').optional(),
   bearerTokenEnvVar: z.string().min(1).optional(),

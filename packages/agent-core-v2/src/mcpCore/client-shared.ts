@@ -1,9 +1,13 @@
 import { getCoreVersion } from '#/_base/version';
 import { sliceUtf16 } from '#/_base/text/utf16';
+import { SseError } from '@modelcontextprotocol/sdk/client/sse.js';
+import { StreamableHTTPError } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { ErrorCode, McpError, ToolListChangedNotificationSchema } from '@modelcontextprotocol/sdk/types.js';
 import type { Client } from '@modelcontextprotocol/sdk/client/index.js';
 
 import type { MCPClient, MCPContentBlock, MCPToolAnnotations, MCPToolDefinition, MCPToolResult } from './types';
+
+export const CODEX_APPS_BINDING_RESET_CODE = 'codex_apps_binding_reset';
 
 export const MCP_MAX_TEXT_BLOCK_BYTES = 2 * 1024 * 1024;
 export const MCP_MAX_TEXT_RESULT_BYTES = 4 * 1024 * 1024;
@@ -55,9 +59,67 @@ export function isMcpConnectionClosedError(error: unknown): boolean {
   );
 }
 
+export function getMcpHttpErrorStatus(error: unknown): number | undefined {
+  if (!(error instanceof Error)) return undefined;
+  if (error instanceof McpError) return undefined;
+  const code = (error as { readonly code?: unknown }).code;
+  if (typeof code === 'number' && Number.isInteger(code) && code >= 400 && code <= 599) {
+    return code;
+  }
+  const status = (error as { readonly status?: unknown }).status;
+  if (typeof status === 'number' && Number.isInteger(status) && status >= 400 && status <= 599) {
+    return status;
+  }
+  return undefined;
+}
+
+export function isMcpHttpResponseError(error: unknown): boolean {
+  if (error instanceof StreamableHTTPError) return true;
+  if (error instanceof SseError && error.code !== undefined && error.code >= 400) return true;
+  return getMcpHttpErrorStatus(error) !== undefined;
+}
+
+export function isCodexAppsBindingResetError(error: unknown): boolean {
+  if (getMcpHttpErrorStatus(error) !== 409) return false;
+  if (!(error instanceof Error)) return false;
+  if (error.message.includes(CODEX_APPS_BINDING_RESET_CODE)) return true;
+  const cause = (error as { readonly cause?: unknown }).cause;
+  if (cause instanceof Error && cause.message.includes(CODEX_APPS_BINDING_RESET_CODE)) {
+    return true;
+  }
+  return false;
+}
+
+export function formatCodexAppsBindingResetMessage(contextLabel?: string): string {
+  const prefix =
+    contextLabel !== undefined && contextLabel.trim().length > 0 ? `${contextLabel}: ` : '';
+  return (
+    `${prefix}Upstream MCP account binding was reset (HTTP 409 ${CODEX_APPS_BINDING_RESET_CODE}). ` +
+    'The previous account binding for this conversation or agent is no longer valid, so earlier remote task, file, or voice handles cannot be reused. ' +
+    'Re-upload any required files or restart the generation task.'
+  );
+}
+
+export function formatMcpHttpResponseErrorMessage(
+  error: unknown,
+  contextLabel?: string,
+): string {
+  if (isCodexAppsBindingResetError(error)) {
+    return formatCodexAppsBindingResetMessage(contextLabel);
+  }
+  const prefix =
+    contextLabel !== undefined && contextLabel.trim().length > 0 ? `${contextLabel}: ` : '';
+  const status = getMcpHttpErrorStatus(error);
+  if (status !== undefined) {
+    return `${prefix}MCP HTTP request failed with HTTP ${String(status)}.`;
+  }
+  return `${prefix}MCP HTTP request failed with an invalid HTTP response.`;
+}
+
 export function isMcpTransportFailure(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
   if (isMcpConnectionClosedError(error)) return true;
+  if (isMcpHttpResponseError(error)) return false;
   return !(error instanceof McpError);
 }
 
@@ -138,21 +200,20 @@ interface SdkListedTool {
   readonly description?: string;
   readonly inputSchema: Record<string, unknown>;
   readonly annotations?: MCPToolAnnotations;
+  readonly _meta?: Record<string, unknown>;
 }
 
 export function toMcpToolDefinition(tool: SdkListedTool): MCPToolDefinition {
-  if (tool.annotations === undefined) {
-    return {
-      name: tool.name,
-      description: tool.description ?? '',
-      inputSchema: tool.inputSchema,
-    };
-  }
+  const meta =
+    typeof tool._meta === 'object' && tool._meta !== null && !Array.isArray(tool._meta)
+      ? tool._meta
+      : undefined;
   return {
     name: tool.name,
     description: tool.description ?? '',
     inputSchema: tool.inputSchema,
-    annotations: tool.annotations,
+    ...(tool.annotations !== undefined ? { annotations: tool.annotations } : {}),
+    ...(meta !== undefined ? { _meta: meta } : {}),
   };
 }
 

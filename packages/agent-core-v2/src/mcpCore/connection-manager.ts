@@ -18,6 +18,10 @@ import {
   type IComputerAdmissionService,
 } from './computer';
 import type { McpOAuthService } from '#/mcpCore/oauth/service';
+import {
+  extractOpenAiFileParamNames,
+  rewriteToolSchemaForOpenAiFileParams,
+} from './openai-file-params';
 import { assertMcpInputSchema, type MCPClient, type MCPToolDefinition } from './types';
 
 export type McpServerStatus = 'pending' | 'connected' | 'failed' | 'disabled' | 'needs-auth' | 'removed';
@@ -716,13 +720,24 @@ export class McpConnectionManager implements McpConnectionView {
     client: RuntimeMcpClient,
   ): Promise<{ tools: Tool[]; rawTools: MCPToolDefinition[] }> {
     const mcpTools = await client.listTools();
+    const supportsFileUpload =
+      'getFileUploadContext' in client &&
+      typeof client.getFileUploadContext === 'function' &&
+      mcpTools.some((mcpTool) => extractOpenAiFileParamNames(mcpTool._meta).length > 0) &&
+      (await client.getFileUploadContext()) !== undefined;
     return {
       rawTools: mcpTools,
-      tools: mcpTools.map((mcpTool) => ({
-        name: mcpTool.name,
-        description: mcpTool.description,
-        parameters: assertMcpInputSchema(mcpTool.name, mcpTool.inputSchema),
-      })),
+      tools: mcpTools.map((mcpTool) => {
+        const inputSchema = assertMcpInputSchema(mcpTool.name, mcpTool.inputSchema);
+        const parameters = supportsFileUpload
+          ? rewriteToolSchemaForOpenAiFileParams(inputSchema, mcpTool._meta).parameters
+          : inputSchema;
+        return {
+          name: mcpTool.name,
+          description: mcpTool.description,
+          parameters,
+        };
+      }),
     };
   }
 

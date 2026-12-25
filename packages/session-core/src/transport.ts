@@ -440,7 +440,16 @@ export type McpServerConfig =
       readonly runtime_id?: string;
     })
   | (McpCommonConfig & {
-      readonly transport: 'http' | 'sse';
+      readonly transport: 'http';
+      readonly url: string;
+      readonly filesUrl?: string;
+      readonly affinityScope?: 'agent' | 'session';
+      readonly headers?: Readonly<Record<string, string>>;
+      readonly auth?: 'oauth';
+      readonly bearerTokenEnvVar?: string;
+    })
+  | (McpCommonConfig & {
+      readonly transport: 'sse';
       readonly url: string;
       readonly headers?: Readonly<Record<string, string>>;
       readonly auth?: 'oauth';
@@ -452,7 +461,10 @@ export type McpServerConfigView =
       readonly envKeys?: readonly string[];
       readonly computerServeReady?: boolean;
     })
-  | (Omit<Exclude<McpServerConfig, { readonly transport: 'stdio' }>, 'headers'> & {
+  | (Omit<Extract<McpServerConfig, { readonly transport: 'http' }>, 'headers'> & {
+      readonly headerKeys?: readonly string[];
+    })
+  | (Omit<Extract<McpServerConfig, { readonly transport: 'sse' }>, 'headers'> & {
       readonly headerKeys?: readonly string[];
     });
 

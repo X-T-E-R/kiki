@@ -241,6 +241,68 @@ describe('MCP managed header editor', () => {
     });
   });
 
+  it('preserves filesUrl and affinityScope when editing and saving an existing HTTP MCP server', async () => {
+    const withFilesUrl: McpManagedServer = {
+      ...envRemote,
+      config: {
+        transport: 'http',
+        url: 'https://old.example.test/mcp',
+        filesUrl: 'https://files.example.test/backend-api/files',
+        affinityScope: 'agent',
+        headerKeys: ['Authorization', 'X-Team'],
+        bearerTokenEnvVar: 'MCP_TOKEN',
+        auth: 'oauth',
+      },
+    };
+    const container = await render([withFilesUrl]);
+    const fieldset = await openRemote(container);
+    const bearer = fieldset.querySelector<HTMLInputElement>('[data-mcp-bearer-env]')!;
+    await change(bearer, 'UPDATED_TOKEN');
+    await click([...fieldset.querySelectorAll('button')].find((button) => button.textContent === 'Test connection')!);
+    expect(mcp.test.mock.calls[0]![0].server).toMatchObject({
+      transport: 'http',
+      filesUrl: 'https://files.example.test/backend-api/files',
+      affinityScope: 'agent',
+      bearerTokenEnvVar: 'UPDATED_TOKEN',
+    });
+    await click([...fieldset.querySelectorAll('button')].find((button) => button.textContent === 'Save')!);
+    expect(mcp.update.mock.calls[0]![0].server).toMatchObject({
+      transport: 'http',
+      filesUrl: 'https://files.example.test/backend-api/files',
+      affinityScope: 'agent',
+      bearerTokenEnvVar: 'UPDATED_TOKEN',
+    });
+  });
+
+  it('drops inherited filesUrl and affinityScope when retargeting an existing HTTP MCP server to a new URL', async () => {
+    const withFilesUrl: McpManagedServer = {
+      ...envRemote,
+      config: {
+        transport: 'http',
+        url: 'https://old.example.test/mcp',
+        filesUrl: 'https://old-files.example.test/backend-api/files',
+        affinityScope: 'session',
+        headerKeys: ['Authorization'],
+        bearerTokenEnvVar: 'OLD_TOKEN',
+      },
+    };
+    const container = await render([withFilesUrl]);
+    const fieldset = await openRemote(container);
+    const urlInput = fieldset.querySelector<HTMLInputElement>('input[placeholder="https://mcp.example.com"]')!;
+    await change(urlInput, 'https://new.example.test/mcp');
+    const bearer = fieldset.querySelector<HTMLInputElement>('[data-mcp-bearer-env]')!;
+    await change(bearer, 'NEW_TOKEN');
+    await click([...fieldset.querySelectorAll('button')].find((button) => button.textContent === 'Save')!);
+    const saved = mcp.update.mock.calls[0]![0].server;
+    expect(saved).toMatchObject({
+      transport: 'http',
+      url: 'https://new.example.test/mcp',
+      bearerTokenEnvVar: 'NEW_TOKEN',
+    });
+    expect('filesUrl' in saved).toBe(false);
+    expect('affinityScope' in saved).toBe(false);
+  });
+
   it('clears all headers and permits locally adding or deleting rows', async () => {
     const container = await render();
     const fieldset = await openRemote(container);

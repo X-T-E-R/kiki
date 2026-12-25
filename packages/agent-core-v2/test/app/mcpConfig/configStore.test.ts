@@ -264,6 +264,142 @@ describe('McpConfigStore', () => {
       );
       expect(await readRaw()).toBeUndefined();
     });
+
+    it('isolates an invalid neighbor filesUrl when updating an unrelated server and clears blank filesUrl', async () => {
+      await seedJson({
+        mcpServers: {
+          good: {
+            transport: 'http',
+            url: 'https://good.example.test/mcp',
+          },
+          badInvalid: {
+            transport: 'http',
+            url: 'https://bad.example.test/mcp',
+            filesUrl: 'invalid',
+          },
+          badBlank: {
+            transport: 'http',
+            url: 'https://blank.example.test/mcp',
+            filesUrl: '',
+          },
+        },
+      });
+
+      const updated = await store.update({
+        name: 'good',
+        transport: 'http',
+        url: 'https://good-v2.example.test/mcp',
+        filesUrl: 'https://good-v2.example.test/files',
+      });
+      expect(updated.find((entry) => entry.name === 'good')).toMatchObject({
+        url: 'https://good-v2.example.test/mcp',
+        filesUrl: 'https://good-v2.example.test/files',
+      });
+      const blankEntry = updated.find((entry) => entry.name === 'badBlank');
+      expect(blankEntry).toMatchObject({
+        url: 'https://blank.example.test/mcp',
+      });
+      expect(blankEntry?.transport).toBe('http');
+      if (blankEntry?.transport === 'http') {
+        expect(blankEntry.filesUrl).toBeUndefined();
+      }
+
+      const rawAfterGood = JSON.parse((await readRaw())!) as {
+        mcpServers: Record<string, Record<string, unknown>>;
+      };
+      expect(rawAfterGood.mcpServers['badInvalid']).toEqual({
+        transport: 'http',
+        url: 'https://bad.example.test/mcp',
+        filesUrl: 'invalid',
+      });
+
+      await expect(
+        store.update({
+          name: 'badInvalid',
+          transport: 'http',
+          url: 'https://bad.example.test/mcp',
+          filesUrl: 'file:///etc/passwd',
+        }),
+      ).rejects.toMatchObject({ code: ErrorCodes.CONFIG_INVALID });
+
+      await store.update({
+        name: 'badInvalid',
+        transport: 'http',
+        url: 'https://bad.example.test/mcp',
+        filesUrl: '   ',
+      });
+      const fixedBad = await store.get('badInvalid');
+      expect(fixedBad.transport).toBe('http');
+      if (fixedBad.transport === 'http') {
+        expect(fixedBad.filesUrl).toBeUndefined();
+      }
+    });
+
+    it('isolates an invalid neighbor affinityScope when updating an unrelated server and clears blank affinityScope', async () => {
+      await seedJson({
+        mcpServers: {
+          good: {
+            transport: 'http',
+            url: 'https://good.example.test/mcp',
+          },
+          badAffinity: {
+            transport: 'http',
+            url: 'https://bad-affinity.example.test/mcp',
+            affinityScope: 'workspace',
+          },
+          blankAffinity: {
+            transport: 'http',
+            url: 'https://blank-affinity.example.test/mcp',
+            affinityScope: '   ',
+          },
+        },
+      });
+
+      const updated = await store.update({
+        name: 'good',
+        transport: 'http',
+        url: 'https://good.example.test/mcp',
+        affinityScope: 'agent',
+      });
+      expect(updated.find((entry) => entry.name === 'good')).toMatchObject({
+        affinityScope: 'agent',
+      });
+      const blankEntry = updated.find((entry) => entry.name === 'blankAffinity');
+      expect(blankEntry?.transport).toBe('http');
+      if (blankEntry?.transport === 'http') {
+        expect(blankEntry.affinityScope).toBeUndefined();
+      }
+
+      const rawAfterGood = JSON.parse((await readRaw())!) as {
+        mcpServers: Record<string, Record<string, unknown>>;
+      };
+      expect(rawAfterGood.mcpServers['badAffinity']).toEqual({
+        transport: 'http',
+        url: 'https://bad-affinity.example.test/mcp',
+        affinityScope: 'workspace',
+      });
+
+      await expect(
+        store.update({
+          name: 'badAffinity',
+          transport: 'http',
+          url: 'https://bad-affinity.example.test/mcp',
+          affinityScope: 'invalid' as unknown as 'agent',
+        }),
+      ).rejects.toMatchObject({ code: ErrorCodes.CONFIG_INVALID });
+
+      await store.update({
+        name: 'good',
+        transport: 'http',
+        url: 'https://good.example.test/mcp',
+        affinityScope: '   ' as unknown as 'agent',
+      });
+      const cleared = await store.get('good');
+      expect(cleared.transport).toBe('http');
+      if (cleared.transport === 'http') {
+        expect(cleared.affinityScope).toBeUndefined();
+      }
+    });
   });
 
   describe('__proto__ safety', () => {

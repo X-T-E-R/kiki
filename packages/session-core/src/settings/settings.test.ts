@@ -2788,6 +2788,43 @@ describe('MCP settings draft projection', () => {
       headers: { 'X-Note': 'value=with: colon / and spaces', Empty: '' },
     });
   });
+
+  it('preserves filesUrl and affinityScope only on same-target HTTP edits and drops both when changing URL or switching to sse', () => {
+    const withFilesUrl = {
+      ...remote,
+      config: {
+        ...remote.config,
+        filesUrl: 'https://files.example.test/backend-api/files',
+        affinityScope: 'agent' as const,
+      },
+    };
+    expect(mcpConfigFromDraft({ ...remoteDraft, original: withFilesUrl, headers: 'X-Team=beta' })).toMatchObject({
+      transport: 'http',
+      url: remote.config.url,
+      filesUrl: 'https://files.example.test/backend-api/files',
+      affinityScope: 'agent',
+      headers: { 'X-Team': 'beta' },
+    });
+    const changedUrl = mcpConfigFromDraft({
+      ...remoteDraft,
+      original: withFilesUrl,
+      url: 'https://new-target.example.test/mcp',
+      bearerTokenEnvVar: 'NEW_TOKEN',
+      headers: '',
+      auth: undefined,
+    });
+    expect(changedUrl).toMatchObject({
+      transport: 'http',
+      url: 'https://new-target.example.test/mcp',
+      bearerTokenEnvVar: 'NEW_TOKEN',
+    });
+    expect('filesUrl' in changedUrl).toBe(false);
+    expect('affinityScope' in changedUrl).toBe(false);
+    const switchedToSse = mcpConfigFromDraft({ ...remoteDraft, original: withFilesUrl, transport: 'sse' });
+    expect(switchedToSse.transport).toBe('sse');
+    expect('filesUrl' in switchedToSse).toBe(false);
+    expect('affinityScope' in switchedToSse).toBe(false);
+  });
 });
 
 describe('computer-use preference settings', () => {

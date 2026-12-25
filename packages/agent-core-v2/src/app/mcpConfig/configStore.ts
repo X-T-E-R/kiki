@@ -24,6 +24,7 @@ export interface IMcpConfigStore {
   readonly path: string;
   readonly onDidWrite: Event<McpConfigWriteEvent>;
   list(): Promise<readonly GlobalMcpServerConfig[]>;
+  listValid?(): Promise<readonly GlobalMcpServerConfig[]>;
   get(name: string): Promise<GlobalMcpServerConfig>;
   add(server: GlobalMcpServerConfig): Promise<readonly GlobalMcpServerConfig[]>;
   update(server: GlobalMcpServerConfig): Promise<readonly GlobalMcpServerConfig[]>;
@@ -37,7 +38,6 @@ export const IMcpConfigStore: ServiceIdentifier<IMcpConfigStore> =
 interface McpConfigFile {
   readonly raw: Record<string, unknown>;
   readonly rawServers: Record<string, unknown>;
-  readonly servers: readonly GlobalMcpServerConfig[];
 }
 
 /** Storage scope the user-level `mcp.json` lives in (the home root). Runtime
@@ -71,62 +71,78 @@ export class McpConfigStore extends Disposable implements IMcpConfigStore {
   }
 
   async list(): Promise<readonly GlobalMcpServerConfig[]> {
-    return (await this.read()).servers;
+    const file = await this.readRawFile();
+    return Object.entries(file.rawServers).map(([name, value]) => parseServer(name, value));
+  }
+
+  async listValid(): Promise<readonly GlobalMcpServerConfig[]> {
+    const file = await this.readRawFile();
+    return parseValidServers(file.rawServers);
   }
 
   async get(name: string): Promise<GlobalMcpServerConfig> {
     const normalizedName = normalizeServerName(name);
-    const server = (await this.read()).servers.find((entry) => entry.name === normalizedName);
-    if (server !== undefined) return server;
-    throw serverNotFound(normalizedName);
+    const file = await this.readRawFile();
+    if (!Object.hasOwn(file.rawServers, normalizedName)) {
+      throw serverNotFound(normalizedName);
+    }
+    return parseServer(normalizedName, file.rawServers[normalizedName]);
   }
 
   add(server: GlobalMcpServerConfig): Promise<readonly GlobalMcpServerConfig[]> {
     return this.mutate(async () => {
       const normalized = parseServerInput(server);
-      const file = await this.read();
+      const file = await this.readRawFile();
       if (Object.hasOwn(file.rawServers, normalized.name)) {
         throw new Error2(
           ErrorCodes.REQUEST_INVALID,
           `MCP server "${normalized.name}" already exists`,
         );
       }
-      await this.write(file, {
+      const nextServers = {
         ...file.rawServers,
         [normalized.name]: persistedEntry(normalized),
-      });
-      return this.list();
+      };
+      await this.write(file, nextServers);
+      return parseValidServers(nextServers);
     });
   }
 
   update(server: GlobalMcpServerConfig): Promise<readonly GlobalMcpServerConfig[]> {
     return this.mutate(async () => {
       const normalized = parseServerInput(server);
-      const file = await this.read();
-      const previous = file.servers.find((entry) => entry.name === normalized.name);
-      if (previous === undefined) throw serverNotFound(normalized.name);
+      const file = await this.readRawFile();
+      if (!Object.hasOwn(file.rawServers, normalized.name)) {
+        throw serverNotFound(normalized.name);
+      }
       const raw = file.rawServers[normalized.name];
       if (!isPlainObject(raw)) throw configError(`Invalid MCP server "${normalized.name}" in global config`);
+      const previousParsed = McpServerConfigSchema.safeParse(raw);
+      const previousTransport = previousParsed.success ? previousParsed.data.transport : undefined;
       const foreign = Object.fromEntries(Object.entries(raw).filter(([key]) =>
-        !Object.hasOwn(LOCAL_FIELDS[previous.transport], key) && !Object.hasOwn(LOCAL_FIELDS[normalized.transport], key),
+        (previousTransport === undefined || !Object.hasOwn(LOCAL_FIELDS[previousTransport], key)) &&
+        !Object.hasOwn(LOCAL_FIELDS[normalized.transport], key),
       ));
       const next: Record<string, unknown> = { ...foreign, ...persistedEntry(normalized) };
       if (typeof raw['type'] === 'string') {
-        if (previous.transport !== normalized.transport) next['type'] = normalized.transport;
+        if (previousTransport !== normalized.transport) next['type'] = normalized.transport;
         if (!Object.hasOwn(raw, 'transport')) delete next['transport'];
       }
       writeEnabled(next, raw, normalized.enabled);
-      await this.write(file, { ...file.rawServers, [normalized.name]: next });
-      return this.list();
+      const nextServers = { ...file.rawServers, [normalized.name]: next };
+      await this.write(file, nextServers);
+      return parseValidServers(nextServers);
     });
   }
 
   disableIfUnchanged(server: GlobalMcpServerConfig): Promise<void> {
     return this.mutate(async () => {
       const expected = parseServerInput(server);
-      const file = await this.read();
-      const current = file.servers.find((entry) => entry.name === expected.name);
-      if (current === undefined) throw serverNotFound(expected.name);
+      const file = await this.readRawFile();
+      if (!Object.hasOwn(file.rawServers, expected.name)) {
+        throw serverNotFound(expected.name);
+      }
+      const current = parseServer(expected.name, file.rawServers[expected.name]);
       if (!mcpServerConfigsEqual(
         { ...persistedEntry(current), enabled: undefined },
         { ...persistedEntry(expected), enabled: undefined },
@@ -144,13 +160,13 @@ export class McpConfigStore extends Disposable implements IMcpConfigStore {
   remove(name: string): Promise<readonly GlobalMcpServerConfig[]> {
     return this.mutate(async () => {
       const normalizedName = normalizeServerName(name);
-      const file = await this.read();
-      if (!Object.hasOwn(file.rawServers, normalizedName)) return file.servers;
+      const file = await this.readRawFile();
+      if (!Object.hasOwn(file.rawServers, normalizedName)) return parseValidServers(file.rawServers);
       const nextServers = Object.fromEntries(
         Object.entries(file.rawServers).filter(([entryName]) => entryName !== normalizedName),
       );
       await this.write(file, nextServers);
-      return this.list();
+      return parseValidServers(nextServers);
     });
   }
 
@@ -168,7 +184,7 @@ export class McpConfigStore extends Disposable implements IMcpConfigStore {
     });
   }
 
-  private async read(): Promise<McpConfigFile> {
+  private async readRawFile(): Promise<McpConfigFile> {
     let bytes: Uint8Array | undefined;
     try {
       bytes = await this.storage.read(CONFIG_SCOPE, MCP_CONFIG_KEY);
@@ -176,12 +192,12 @@ export class McpConfigStore extends Disposable implements IMcpConfigStore {
       throw configError(`Failed to read ${this.path}: ${toErrorMessage(error)}`, error);
     }
     if (bytes === undefined) {
-      return { raw: {}, rawServers: {}, servers: [] };
+      return { raw: {}, rawServers: {} };
     }
 
     const text = textDecoder.decode(bytes);
     if (text.trim().length === 0) {
-      return { raw: {}, rawServers: {}, servers: [] };
+      return { raw: {}, rawServers: {} };
     }
 
     let parsed: unknown;
@@ -198,8 +214,7 @@ export class McpConfigStore extends Disposable implements IMcpConfigStore {
       throw configError(`Invalid MCP config in ${this.path}: "mcpServers" must be an object`);
     }
     const rawServers = rawServersValue ?? {};
-    const servers = Object.entries(rawServers).map(([name, value]) => parseServer(name, value));
-    return { raw: parsed, rawServers, servers };
+    return { raw: parsed, rawServers };
   }
 
   private async write(file: McpConfigFile, rawServers: Record<string, unknown>): Promise<void> {
@@ -232,6 +247,17 @@ function writeEnabled(next: Record<string, unknown>, original: Record<string, un
 function parseServerInput(server: GlobalMcpServerConfig): GlobalMcpServerConfig {
   const { name, ...config } = server;
   return parseServer(normalizeServerName(name), config);
+}
+
+function parseValidServers(rawServers: Record<string, unknown>): readonly GlobalMcpServerConfig[] {
+  const servers: GlobalMcpServerConfig[] = [];
+  for (const [name, value] of Object.entries(rawServers)) {
+    const result = McpServerConfigSchema.safeParse(value);
+    if (result.success) {
+      servers.push({ name, ...result.data });
+    }
+  }
+  return servers;
 }
 
 function parseServer(name: string, value: unknown): GlobalMcpServerConfig {

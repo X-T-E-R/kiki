@@ -24,6 +24,10 @@ import { kikiChildDefaults } from '@kiki/agent-core-v2/app/bootstrap/childEnviro
 import { MCP_SECTION, type McpSection } from '@kiki/agent-core-v2/app/mcpConfig/configSection';
 import type { ContentPart } from '@kiki/agent-core-v2/kosong/contract/message';
 import { IComputerAdmissionService } from '@kiki/agent-core-v2/mcpCore/computer';
+import {
+  formatMcpHttpResponseErrorMessage,
+  isMcpHttpResponseError,
+} from '@kiki/agent-core-v2/mcpCore/client-shared';
 import type { McpServerConfig } from '@kiki/agent-core-v2/mcpCore/config-schema';
 import { McpConnectionManager } from '@kiki/agent-core-v2/mcpCore/connection-manager';
 import { qualifyMcpToolName } from '@kiki/agent-core-v2/mcpCore/tool-naming';
@@ -601,7 +605,19 @@ async function callToolOnManager(
         throw new AdmissionError(409, 'remote_tool_unavailable');
       }
       try {
-        const mcpResult = await resolved.client.callTool(tool.name, input.arguments, signal);
+        const affinityScope = resolved.client.getAffinityScope?.();
+        const sourceHostId = input.source.hostId.trim();
+        const sourceSessionId = input.source.sessionId.trim();
+        const affinityId =
+          affinityScope !== undefined && sourceHostId.length > 0 && sourceSessionId.length > 0
+            ? `remote:${sourceHostId}:${sourceSessionId}`
+            : undefined;
+        const mcpResult = await resolved.client.callTool(
+          tool.name,
+          input.arguments,
+          signal,
+          affinityId !== undefined ? { affinityId } : undefined,
+        );
         const collector = new RemoteAttachmentCollector();
         const execResult = await mcpResultToExecutableOutput(mcpResult, input.remoteName, {
           signal,
@@ -609,6 +625,14 @@ async function callToolOnManager(
         });
         const shaped = shapeOutputWithMedia(execResult.output, collector);
         return execResult.isError === true ? { ...shaped, isError: true } : shaped;
+      } catch (error) {
+        if (isMcpHttpResponseError(error)) {
+          return {
+            output: formatMcpHttpResponseErrorMessage(error, `MCP tool "${input.remoteName}"`),
+            isError: true,
+          };
+        }
+        throw error;
       } finally {
         callLease?.release();
       }
