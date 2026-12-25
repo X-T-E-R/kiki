@@ -305,13 +305,15 @@ function declarationSecretBindingKey(entry: unknown): string | undefined {
   const label =
     typeof wire['server_label'] === 'string' && wire['server_label'].trim().length > 0
       ? wire['server_label'].trim()
-      : typeof wire['name'] === 'string' && wire['name'].trim().length > 0
-        ? wire['name'].trim()
-        : undefined;
+      : typeof wire['mcp_server_name'] === 'string' && wire['mcp_server_name'].trim().length > 0
+        ? wire['mcp_server_name'].trim()
+        : typeof wire['name'] === 'string' && wire['name'].trim().length > 0
+          ? wire['name'].trim()
+          : undefined;
   const recipient = readRecipientAddress(entry, wire);
   const explicitId = typeof entry['id'] === 'string' && entry['id'].trim().length > 0 ? entry['id'].trim() : undefined;
 
-  if (recipient !== undefined || rawType === 'mcp') {
+  if (recipient !== undefined || rawType === 'mcp' || rawType === 'mcp_toolset') {
     return JSON.stringify(['recipient', rawType ?? '', recipient ?? '', label ?? '']);
   }
   if (explicitId !== undefined) {
@@ -916,7 +918,9 @@ function deriveSemantics(
   const mcpServerLabel =
     typeof wire?.['server_label'] === 'string' && wire['server_label'].length > 0
       ? wire['server_label']
-      : undefined;
+      : typeof wire?.['mcp_server_name'] === 'string' && wire['mcp_server_name'].length > 0
+        ? wire['mcp_server_name']
+        : undefined;
   const rawName =
     typeof wire?.['name'] === 'string' && wire['name'].length > 0
       ? wire['name']
@@ -964,17 +968,25 @@ function deriveSemantics(
         source: 'wire',
       });
       defaultPolicyName = 'NativeFiles';
-    } else if (rawType === 'mcp') {
-      const mcpPolicyName = rawName ?? 'NativeMcp';
+    } else if (rawType === 'mcp' || rawType === 'mcp_toolset' || mcpServerLabel !== undefined) {
+      const mcpPolicyName = mcpServerLabel ?? rawName ?? 'NativeMcp';
       addEffect({
         category: 'mcp',
-        policyNames: mergeUniqueStrings(['mcp', mcpServerLabel, rawName, rawType, mcpPolicyName]) ?? ['mcp'],
+        policyNames: mergeUniqueStrings(['mcp', 'NativeMcp', mcpServerLabel, rawName, rawType, mcpPolicyName]) ?? ['mcp'],
         source: 'wire',
       });
       defaultPolicyName = mcpPolicyName;
     }
   } else if (protocol === 'anthropic') {
-    if (rawType?.startsWith('web_search') || rawName === 'web_search') {
+    if (rawType === 'mcp' || rawType === 'mcp_toolset' || mcpServerLabel !== undefined) {
+      const mcpPolicyName = mcpServerLabel ?? rawName ?? 'NativeMcp';
+      addEffect({
+        category: 'mcp',
+        policyNames: mergeUniqueStrings(['mcp', 'NativeMcp', mcpServerLabel, rawName, rawType, mcpPolicyName]) ?? ['mcp'],
+        source: 'wire',
+      });
+      defaultPolicyName = mcpPolicyName;
+    } else if (rawType?.startsWith('web_search') || rawName === 'web_search') {
       addEffect({
         category: 'web',
         policyNames: mergeUniqueStrings(['WebSearch', rawType, rawName]) ?? ['WebSearch'],
@@ -997,14 +1009,6 @@ function deriveSemantics(
         source: 'wire',
       });
       defaultPolicyName = 'NativeCode';
-    } else if (rawType === 'mcp' || mcpServerLabel !== undefined) {
-      const mcpPolicyName = rawName ?? 'NativeMcp';
-      addEffect({
-        category: 'mcp',
-        policyNames: mergeUniqueStrings(['mcp', mcpServerLabel, rawName, rawType, mcpPolicyName]) ?? ['mcp'],
-        source: 'wire',
-      });
-      defaultPolicyName = mcpPolicyName;
     }
   } else {
     const wireKeys = wire !== undefined ? Object.keys(wire) : [];
@@ -1125,6 +1129,7 @@ export function compileNativeToolDescriptors(
       const customNames =
         mergeUniqueStrings(
           [fallbackPolicyName],
+          cat === 'mcp' ? ['mcp'] : undefined,
           defaultCatName !== undefined ? [defaultCatName] : undefined,
           derived.rawType !== undefined ? [derived.rawType] : undefined,
           derived.rawName !== undefined ? [derived.rawName] : undefined,

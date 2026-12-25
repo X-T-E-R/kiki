@@ -70,3 +70,7 @@ export function toolNamesForGroup(group: ToolGroupId): readonly string[] {
     .map(([name]) => name)
     .toSorted((a, b) => a.localeCompare(b));
 }
+
+export function knownGroupedToolNames(): readonly string[] {
+  return Object.keys(TOOL_GROUP_BY_NAME);
+}

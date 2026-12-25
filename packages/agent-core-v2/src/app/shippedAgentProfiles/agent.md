@@ -49,6 +49,7 @@ tools:
   - Goal
   - mcp__*
   - plugin__*
+  - native__*
 can_spawn_subagents: true
 ---
 

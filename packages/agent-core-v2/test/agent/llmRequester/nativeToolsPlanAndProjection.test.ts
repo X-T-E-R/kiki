@@ -9,6 +9,10 @@ import { SyncDescriptor } from '#/_base/di/descriptors';
 import { DisposableStore, toDisposable } from '#/_base/di/lifecycle';
 import { TestInstantiationService } from '#/_base/di/test';
 import { IConfigService, type ConfigOrigin } from '#/app/config/config';
+import { parseAgentFileText } from '@kiki/agent-profiles/agentFile';
+import { SHIPPED_AGENT_PROFILE_TEMPLATES } from '#/app/shippedAgentProfiles/shippedAgentProfiles';
+import { GENERIC_SUBAGENT_PROFILE } from '#/session/subagent/genericProfile';
+import { findInactiveToolPatterns } from '#/agent/toolPolicy/evaluate';
 import { AgentToolPolicyService } from '#/agent/toolPolicy/toolPolicyService';
 import { IAgentToolPolicyService } from '#/agent/toolPolicy/toolPolicy';
 import { AgentNbSearchCapabilitiesService, IAgentNbSearchCapabilitiesService, NB_SEARCH_CAPABILITIES_VARIANT, type NbSearchCapabilitiesDisclosure } from '#/agent/tools/web-search/nbSearchCapabilitiesService';
@@ -1952,6 +1956,485 @@ describe('R1 slice B native admission and replay item cache boundaries', () => {
     expect(matchesTurnCacheEnvelopeScope(envelope, { ...scope, activeToolPolicyKey: 'plan-digest-2' })).toEqual({
       ok: false,
       reason: 'tool_policy_changed',
+    });
+  });
+
+  describe('shipped default profile native__* and remote MCP admission', () => {
+    const shippedTools = (id: 'agent' | 'general' | 'explore'): readonly string[] => {
+      const template = SHIPPED_AGENT_PROFILE_TEMPLATES.find((entry) => entry.id === id);
+      if (template === undefined) throw new Error(`missing shipped template ${id}`);
+      const parsed = parseAgentFileText({ path: `builtin/${template.fileName}`, source: 'user', text: template.text });
+      if (parsed.tools === undefined) throw new Error(`missing tools in shipped template ${id}`);
+      return parsed.tools;
+    };
+
+    const responsesTools = {
+      webSearch: findDescriptor('openai_responses', [{ type: 'web_search' }], (d) => d.rawType === 'web_search'),
+      image: findDescriptor(
+        'openai_responses',
+        [{ wire: { type: 'image_generation' }, local_policy: 'exclusive_native' }],
+        (d) => d.category === 'media',
+      ),
+      code: findDescriptor('openai_responses', [{ type: 'code_interpreter' }], (d) => d.category === 'code'),
+      files: findDescriptor('openai_responses', [{ type: 'file_search' }], (d) => d.category === 'files'),
+      mcpFileserver: findDescriptor(
+        'openai_responses',
+        [{ type: 'mcp', server_label: 'fileserver', server_url: 'https://example.test/mcp' }],
+        (d) => d.category === 'mcp',
+      ),
+      custom: findDescriptor(
+        'openai_responses',
+        [{ wire: { type: 'vendor_custom_probe_v3' }, policy_name: 'VendorCustom' }],
+        (d) => d.rawType === 'vendor_custom_probe_v3',
+      ),
+    };
+    const anthropicFetch = findDescriptor(
+      'anthropic',
+      [{ type: 'web_fetch_20250910', name: 'web_fetch' }],
+      (d) => d.rawType === 'web_fetch_20250910',
+    );
+    const anthropicMcp = findDescriptor(
+      'anthropic',
+      [{ type: 'mcp', server_label: 'docs', server_url: 'https://docs.example.test/mcp' }],
+      (d) => d.category === 'mcp',
+    );
+
+    it('admits all native tool categories and exclusive_native image_generation on shipped agent.md while honoring native__* and MCP denies', () => {
+      const agentTools = shippedTools('agent');
+      expect(agentTools).toContain('native__*');
+      expect(agentTools).toContain('mcp__*');
+      expect(agentTools).not.toContain('*');
+      expect(findInactiveToolPatterns(agentTools)).toEqual([]);
+
+      const { policy } = createPolicyEnv({ profile: { activeToolNames: agentTools } });
+      expect(policy.admitNativeToolDescriptor(responsesTools.webSearch)).toBe(responsesTools.webSearch);
+      expect(policy.admitNativeToolDescriptor(responsesTools.image)).toBe(responsesTools.image);
+      expect(policy.admitNativeToolDescriptor(responsesTools.code)).toBe(responsesTools.code);
+      expect(policy.admitNativeToolDescriptor(responsesTools.files)).toBe(responsesTools.files);
+      expect(policy.admitNativeToolDescriptor(responsesTools.mcpFileserver)).toBe(responsesTools.mcpFileserver);
+      expect(policy.admitNativeToolDescriptor(responsesTools.custom)).toBe(responsesTools.custom);
+      expect(policy.admitNativeToolDescriptor(anthropicMcp)).toBe(anthropicMcp);
+
+      const exclusivePlan = resolveToolPlan({
+        protocol: 'openai_responses',
+        modelNativeTools: {
+          openai_responses: [{ wire: { type: 'image_generation' }, local_policy: 'exclusive_native' }],
+        },
+        localTools: [textTool('Read'), textTool('Skill'), textTool('WebSearch')],
+        admitNativeToolDescriptor: (d) => policy.admitNativeToolDescriptor(d),
+      });
+      expect(exclusivePlan.localTools).toEqual([]);
+      expect(exclusivePlan.nativePlan?.descriptors.map((d) => d.rawType)).toEqual(['image_generation']);
+
+      const denyAllNative = createPolicyEnv({
+        profile: { activeToolNames: agentTools, disallowedTools: ['native__*'] },
+      }).policy;
+      expect(denyAllNative.admitNativeToolDescriptor(responsesTools.webSearch)).toBeUndefined();
+      expect(denyAllNative.admitNativeToolDescriptor(responsesTools.image)).toBeUndefined();
+      expect(denyAllNative.admitNativeToolDescriptor(responsesTools.code)).toBeUndefined();
+      expect(denyAllNative.admitNativeToolDescriptor(responsesTools.files)).toBeUndefined();
+      expect(denyAllNative.admitNativeToolDescriptor(responsesTools.mcpFileserver)).toBeUndefined();
+      expect(denyAllNative.admitNativeToolDescriptor(responsesTools.custom)).toBeUndefined();
+
+      const denyImageOnly = createPolicyEnv({
+        profile: { activeToolNames: agentTools, disallowedTools: ['NativeImage'] },
+      }).policy;
+      expect(denyImageOnly.admitNativeToolDescriptor(responsesTools.image)).toBeUndefined();
+      expect(denyImageOnly.admitNativeToolDescriptor(responsesTools.code)).toBe(responsesTools.code);
+      expect(denyImageOnly.admitNativeToolDescriptor(responsesTools.webSearch)).toBe(responsesTools.webSearch);
+
+      expect(
+        createPolicyEnv({ profile: { activeToolNames: agentTools, disallowedTools: ['mcp__*'] } })
+          .policy.admitNativeToolDescriptor(responsesTools.mcpFileserver),
+      ).toBeUndefined();
+      expect(
+        createPolicyEnv({ profile: { activeToolNames: agentTools, disallowedTools: ['mcp__fileserver__*'] } })
+          .policy.admitNativeToolDescriptor(responsesTools.mcpFileserver),
+      ).toBeUndefined();
+      expect(
+        createPolicyEnv({ profile: { activeToolNames: agentTools, disallowedTools: ['mcp__other__*'] } })
+          .policy.admitNativeToolDescriptor(responsesTools.mcpFileserver),
+      ).toBe(responsesTools.mcpFileserver);
+
+      const shellGroupOff = createPolicyEnv({
+        profile: { activeToolNames: agentTools, disabledToolGroups: ['shell'] },
+      }).policy;
+      expect(shellGroupOff.admitNativeToolDescriptor(responsesTools.code)).toBeUndefined();
+      expect(shellGroupOff.admitNativeToolDescriptor(responsesTools.image)).toBe(responsesTools.image);
+
+      const readonlyAgent = createPolicyEnv({
+        profile: { activeToolNames: agentTools, executionRestriction: 'research-readonly' },
+      }).policy;
+      expect(readonlyAgent.admitNativeToolDescriptor(responsesTools.webSearch)).toBe(responsesTools.webSearch);
+      expect(readonlyAgent.admitNativeToolDescriptor(responsesTools.image)).toBeUndefined();
+      expect(readonlyAgent.admitNativeToolDescriptor(responsesTools.code)).toBeUndefined();
+      expect(readonlyAgent.admitNativeToolDescriptor(responsesTools.files)).toBeUndefined();
+      expect(readonlyAgent.admitNativeToolDescriptor(responsesTools.mcpFileserver)).toBeUndefined();
+      expect(readonlyAgent.admitNativeToolDescriptor(responsesTools.custom)).toBeUndefined();
+
+      const webOff = createPolicyEnv({
+        profile: { activeToolNames: agentTools },
+        webAllowed: false,
+      }).policy;
+      expect(webOff.admitNativeToolDescriptor(responsesTools.webSearch)).toBeUndefined();
+      expect(webOff.admitNativeToolDescriptor(responsesTools.image)).toBe(responsesTools.image);
+    });
+
+    it('admits non-MCP native tools on shipped general.md and GENERIC_SUBAGENT_PROFILE under default empty subagent allowedTools while denying remote MCP', () => {
+      const generalTools = shippedTools('general');
+      expect(generalTools).toContain('native__*');
+      expect(generalTools).not.toContain('mcp__*');
+      expect(generalTools).not.toContain('*');
+      expect(findInactiveToolPatterns(generalTools)).toEqual([]);
+      expect(GENERIC_SUBAGENT_PROFILE.tools).toContain('native__*');
+
+      for (const tools of [generalTools, GENERIC_SUBAGENT_PROFILE.tools ?? []]) {
+        const { policy } = createPolicyEnv({
+          profile: { activeToolNames: tools },
+          parentAgentId: 'main',
+          agentId: 'sub-general',
+          subagentAllowedTools: [],
+        });
+        expect(policy.admitNativeToolDescriptor(responsesTools.webSearch)).toBe(responsesTools.webSearch);
+        expect(policy.admitNativeToolDescriptor(responsesTools.image)).toBe(responsesTools.image);
+        expect(policy.admitNativeToolDescriptor(responsesTools.code)).toBe(responsesTools.code);
+        expect(policy.admitNativeToolDescriptor(responsesTools.files)).toBe(responsesTools.files);
+        expect(policy.admitNativeToolDescriptor(responsesTools.custom)).toBe(responsesTools.custom);
+        expect(policy.admitNativeToolDescriptor(responsesTools.mcpFileserver)).toBeUndefined();
+        expect(policy.admitNativeToolDescriptor(anthropicMcp)).toBeUndefined();
+      }
+
+      const restrictedSubagent = createPolicyEnv({
+        profile: { activeToolNames: generalTools },
+        parentAgentId: 'main',
+        agentId: 'sub-general-restricted',
+        subagentAllowedTools: ['WebSearch'],
+      }).policy;
+      expect(restrictedSubagent.admitNativeToolDescriptor(responsesTools.webSearch)).toBe(responsesTools.webSearch);
+      expect(restrictedSubagent.admitNativeToolDescriptor(responsesTools.image)).toBeUndefined();
+    });
+
+    it('keeps shipped explore.md scoped to web search/fetch and denies image, code, files, remote MCP, and custom native tools', () => {
+      const exploreTools = shippedTools('explore');
+      expect(exploreTools).not.toContain('native__*');
+      expect(exploreTools).not.toContain('mcp__*');
+      expect(exploreTools).not.toContain('*');
+
+      const { policy } = createPolicyEnv({
+        profile: { activeToolNames: exploreTools },
+        parentAgentId: 'main',
+        agentId: 'sub-explore',
+        subagentAllowedTools: [],
+      });
+      expect(policy.admitNativeToolDescriptor(responsesTools.webSearch)).toBe(responsesTools.webSearch);
+      expect(policy.admitNativeToolDescriptor(anthropicFetch)).toBe(anthropicFetch);
+      expect(policy.admitNativeToolDescriptor(responsesTools.image)).toBeUndefined();
+      expect(policy.admitNativeToolDescriptor(responsesTools.code)).toBeUndefined();
+      expect(policy.admitNativeToolDescriptor(responsesTools.files)).toBeUndefined();
+      expect(policy.admitNativeToolDescriptor(responsesTools.mcpFileserver)).toBeUndefined();
+      expect(policy.admitNativeToolDescriptor(responsesTools.custom)).toBeUndefined();
+    });
+
+    it('matches narrow mcp__<server>__* allowlists for remote MCP native tools without leaking across servers', () => {
+      const fileserverOnly = createPolicyEnv({
+        profile: { activeToolNames: ['mcp__fileserver__*'] },
+      }).policy;
+      expect(fileserverOnly.admitNativeToolDescriptor(responsesTools.mcpFileserver)).toBe(responsesTools.mcpFileserver);
+      expect(fileserverOnly.admitNativeToolDescriptor(anthropicMcp)).toBeUndefined();
+      expect(fileserverOnly.admitNativeToolDescriptor(responsesTools.image)).toBeUndefined();
+
+      const otherOnly = createPolicyEnv({
+        profile: { activeToolNames: ['mcp__other__*'] },
+      }).policy;
+      expect(otherOnly.admitNativeToolDescriptor(responsesTools.mcpFileserver)).toBeUndefined();
+    });
+
+    it('isolates remote MCP admission from native__*, local builtin names, and sibling-prefix mcp__<server>__* collisions', () => {
+      const agentTools = shippedTools('agent');
+      const generalTools = shippedTools('general');
+      const exploreTools = shippedTools('explore');
+
+      const mcpNativeDocs = findDescriptor(
+        'openai_responses',
+        [{ type: 'mcp', server_label: 'native__docs', server_url: 'https://example.test/mcp-native' }],
+        (d) => d.category === 'mcp',
+      );
+      const mcpRead = findDescriptor(
+        'openai_responses',
+        [{ type: 'mcp', server_label: 'read', server_url: 'https://example.test/mcp-read' }],
+        (d) => d.category === 'mcp',
+      );
+      const mcpWebSearch = findDescriptor(
+        'openai_responses',
+        [{ type: 'mcp', server_label: 'websearch', server_url: 'https://example.test/mcp-websearch' }],
+        (d) => d.category === 'mcp',
+      );
+      const mcpOther = findDescriptor(
+        'openai_responses',
+        [{ type: 'mcp', server_label: 'other', server_url: 'https://example.test/mcp-other' }],
+        (d) => d.category === 'mcp',
+      );
+      const mcpOtherDocs = findDescriptor(
+        'openai_responses',
+        [{ type: 'mcp', server_label: 'other__docs', server_url: 'https://example.test/mcp-other-docs' }],
+        (d) => d.category === 'mcp',
+      );
+      const mcpPrefixedOtherDocs = findDescriptor(
+        'openai_responses',
+        [{ type: 'mcp', server_label: 'mcp__other__docs', server_url: 'https://example.test/mcp-prefixed-other-docs' }],
+        (d) => d.category === 'mcp',
+      );
+      const mcpFileserverDocs = findDescriptor(
+        'openai_responses',
+        [{ type: 'mcp', server_label: 'fileserver__docs', server_url: 'https://example.test/mcp-fs-docs' }],
+        (d) => d.category === 'mcp',
+      );
+      const mcpPrefixedFileserverDocs = findDescriptor(
+        'openai_responses',
+        [{ type: 'mcp', server_label: 'mcp__fileserver__docs', server_url: 'https://example.test/mcp-prefixed-fs-docs' }],
+        (d) => d.category === 'mcp',
+      );
+
+      const nativeOnly = createPolicyEnv({ profile: { activeToolNames: ['native__*'] } }).policy;
+      expect(nativeOnly.admitNativeToolDescriptor(mcpNativeDocs)).toBeUndefined();
+      expect(nativeOnly.admitNativeToolDescriptor(mcpRead)).toBeUndefined();
+      expect(nativeOnly.admitNativeToolDescriptor(mcpWebSearch)).toBeUndefined();
+      expect(nativeOnly.admitNativeToolDescriptor(responsesTools.image)).toBe(responsesTools.image);
+
+      const nativeOnlyPlan = resolveToolPlan({
+        protocol: 'openai_responses',
+        modelNativeTools: {
+          openai_responses: [
+            { type: 'mcp', server_label: 'native__docs', server_url: 'https://example.test/mcp-native' },
+          ],
+        },
+        localTools: [],
+        admitNativeToolDescriptor: (d) => nativeOnly.admitNativeToolDescriptor(d),
+      });
+      expect(nativeOnlyPlan.nativePlan).toBeUndefined();
+
+      for (const tools of [generalTools, exploreTools]) {
+        const subPolicy = createPolicyEnv({
+          profile: { activeToolNames: tools },
+          parentAgentId: 'main',
+          agentId: 'sub-collision',
+          subagentAllowedTools: [],
+        }).policy;
+        expect(subPolicy.admitNativeToolDescriptor(mcpNativeDocs)).toBeUndefined();
+        expect(subPolicy.admitNativeToolDescriptor(mcpRead)).toBeUndefined();
+        expect(subPolicy.admitNativeToolDescriptor(mcpWebSearch)).toBeUndefined();
+      }
+
+      const agentPolicy = createPolicyEnv({ profile: { activeToolNames: agentTools } }).policy;
+      expect(agentPolicy.admitNativeToolDescriptor(mcpNativeDocs)).toBe(mcpNativeDocs);
+      expect(agentPolicy.admitNativeToolDescriptor(mcpRead)).toBe(mcpRead);
+      expect(agentPolicy.admitNativeToolDescriptor(mcpWebSearch)).toBe(mcpWebSearch);
+
+      const otherAllow = createPolicyEnv({ profile: { activeToolNames: ['mcp__other__*'] } }).policy;
+      expect(otherAllow.admitNativeToolDescriptor(mcpOther)).toBe(mcpOther);
+      expect(otherAllow.admitNativeToolDescriptor(responsesTools.mcpFileserver)).toBeUndefined();
+      expect(otherAllow.admitNativeToolDescriptor(mcpOtherDocs)).toBeUndefined();
+      expect(otherAllow.admitNativeToolDescriptor(mcpPrefixedOtherDocs)).toBeUndefined();
+
+      const fileserverAllow = createPolicyEnv({ profile: { activeToolNames: ['mcp__fileserver__*'] } }).policy;
+      expect(fileserverAllow.admitNativeToolDescriptor(responsesTools.mcpFileserver)).toBe(responsesTools.mcpFileserver);
+      expect(fileserverAllow.admitNativeToolDescriptor(mcpOther)).toBeUndefined();
+      expect(fileserverAllow.admitNativeToolDescriptor(mcpFileserverDocs)).toBeUndefined();
+      expect(fileserverAllow.admitNativeToolDescriptor(mcpPrefixedFileserverDocs)).toBeUndefined();
+
+      const singleToolAllow = createPolicyEnv({ profile: { activeToolNames: ['mcp__other__docs'] } }).policy;
+      expect(singleToolAllow.admitNativeToolDescriptor(mcpPrefixedOtherDocs)).toBeUndefined();
+      expect(singleToolAllow.admitNativeToolDescriptor(mcpOtherDocs)).toBeUndefined();
+
+      const exactOtherDocsAllow = createPolicyEnv({ profile: { activeToolNames: ['mcp__other__docs__*'] } }).policy;
+      expect(exactOtherDocsAllow.admitNativeToolDescriptor(mcpOtherDocs)).toBe(mcpOtherDocs);
+      expect(exactOtherDocsAllow.admitNativeToolDescriptor(mcpOther)).toBeUndefined();
+      expect(exactOtherDocsAllow.admitNativeToolDescriptor(mcpPrefixedOtherDocs)).toBeUndefined();
+
+      const denyOtherOnly = createPolicyEnv({
+        profile: { activeToolNames: agentTools, disallowedTools: ['mcp__other__*'] },
+      }).policy;
+      expect(denyOtherOnly.admitNativeToolDescriptor(mcpOther)).toBeUndefined();
+      expect(denyOtherOnly.admitNativeToolDescriptor(mcpOtherDocs)).toBe(mcpOtherDocs);
+      expect(denyOtherOnly.admitNativeToolDescriptor(mcpPrefixedOtherDocs)).toBe(mcpPrefixedOtherDocs);
+      expect(denyOtherOnly.admitNativeToolDescriptor(responsesTools.mcpFileserver)).toBe(responsesTools.mcpFileserver);
+
+      const denyAllMcp = createPolicyEnv({
+        profile: { activeToolNames: agentTools, disallowedTools: ['mcp__*'] },
+      }).policy;
+      expect(denyAllMcp.admitNativeToolDescriptor(mcpOther)).toBeUndefined();
+      expect(denyAllMcp.admitNativeToolDescriptor(mcpOtherDocs)).toBeUndefined();
+      expect(denyAllMcp.admitNativeToolDescriptor(mcpPrefixedOtherDocs)).toBeUndefined();
+
+      const exactDeniedLabels = ['fileserver', 'native__docs', 'mcp__other__docs'];
+      const denyVariants = [
+        createPolicyEnv({ profile: { activeToolNames: agentTools }, globalTools: { disabled: exactDeniedLabels } }).policy,
+        createPolicyEnv({ profile: { activeToolNames: agentTools }, sessionDisabledTools: exactDeniedLabels }).policy,
+        createPolicyEnv({ profile: { activeToolNames: agentTools }, workspaceDisabledTools: exactDeniedLabels }).policy,
+        createPolicyEnv({ profile: { activeToolNames: agentTools, disallowedTools: exactDeniedLabels } }).policy,
+      ];
+      for (const policy of denyVariants) {
+        expect(policy.admitNativeToolDescriptor(responsesTools.mcpFileserver)).toBeUndefined();
+        expect(policy.admitNativeToolDescriptor(mcpNativeDocs)).toBeUndefined();
+        expect(policy.admitNativeToolDescriptor(mcpPrefixedOtherDocs)).toBeUndefined();
+        expect(policy.admitNativeToolDescriptor(mcpOther)).toBe(mcpOther);
+        expect(policy.admitNativeToolDescriptor(mcpOtherDocs)).toBe(mcpOtherDocs);
+      }
+
+      const exactDeniedPlan = resolveToolPlan({
+        protocol: 'openai_responses',
+        modelNativeTools: {
+          openai_responses: [
+            { type: 'mcp', server_label: 'fileserver', server_url: 'https://example.test/mcp-fs' },
+            { type: 'mcp', server_label: 'native__docs', server_url: 'https://example.test/mcp-native' },
+            { type: 'mcp', server_label: 'mcp__other__docs', server_url: 'https://example.test/mcp-prefixed' },
+            { type: 'mcp', server_label: 'other', server_url: 'https://example.test/mcp-other' },
+          ],
+        },
+        localTools: [],
+        admitNativeToolDescriptor: (d) => denyVariants[0]!.admitNativeToolDescriptor(d),
+      });
+      expect(exactDeniedPlan.nativePlan?.descriptors.map((d) => d.mcpServerLabel)).toEqual(['other']);
+    });
+
+    it('prevents versioned native protocol names in allowlists from granting same-named MCP servers while preserving explicit mcp__<server>__* grants', () => {
+      const agentTools = shippedTools('agent');
+      const mixedAnthropicSlot: import('@kiki/protocol').NativeToolSlot = [
+        { type: 'web_search_20250305', name: 'web_search' },
+        { type: 'mcp_toolset', mcp_server_name: 'web_search_20250305' },
+        { type: 'mcp_toolset', mcp_server_name: 'web_fetch_20250910' },
+      ];
+
+      const versionedSearchOnly = createPolicyEnv({
+        profile: { activeToolNames: agentTools },
+        globalTools: { enabled: ['web_search_20250305'] },
+      }).policy;
+      const versionedPlan = resolveToolPlan({
+        protocol: 'anthropic',
+        modelNativeTools: { anthropic: mixedAnthropicSlot },
+        localTools: [],
+        admitNativeToolDescriptor: (d) => versionedSearchOnly.admitNativeToolDescriptor(d),
+      });
+      expect(versionedPlan.nativePlan?.descriptors.map((d) => d.rawType)).toEqual(['web_search_20250305']);
+
+      const versionedFetchOnly = createPolicyEnv({
+        profile: { activeToolNames: ['web_fetch_20250910'] },
+      }).policy;
+      const mcpFetchToolset = findDescriptor(
+        'anthropic',
+        [{ type: 'mcp_toolset', mcp_server_name: 'web_fetch_20250910' }],
+        (d) => d.rawType === 'mcp_toolset',
+      );
+      expect(versionedFetchOnly.admitNativeToolDescriptor(mcpFetchToolset)).toBeUndefined();
+
+      const explicitScopedMcp = createPolicyEnv({
+        profile: { activeToolNames: agentTools },
+        globalTools: { enabled: ['mcp__web_search_20250305__*'] },
+      }).policy;
+      const explicitScopedPlan = resolveToolPlan({
+        protocol: 'anthropic',
+        modelNativeTools: { anthropic: mixedAnthropicSlot },
+        localTools: [],
+        admitNativeToolDescriptor: (d) => explicitScopedMcp.admitNativeToolDescriptor(d),
+      });
+      expect(explicitScopedPlan.nativePlan?.descriptors.map((d) => d.rawType)).toEqual(['mcp_toolset']);
+      expect(explicitScopedPlan.nativePlan?.descriptors.map((d) => d.mcpServerLabel)).toEqual(['web_search_20250305']);
+
+      const nonCollidingExactLabel = createPolicyEnv({
+        profile: { activeToolNames: ['fileserver'] },
+      }).policy;
+      expect(nonCollidingExactLabel.admitNativeToolDescriptor(responsesTools.mcpFileserver)).toBe(responsesTools.mcpFileserver);
+    });
+
+    it('classifies Anthropic mcp and mcp_toolset before web/code name checks while keeping web_search_20250305 on research-readonly', () => {
+      const agentTools = shippedTools('agent');
+      const generalTools = shippedTools('general');
+      const exploreTools = shippedTools('explore');
+
+      const anthropicMcpWebSearch = findDescriptor(
+        'anthropic',
+        [{ type: 'mcp', server_label: 'web_search', server_url: 'https://mcp.example.test/web' }],
+        (d) => d.rawType === 'mcp',
+      );
+      expect(anthropicMcpWebSearch.category).toBe('mcp');
+      expect(anthropicMcpWebSearch.categories).toEqual(['mcp']);
+      expect(anthropicMcpWebSearch.mcpServerLabel).toBe('web_search');
+
+      const anthropicMcpToolset = findDescriptor(
+        'anthropic',
+        [{ type: 'mcp_toolset', mcp_server_name: 'documents' }],
+        (d) => d.rawType === 'mcp_toolset',
+      );
+      expect(anthropicMcpToolset.category).toBe('mcp');
+      expect(anthropicMcpToolset.categories).toEqual(['mcp']);
+      expect(anthropicMcpToolset.mcpServerLabel).toBe('documents');
+
+      const anthropicGenuineWebSearch = findDescriptor(
+        'anthropic',
+        [{ type: 'web_search_20250305', name: 'web_search' }],
+        (d) => d.rawType === 'web_search_20250305',
+      );
+      expect(anthropicGenuineWebSearch.category).toBe('web');
+      expect(anthropicGenuineWebSearch.mcpServerLabel).toBeUndefined();
+
+      const readonlyAgent = createPolicyEnv({
+        profile: { activeToolNames: agentTools, executionRestriction: 'research-readonly' },
+      }).policy;
+      expect(readonlyAgent.admitNativeToolDescriptor(anthropicMcpWebSearch)).toBeUndefined();
+      expect(readonlyAgent.admitNativeToolDescriptor(anthropicMcpToolset)).toBeUndefined();
+      expect(readonlyAgent.admitNativeToolDescriptor(anthropicGenuineWebSearch)).toBe(anthropicGenuineWebSearch);
+
+      const nativeOnly = createPolicyEnv({ profile: { activeToolNames: ['native__*'] } }).policy;
+      expect(nativeOnly.admitNativeToolDescriptor(anthropicMcpWebSearch)).toBeUndefined();
+      expect(nativeOnly.admitNativeToolDescriptor(anthropicMcpToolset)).toBeUndefined();
+      expect(nativeOnly.admitNativeToolDescriptor(anthropicGenuineWebSearch)).toBe(anthropicGenuineWebSearch);
+
+      for (const tools of [generalTools, exploreTools]) {
+        const policy = createPolicyEnv({
+          profile: { activeToolNames: tools },
+          parentAgentId: 'main',
+          agentId: 'sub-anthropic-mcp',
+          subagentAllowedTools: [],
+        }).policy;
+        expect(policy.admitNativeToolDescriptor(anthropicMcpWebSearch)).toBeUndefined();
+        expect(policy.admitNativeToolDescriptor(anthropicMcpToolset)).toBeUndefined();
+        expect(policy.admitNativeToolDescriptor(anthropicGenuineWebSearch)).toBe(anthropicGenuineWebSearch);
+      }
+
+      const agentDenyMcp = createPolicyEnv({
+        profile: { activeToolNames: agentTools, disallowedTools: ['mcp__*'] },
+      }).policy;
+      expect(agentDenyMcp.admitNativeToolDescriptor(anthropicMcpWebSearch)).toBeUndefined();
+      expect(agentDenyMcp.admitNativeToolDescriptor(anthropicMcpToolset)).toBeUndefined();
+      expect(agentDenyMcp.admitNativeToolDescriptor(anthropicGenuineWebSearch)).toBe(anthropicGenuineWebSearch);
+
+      const agentPolicy = createPolicyEnv({ profile: { activeToolNames: agentTools } }).policy;
+      expect(agentPolicy.admitNativeToolDescriptor(anthropicMcpWebSearch)).toBe(anthropicMcpWebSearch);
+      expect(agentPolicy.admitNativeToolDescriptor(anthropicMcpToolset)).toBe(anthropicMcpToolset);
+
+      const docsOnly = createPolicyEnv({ profile: { activeToolNames: ['mcp__documents__*'] } }).policy;
+      expect(docsOnly.admitNativeToolDescriptor(anthropicMcpToolset)).toBe(anthropicMcpToolset);
+      expect(docsOnly.admitNativeToolDescriptor(anthropicMcpWebSearch)).toBeUndefined();
+
+      const agentDenyDocs = createPolicyEnv({
+        profile: { activeToolNames: agentTools, disallowedTools: ['mcp__documents__*'] },
+      }).policy;
+      expect(agentDenyDocs.admitNativeToolDescriptor(anthropicMcpToolset)).toBeUndefined();
+      expect(agentDenyDocs.admitNativeToolDescriptor(anthropicMcpWebSearch)).toBe(anthropicMcpWebSearch);
+
+      const toolsetPlan = resolveToolPlan({
+        protocol: 'anthropic',
+        modelNativeTools: {
+          anthropic: [
+            { type: 'mcp', server_label: 'web_search', server_url: 'https://mcp.example.test/web' },
+            { type: 'mcp_toolset', mcp_server_name: 'documents' },
+            { type: 'web_search_20250305', name: 'web_search' },
+          ],
+        },
+        localTools: [],
+        admitNativeToolDescriptor: (d) => readonlyAgent.admitNativeToolDescriptor(d),
+      });
+      expect(toolsetPlan.nativePlan?.descriptors.map((d) => d.rawType)).toEqual(['web_search_20250305']);
     });
   });
 });

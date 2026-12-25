@@ -154,7 +154,7 @@ export function findInactiveToolPatterns(
       }
       continue;
     }
-    if ((isPluginToolName(pattern) && GLOB_MAGIC.test(pattern)) || pattern === 'browser__*') continue;
+    if ((isPluginToolName(pattern) && GLOB_MAGIC.test(pattern)) || pattern === 'browser__*' || pattern === 'native__*') continue;
     if (GLOB_MAGIC.test(pattern)) {
       issues.push({ pattern, kind: 'wildcard-not-mcp' });
       continue;

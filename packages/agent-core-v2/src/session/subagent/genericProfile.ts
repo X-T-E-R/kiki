@@ -24,6 +24,7 @@ export const GENERIC_SUBAGENT_PROFILE: AgentProfile = normalizeAgentProfile({
     'TaskOutput',
     'TaskWait',
     'TaskStop',
+    'native__*',
   ],
   canSpawnSubagents: false,
   renderSystemPrompt: (context) =>

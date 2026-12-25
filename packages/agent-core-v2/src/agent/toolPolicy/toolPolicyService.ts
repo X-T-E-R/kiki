@@ -5,6 +5,8 @@ import { ScopeActivation, registerScopedService } from '#/_base/di/scope';
 import { IAgentProfileService, ProfileError, ProfileErrors, type ProfileData } from '#/agent/profile/profile';
 import { TOOLS_SECTION, type ToolsConfig } from './configSection';
 import { IAgentToolExecutorService } from '#/agent/toolExecutor/toolExecutor';
+import { getAgentToolContributions } from '#/agent/toolRegistry/toolContribution';
+import { knownGroupedToolNames } from '#/agent/toolRegistry/toolGroups';
 import { IAgentToolRegistryService } from '#/agent/toolRegistry/toolRegistry';
 import { IBootstrapService } from '#/app/bootstrap/bootstrap';
 import { IConfigService } from '#/app/config/config';
@@ -182,7 +184,7 @@ export class AgentToolPolicyService extends Disposable implements IAgentToolPoli
       if (effects.length === 0) return undefined;
       const deniedEffects: NativeToolEffect[] = [];
       for (const effect of effects) {
-        if (!this.isNativeEffectAllowed(effect, data)) deniedEffects.push(effect);
+        if (!this.isNativeEffectAllowed(effect, data, descriptor.mcpServerLabel)) deniedEffects.push(effect);
       }
       if (deniedEffects.length === 0) return descriptor;
       if (deniedEffects.length === effects.length) return undefined;
@@ -219,6 +221,7 @@ export class AgentToolPolicyService extends Disposable implements IAgentToolPoli
   private isNativeEffectAllowed(
     effect: NativeToolEffect,
     data: ProfileData,
+    mcpServerLabel: string | undefined,
   ): boolean {
     const category = effect.category;
     const names = uniqueNonEmptyStrings(effect.policyNames);
@@ -256,38 +259,87 @@ export class AgentToolPolicyService extends Disposable implements IAgentToolPoli
     if (category === 'mcp') {
       for (const denyList of denyLists) {
         if (denyList === undefined || denyList.length === 0) continue;
-        if (
-          names.some((name) => !isProfileToolActive({ disallowedTools: denyList }, name, 'mcp')) ||
-          denyList.some((pattern) => names.some((name) => matchesNativeToolPattern(name, pattern)))
-        ) {
+        if (isMcpEffectDeniedByList(denyList, mcpServerLabel, names)) {
           return false;
         }
       }
     } else {
       for (const denyList of denyLists) {
         if (denyList === undefined || denyList.length === 0) continue;
-        if (names.some((name) => !isProfileToolActive({ disallowedTools: denyList }, name, 'builtin'))) {
+        if (
+          hasNativeWildcard(denyList) ||
+          names.some((name) => !isProfileToolActive({ disallowedTools: denyList }, name, 'builtin'))
+        ) {
           return false;
         }
       }
     }
 
     const isMainOrBranch = this.scope.parentAgentId === undefined || this.scope.isBranch === true;
+    const subagentAllowed = isMainOrBranch ? undefined : this.subagentPolicy(undefined).allowedTools;
     const allowLists: (readonly string[] | undefined)[] = [
       data.activeToolNames,
       ...(data.toolAllowPolicies ?? []),
       globalTools?.enabled !== undefined && globalTools.enabled.length > 0 ? globalTools.enabled : undefined,
-      isMainOrBranch ? undefined : this.subagentPolicy(undefined).allowedTools,
+      subagentAllowed !== undefined && subagentAllowed.length > 0 ? subagentAllowed : undefined,
     ];
     for (const allowList of allowLists) {
       if (allowList === undefined || allowList.includes('*')) continue;
       const permitted = category === 'mcp'
-        ? names.some((name) => isProfileToolActive({ tools: allowList }, name, 'mcp')) ||
-          allowList.some((pattern) => names.some((name) => matchesNativeToolPattern(name, pattern)))
-        : names.some((name) => isProfileToolActive({ tools: allowList }, name, 'builtin'));
+        ? this.isMcpEffectAllowedByList(allowList, mcpServerLabel, names)
+        : hasNativeWildcard(allowList) ||
+          names.some((name) => isProfileToolActive({ tools: allowList }, name, 'builtin'));
       if (!permitted) return false;
     }
     return true;
+  }
+
+  private isMcpEffectAllowedByList(
+    allowList: readonly string[],
+    serverLabel: string | undefined,
+    names: readonly string[],
+  ): boolean {
+    const rawAllowTargets = serverLabel !== undefined
+      ? uniqueNonEmptyStrings([serverLabel, 'mcp', 'NativeMcp'])
+      : names;
+    for (const rawPattern of allowList) {
+      const trimmed = rawPattern.trim();
+      if (trimmed.length === 0) continue;
+      const lower = trimmed.toLowerCase();
+      if (lower.startsWith('mcp__')) {
+        if (matchesMcpNamespacePattern(trimmed, serverLabel)) return true;
+        continue;
+      }
+      if (isReservedNonMcpNamespace(lower) || NATIVE_NAME_GLOB_RE.test(trimmed)) {
+        continue;
+      }
+      if (
+        rawAllowTargets.some((target) => target.toLowerCase() === lower) &&
+        !this.isReservedNonMcpAllowLiteral(lower)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private isReservedNonMcpAllowLiteral(lower: string): boolean {
+    if (RESERVED_NON_MCP_ALLOW_LOWER_NAMES.has(lower) || isReservedNativeProtocolName(lower)) {
+      return true;
+    }
+    for (const contribution of getAgentToolContributions()) {
+      if (contribution.options.source !== 'mcp' && contribution.options.name.toLowerCase() === lower) {
+        return true;
+      }
+    }
+    if (typeof this.registry.listReferences === 'function') {
+      for (const ref of this.registry.listReferences()) {
+        if (ref.source !== 'mcp' && ref.name.toLowerCase() === lower) {
+          return true;
+        }
+      }
+    }
+    return false;
   }
 
   private isNativeWebCapabilityAdmitted(data: ProfileData): boolean {
@@ -557,6 +609,119 @@ export class AgentToolPolicyService extends Disposable implements IAgentToolPoli
 }
 
 const NATIVE_NAME_GLOB_RE = /[*?[\]{}]/;
+const NATIVE_WILDCARD_PATTERN = 'native__*';
+const RESERVED_NON_MCP_ALLOW_LOWER_NAMES: ReadonlySet<string> = new Set([
+  ...knownGroupedToolNames().map((name) => name.toLowerCase()),
+  'clock',
+  'newcontextwindow',
+  'readmessagehistory',
+  'nativeimage',
+  'nativecode',
+  'nativefiles',
+  'googlesearchretrieval',
+]);
+
+const RESERVED_NATIVE_PROTOCOL_PREFIXES: readonly string[] = [
+  'web_search',
+  'web_fetch',
+  'code_execution',
+  'code_interpreter',
+  'image_generation',
+  'file_search',
+  'x_search',
+  'google_search',
+  'googlesearch',
+  'url_context',
+  'urlcontext',
+  'codeexecution',
+  'filesearch',
+];
+
+function isReservedNativeProtocolName(lower: string): boolean {
+  for (const prefix of RESERVED_NATIVE_PROTOCOL_PREFIXES) {
+    if (lower === prefix || lower.startsWith(`${prefix}_`) || lower.startsWith(`${prefix}-`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasNativeWildcard(patterns: readonly string[]): boolean {
+  return patterns.some((pattern) => pattern.trim().toLowerCase() === NATIVE_WILDCARD_PATTERN);
+}
+
+function isReservedNonMcpNamespace(lowerPattern: string): boolean {
+  return (
+    lowerPattern.startsWith('native__') ||
+    lowerPattern.startsWith('browser__') ||
+    lowerPattern.startsWith('plugin__')
+  );
+}
+
+function matchesMcpNamespacePattern(pattern: string, serverLabel: string | undefined): boolean {
+  const lower = pattern.toLowerCase();
+  if (lower === 'mcp__*') return true;
+  if (!pattern.endsWith('__*')) return false;
+  const serverPattern = pattern.slice('mcp__'.length, -'__*'.length);
+  if (serverPattern.length === 0 || serverLabel === undefined || serverLabel.length === 0) {
+    return false;
+  }
+  if (!NATIVE_NAME_GLOB_RE.test(serverPattern)) {
+    return serverLabel.toLowerCase() === serverPattern.toLowerCase();
+  }
+  if (!serverPattern.includes('__') && serverLabel.includes('__')) {
+    return false;
+  }
+  try {
+    return picomatch.isMatch(serverLabel, serverPattern, { nocase: true });
+  } catch {
+    return false;
+  }
+}
+
+function isMcpEffectDeniedByList(
+  denyList: readonly string[],
+  serverLabel: string | undefined,
+  names: readonly string[],
+): boolean {
+  const labelTargets = serverLabel !== undefined
+    ? uniqueNonEmptyStrings(['mcp', 'NativeMcp', serverLabel, ...names])
+    : uniqueNonEmptyStrings(['mcp', 'NativeMcp', ...names]);
+  for (const rawPattern of denyList) {
+    const trimmed = rawPattern.trim();
+    if (trimmed.length === 0) continue;
+    const lower = trimmed.toLowerCase();
+    if (trimmed === '*' || lower === NATIVE_WILDCARD_PATTERN) return true;
+    if (lower.startsWith('mcp__')) {
+      if (lower === 'mcp__*' || trimmed.endsWith('__*')) {
+        if (matchesMcpNamespacePattern(trimmed, serverLabel)) return true;
+        continue;
+      }
+      if (
+        !NATIVE_NAME_GLOB_RE.test(trimmed) &&
+        serverLabel !== undefined &&
+        serverLabel.toLowerCase() === lower
+      ) {
+        return true;
+      }
+      continue;
+    }
+    if (isReservedNonMcpNamespace(lower)) {
+      if (
+        !NATIVE_NAME_GLOB_RE.test(trimmed) &&
+        serverLabel !== undefined &&
+        serverLabel.toLowerCase() === lower
+      ) {
+        return true;
+      }
+      continue;
+    }
+    if (labelTargets.some((target) => matchesNativeToolPattern(target, trimmed))) {
+      return true;
+    }
+  }
+  return false;
+}
 
 function uniqueNonEmptyStrings(values: readonly (string | undefined)[]): string[] {
   const seen = new Set<string>();
