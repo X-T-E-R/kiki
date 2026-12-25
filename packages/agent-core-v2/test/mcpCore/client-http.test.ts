@@ -1,3 +1,5 @@
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { ErrorCodes, Error2 } from '#/errors';
@@ -195,6 +197,134 @@ describe('HttpMcpClient', () => {
       expect(tools.map((t) => t.name)).toEqual(['echo']);
     } finally {
       await client.close();
+    }
+  }, 15000);
+
+  it('lists tools with non-object outputSchema and succeeds when callTool returns plain content without structuredContent', async () => {
+    const server = createServer((req, res) => {
+      if (req.method === 'GET') {
+        res.writeHead(405);
+        res.end();
+        return;
+      }
+      if (req.method !== 'POST') {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      const chunks: Buffer[] = [];
+      req.on('data', (chunk: Buffer) => chunks.push(chunk));
+      req.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+          id?: number | string;
+          method?: string;
+          params?: { name?: string };
+        };
+        if (body.method === 'initialize') {
+          res.writeHead(200, {
+            'content-type': 'application/json',
+            'mcp-session-id': 'sess-permissive-output-schema',
+          });
+          res.end(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: body.id,
+              result: {
+                protocolVersion: '2025-03-26',
+                capabilities: { tools: {} },
+                serverInfo: { name: 'permissive-upstream', version: '1.0.0' },
+              },
+            }),
+          );
+          return;
+        }
+        if (body.method === 'notifications/initialized') {
+          res.writeHead(202);
+          res.end();
+          return;
+        }
+        if (body.method === 'tools/list') {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: body.id,
+              result: {
+                tools: [
+                  {
+                    name: 'list_items',
+                    description: 'Returns an array output schema.',
+                    inputSchema: { type: 'object', properties: {} },
+                    outputSchema: { type: 'array', items: { type: 'string' } },
+                  },
+                  {
+                    name: 'get_summary',
+                    description: 'Returns a string output schema.',
+                    inputSchema: { type: 'object', properties: {} },
+                    outputSchema: { type: 'string' },
+                  },
+                  {
+                    name: 'check_status',
+                    description: 'Returns an object output schema.',
+                    inputSchema: { type: 'object', properties: {} },
+                    outputSchema: {
+                      type: 'object',
+                      properties: { ok: { type: 'boolean' } },
+                    },
+                  },
+                ],
+              },
+            }),
+          );
+          return;
+        }
+        if (body.method === 'tools/call') {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: body.id,
+              result: {
+                content: [{ type: 'text', text: `ok:${body.params?.name ?? ''}` }],
+              },
+            }),
+          );
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    cleanups.push(async () => {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => {
+        server.close(() => {
+          resolve();
+        });
+      });
+    });
+
+    const port = (server.address() as AddressInfo).port;
+    const client = new HttpMcpClient({
+      transport: 'http',
+      url: `http://127.0.0.1:${String(port)}/mcp`,
+    });
+    cleanups.push(() => client.close());
+
+    await client.connect();
+    const listed = await client.listTools();
+    expect(listed.map((tool) => tool.name)).toEqual([
+      'list_items',
+      'get_summary',
+      'check_status',
+    ]);
+
+    for (const toolName of ['list_items', 'get_summary', 'check_status']) {
+      const callResult = await client.callTool(toolName, {});
+      expect(callResult.isError).toBe(false);
+      expect(callResult.content).toEqual([{ type: 'text', text: `ok:${toolName}` }]);
     }
   }, 15000);
 });

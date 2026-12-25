@@ -756,7 +756,7 @@ describe('McpConnectionManager', () => {
     'forwards the resolved default startup timeout above the SDK default over %s',
     async (_transport, config) => {
       const connect = vi.spyOn(Client.prototype, 'connect').mockResolvedValue();
-      const listTools = vi.spyOn(Client.prototype, 'listTools').mockResolvedValue({ tools: [] });
+      const request = vi.spyOn(Client.prototype, 'request').mockResolvedValue({ tools: [] });
       const cm = createManager({
         resolveDefaultTimeouts: () => ({ startupTimeoutMs: 120_000 }),
       });
@@ -766,14 +766,15 @@ describe('McpConnectionManager', () => {
           expect.anything(),
           expect.objectContaining({ timeout: 120_000 }),
         );
-        expect(listTools).toHaveBeenCalledWith(
-          undefined,
+        expect(request).toHaveBeenCalledWith(
+          { method: 'tools/list' },
+          expect.anything(),
           expect.objectContaining({ timeout: 120_000 }),
         );
       } finally {
         await cm.shutdown();
         connect.mockRestore();
-        listTools.mockRestore();
+        request.mockRestore();
       }
     },
   );
@@ -786,7 +787,7 @@ describe('McpConnectionManager', () => {
     'forwards per-server startupTimeoutMs above the SDK default over %s',
     async (_transport, config) => {
       const connect = vi.spyOn(Client.prototype, 'connect').mockResolvedValue();
-      const listTools = vi.spyOn(Client.prototype, 'listTools').mockResolvedValue({ tools: [] });
+      const request = vi.spyOn(Client.prototype, 'request').mockResolvedValue({ tools: [] });
       const cm = createManager({
         resolveDefaultTimeouts: () => ({ startupTimeoutMs: 120_000 }),
       });
@@ -798,14 +799,15 @@ describe('McpConnectionManager', () => {
           expect.anything(),
           expect.objectContaining({ timeout: 180_000 }),
         );
-        expect(listTools).toHaveBeenCalledWith(
-          undefined,
+        expect(request).toHaveBeenCalledWith(
+          { method: 'tools/list' },
+          expect.anything(),
           expect.objectContaining({ timeout: 180_000 }),
         );
       } finally {
         await cm.shutdown();
         connect.mockRestore();
-        listTools.mockRestore();
+        request.mockRestore();
       }
     },
   );
@@ -1358,7 +1360,7 @@ describe('McpConnectionManager', () => {
       await expect(cm.markNeedsAuth('example', applicationError, client)).resolves.toBe(false);
       expect(cm.get('example')?.status).toBe('connected');
       expect(await oauthService.hasTokens('example', server.url)).toBe(true);
-      const error = await client.callTool('echo', { text: 'example' }).catch((failure: unknown) => failure);
+      const error = await client.callTool('echo', { text: 'example' }).catch((error: unknown) => error);
       await expect(cm.markNeedsAuth('example', error, client)).resolves.toBe(true);
       expect(cm.get('example')).toMatchObject({ status: 'needs-auth', toolCount: 0 });
       expect(cm.resolved('example')).toBeUndefined();

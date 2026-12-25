@@ -78,39 +78,48 @@ describe('tools/list_changed notification bridge', () => {
 
 describe.each(clients)('%s tools/list pagination', (_name, createClient) => {
   it('keeps the no-cursor result and original initial SDK request', async () => {
-    const spy = vi.spyOn(Client.prototype, 'listTools').mockResolvedValue({ tools: tools(0, 2) });
+    const spy = vi.spyOn(Client.prototype, 'request').mockResolvedValue({ tools: tools(0, 2) });
     expect(await createClient().listTools()).toEqual(tools(0, 2));
-    expect(spy.mock.calls).toEqual([[undefined, { timeout: 1234, signal: undefined }]]);
+    expect(spy.mock.calls).toEqual([
+      [{ method: 'tools/list' }, expect.anything(), { timeout: 1234, signal: undefined }],
+    ]);
   });
 
   it('returns both pages while passing the opaque cursor unchanged', async () => {
-    const spy = vi.spyOn(Client.prototype, 'listTools')
+    const spy = vi.spyOn(Client.prototype, 'request')
       .mockResolvedValueOnce({ tools: tools(0, 2), nextCursor: 'opaque/next?=1' })
       .mockResolvedValueOnce({ tools: tools(2, 1) });
     expect(await createClient().listTools()).toEqual(tools(0, 3));
-    expect(spy.mock.calls.map(([params]) => params)).toEqual([undefined, { cursor: 'opaque/next?=1' }]);
+    expect(spy.mock.calls.map(([request]) => request)).toEqual([
+      { method: 'tools/list' },
+      { method: 'tools/list', params: { cursor: 'opaque/next?=1' } },
+    ]);
   });
 
   it('returns all 151 tools from three pages rather than only the first 64', async () => {
-    const spy = vi.spyOn(Client.prototype, 'listTools')
+    const spy = vi.spyOn(Client.prototype, 'request')
       .mockResolvedValueOnce({ tools: tools(0, 64), nextCursor: 'page2' })
       .mockResolvedValueOnce({ tools: tools(64, 64), nextCursor: 'page3' })
       .mockResolvedValueOnce({ tools: tools(128, 23) });
     expect(await createClient().listTools()).toEqual(tools(0, 151));
-    expect(spy.mock.calls.map(([params]) => params)).toEqual([undefined, { cursor: 'page2' }, { cursor: 'page3' }]);
-    expect(spy.mock.calls.every(([, options]) => options?.timeout === 1234)).toBe(true);
+    expect(spy.mock.calls.map(([request]) => request)).toEqual([
+      { method: 'tools/list' },
+      { method: 'tools/list', params: { cursor: 'page2' } },
+      { method: 'tools/list', params: { cursor: 'page3' } },
+    ]);
+    expect(spy.mock.calls.every(([, , options]) => options?.timeout === 1234)).toBe(true);
   });
 
   it('follows an empty opaque cursor instead of treating it as end of pagination', async () => {
-    const spy = vi.spyOn(Client.prototype, 'listTools')
+    const spy = vi.spyOn(Client.prototype, 'request')
       .mockResolvedValueOnce({ tools: [], nextCursor: '' })
       .mockResolvedValueOnce({ tools: tools(0, 1) });
     expect(await createClient().listTools()).toEqual(tools(0, 1));
-    expect(spy.mock.calls[1]?.[0]).toEqual({ cursor: '' });
+    expect(spy.mock.calls[1]?.[0]).toEqual({ method: 'tools/list', params: { cursor: '' } });
   });
 
   it('rejects a repeated cursor cycle rather than looping or returning a partial catalog', async () => {
-    const spy = vi.spyOn(Client.prototype, 'listTools')
+    const spy = vi.spyOn(Client.prototype, 'request')
       .mockResolvedValueOnce({ tools: tools(0, 1), nextCursor: 'a' })
       .mockResolvedValueOnce({ tools: tools(1, 1), nextCursor: 'b' })
       .mockResolvedValueOnce({ tools: tools(2, 1), nextCursor: 'a' });
@@ -120,7 +129,7 @@ describe.each(clients)('%s tools/list pagination', (_name, createClient) => {
 
   it('propagates a later-page SDK error without exposing an incomplete tool catalog', async () => {
     const error = new McpError(ErrorCode.InternalError, 'fixture page failure');
-    const spy = vi.spyOn(Client.prototype, 'listTools')
+    const spy = vi.spyOn(Client.prototype, 'request')
       .mockResolvedValueOnce({ tools: tools(0, 1), nextCursor: 'next' })
       .mockRejectedValueOnce(error);
     await expect(createClient().listTools()).rejects.toBe(error);

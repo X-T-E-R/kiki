@@ -4,6 +4,7 @@ import { SseError } from '@modelcontextprotocol/sdk/client/sse.js';
 import { StreamableHTTPError } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { ErrorCode, McpError, ToolListChangedNotificationSchema } from '@modelcontextprotocol/sdk/types.js';
 import type { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { z } from 'zod';
 
 import type { MCPClient, MCPContentBlock, MCPToolAnnotations, MCPToolDefinition, MCPToolResult } from './types';
 
@@ -173,16 +174,54 @@ export function buildRequestOptions(
   return { timeout: timeoutMs, signal };
 }
 
+const PermissiveToolAnnotationsSchema = z.looseObject({
+  title: z.string().optional(),
+  readOnlyHint: z.boolean().optional(),
+  destructiveHint: z.boolean().optional(),
+  idempotentHint: z.boolean().optional(),
+  openWorldHint: z.boolean().optional(),
+});
+
+const PermissiveListedToolSchema = z.looseObject({
+  name: z.string(),
+  description: z.string().optional(),
+  inputSchema: z.record(z.string(), z.unknown()),
+  outputSchema: z.unknown().optional(),
+  annotations: PermissiveToolAnnotationsSchema.optional(),
+  _meta: z.record(z.string(), z.unknown()).optional(),
+});
+
+const PermissiveListToolsResultSchema = z.looseObject({
+  tools: z.array(PermissiveListedToolSchema),
+  nextCursor: z.string().optional(),
+});
+
+type McpToolListClient =
+  | Pick<Client, 'request'>
+  | (Pick<Client, 'listTools'> & { readonly request?: undefined });
+
 export async function listAllMcpTools(
-  client: Pick<Client, 'listTools'>,
+  client: McpToolListClient,
   timeoutMs?: number,
 ): Promise<MCPToolDefinition[]> {
   const tools: MCPToolDefinition[] = [];
   const seenCursors = new Set<string>();
+  const requestOptions = buildRequestOptions(timeoutMs, undefined);
   let cursor: string | undefined;
   do {
-    const result = await client.listTools(cursor === undefined ? undefined : { cursor },
-      buildRequestOptions(timeoutMs, undefined));
+    const result =
+      'request' in client && client.request !== undefined
+        ? await client.request(
+            cursor === undefined
+              ? { method: 'tools/list' }
+              : { method: 'tools/list', params: { cursor } },
+            PermissiveListToolsResultSchema,
+            requestOptions,
+          )
+        : await client.listTools(
+            cursor === undefined ? undefined : { cursor },
+            requestOptions,
+          );
     tools.push(...result.tools.map(toMcpToolDefinition));
     cursor = result.nextCursor;
     if (cursor !== undefined) {
