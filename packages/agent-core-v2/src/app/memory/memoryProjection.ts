@@ -217,6 +217,9 @@ export function renderMemoryHandoffReferences(messages: readonly ContextMessage[
   const references = new Map(messages.flatMap((message) => observedReferences(message, calls.get(message.toolCallId ?? ''))).map((reference) => [referenceKey(reference), reference]));
   return references.size === 0 ? '' : `## Observed Memory references\nHistorical observations only; read by scope and ID to resolve current governed content before reuse.\n${[...references.values()].map((reference) => `- ${JSON.stringify(reference)}`).join('\n')}`;
 }
+function withoutNativeReplay(native: ContextMessage['native']): ContextMessage['native'] {
+  return native !== undefined && native.facts.length > 0 ? { facts: native.facts } : undefined;
+}
 export function memoryHandoffMessages(messages: readonly ContextMessage[]): readonly ContextMessage[] {
   const calls = new Map(messages.flatMap((message) => message.toolCalls.map((call) => [call.id, call.name] as const)));
   const omitted = new Set<string>();
@@ -229,6 +232,7 @@ export function memoryHandoffMessages(messages: readonly ContextMessage[]): read
   });
   return projected.map((message) => message.toolCalls.some((call) => omitted.has(call.id) && call.name === 'MemoryWrite') ? { ...message,
     responsesNativeOutput: undefined,
+    native: withoutNativeReplay(message.native),
     toolCalls: message.toolCalls.map((call) => omitted.has(call.id) && call.name === 'MemoryWrite'
       ? { ...withoutWireToolFields(call), arguments: historicalWriteArguments(call.arguments) }
       : call) } : message);
@@ -253,6 +257,7 @@ export function projectCurrentMemory(messages: readonly ContextMessage[], view?:
   });
   return projected.map((message) => message.toolCalls.some((call) => writes.has(call.id)) ? { ...message,
     responsesNativeOutput: undefined,
+    native: withoutNativeReplay(message.native),
     toolCalls: message.toolCalls.map((call) => writes.has(call.id)
       ? { ...withoutWireToolFields(call), arguments: writes.get(call.id) ? currentWriteArguments(call.arguments) : historicalWriteArguments(call.arguments) }
       : call) } : message);

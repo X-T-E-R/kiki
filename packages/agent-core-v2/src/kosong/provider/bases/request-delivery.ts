@@ -18,9 +18,17 @@ export function guardRequestDelivery(stream: StreamedMessage, enabled: boolean):
     get traceId() { return stream.traceId; },
     get diagnostics() { return stream.diagnostics; },
     get completionAuthority() { return stream.completionAuthority; },
+    get continuationToken() { return stream.continuationToken; },
     get thinkingOnlyRecoveryBlocked() { return stream.thinkingOnlyRecoveryBlocked; },
     get hostedToolExecuted() { return stream.hostedToolExecuted; },
+    get serverToolUsage() { return stream.serverToolUsage; },
+    get observedReplayScope() { return stream.observedReplayScope; },
+    get hasNativeArtifacts() { return stream.hasNativeArtifacts; },
     get canonicalToolCallOrder() { return stream.canonicalToolCallOrder; },
+    setIdleActivityCallback(onActivity) { stream.setIdleActivityCallback?.(onActivity); },
+    finalizeNativeOutput(message, options) {
+      return stream.finalizeNativeOutput ? stream.finalizeNativeOutput(message, options) : Promise.resolve();
+    },
     commitMessage(message) { stream.commitMessage?.(message); },
     discardMessage() { stream.discardMessage?.(); },
     cancel() { return stream.cancel?.(); },
@@ -33,7 +41,7 @@ export function guardRequestDelivery(stream: StreamedMessage, enabled: boolean):
         }
       } catch (error) {
         if (isAbortError(error)) throw error;
-        if (yielded) {
+        if (yielded || stream.hostedToolExecuted) {
           noteExecutedRequestDelivery(error);
           throw error;
         }

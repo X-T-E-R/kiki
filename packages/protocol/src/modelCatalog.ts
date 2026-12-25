@@ -6,7 +6,13 @@ import { decisionProtocolSchema, decisionProtocolForProviderType } from './decis
 import { recipeModelBindingSchema, recipeOptionValuesSchema } from './recipe';
 import { modelSteeringCadenceSchema, modelSteeringSourcesSchema } from './modelSteering';
 import { modelBehaviorWireSchema, modelBehaviorPatchSchema } from './questionGuard';
+import {
+  nativeToolsConfigSchema,
+  nativeToolsPatchSchema,
+  nativeToolSourcesSchema,
+} from './nativeTools';
 export * from './questionGuard';
+export * from './nativeTools';
 
 /** API payload and transport protocol, independent of request identity. */
 export const modelProtocolSchema = /* @__PURE__ */ z.enum(['anthropic', 'openai', 'openai_responses', 'google-genai']);
@@ -277,6 +283,9 @@ export const modelCatalogItemSchema = /* @__PURE__ */ z.object({
   behavior: modelBehaviorWireSchema.optional(),
   request_identity: requestIdentityPolicySchema.optional(),
   images: imagePolicySchema.optional(),
+  native_tools: nativeToolsConfigSchema.optional(),
+  effective_native_tools: nativeToolsConfigSchema.optional(),
+  native_tool_sources: nativeToolSourcesSchema.optional(),
   recipe: z.string().min(1).optional(),
   recipe_options: recipeOptionValuesSchema.optional(),
 });
@@ -336,6 +345,7 @@ export const providerCatalogItemSchema = /* @__PURE__ */ z.object({
   responses_web_socket: responsesWebSocketWireSchema.optional(),
   anthropic_message_threads: anthropicMessageThreadsWireSchema.optional(),
   images: imagePolicySchema.optional(),
+  native_tools: nativeToolsConfigSchema.optional(),
   api_key: z.string().min(1).optional(),
   api_key_env: z.string().min(1).optional(),
   has_api_key: z.boolean(),
@@ -562,6 +572,10 @@ export const modelEntitySchema = /* @__PURE__ */ z.object({
   usage_sources: modelUsageSourcesSchema.optional(),
   request_identity: requestIdentityPolicySchema.optional(),
   images: imagePolicySchema.optional(),
+  native_tools: nativeToolsConfigSchema.optional(),
+  provider_native_tools: nativeToolsConfigSchema.optional(),
+  effective_native_tools: nativeToolsConfigSchema.optional(),
+  native_tool_sources: nativeToolSourcesSchema.optional(),
   aliases: z.array(z.string()).optional(),
   reasoning_key: z.string().optional(),
   off_effort: z.string().optional(),
@@ -619,6 +633,7 @@ export const patchModelRequestSchema = /* @__PURE__ */ z
     usage: modelUsagePolicyPatchSchema.nullable().optional(),
     request_identity: requestIdentityPolicySchema.nullable().optional(),
     images: imagePolicyPatchSchema.nullable().optional(),
+    native_tools: nativeToolsPatchSchema.nullable().optional(),
     aliases: z.array(z.string().min(1)).nullable().optional(),
     reasoning_key: z.string().min(1).nullable().optional(),
     off_effort: z.string().min(1).nullable().optional(),
@@ -667,6 +682,7 @@ export const createModelRequestSchema = /* @__PURE__ */ z
     usage: modelUsagePolicySchema.optional(),
     request_identity: requestIdentityPolicySchema.optional(),
     images: imagePolicySchema.optional(),
+    native_tools: nativeToolsConfigSchema.optional(),
   })
   .strict();
 export type CreateModelRequest = z.infer<typeof createModelRequestSchema>;
@@ -696,6 +712,7 @@ export const patchProviderRequestSchema = /* @__PURE__ */ z
     responses_web_socket: responsesWebSocketWireSchema.nullable().optional(),
     anthropic_message_threads: anthropicMessageThreadsWireSchema.nullable().optional(),
     images: imagePolicyPatchSchema.nullable().optional(),
+    native_tools: nativeToolsPatchSchema.nullable().optional(),
     model_source: z.enum(['static', 'discover', 'oauth-catalog']).nullable().optional(),
     // Per-name writes: a string sets that entry, null removes it, absent names are kept.
     custom_headers: z.record(z.string().min(1), z.string().nullable()).optional(),
@@ -740,6 +757,7 @@ export const createProviderModelSchema = /* @__PURE__ */ modelDraftSchema.extend
   switch_mode: createModelRequestSchema.shape.switch_mode,
   behavior: modelBehaviorWireSchema.optional(),
   request_identity: requestIdentityPolicySchema.optional(),
+  native_tools: nativeToolsConfigSchema.optional(),
 });
 export type CreateProviderModel = z.infer<typeof createProviderModelSchema>;
 
@@ -809,6 +827,7 @@ export const createProviderRequestSchema = /* @__PURE__ */ z
     responses_web_socket: responsesWebSocketWireSchema.optional(),
     anthropic_message_threads: anthropicMessageThreadsWireSchema.optional(),
     images: imagePolicySchema.optional(),
+    native_tools: nativeToolsConfigSchema.optional(),
     models: z.array(createProviderModelSchema).optional(),
   })
   .strict()

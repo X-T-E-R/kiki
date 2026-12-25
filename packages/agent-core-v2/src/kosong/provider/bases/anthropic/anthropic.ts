@@ -12,9 +12,6 @@ import type {
   MessageCreateParamsStreaming,
   MessageParam,
   MessageStreamEvent,
-  RawContentBlockDeltaEvent,
-  RawContentBlockStartEvent,
-  RawMessageStartEvent,
   TextBlockParam,
   ThinkingBlockParam,
   ToolResultBlockParam,
@@ -54,6 +51,26 @@ import type {
   ToolCall,
 } from '#/kosong/contract/message';
 import { isToolDeclarationOnlyMessage, TRUNCATED_AUDIO_OMITTED_TEXT } from '#/kosong/contract/message';
+import {
+  DEFAULT_REPLAY_SCOPE_HEADERS,
+  asNativeToolRequestPlan,
+  computeNativeContentDigest,
+  extractReplayScopeFromHeaders,
+  formatNativeFactsForCrossModelContext,
+  formatNativeReplayOrigin,
+  readEffectiveMessageNativeFacts,
+  sanitizeNativeRequestHeaders,
+  serverToolUsageFromFacts,
+  type MessageNative,
+  type MessageNativeReplay,
+  type NativeCodeExecutionFact,
+  type NativeFact,
+  type NativeFactCategory,
+  type NativeFactStatus,
+  type NativeServerToolUsage,
+  type NativeSourceCitation,
+  type NativeSummaryLimits,
+} from '#/kosong/protocol/nativeTools';
 import type {
   ChatProvider,
   FinishReason,
@@ -66,7 +83,7 @@ import type {
   ToolCallIdPolicy,
 } from '#/kosong/contract/provider';
 import type { Tool } from '#/kosong/contract/tool';
-import { sanitizeTokenCount, type TokenUsage } from '#/kosong/contract/usage';
+import { addUsage, sanitizeTokenCount, type TokenUsage } from '#/kosong/contract/usage';
 import type {
   AnthropicMessageThreadsConfig,
   AnthropicMessageThreadsMode,
@@ -109,6 +126,7 @@ import { projectAnthropicToolInputSchema } from './anthropicToolSchema';
 import { mergeConsecutiveUserMessages } from '../merge-user-messages';
 import { isGeminiModel } from '#/kosong/contract/modelFamily';
 import {
+  authPrincipalFingerprint,
   mergeProviderRequestAuth,
   requestIdentityFetchForAuth,
   mergeRequestHeaders,
@@ -187,6 +205,7 @@ export interface AnthropicOptions {
   hooks?: AnthropicHooks | undefined;
   acceptedImageMimes?: ReadonlySet<string> | undefined;
   audioIn?: boolean;
+  maxPauseTurnHops?: number | undefined;
 }
 
 const INTERLEAVED_THINKING_BETA = 'interleaved-thinking-2025-05-14';
@@ -596,31 +615,7 @@ function convertMessage(
   }
 
   if (message.toolCalls.length > 0) {
-    for (const tc of message.toolCalls) {
-      let toolInput: Record<string, unknown> = {};
-      if (tc.arguments) {
-        try {
-          const parsed: unknown = JSON.parse(tc.arguments);
-          if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
-            toolInput = parsed as Record<string, unknown>;
-          } else {
-            throw new ChatProviderError('Tool call arguments must be a JSON object.');
-          }
-        } catch (error) {
-          if (error instanceof ChatProviderError) throw error;
-          throw new ChatProviderError('Tool call arguments must be valid JSON.');
-        }
-      }
-      const block: ToolUseBlockParam & { signature?: string } = {
-        type: 'tool_use',
-        id: tc.id,
-        name: tc.name,
-        input: toolInput,
-      };
-      const signature = tc.extras?.['anthropic_tool_signature'];
-      if (includeToolSignature && typeof signature === 'string' && signature.length > 0) {
-        block.signature = signature;
-      }
+    for (const block of toolCallsToAnthropicBlocks(message.toolCalls, includeToolSignature)) {
       blocks.push(block);
     }
   }
@@ -628,8 +623,590 @@ function convertMessage(
   return attach({ role: role, content: blocks });
 }
 
+function toolCallsToAnthropicBlocks(
+  toolCalls: readonly ToolCall[],
+  includeToolSignature: boolean,
+): ToolUseBlockParam[] {
+  const out: ToolUseBlockParam[] = [];
+  for (const tc of toolCalls) {
+    let toolInput: Record<string, unknown> = {};
+    if (tc.arguments) {
+      try {
+        const parsed: unknown = JSON.parse(tc.arguments);
+        if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+          toolInput = parsed as Record<string, unknown>;
+        } else {
+          throw new ChatProviderError('Tool call arguments must be a JSON object.');
+        }
+      } catch (error) {
+        if (error instanceof ChatProviderError) throw error;
+        throw new ChatProviderError('Tool call arguments must be valid JSON.');
+      }
+    }
+    const block: ToolUseBlockParam & { signature?: string } = {
+      type: 'tool_use',
+      id: tc.id,
+      name: tc.name,
+      input: toolInput,
+    };
+    const signature = tc.extras?.['anthropic_tool_signature'];
+    if (includeToolSignature && typeof signature === 'string' && signature.length > 0) {
+      block.signature = signature;
+    }
+    out.push(block);
+  }
+  return out;
+}
+
 function shouldKeepConvertedMessage(message: MessageParam): boolean {
   return message.role !== 'assistant' || message.content.length > 0;
+}
+
+const ANTHROPIC_NON_SERVER_BLOCK_TYPES: ReadonlySet<string> = new Set([
+  'text',
+  'thinking',
+  'redacted_thinking',
+  'tool_use',
+  'fallback',
+]);
+
+const DEFAULT_ANTHROPIC_PAUSE_TURN_MAX_HOPS = 16;
+const DEFAULT_ANTHROPIC_TOOL_INPUT_SUMMARY_CHARS = 300;
+const DEFAULT_ANTHROPIC_TOOL_OUTPUT_SUMMARY_CHARS = 500;
+
+interface WritableNativeCodeFact {
+  language?: string;
+  code?: string;
+  stdout?: string;
+  stderr?: string;
+  outcome?: string;
+}
+
+interface AnthropicFactDraft {
+  id?: string;
+  category: NativeFactCategory;
+  toolName: string;
+  status: NativeFactStatus;
+  query?: string;
+  sources: NativeSourceCitation[];
+  codeExecution?: WritableNativeCodeFact;
+  summary?: string;
+  sawResult?: boolean;
+}
+
+interface AnthropicServerToolCounters {
+  webSearch: number;
+  webFetch: number;
+  code: number;
+  image: number;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function stringOrUndefined(value: unknown): string | undefined {
+  return typeof value === 'string' ? value : undefined;
+}
+
+function positiveCount(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.trunc(value) : 0;
+}
+
+function normalizeAnthropicEndpointForOrigin(baseUrl: string | undefined): string {
+  const raw = (baseUrl ?? 'https://api.anthropic.com').trim();
+  if (raw.length === 0) return 'https://api.anthropic.com';
+  try {
+    const parsed = new URL(raw);
+    parsed.username = '';
+    parsed.password = '';
+    parsed.search = '';
+    parsed.hash = '';
+    return `${parsed.protocol.toLowerCase()}//${parsed.host.toLowerCase()}${parsed.pathname.replace(/\/+$/, '')}`;
+  } catch {
+    return raw.replace(/\/+$/, '');
+  }
+}
+
+function defaultAnthropicNativeBaseOrigin(baseUrl: string | undefined, model: string): string {
+  return JSON.stringify(['anthropic', normalizeAnthropicEndpointForOrigin(baseUrl), model]);
+}
+
+function isAnthropicServerToolResultType(type: string): boolean {
+  return type !== 'tool_result' && type.endsWith('_tool_result');
+}
+
+function isAnthropicServerToolUseType(type: string): boolean {
+  return type === 'server_tool_use' || type === 'mcp_tool_use';
+}
+
+function isAnthropicServerExecutionBlockType(type: string): boolean {
+  return isAnthropicServerToolUseType(type) || isAnthropicServerToolResultType(type);
+}
+
+function isAnthropicServerStateBlockType(type: string): boolean {
+  return !ANTHROPIC_NON_SERVER_BLOCK_TYPES.has(type);
+}
+
+function nativeReplayDigest(message: Pick<Message, 'content' | 'toolCalls'>): string {
+  const content = message.content.map((part) => {
+    if (part.type !== 'think' || part.reasoningOrigin === undefined) return part;
+    const { reasoningOrigin: _origin, ...rest } = part;
+    return rest;
+  });
+  return computeNativeContentDigest({ content, toolCalls: message.toolCalls });
+}
+
+function anthropicServerToolCategory(name: string, rawType: string): NativeFactCategory {
+  const n = name.toLowerCase();
+  const t = rawType.toLowerCase();
+  if (t.startsWith('mcp_')) return 'mcp';
+  if (n.includes('fetch') || n.includes('url') || t.includes('web_fetch')) return 'web';
+  if (n.includes('search') || t.includes('web_search')) return 'web';
+  if (n.includes('code') || n.includes('bash') || n.includes('execution') || t.includes('code_execution')) return 'code';
+  if (n.startsWith('mcp') || t.startsWith('mcp_')) return 'mcp';
+  return 'custom';
+}
+
+function mergeAnthropicSource(
+  list: readonly NativeSourceCitation[],
+  source: NativeSourceCitation,
+): NativeSourceCitation[] {
+  const sourceKey = `${source.url ?? ''}\0${source.title ?? ''}`;
+  const idx = list.findIndex(
+    (item) =>
+      (source.url !== undefined && item.url === source.url) ||
+      `${item.url ?? ''}\0${item.title ?? ''}` === sourceKey,
+  );
+  if (idx === -1) return [...list, source];
+  const existing = list[idx]!;
+  const merged: NativeSourceCitation = {
+    url: source.url ?? existing.url,
+    title: existing.title ?? source.title,
+    snippet: existing.snippet ?? source.snippet,
+    startIndex: existing.startIndex ?? source.startIndex,
+    endIndex: existing.endIndex ?? source.endIndex,
+  };
+  const next = [...list];
+  next[idx] = merged;
+  return next;
+}
+
+function finalizeAnthropicRawBlockInput(
+  block: Record<string, unknown>,
+  inputJson: string,
+): void {
+  if (inputJson.trim().length === 0) return;
+  try {
+    block['input'] = JSON.parse(inputJson) as unknown;
+  } catch {
+    return;
+  }
+}
+
+function resolveSummaryCharLimit(value: unknown, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.floor(value) : fallback;
+}
+
+function clipSummaryText(text: string, limit: number): string {
+  return limit === 0 ? text : text.slice(0, limit);
+}
+
+function anthropicToolResultErrorSummary(content: unknown): string | undefined {
+  const candidates = Array.isArray(content)
+    ? content.filter(isPlainRecord)
+    : isPlainRecord(content)
+      ? [content]
+      : [];
+  for (const entry of candidates) {
+    const errCode = entry['error_code'];
+    const type = stringOrUndefined(entry['type']);
+    if (errCode !== undefined && errCode !== null) {
+      return typeof errCode === 'string' ? errCode : JSON.stringify(errCode);
+    }
+    if (type !== undefined && (type.endsWith('_error') || type === 'error')) {
+      return stringOrUndefined(entry['message']) ?? type;
+    }
+  }
+  return undefined;
+}
+
+function anthropicToolResultTextContent(content: unknown): string | undefined {
+  if (typeof content === 'string') return content.length > 0 ? content : undefined;
+  if (Array.isArray(content)) {
+    const text = content
+      .map((item) => (isPlainRecord(item) ? stringOrUndefined(item['text']) : undefined))
+      .filter((t): t is string => t !== undefined && t.length > 0)
+      .join('\n');
+    return text.length > 0 ? text : undefined;
+  }
+  if (isPlainRecord(content)) {
+    return stringOrUndefined(content['message']) ?? stringOrUndefined(content['error']);
+  }
+  return undefined;
+}
+
+function buildAnthropicNativeFacts(
+  rawBlocks: readonly Record<string, unknown>[],
+  summaryLimits?: NativeSummaryLimits,
+): NativeFact[] {
+  const maxInputChars = resolveSummaryCharLimit(
+    summaryLimits?.max_tool_input_chars ?? summaryLimits?.maxToolInputChars,
+    DEFAULT_ANTHROPIC_TOOL_INPUT_SUMMARY_CHARS,
+  );
+  const maxOutputChars = resolveSummaryCharLimit(
+    summaryLimits?.max_tool_output_chars ?? summaryLimits?.maxToolOutputChars,
+    DEFAULT_ANTHROPIC_TOOL_OUTPUT_SUMMARY_CHARS,
+  );
+  const drafts: AnthropicFactDraft[] = [];
+  const byServerToolId = new Map<string, AnthropicFactDraft>();
+
+  for (const block of rawBlocks) {
+    const type = stringOrUndefined(block['type']) ?? '';
+    if (isAnthropicServerToolUseType(type)) {
+      const id = stringOrUndefined(block['id']);
+      const name = stringOrUndefined(block['name']) || (type === 'mcp_tool_use' ? 'mcp_tool' : 'server_tool');
+      const input = isPlainRecord(block['input']) ? block['input'] : undefined;
+      const category = anthropicServerToolCategory(name, type);
+      const query = stringOrUndefined(input?.['query']);
+      const url = stringOrUndefined(input?.['url']);
+      const code = stringOrUndefined(input?.['code'] ?? input?.['command']);
+      const language = stringOrUndefined(input?.['language']);
+      const draft: AnthropicFactDraft = {
+        id,
+        category,
+        toolName: name,
+        status: 'incomplete',
+        sources: url !== undefined ? [{ url }] : [],
+        sawResult: false,
+      };
+      if (query !== undefined) draft.query = query;
+      else if (input === undefined && typeof block['input'] === 'string' && category === 'web') {
+        draft.query = block['input'];
+      }
+      if (category === 'code' && (code !== undefined || language !== undefined)) {
+        const ce: WritableNativeCodeFact = {};
+        if (code !== undefined) ce.code = code;
+        if (language !== undefined) ce.language = language;
+        draft.codeExecution = ce;
+      }
+      if (category === 'custom' && block['input'] !== undefined) {
+        draft.summary = clipSummaryText(JSON.stringify(block['input']) ?? '', maxInputChars);
+      }
+      drafts.push(draft);
+      if (id !== undefined) byServerToolId.set(id, draft);
+      continue;
+    }
+
+    if (!isAnthropicServerToolResultType(type)) continue;
+
+    const toolUseId = stringOrUndefined(block['tool_use_id']);
+    const inferredName = type.slice(0, -'_tool_result'.length);
+    let draft = toolUseId !== undefined ? byServerToolId.get(toolUseId) : undefined;
+    if (draft === undefined) {
+      draft = {
+        id: toolUseId,
+        category: anthropicServerToolCategory(inferredName, type),
+        toolName: inferredName,
+        status: 'completed',
+        sources: [],
+        sawResult: true,
+      };
+      drafts.push(draft);
+      if (toolUseId !== undefined) byServerToolId.set(toolUseId, draft);
+    }
+    draft.sawResult = true;
+
+    const content = block['content'];
+    const errorSummary = anthropicToolResultErrorSummary(content) ??
+      (block['error_code'] !== undefined && block['error_code'] !== null
+        ? typeof block['error_code'] === 'string' ? block['error_code'] : JSON.stringify(block['error_code'])
+        : undefined);
+    if (block['is_error'] === true) {
+      draft.status = 'failed';
+      draft.summary = clipSummaryText(
+        anthropicToolResultTextContent(content) ?? errorSummary ?? 'Tool execution failed',
+        maxOutputChars,
+      );
+      continue;
+    }
+    if (errorSummary !== undefined) {
+      draft.status = 'failed';
+      draft.summary = clipSummaryText(errorSummary, maxOutputChars);
+      continue;
+    }
+    if (type === 'mcp_tool_result') {
+      const textContent = anthropicToolResultTextContent(content);
+      if (textContent !== undefined) draft.summary = clipSummaryText(textContent, maxOutputChars);
+      draft.status = 'completed';
+      continue;
+    }
+
+    if (type === 'web_search_tool_result') {
+      if (Array.isArray(content)) {
+        let sources = draft.sources;
+        for (const item of content) {
+          if (!isPlainRecord(item)) continue;
+          const url = stringOrUndefined(item['url']);
+          const title = stringOrUndefined(item['title']);
+          const snippet = stringOrUndefined(item['snippet']);
+          if (url === undefined && title === undefined) continue;
+          sources = mergeAnthropicSource(sources, {
+            ...(url !== undefined ? { url } : {}),
+            ...(title !== undefined ? { title } : {}),
+            ...(snippet !== undefined ? { snippet } : {}),
+          });
+        }
+        draft.sources = sources;
+        draft.status = 'completed';
+      } else if (isPlainRecord(content)) {
+        draft.status = 'completed';
+      }
+    } else if (type === 'web_fetch_tool_result') {
+      if (isPlainRecord(content)) {
+        const url = stringOrUndefined(content['url']);
+        const title = stringOrUndefined(content['title']);
+        if (url !== undefined || title !== undefined) {
+          draft.sources = mergeAnthropicSource(draft.sources, {
+            ...(url !== undefined ? { url } : {}),
+            ...(title !== undefined ? { title } : {}),
+          });
+        }
+        draft.status = 'completed';
+      }
+    } else if (
+      type === 'code_execution_tool_result' ||
+      type === 'bash_code_execution_tool_result' ||
+      type === 'text_editor_code_execution_tool_result' ||
+      (draft.category === 'code' && isPlainRecord(content))
+    ) {
+      const payload = isPlainRecord(content) ? content : block;
+      const stdout = stringOrUndefined(payload['stdout']) ?? stringOrUndefined(payload['output']);
+      const stderr = stringOrUndefined(payload['stderr']);
+      const returnCode = typeof payload['return_code'] === 'number' ? payload['return_code'] : undefined;
+      const outcome = stringOrUndefined(payload['outcome']);
+      const ce: WritableNativeCodeFact = { ...draft.codeExecution };
+      if (stdout !== undefined) ce.stdout = stdout;
+      if (stderr !== undefined) ce.stderr = stderr;
+      if (outcome !== undefined) ce.outcome = outcome;
+      else if (returnCode !== undefined) ce.outcome = String(returnCode);
+      draft.codeExecution = ce;
+      draft.category = 'code';
+      draft.status =
+        returnCode !== undefined
+          ? returnCode === 0 ? 'completed' : 'failed'
+          : outcome !== undefined && !outcome.includes('OK') && outcome !== 'completed'
+            ? 'failed'
+            : 'completed';
+    } else if (typeof content === 'string' && content.length > 0) {
+      draft.summary = clipSummaryText(content, maxOutputChars);
+      draft.status = 'completed';
+    } else if (Array.isArray(content)) {
+      const text = content
+        .map((item) => (isPlainRecord(item) ? stringOrUndefined(item['text']) : undefined))
+        .filter((t): t is string => t !== undefined && t.length > 0)
+        .join('\n');
+      if (text.length > 0) draft.summary = clipSummaryText(text, maxOutputChars);
+      draft.status = 'completed';
+    } else if (isPlainRecord(content)) {
+      draft.status = 'completed';
+    }
+  }
+
+  let allCitations: NativeSourceCitation[] = [];
+  for (const block of rawBlocks) {
+    if (block['type'] !== 'text' || !Array.isArray(block['citations'])) continue;
+    for (const rawCitation of block['citations']) {
+      if (!isPlainRecord(rawCitation)) continue;
+      const url = stringOrUndefined(rawCitation['url']);
+      const title = stringOrUndefined(rawCitation['title']) ?? stringOrUndefined(rawCitation['document_title']);
+      const snippet = stringOrUndefined(rawCitation['cited_text']);
+      if (url === undefined && title === undefined && snippet === undefined) continue;
+      allCitations = mergeAnthropicSource(allCitations, {
+        ...(url !== undefined ? { url } : {}),
+        ...(title !== undefined ? { title } : {}),
+        ...(snippet !== undefined ? { snippet } : {}),
+      });
+    }
+  }
+
+  if (allCitations.length > 0) {
+    const webDrafts = drafts.filter((d) => d.category === 'web');
+    const unmatched: NativeSourceCitation[] = [];
+    for (const citation of allCitations) {
+      const matchingDraft =
+        citation.url !== undefined
+          ? webDrafts.find((d) => d.sources.some((s) => s.url === citation.url))
+          : undefined;
+      if (matchingDraft !== undefined) {
+        matchingDraft.sources = mergeAnthropicSource(matchingDraft.sources, citation);
+      } else {
+        unmatched.push(citation);
+      }
+    }
+    if (unmatched.length > 0) {
+      const firstWeb = webDrafts[0];
+      if (firstWeb !== undefined) {
+        for (const citation of unmatched) {
+          firstWeb.sources = mergeAnthropicSource(firstWeb.sources, citation);
+        }
+      } else {
+        drafts.push({
+          category: 'web',
+          toolName: 'web_search',
+          status: 'completed',
+          sources: unmatched,
+        });
+      }
+    }
+  }
+
+  return drafts.map((draft) => {
+    const sources = dedupeAnthropicSources(draft.sources);
+    const fact: NativeFact = {
+      protocol: 'anthropic',
+      category: draft.category,
+      toolName: draft.toolName,
+      status: draft.status,
+      ...(draft.id !== undefined ? { id: draft.id } : {}),
+      ...(draft.query !== undefined ? { query: draft.query } : {}),
+      ...(sources.length > 0 ? { sources } : {}),
+      ...(draft.codeExecution !== undefined ? { codeExecution: { ...draft.codeExecution } satisfies NativeCodeExecutionFact } : {}),
+      ...(draft.summary !== undefined ? { summary: draft.summary } : {}),
+    };
+    return fact;
+  });
+}
+
+function dedupeAnthropicSources(
+  sources: readonly NativeSourceCitation[],
+): NativeSourceCitation[] {
+  let out: NativeSourceCitation[] = [];
+  for (const s of sources) out = mergeAnthropicSource(out, s);
+  return out;
+}
+
+function combineAnthropicServerToolUsage(
+  factsUsage: NativeServerToolUsage | undefined,
+  counters: AnthropicServerToolCounters,
+): NativeServerToolUsage | undefined {
+  const pick = (a?: number, b?: number): number | undefined => {
+    const v = Math.max(a ?? 0, b ?? 0);
+    return v > 0 ? v : undefined;
+  };
+  const webSearchCalls = pick(factsUsage?.webSearchCalls, counters.webSearch);
+  const webFetchCalls = pick(factsUsage?.webFetchCalls, counters.webFetch);
+  const codeExecutionCalls = pick(factsUsage?.codeExecutionCalls, counters.code);
+  const imageGenerationCalls = pick(factsUsage?.imageGenerationCalls, counters.image);
+  const fileSearchCalls = factsUsage?.fileSearchCalls;
+  const mcpCalls = factsUsage?.mcpCalls;
+  const otherCalls = factsUsage?.otherCalls;
+  if (
+    webSearchCalls === undefined &&
+    webFetchCalls === undefined &&
+    codeExecutionCalls === undefined &&
+    imageGenerationCalls === undefined &&
+    fileSearchCalls === undefined &&
+    mcpCalls === undefined &&
+    otherCalls === undefined
+  ) {
+    return undefined;
+  }
+  return {
+    ...(webSearchCalls !== undefined ? { webSearchCalls } : {}),
+    ...(webFetchCalls !== undefined ? { webFetchCalls } : {}),
+    ...(codeExecutionCalls !== undefined ? { codeExecutionCalls } : {}),
+    ...(imageGenerationCalls !== undefined ? { imageGenerationCalls } : {}),
+    ...(fileSearchCalls !== undefined ? { fileSearchCalls } : {}),
+    ...(mcpCalls !== undefined ? { mcpCalls } : {}),
+    ...(otherCalls !== undefined ? { otherCalls } : {}),
+  };
+}
+
+function anthropicBlockProgressKey(block: Record<string, unknown>): string | undefined {
+  const type = stringOrUndefined(block['type']) ?? '';
+  if (type === 'text' && (stringOrUndefined(block['text'])?.trim().length ?? 0) === 0) {
+    return undefined;
+  }
+  if (
+    type === 'thinking' &&
+    (stringOrUndefined(block['thinking'])?.trim().length ?? 0) === 0 &&
+    (stringOrUndefined(block['signature'])?.length ?? 0) === 0
+  ) {
+    return undefined;
+  }
+  if (typeof block['id'] === 'string' && block['id'].length > 0) {
+    return `id:${type}:${block['id']}:${JSON.stringify(block['input'] ?? null)}`;
+  }
+  return `json:${JSON.stringify(block)}`;
+}
+
+function anthropicHopHasProgress(
+  hopBlocks: readonly Record<string, unknown>[],
+  seenKeys: Set<string>,
+): boolean {
+  let progress = false;
+  for (const block of hopBlocks) {
+    const key = anthropicBlockProgressKey(block);
+    if (key === undefined) continue;
+    if (!seenKeys.has(key)) {
+      seenKeys.add(key);
+      progress = true;
+    }
+  }
+  return progress;
+}
+
+function resolveMaxPauseTurnHops(...candidates: readonly unknown[]): number | null {
+  for (const candidate of candidates) {
+    if (typeof candidate !== 'number' || !Number.isFinite(candidate) || candidate < 0) continue;
+    if (candidate === 0) return null;
+    return Math.max(1, Math.floor(candidate));
+  }
+  return DEFAULT_ANTHROPIC_PAUSE_TURN_MAX_HOPS;
+}
+
+function splitNativeReplayOrigin(origin: string): { base: string; scope?: string } {
+  const idx = origin.indexOf('\0scope:');
+  if (idx === -1) return { base: origin };
+  const scope = origin.slice(idx + '\0scope:'.length);
+  return { base: origin.slice(0, idx), ...(scope.length > 0 ? { scope } : {}) };
+}
+
+function resolveAnthropicNativeBaseOrigin(
+  nativeReplayOrigin: string | undefined,
+  baseUrl: string | undefined,
+  model: string,
+  authPrincipal: string,
+): string {
+  const rawBase = nativeReplayOrigin === undefined
+    ? defaultAnthropicNativeBaseOrigin(baseUrl, model)
+    : splitNativeReplayOrigin(nativeReplayOrigin).base;
+  let tuple: unknown;
+  try {
+    tuple = JSON.parse(rawBase) as unknown;
+  } catch {
+    tuple = undefined;
+  }
+  const hasAuthPrincipal = authPrincipal.length > 0 && authPrincipal !== 'anonymous';
+  if (Array.isArray(tuple) && tuple.length >= 5 && tuple.slice(0, 5).every((item) => typeof item === 'string')) {
+    if (tuple.length >= 6 && (!hasAuthPrincipal || tuple[5] === authPrincipal)) return rawBase;
+    if (tuple.length === 5 && !hasAuthPrincipal) return rawBase;
+    return JSON.stringify([...tuple.slice(0, 5), authPrincipal]);
+  }
+  const fallbackPrefix = ['anthropic', 'anthropic', '', normalizeAnthropicEndpointForOrigin(baseUrl), model];
+  return hasAuthPrincipal ? JSON.stringify([...fallbackPrefix, authPrincipal]) : JSON.stringify(fallbackPrefix);
+}
+
+function compactStringHeaders(
+  source: Readonly<Record<string, string | null>> | undefined,
+): Record<string, string> | undefined {
+  if (source === undefined) return undefined;
+  const out: Record<string, string> = {};
+  for (const [key, value] of Object.entries(source)) {
+    if (typeof value === 'string') out[key] = value;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
 }
 
 export function convertAnthropicError(
@@ -738,27 +1315,107 @@ function hasFallbackMessageIteration(usage: unknown): boolean {
   );
 }
 
+interface AnthropicContinuationHop {
+  readonly response: unknown;
+  readonly headers?: Headers;
+}
+
+interface AnthropicStreamedMessageOptions {
+  readonly baseOrigin?: string;
+  readonly observedReplayScope?: string;
+  readonly requestReplayScope?: string;
+  readonly replayScopeHeaders?: readonly string[];
+  readonly maxPauseTurnHops?: number | null;
+  readonly summaryLimits?: NativeSummaryLimits;
+  readonly signal?: AbortSignal;
+  readonly onContinuePauseTurn?: (
+    assistantBlocks: readonly Record<string, unknown>[],
+  ) => Promise<AnthropicContinuationHop>;
+}
+
+type AssembledAnthropicBlock =
+  | { readonly kind: 'text'; text: string }
+  | { readonly kind: 'think'; think: string; encrypted?: string; redacted?: string }
+  | { readonly kind: 'tool_use'; id: string; name: string; arguments: string; signature?: string };
+
 class AnthropicStreamedMessage implements StreamedMessage {
   private _id: string | null = null;
   private _usage: TokenUsage | null = null;
+  private _completedUsage: TokenUsage | null = null;
+  private _hopUsage: TokenUsage | null = null;
   private _finishReason: FinishReason | null = null;
   private _rawFinishReason: string | null = null;
   private readonly _iter: AsyncGenerator<StreamedMessagePart>;
-  private readonly _controller?: AbortController;
+  private _controller?: AbortController;
   private _completedNormally = false;
   private _continuationBlocked = false;
   private _sawMessageStop = false;
   private _sawFallbackMessage = false;
   private _sawToolUse = false;
+  private _hostedToolExecuted = false;
+  private _hasNativeArtifacts = false;
+  private _serverToolUsage: NativeServerToolUsage | undefined;
+  private _observedReplayScope: string | undefined;
+  private _rawOrderedBlocks: Record<string, unknown>[] = [];
+  private _hopServerTool: AnthropicServerToolCounters = { webSearch: 0, webFetch: 0, code: 0, image: 0 };
+  private _totalServerTool: AnthropicServerToolCounters = { webSearch: 0, webFetch: 0, code: 0, image: 0 };
+  private _onIdleActivity?: () => void;
+  private readonly _baseOrigin: string;
+  private readonly _requestReplayScope?: string;
+  private readonly _replayScopeHeaders: readonly string[];
+  private readonly _maxPauseTurnHops: number | null;
+  private readonly _summaryLimits?: NativeSummaryLimits;
+  private readonly _signal?: AbortSignal;
+  private readonly _onContinuePauseTurn?: (
+    assistantBlocks: readonly Record<string, unknown>[],
+  ) => Promise<AnthropicContinuationHop>;
 
   get completionAuthority(): 'normal' | undefined { return this._completedNormally && !this._continuationBlocked ? 'normal' : undefined; }
   get thinkingOnlyRecoveryBlocked(): boolean { return this._continuationBlocked; }
+  get hostedToolExecuted(): boolean { return this._hostedToolExecuted; }
+  get hasNativeArtifacts(): boolean { return this._hasNativeArtifacts; }
+  get serverToolUsage(): NativeServerToolUsage | undefined { return this._serverToolUsage; }
+  get observedReplayScope(): string | undefined { return this._observedReplayScope; }
+
+  setIdleActivityCallback(onActivity: () => void): void {
+    this._onIdleActivity = onActivity;
+  }
 
   cancel(): void { this._controller?.abort(); }
 
   commitMessage(message: Message): void {
     if (!this._sawMessageStop) return;
     this._settleThread(message);
+    const facts = buildAnthropicNativeFacts(this._rawOrderedBlocks, this._summaryLimits);
+    this._serverToolUsage = combineAnthropicServerToolUsage(serverToolUsageFromFacts(facts), this._totalServerTool);
+    const hasNativeBlocks = this._rawOrderedBlocks.some((block) => {
+      if (!isPlainRecord(block)) return false;
+      const type = stringOrUndefined(block['type']);
+      return type !== undefined && isAnthropicServerStateBlockType(type);
+    });
+    if (facts.length === 0 && !hasNativeBlocks) {
+      delete message.native;
+      return;
+    }
+    let replay: MessageNativeReplay | undefined;
+    if (
+      this._completedNormally &&
+      this._finishReason === 'completed' &&
+      this._rawFinishReason !== 'pause_turn' &&
+      this._rawOrderedBlocks.length > 0
+    ) {
+      replay = {
+        protocol: 'anthropic',
+        origin: formatNativeReplayOrigin(this._baseOrigin, this._observedReplayScope ?? this._requestReplayScope),
+        contentDigest: nativeReplayDigest(message),
+        items: structuredClone(this._rawOrderedBlocks),
+      };
+    }
+    const native: MessageNative = {
+      facts,
+      ...(replay !== undefined ? { replay } : {}),
+    };
+    message.native = native;
   }
 
   constructor(
@@ -768,33 +1425,23 @@ class AnthropicStreamedMessage implements StreamedMessage {
       | ((error: unknown) => ChatProviderError | undefined)
       | undefined,
     private readonly _onThreadSettle?: (settlement: AnthropicThreadSettlement | null) => void,
+    nativeOptions?: AnthropicStreamedMessageOptions,
   ) {
+    this._baseOrigin = nativeOptions?.baseOrigin ?? defaultAnthropicNativeBaseOrigin(undefined, '');
+    this._observedReplayScope = nativeOptions?.observedReplayScope;
+    this._requestReplayScope = nativeOptions?.requestReplayScope;
+    this._replayScopeHeaders = nativeOptions?.replayScopeHeaders ?? DEFAULT_REPLAY_SCOPE_HEADERS;
+    this._maxPauseTurnHops = nativeOptions !== undefined && 'maxPauseTurnHops' in nativeOptions
+      ? nativeOptions.maxPauseTurnHops ?? null
+      : DEFAULT_ANTHROPIC_PAUSE_TURN_MAX_HOPS;
+    this._summaryLimits = nativeOptions?.summaryLimits;
+    this._signal = nativeOptions?.signal;
+    this._onContinuePauseTurn = nativeOptions?.onContinuePauseTurn;
     if (isStream) {
       this._controller = (response as { controller?: AbortController }).controller;
       this._iter = this._convertStreamResponse(response as AsyncIterable<MessageStreamEvent>);
     } else {
-      this._iter = this._convertNonStreamResponse(
-        response as {
-          id: string;
-          stop_reason?: string | null;
-          usage: {
-            input_tokens: number;
-            output_tokens: number;
-            cache_read_input_tokens?: number;
-            cache_creation_input_tokens?: number;
-          };
-          content: Array<{
-            type: string;
-            text?: string;
-            thinking?: string;
-            signature?: string;
-            data?: string;
-            id?: string;
-            name?: string;
-            input?: unknown;
-          }>;
-        },
-      );
+      this._iter = this._convertNonStreamResponse(response as Record<string, unknown>);
     }
   }
 
@@ -845,115 +1492,201 @@ class AnthropicStreamedMessage implements StreamedMessage {
     this._rawFinishReason = normalized.rawFinishReason;
   }
 
-  private _extractUsage(usage: {
-    input_tokens?: number;
-    output_tokens?: number;
-    cache_read_input_tokens?: number;
-    cache_creation_input_tokens?: number;
-  }): void {
-    const inputOther = typeof usage.input_tokens === 'number'
-      ? sanitizeTokenCount(usage.input_tokens)
+  private _extractUsage(usage: Record<string, unknown>): void {
+    const inputOther = typeof usage['input_tokens'] === 'number'
+      ? sanitizeTokenCount(usage['input_tokens'])
       : undefined;
-    const output = typeof usage.output_tokens === 'number'
-      ? sanitizeTokenCount(usage.output_tokens)
+    const output = typeof usage['output_tokens'] === 'number'
+      ? sanitizeTokenCount(usage['output_tokens'])
       : undefined;
-    const inputCacheRead = typeof usage.cache_read_input_tokens === 'number'
-      ? sanitizeTokenCount(usage.cache_read_input_tokens)
+    const inputCacheRead = typeof usage['cache_read_input_tokens'] === 'number'
+      ? sanitizeTokenCount(usage['cache_read_input_tokens'])
       : undefined;
-    const inputCacheCreation = typeof usage.cache_creation_input_tokens === 'number'
-      ? sanitizeTokenCount(usage.cache_creation_input_tokens)
+    const inputCacheCreation = typeof usage['cache_creation_input_tokens'] === 'number'
+      ? sanitizeTokenCount(usage['cache_creation_input_tokens'])
       : undefined;
     if (
       inputOther === undefined && output === undefined &&
       inputCacheRead === undefined && inputCacheCreation === undefined
     ) return;
-    const current = this._usage ?? {
+    const current = this._hopUsage ?? {
       inputOther: 0,
       output: 0,
       inputCacheRead: 0,
       inputCacheCreation: 0,
     };
-    this._usage = {
+    this._hopUsage = {
       inputOther: inputOther ?? current.inputOther,
       output: output ?? current.output,
       inputCacheRead: inputCacheRead ?? current.inputCacheRead,
       inputCacheCreation: inputCacheCreation ?? current.inputCacheCreation,
     };
+    this._usage = this._completedUsage === null ? this._hopUsage : addUsage(this._completedUsage, this._hopUsage);
   }
 
-  private async *_convertNonStreamResponse(response: {
-    id: string;
-    stop_reason?: string | null;
-    usage: {
-      input_tokens: number;
-      output_tokens: number;
-      cache_read_input_tokens?: number;
-      cache_creation_input_tokens?: number;
-    };
-    content: Array<{
-      type: string;
-      text?: string;
-      thinking?: string;
-      signature?: string;
-      data?: string;
-      id?: string;
-      name?: string;
-      input?: unknown;
-    }>;
-  }): AsyncGenerator<StreamedMessagePart> {
-    this._id = response.id;
-    if (hasFallbackMessageIteration(response.usage)) this._sawFallbackMessage = true;
-    this._extractUsage(response.usage);
-    this._captureStopReason(response.stop_reason);
-    this._completedNormally = this._finishReason === 'completed';
+  private _completeHopUsage(): void {
+    if (this._hopUsage !== null) {
+      this._completedUsage =
+        this._completedUsage === null ? this._hopUsage : addUsage(this._completedUsage, this._hopUsage);
+    }
+    this._hopUsage = null;
+    this._usage = this._completedUsage;
+  }
 
-    const assembledContent: ContentPart[] = [];
-    const assembledToolCalls: ToolCall[] = [];
-
-    for (const block of response.content) {
-      if (block.type === 'fallback') this._sawFallbackMessage = true;
-      if (block.type === 'tool_use') this._sawToolUse = true;
-      if (!['text', 'thinking', 'redacted_thinking', 'tool_use'].includes(block.type)) this._continuationBlocked = true;
-      switch (block.type) {
-        case 'text':
-          if (block.text !== undefined) {
-            const part: ContentPart = { type: 'text', text: block.text };
-            assembledContent.push(part);
-            yield part;
-          }
-          break;
-        case 'thinking': {
-          const part: ContentPart = block.signature !== undefined
-            ? { type: 'think' as const, think: block.thinking ?? '', encrypted: block.signature }
-            : { type: 'think' as const, think: block.thinking ?? '' };
-          assembledContent.push(part);
-          yield part;
-          break;
-        }
-        case 'redacted_thinking': {
-          const part: ContentPart = typeof block.data === 'string' && block.data.length > 0
-            ? { type: 'think' as const, think: '', redacted: block.data }
-            : { type: 'think' as const, think: '' };
-          assembledContent.push(part);
-          yield part;
-          break;
-        }
-        case 'tool_use': {
-          const signature: unknown = block.signature;
-          const toolCall: ToolCall = {
-            type: 'function',
-            id: block.id ?? crypto.randomUUID(),
-            name: block.name ?? '',
-            arguments: block.input !== undefined ? JSON.stringify(block.input) : null,
-            extras: typeof signature === 'string' && signature.length > 0 ? { anthropic_tool_signature: signature } : undefined,
-          };
-          assembledToolCalls.push(toolCall);
-          yield toolCall;
-          break;
-        }
+  private _extractServerToolCounters(usage: Record<string, unknown>): void {
+    const stu = usage['server_tool_use'];
+    if (!isPlainRecord(stu)) return;
+    for (const value of Object.values(stu)) {
+      if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+        this._hostedToolExecuted = true;
+        break;
       }
     }
-    this._sawMessageStop = true;
+    this._hopServerTool.webSearch = Math.max(this._hopServerTool.webSearch, positiveCount(stu['web_search_requests']));
+    this._hopServerTool.webFetch = Math.max(this._hopServerTool.webFetch, positiveCount(stu['web_fetch_requests']));
+    this._hopServerTool.code = Math.max(this._hopServerTool.code, positiveCount(stu['code_execution_requests']));
+    this._hopServerTool.image = Math.max(this._hopServerTool.image, positiveCount(stu['image_generation_requests']));
+  }
+
+  private _completeHopServerToolCounters(): void {
+    this._totalServerTool = {
+      webSearch: this._totalServerTool.webSearch + this._hopServerTool.webSearch,
+      webFetch: this._totalServerTool.webFetch + this._hopServerTool.webFetch,
+      code: this._totalServerTool.code + this._hopServerTool.code,
+      image: this._totalServerTool.image + this._hopServerTool.image,
+    };
+    this._hopServerTool = { webSearch: 0, webFetch: 0, code: 0, image: 0 };
+  }
+
+  private _captureObservedScope(headers: Headers | undefined): void {
+    if (headers === undefined) return;
+    const scope = extractReplayScopeFromHeaders(headers, this._replayScopeHeaders);
+    if (scope !== undefined) this._observedReplayScope = scope;
+  }
+
+  private _canContinuePauseTurn(hopProgress: boolean, pauseContinuations: number): boolean {
+    return (
+      this._rawFinishReason === 'pause_turn' &&
+      this._onContinuePauseTurn !== undefined &&
+      this._signal?.aborted !== true &&
+      this._controller?.signal.aborted !== true &&
+      hopProgress &&
+      (this._maxPauseTurnHops === null || pauseContinuations < this._maxPauseTurnHops)
+    );
+  }
+
+  private _notePauseStoppedWithArtifacts(): void {
+    this._completedNormally = false;
+    this._hasNativeArtifacts = true;
+  }
+
+  private async *_convertNonStreamResponse(
+    firstResponse: Record<string, unknown>,
+  ): AsyncGenerator<StreamedMessagePart> {
+    const allRawBlocks: Record<string, unknown>[] = [];
+    const assembledContent: ContentPart[] = [];
+    const assembledToolCalls: ToolCall[] = [];
+    const seenBlockKeys = new Set<string>();
+    let current = firstResponse;
+    let pauseContinuations = 0;
+
+    for (;;) {
+      if (this._signal?.aborted === true || this._controller?.signal.aborted === true) {
+        throw createAbortError();
+      }
+      if (typeof current['id'] === 'string') this._id = current['id'];
+      const usage = current['usage'];
+      if (isPlainRecord(usage)) {
+        if (hasFallbackMessageIteration(usage)) this._sawFallbackMessage = true;
+        this._extractUsage(usage);
+        this._extractServerToolCounters(usage);
+      }
+      const rawStop = current['stop_reason'];
+      this._captureStopReason(typeof rawStop === 'string' || rawStop === null ? rawStop : undefined);
+      this._completedNormally = this._finishReason === 'completed';
+
+      const rawContent = Array.isArray(current['content'])
+        ? current['content'].filter(isPlainRecord).map((block) => structuredClone(block))
+        : [];
+      const hopRawBlocks: Record<string, unknown>[] = [];
+
+      for (const block of rawContent) {
+        const blockType = stringOrUndefined(block['type']) ?? '';
+        hopRawBlocks.push(block);
+        if (blockType === 'fallback') this._sawFallbackMessage = true;
+        if (blockType === 'tool_use') this._sawToolUse = true;
+        if (!ANTHROPIC_NON_SERVER_BLOCK_TYPES.has(blockType) || blockType === 'fallback') {
+          this._continuationBlocked = true;
+        }
+        if (isAnthropicServerExecutionBlockType(blockType)) this._hostedToolExecuted = true;
+
+        switch (blockType) {
+          case 'text': {
+            const text = stringOrUndefined(block['text']);
+            if (text !== undefined) {
+              const part: ContentPart = { type: 'text', text };
+              assembledContent.push(part);
+              yield part;
+            }
+            break;
+          }
+          case 'thinking': {
+            const signature = stringOrUndefined(block['signature']);
+            const part: ContentPart = signature !== undefined
+              ? { type: 'think', think: stringOrUndefined(block['thinking']) ?? '', encrypted: signature }
+              : { type: 'think', think: stringOrUndefined(block['thinking']) ?? '' };
+            assembledContent.push(part);
+            yield part;
+            break;
+          }
+          case 'redacted_thinking': {
+            const data = stringOrUndefined(block['data']);
+            const part: ContentPart = data !== undefined && data.length > 0
+              ? { type: 'think', think: '', redacted: data }
+              : { type: 'think', think: '' };
+            assembledContent.push(part);
+            yield part;
+            break;
+          }
+          case 'tool_use': {
+            const signature = stringOrUndefined(block['signature']);
+            const toolCall: ToolCall = {
+              type: 'function',
+              id: stringOrUndefined(block['id']) ?? crypto.randomUUID(),
+              name: stringOrUndefined(block['name']) ?? '',
+              arguments: block['input'] !== undefined ? JSON.stringify(block['input']) : null,
+              extras: signature !== undefined && signature.length > 0 ? { anthropic_tool_signature: signature } : undefined,
+            };
+            assembledToolCalls.push(toolCall);
+            yield toolCall;
+            break;
+          }
+          default:
+            break;
+        }
+      }
+
+      allRawBlocks.push(...hopRawBlocks);
+      this._sawMessageStop = true;
+      this._completeHopUsage();
+      this._completeHopServerToolCounters();
+      this._rawOrderedBlocks = allRawBlocks;
+      this._refreshFactsAndUsage();
+      const hopProgress = anthropicHopHasProgress(hopRawBlocks, seenBlockKeys);
+
+      if (!this._canContinuePauseTurn(hopProgress, pauseContinuations)) {
+        if (this._rawFinishReason === 'pause_turn') this._notePauseStoppedWithArtifacts();
+        break;
+      }
+
+      pauseContinuations += 1;
+      const hop = await this._onContinuePauseTurn!(allRawBlocks).catch((error: unknown) => {
+        throw convertAnthropicError(error, this._convertErrorHook);
+      });
+      this._captureObservedScope(hop.headers);
+      current = hop.response as Record<string, unknown>;
+    }
+
     this._settleThread({
       role: 'assistant',
       content: assembledContent,
@@ -961,46 +1694,16 @@ class AnthropicStreamedMessage implements StreamedMessage {
     });
   }
 
+  private _refreshFactsAndUsage(): void {
+    this._serverToolUsage = combineAnthropicServerToolUsage(
+      serverToolUsageFromFacts(buildAnthropicNativeFacts(this._rawOrderedBlocks, this._summaryLimits)),
+      this._totalServerTool,
+    );
+  }
+
   private async *_convertStreamResponse(
-    response: AsyncIterable<MessageStreamEvent>,
+    firstResponse: AsyncIterable<MessageStreamEvent>,
   ): AsyncGenerator<StreamedMessagePart> {
-    const toolUseBlockIndexes = new Set<number>();
-    let sawMessageStop = false;
-    const assembledBlocks = new Map<
-      number,
-      | { readonly kind: 'text'; text: string }
-      | { readonly kind: 'think'; think: string; encrypted?: string; redacted?: string }
-      | { readonly kind: 'tool_use'; id: string; name: string; arguments: string; signature?: string }
-    >();
-    const assembledOrder: number[] = [];
-    const buildAssembledMessage = (): Message => {
-      const content: ContentPart[] = [];
-      const toolCalls: ToolCall[] = [];
-      for (const idx of assembledOrder) {
-        const entry = assembledBlocks.get(idx);
-        if (entry === undefined) continue;
-        if (entry.kind === 'text') {
-          content.push({ type: 'text', text: entry.text });
-        } else if (entry.kind === 'think') {
-          if (entry.redacted !== undefined) {
-            content.push({ type: 'think', think: entry.think, redacted: entry.redacted });
-          } else if (entry.encrypted !== undefined) {
-            content.push({ type: 'think', think: entry.think, encrypted: entry.encrypted });
-          } else {
-            content.push({ type: 'think', think: entry.think });
-          }
-        } else {
-          toolCalls.push({
-            type: 'function',
-            id: entry.id,
-            name: entry.name,
-            arguments: entry.arguments,
-            extras: entry.signature !== undefined ? { anthropic_tool_signature: entry.signature } : undefined,
-          });
-        }
-      }
-      return { role: 'assistant', content, toolCalls };
-    };
     const streamed: { signed: boolean; text: boolean; tool: boolean } = {
       signed: false,
       text: false,
@@ -1017,198 +1720,310 @@ class AnthropicStreamedMessage implements StreamedMessage {
       return true;
     };
 
-    try {
-      for await (const event of response) {
-        const evt = event as unknown as Record<string, unknown>;
-        const eventType = evt['type'] as string;
+    const allRawBlocks: Record<string, unknown>[] = [];
+    const seenBlockKeys = new Set<string>();
+    let currentResponse = firstResponse;
+    let hopBlockOffset = 0;
+    let pauseContinuations = 0;
 
-        if (eventType === 'message_start') {
-          const startEvt = evt as unknown as RawMessageStartEvent;
-          this._id = startEvt.message.id;
-          if (hasFallbackMessageIteration(startEvt.message.usage)) this._sawFallbackMessage = true;
-          this._extractUsage(
-            startEvt.message.usage as {
-              input_tokens?: number;
-              output_tokens?: number;
-              cache_read_input_tokens?: number;
-              cache_creation_input_tokens?: number;
-            },
-          );
-        } else if (eventType === 'content_block_start') {
-          const blockEvt = evt as unknown as RawContentBlockStartEvent;
-          const block = blockEvt.content_block;
-          const blockIndex = blockEvt.index;
-          if ((block as { type?: unknown }).type === 'fallback') this._sawFallbackMessage = true;
-          if (block.type === 'tool_use') this._sawToolUse = true;
-          if (!['text', 'thinking', 'redacted_thinking', 'tool_use'].includes(block.type)) this._continuationBlocked = true;
-          switch (block.type) {
-            case 'text': {
-              const text = typeof block.text === 'string' ? block.text : '';
-              if (text.trim().length > 0) streamed.text = true;
-              assembledOrder.push(blockIndex);
-              assembledBlocks.set(blockIndex, { kind: 'text', text });
-              if (text.length > 0) yield { type: 'text', text };
-              break;
-            }
-            case 'thinking': {
-              const thinking = block.thinking ?? '';
-              const signature = (block as { signature?: unknown }).signature;
-              const sigStr = typeof signature === 'string' && signature.length > 0 ? signature : undefined;
-              if (sigStr !== undefined) streamed.signed = true;
-              assembledOrder.push(blockIndex);
-              assembledBlocks.set(
-                blockIndex,
-                sigStr !== undefined
-                  ? { kind: 'think', think: thinking, encrypted: sigStr }
-                  : { kind: 'think', think: thinking },
-              );
-              if (sigStr !== undefined) {
-                yield { type: 'think', think: thinking, encrypted: sigStr };
-              } else if (thinking.length > 0) {
-                yield { type: 'think', think: thinking };
+    for (;;) {
+      try {
+        const toolUseBlockIndexes = new Set<number>();
+        const serverBlockByIndex = new Map<number, { raw: Record<string, unknown>; inputJson: string }>();
+        const rawBlocksByIndex = new Map<number, Record<string, unknown>>();
+        const toolInputJsonByIndex = new Map<number, string>();
+        const assembledBlocks = new Map<number, AssembledAnthropicBlock>();
+        const assembledOrder: number[] = [];
+        let maxBlockIndexSeen = -1;
+        const buildAssembledMessage = (): Message => {
+          const content: ContentPart[] = [];
+          const toolCalls: ToolCall[] = [];
+          for (const idx of assembledOrder) {
+            const entry = assembledBlocks.get(idx);
+            if (entry === undefined) continue;
+            if (entry.kind === 'text') {
+              content.push({ type: 'text', text: entry.text });
+            } else if (entry.kind === 'think') {
+              if (entry.redacted !== undefined) {
+                content.push({ type: 'think', think: entry.think, redacted: entry.redacted });
+              } else if (entry.encrypted !== undefined) {
+                content.push({ type: 'think', think: entry.think, encrypted: entry.encrypted });
+              } else {
+                content.push({ type: 'think', think: entry.think });
               }
-              break;
-            }
-            case 'redacted_thinking': {
-              const data = (block as unknown as { data?: string }).data;
-              const hasData = typeof data === 'string' && data.length > 0;
-              if (hasData) streamed.signed = true;
-              assembledOrder.push(blockIndex);
-              assembledBlocks.set(
-                blockIndex,
-                hasData
-                  ? { kind: 'think', think: '', redacted: data }
-                  : { kind: 'think', think: '' },
-              );
-              if (hasData) yield { type: 'think' as const, think: '', redacted: data };
-              break;
-            }
-            case 'tool_use': {
-              const signature = (block as { signature?: unknown }).signature;
-              const sigStr = typeof signature === 'string' && signature.length > 0 ? signature : undefined;
-              streamed.tool = true;
-              toolUseBlockIndexes.add(blockIndex);
-              assembledOrder.push(blockIndex);
-              assembledBlocks.set(blockIndex, {
-                kind: 'tool_use',
-                id: block.id,
-                name: block.name,
-                arguments: '',
-                signature: sigStr,
-              });
-              yield {
+            } else {
+              toolCalls.push({
                 type: 'function',
-                id: block.id,
-                name: block.name,
-                arguments: '',
-                _streamIndex: blockIndex,
-                extras: sigStr !== undefined ? { anthropic_tool_signature: sigStr } : undefined,
-              } satisfies ToolCall;
-              break;
+                id: entry.id,
+                name: entry.name,
+                arguments: entry.arguments,
+                extras: entry.signature !== undefined ? { anthropic_tool_signature: entry.signature } : undefined,
+              });
             }
           }
-        } else if (eventType === 'content_block_delta') {
-          const deltaEvt = evt as unknown as RawContentBlockDeltaEvent;
-          const delta = deltaEvt.delta;
-          const blockIndex = deltaEvt.index;
-          switch (delta.type) {
-            case 'text_delta': {
-              const text = typeof delta.text === 'string' ? delta.text : '';
-              if (text.trim().length > 0) streamed.text = true;
-              const entry = assembledBlocks.get(blockIndex);
-              if (entry?.kind === 'text') entry.text += text;
-              if (text.length > 0) yield { type: 'text', text };
-              break;
+          return { role: 'assistant', content, toolCalls };
+        };
+
+        let sawMessageStop = false;
+        for await (const event of currentResponse) {
+          this._onIdleActivity?.();
+          const evt = event as unknown as Record<string, unknown>;
+          const eventType = stringOrUndefined(evt['type']) ?? '';
+
+          if (eventType === 'message_start') {
+            const message = isPlainRecord(evt['message']) ? evt['message'] : {};
+            if (typeof message['id'] === 'string') this._id = message['id'];
+            const usage = isPlainRecord(message['usage']) ? message['usage'] : undefined;
+            if (usage !== undefined) {
+              if (hasFallbackMessageIteration(usage)) this._sawFallbackMessage = true;
+              this._extractUsage(usage);
+              this._extractServerToolCounters(usage);
             }
-            case 'thinking_delta': {
-              const thinking = delta.thinking ?? '';
-              const entry = assembledBlocks.get(blockIndex);
-              if (entry?.kind === 'think') entry.think += thinking;
-              if (thinking.length > 0) yield { type: 'think', think: thinking };
-              break;
+          } else if (eventType === 'content_block_start') {
+            const blockRec = isPlainRecord(evt['content_block']) ? evt['content_block'] : {};
+            const rawBlock = structuredClone(blockRec);
+            const blockType = stringOrUndefined(rawBlock['type']) ?? '';
+            const blockIndex = typeof evt['index'] === 'number' ? evt['index'] : 0;
+            maxBlockIndexSeen = Math.max(maxBlockIndexSeen, blockIndex);
+            rawBlocksByIndex.set(blockIndex, rawBlock);
+            if (blockType === 'fallback') this._sawFallbackMessage = true;
+            if (blockType === 'tool_use') this._sawToolUse = true;
+            if (!ANTHROPIC_NON_SERVER_BLOCK_TYPES.has(blockType)) this._continuationBlocked = true;
+            if (isAnthropicServerExecutionBlockType(blockType)) this._hostedToolExecuted = true;
+            if (isAnthropicServerStateBlockType(blockType)) {
+              serverBlockByIndex.set(blockIndex, { raw: rawBlock, inputJson: '' });
             }
-            case 'input_json_delta': {
-              const entry = assembledBlocks.get(blockIndex);
-              if (entry?.kind === 'tool_use') entry.arguments += delta.partial_json;
-              yield {
-                type: 'tool_call_part',
-                argumentsPart: delta.partial_json,
-                index: blockIndex,
-              };
-              break;
-            }
-            case 'signature_delta': {
-              if (toolUseBlockIndexes.has(blockIndex)) break;
-              if (delta.signature.length > 0) {
-                streamed.signed = true;
-                const entry = assembledBlocks.get(blockIndex);
-                if (entry?.kind === 'think') {
-                  entry.encrypted = (entry.encrypted ?? '') + delta.signature;
-                }
-                yield {
-                  type: 'think',
-                  think: '',
-                  encrypted: delta.signature,
-                };
+
+            switch (blockType) {
+              case 'text': {
+                const text = stringOrUndefined(rawBlock['text']) ?? '';
+                if (text.trim().length > 0) streamed.text = true;
+                assembledOrder.push(blockIndex);
+                assembledBlocks.set(blockIndex, { kind: 'text', text });
+                if (text.length > 0) yield { type: 'text', text };
+                break;
               }
-              break;
+              case 'thinking': {
+                const thinking = stringOrUndefined(rawBlock['thinking']) ?? '';
+                const signature = stringOrUndefined(rawBlock['signature']);
+                const sigStr = signature !== undefined && signature.length > 0 ? signature : undefined;
+                if (sigStr !== undefined) streamed.signed = true;
+                assembledOrder.push(blockIndex);
+                assembledBlocks.set(
+                  blockIndex,
+                  sigStr !== undefined
+                    ? { kind: 'think', think: thinking, encrypted: sigStr }
+                    : { kind: 'think', think: thinking },
+                );
+                if (sigStr !== undefined) {
+                  yield { type: 'think', think: thinking, encrypted: sigStr };
+                } else if (thinking.length > 0) {
+                  yield { type: 'think', think: thinking };
+                }
+                break;
+              }
+              case 'redacted_thinking': {
+                const data = stringOrUndefined(rawBlock['data']);
+                const hasData = data !== undefined && data.length > 0;
+                if (hasData) streamed.signed = true;
+                assembledOrder.push(blockIndex);
+                assembledBlocks.set(
+                  blockIndex,
+                  hasData
+                    ? { kind: 'think', think: '', redacted: data }
+                    : { kind: 'think', think: '' },
+                );
+                if (hasData) yield { type: 'think' as const, think: '', redacted: data };
+                break;
+              }
+              case 'tool_use': {
+                const id = stringOrUndefined(rawBlock['id']) ?? '';
+                const name = stringOrUndefined(rawBlock['name']) ?? '';
+                const signature = stringOrUndefined(rawBlock['signature']);
+                const sigStr = signature !== undefined && signature.length > 0 ? signature : undefined;
+                streamed.tool = true;
+                toolUseBlockIndexes.add(blockIndex);
+                toolInputJsonByIndex.set(blockIndex, '');
+                assembledOrder.push(blockIndex);
+                assembledBlocks.set(blockIndex, {
+                  kind: 'tool_use',
+                  id,
+                  name,
+                  arguments: '',
+                  signature: sigStr,
+                });
+                yield {
+                  type: 'function',
+                  id,
+                  name,
+                  arguments: '',
+                  _streamIndex: blockIndex + hopBlockOffset,
+                  extras: sigStr !== undefined ? { anthropic_tool_signature: sigStr } : undefined,
+                } satisfies ToolCall;
+                break;
+              }
+              default:
+                break;
             }
-          }
-        } else if (eventType === 'error') {
-          const streamedError = anthropicApiErrorFromStreamEvent(evt);
-          const streamErrorCode = anthropicStreamErrorCode(evt);
-          if (streamErrorCode === undefined && preserveSignedThink(streamedError)) return;
-          throw markProviderEventError(
-            convertAnthropicError(streamedError, this._convertErrorHook),
-            streamErrorCode,
-          );
-        } else if (eventType === 'content_block_stop') {
-        } else if (eventType === 'message_delta') {
-          const deltaUsage = (evt as { usage?: Record<string, unknown> }).usage;
-          if (deltaUsage !== undefined) {
-            if (hasFallbackMessageIteration(deltaUsage)) this._sawFallbackMessage = true;
-            this._extractUsage({
-              input_tokens:
-                typeof deltaUsage['input_tokens'] === 'number'
-                  ? deltaUsage['input_tokens']
-                  : undefined,
-              output_tokens:
-                typeof deltaUsage['output_tokens'] === 'number'
-                  ? deltaUsage['output_tokens']
-                  : undefined,
-              cache_read_input_tokens:
-                typeof deltaUsage['cache_read_input_tokens'] === 'number'
-                  ? deltaUsage['cache_read_input_tokens']
-                  : undefined,
-              cache_creation_input_tokens:
-                typeof deltaUsage['cache_creation_input_tokens'] === 'number'
-                  ? deltaUsage['cache_creation_input_tokens']
-                  : undefined,
-            });
-          }
-          const messageDeltaPayload = (evt as { delta?: Record<string, unknown> }).delta;
-          if (messageDeltaPayload !== undefined && 'stop_reason' in messageDeltaPayload) {
-            this._captureStopReason(
-              messageDeltaPayload['stop_reason'] as string | null | undefined,
+          } else if (eventType === 'content_block_delta') {
+            const delta = isPlainRecord(evt['delta']) ? evt['delta'] : {};
+            const deltaType = stringOrUndefined(delta['type']) ?? '';
+            const blockIndex = typeof evt['index'] === 'number' ? evt['index'] : 0;
+            switch (deltaType) {
+              case 'text_delta': {
+                const text = stringOrUndefined(delta['text']) ?? '';
+                if (text.trim().length > 0) streamed.text = true;
+                const entry = assembledBlocks.get(blockIndex);
+                if (entry?.kind === 'text') entry.text += text;
+                const raw = rawBlocksByIndex.get(blockIndex);
+                if (raw !== undefined && raw['type'] === 'text') {
+                  raw['text'] = (stringOrUndefined(raw['text']) ?? '') + text;
+                }
+                if (text.length > 0) yield { type: 'text', text };
+                break;
+              }
+              case 'thinking_delta': {
+                const thinking = stringOrUndefined(delta['thinking']) ?? '';
+                const entry = assembledBlocks.get(blockIndex);
+                if (entry?.kind === 'think') entry.think += thinking;
+                const raw = rawBlocksByIndex.get(blockIndex);
+                if (raw !== undefined && raw['type'] === 'thinking') {
+                  raw['thinking'] = (stringOrUndefined(raw['thinking']) ?? '') + thinking;
+                }
+                if (thinking.length > 0) yield { type: 'think', think: thinking };
+                break;
+              }
+              case 'input_json_delta': {
+                const partialJson = stringOrUndefined(delta['partial_json']) ?? '';
+                if (toolUseBlockIndexes.has(blockIndex)) {
+                  const entry = assembledBlocks.get(blockIndex);
+                  if (entry?.kind === 'tool_use') entry.arguments += partialJson;
+                  toolInputJsonByIndex.set(blockIndex, (toolInputJsonByIndex.get(blockIndex) ?? '') + partialJson);
+                  yield {
+                    type: 'tool_call_part',
+                    argumentsPart: partialJson,
+                    index: blockIndex + hopBlockOffset,
+                  };
+                } else {
+                  const serverBlock = serverBlockByIndex.get(blockIndex);
+                  if (serverBlock !== undefined) {
+                    serverBlock.inputJson += partialJson;
+                  }
+                }
+                break;
+              }
+              case 'signature_delta': {
+                if (toolUseBlockIndexes.has(blockIndex)) break;
+                const signature = stringOrUndefined(delta['signature']) ?? '';
+                if (signature.length > 0) {
+                  streamed.signed = true;
+                  const entry = assembledBlocks.get(blockIndex);
+                  if (entry?.kind === 'think') {
+                    entry.encrypted = (entry.encrypted ?? '') + signature;
+                  }
+                  const raw = rawBlocksByIndex.get(blockIndex);
+                  if (raw !== undefined && raw['type'] === 'thinking') {
+                    raw['signature'] = (stringOrUndefined(raw['signature']) ?? '') + signature;
+                  }
+                  yield {
+                    type: 'think',
+                    think: '',
+                    encrypted: signature,
+                  };
+                }
+                break;
+              }
+              case 'citations_delta': {
+                const citation = delta['citation'];
+                if (isPlainRecord(citation)) {
+                  const raw = rawBlocksByIndex.get(blockIndex);
+                  if (raw !== undefined) {
+                    const existing = Array.isArray(raw['citations']) ? raw['citations'] : [];
+                    raw['citations'] = [...existing, structuredClone(citation)];
+                  }
+                }
+                break;
+              }
+              default:
+                break;
+            }
+          } else if (eventType === 'content_block_stop') {
+            const blockIndex = typeof evt['index'] === 'number' ? evt['index'] : 0;
+            const raw = rawBlocksByIndex.get(blockIndex);
+            if (raw !== undefined) {
+              const serverBlock = serverBlockByIndex.get(blockIndex);
+              const jsonText = serverBlock !== undefined
+                ? serverBlock.inputJson
+                : (toolInputJsonByIndex.get(blockIndex) ?? '');
+              finalizeAnthropicRawBlockInput(raw, jsonText);
+            }
+          } else if (eventType === 'error') {
+            const streamedError = anthropicApiErrorFromStreamEvent(evt);
+            const streamErrorCode = anthropicStreamErrorCode(evt);
+            if (streamErrorCode === undefined && preserveSignedThink(streamedError)) return;
+            throw markProviderEventError(
+              convertAnthropicError(streamedError, this._convertErrorHook),
+              streamErrorCode,
             );
+          } else if (eventType === 'message_delta') {
+            const deltaUsage = isPlainRecord(evt['usage']) ? evt['usage'] : undefined;
+            if (deltaUsage !== undefined) {
+              if (hasFallbackMessageIteration(deltaUsage)) this._sawFallbackMessage = true;
+              this._extractUsage(deltaUsage);
+              this._extractServerToolCounters(deltaUsage);
+            }
+            const messageDeltaPayload = isPlainRecord(evt['delta']) ? evt['delta'] : undefined;
+            if (messageDeltaPayload !== undefined && 'stop_reason' in messageDeltaPayload) {
+              const rawStop = messageDeltaPayload['stop_reason'];
+              this._captureStopReason(typeof rawStop === 'string' || rawStop === null ? rawStop : undefined);
+            }
+          } else if (eventType === 'message_stop') {
+            sawMessageStop = true;
+            this._sawMessageStop = true;
+            this._completedNormally = this._finishReason === 'completed';
+            this._settleThread(buildAssembledMessage());
           }
-        } else if (eventType === 'message_stop') {
-          sawMessageStop = true;
-          this._sawMessageStop = true;
-          this._completedNormally = this._finishReason === 'completed';
-          this._settleThread(buildAssembledMessage());
         }
+        if (this._controller?.signal.aborted || this._signal?.aborted) throw createAbortError();
+        if (!sawMessageStop) throw new APIConnectionError('Anthropic stream ended before message_stop.');
+
+        for (const [idx, raw] of rawBlocksByIndex) {
+          const serverBlock = serverBlockByIndex.get(idx);
+          const jsonText = serverBlock !== undefined
+            ? serverBlock.inputJson
+            : (toolInputJsonByIndex.get(idx) ?? '');
+          finalizeAnthropicRawBlockInput(raw, jsonText);
+        }
+        const hopRawBlocks = [...rawBlocksByIndex.entries()]
+          .toSorted(([a], [b]) => a - b)
+          .map(([, block]) => block);
+        allRawBlocks.push(...hopRawBlocks);
+        this._completeHopUsage();
+        this._completeHopServerToolCounters();
+        this._rawOrderedBlocks = allRawBlocks;
+        this._refreshFactsAndUsage();
+        const hopProgress = anthropicHopHasProgress(hopRawBlocks, seenBlockKeys);
+
+        if (!this._canContinuePauseTurn(hopProgress, pauseContinuations)) {
+          if (this._rawFinishReason === 'pause_turn') this._notePauseStoppedWithArtifacts();
+          break;
+        }
+        hopBlockOffset += maxBlockIndexSeen + 1;
+      } catch (error: unknown) {
+        this._completedNormally = false;
+        this._onThreadSettle?.(null);
+        const code = error instanceof AnthropicAPIError
+          ? anthropicStreamErrorCode(error.error)
+          : readProviderEventErrorCode(error);
+        if (code === undefined && preserveSignedThink(error)) return;
+        throw markProviderEventError(convertAnthropicError(error, this._convertErrorHook), code);
       }
-      if (this._controller?.signal.aborted) throw createAbortError();
-      if (!sawMessageStop) throw new APIConnectionError('Anthropic stream ended before message_stop.');
-    } catch (error: unknown) {
-      this._completedNormally = false;
-      this._onThreadSettle?.(null);
-      const code = error instanceof AnthropicAPIError
-        ? anthropicStreamErrorCode(error.error)
-        : readProviderEventErrorCode(error);
-      if (code === undefined && preserveSignedThink(error)) return;
-      throw markProviderEventError(convertAnthropicError(error, this._convertErrorHook), code);
+
+      pauseContinuations += 1;
+      const hop = await this._onContinuePauseTurn!(allRawBlocks);
+      this._captureObservedScope(hop.headers);
+      this._controller = (hop.response as { controller?: AbortController } | null)?.controller;
+      currentResponse = hop.response as AsyncIterable<MessageStreamEvent>;
     }
   }
 }
@@ -1279,6 +2094,7 @@ export class AnthropicChatProvider implements ChatProvider {
   private readonly _audioIn: boolean;
   private readonly _messageThreadsMode: AnthropicMessageThreadsMode;
   private readonly _threadTracker: AnthropicThreadTracker;
+  private readonly _maxPauseTurnHops: number | undefined;
   readonly uploadImage: ChatProvider['uploadImage'];
 
   constructor(options: AnthropicOptions) {
@@ -1297,6 +2113,7 @@ export class AnthropicChatProvider implements ChatProvider {
     this._audioIn = options.audioIn ?? false;
     this._messageThreadsMode = options.anthropicMessageThreads?.mode ?? 'off';
     this._threadTracker = new AnthropicThreadTracker(options.threadTrackerOptions);
+    this._maxPauseTurnHops = options.maxPauseTurnHops;
     this._apiKey =
       options.apiKey === undefined || options.apiKey.length === 0 ? undefined : options.apiKey;
     this._baseUrl = options.baseUrl;
@@ -1339,16 +2156,50 @@ export class AnthropicChatProvider implements ChatProvider {
           } as TextBlockParam,
         ]
       : [];
+    const nativeTools = asNativeToolRequestPlan(options?.nativeTools);
+    const auth = mergeProviderRequestAuth(options?.auth, options?.headers);
+    const nativeHeaders = sanitizeNativeRequestHeaders(nativeTools?.headers);
+    const summaryLimits = nativeTools?.summaryLimits;
+    const replayScopeHeaders = nativeTools !== undefined
+      ? (nativeTools.replayScopeHeaders ?? [])
+      : DEFAULT_REPLAY_SCOPE_HEADERS;
+    const replayScopeEnabled = replayScopeHeaders.length > 0;
+    const effectiveRequestHeaders = mergeRequestHeaders(
+      compactStringHeaders(this._defaultHeaders),
+      nativeHeaders,
+      auth?.headers,
+    );
+    const authPrincipal = authPrincipalFingerprint(auth, effectiveRequestHeaders, this._apiKey);
+    const baseOrigin = resolveAnthropicNativeBaseOrigin(
+      options?.nativeReplayOrigin,
+      this._baseUrl,
+      this._model,
+      authPrincipal,
+    );
+    const embeddedReplayScope = replayScopeEnabled && options?.nativeReplayOrigin !== undefined
+      ? splitNativeReplayOrigin(options.nativeReplayOrigin).scope
+      : undefined;
+    const requestReplayScope = replayScopeEnabled
+      ? extractReplayScopeFromHeaders(effectiveRequestHeaders, replayScopeHeaders)
+      : undefined;
+    const effectiveOrigin = formatNativeReplayOrigin(baseOrigin, requestReplayScope ?? embeddedReplayScope);
+    const { messages: convertedHistory, usedDeferredImages } = this._convertHistoryWithNative(history, {
+      effectiveOrigin,
+      ...(summaryLimits !== undefined ? { summaryLimits } : {}),
+      targetSupportsImageInput: options?.targetSupportsImageInput,
+    });
     const messages = mergeConsecutiveUserMessages(
-      normalizeToolCallIdsForProvider(
-        history.filter((msg) => !isToolDeclarationOnlyMessage(msg)),
-        ANTHROPIC_TOOL_CALL_ID_POLICY,
-      )
-        .map((msg) => convertMessage(msg, this._model, this._acceptedImageMimes, this._isGemini, this._audioIn))
-        .filter(shouldKeepConvertedMessage),
+      convertedHistory,
       {
         isUser: (message) => message.role === 'user',
         isToolResultOnly,
+        ...(usedDeferredImages
+          ? {
+              canMerge: (last: MessageParam, next: MessageParam) =>
+                (isToolResultOnly(last) && isToolResultOnly(next)) ||
+                (!isToolResultOnly(last) && !isToolResultOnly(next)),
+            }
+          : {}),
         merge: (last, next) => ({
           ...last,
           content: [
@@ -1456,11 +2307,20 @@ export class AnthropicChatProvider implements ChatProvider {
 
     const betas = kwargs.betaFeatures ?? [];
 
-    const anthropicTools: AnthropicToolParam[] = tools.map((t) => convertTool(t));
+    const nativeWireTools: Record<string, unknown>[] = [];
+    for (const descriptor of nativeTools?.descriptors ?? []) {
+      if (descriptor.wire !== undefined) {
+        nativeWireTools.push(structuredClone(descriptor.wire) as Record<string, unknown>);
+      }
+    }
+    const anthropicTools: Record<string, unknown>[] = [
+      ...tools.map((t) => convertTool(t) as unknown as Record<string, unknown>),
+      ...nativeWireTools,
+    ];
     if (anthropicTools.length > 0) {
       const lastTool = anthropicTools.at(-1);
-      if (lastTool !== undefined) {
-        lastTool.cache_control = CACHE_CONTROL;
+      if (lastTool !== undefined && lastTool['cache_control'] === undefined) {
+        lastTool['cache_control'] = CACHE_CONTROL;
       }
     }
 
@@ -1514,18 +2374,24 @@ export class AnthropicChatProvider implements ChatProvider {
         'request identity none requires the final fetch suppression seam',
       );
     }
-    const auth = mergeProviderRequestAuth(options?.auth, options?.headers);
     const defaultHeaderBetas = extractHeaderBetaTokens(this._defaultHeaders);
     const authHeaderBetas = extractHeaderBetaTokens(auth?.headers);
-    const baseBetas = mergeBetaTokens(betas, defaultHeaderBetas, authHeaderBetas);
+    const nativeHeaderBetas = extractHeaderBetaTokens(nativeHeaders);
+    const baseBetas = mergeBetaTokens(betas, defaultHeaderBetas, authHeaderBetas, nativeHeaderBetas);
     const authHeadersWithoutBeta = stripAnthropicBetaHeader(auth?.headers);
+    const nativeHeadersWithoutBeta = stripAnthropicBetaHeader(nativeHeaders);
     const client = this._createClient(auth, options?.rawResponseObserver);
+    const maxPauseTurnHops = resolveMaxPauseTurnHops(
+      nativeTools?.maxPauseTurns,
+      nativeTools?.requestConfig?.['maxPauseTurnHops'],
+      this._maxPauseTurnHops,
+    );
 
     let notifiedRequestSent = false;
     const sendAttempt = async (
       body: Record<string, unknown>,
       attemptBetas: readonly string[],
-    ): Promise<unknown> => {
+    ): Promise<{ data: unknown; headers?: Headers }> => {
       const requestBody: Record<string, unknown> = { ...body };
       const extraHeaders: Record<string, string> = {};
       if (useBetaApi) {
@@ -1541,7 +2407,7 @@ export class AnthropicChatProvider implements ChatProvider {
         }
       }
       const requestOptions: Record<string, unknown> = {};
-      const mergedHeaders = mergeRequestHeaders(extraHeaders, undefined, authHeadersWithoutBeta);
+      const mergedHeaders = mergeRequestHeaders(nativeHeadersWithoutBeta, extraHeaders, authHeadersWithoutBeta);
       if (mergedHeaders !== undefined) {
         requestOptions['headers'] = mergedHeaders;
       }
@@ -1554,8 +2420,8 @@ export class AnthropicChatProvider implements ChatProvider {
         notifiedRequestSent = true;
         options?.onRequestSent?.();
       }
-      return withRequestCompressionDelivery(options?.signal, async () =>
-        this._stream
+      return withRequestCompressionDelivery(options?.signal, async () => {
+        const pending: unknown = this._stream
           ? useBetaApi
             ? client.beta.messages.create(
                 { ...requestBody, stream: true } as unknown as MessageCreateParamsStreaming,
@@ -1573,8 +2439,56 @@ export class AnthropicChatProvider implements ChatProvider {
             : client.messages.create(
                 { ...requestBody, stream: false } as unknown as MessageCreateParams,
                 finalRequestOptions,
-              ),
-      );
+              );
+        const withResponseMethod = isPlainRecord(pending) || typeof pending === 'object'
+          ? (pending as { withResponse?: unknown } | null)?.withResponse
+          : undefined;
+        if (typeof withResponseMethod === 'function') {
+          const wrapped = await (pending as { withResponse(): Promise<{ data: unknown; response: { headers?: Headers } }> }).withResponse();
+          return wrapped.response.headers !== undefined
+            ? { data: wrapped.data, headers: wrapped.response.headers }
+            : { data: wrapped.data };
+        }
+        return { data: await (pending as PromiseLike<unknown>) };
+      });
+    };
+
+    const buildStreamNativeOptions = (
+      headers: Headers | undefined,
+      continuationBase?: { body: Record<string, unknown>; betas: readonly string[] },
+    ): AnthropicStreamedMessageOptions => {
+      const scope = replayScopeEnabled
+        ? extractReplayScopeFromHeaders(headers, replayScopeHeaders)
+        : undefined;
+      return {
+        baseOrigin,
+        replayScopeHeaders,
+        maxPauseTurnHops,
+        ...(summaryLimits !== undefined ? { summaryLimits } : {}),
+        ...(requestReplayScope !== undefined ? { requestReplayScope } : {}),
+        ...(scope !== undefined ? { observedReplayScope: scope } : {}),
+        ...(options?.signal !== undefined ? { signal: options.signal } : {}),
+        ...(continuationBase !== undefined
+          ? {
+              onContinuePauseTurn: async (assistantBlocks) => {
+                const baseMessages = Array.isArray(continuationBase.body['messages'])
+                  ? (continuationBase.body['messages'] as MessageParam[])
+                  : [];
+                const nextBody: Record<string, unknown> = {
+                  ...continuationBase.body,
+                  messages: [
+                    ...baseMessages,
+                    { role: 'assistant', content: structuredClone(assistantBlocks) as unknown as ContentBlockParam[] },
+                  ],
+                };
+                const hopResult = await sendAttempt(nextBody, continuationBase.betas);
+                return hopResult.headers !== undefined
+                  ? { response: hopResult.data, headers: hopResult.headers }
+                  : { response: hopResult.data };
+              },
+            }
+          : {}),
+      };
     };
 
     const normalizedEndpoint = client.baseURL?.replace(/\/$/, '');
@@ -1589,9 +2503,15 @@ export class AnthropicChatProvider implements ChatProvider {
 
     if (!threadingActive) {
       try {
-        const response = await sendAttempt(createParams, baseBetas);
+        const { data, headers } = await sendAttempt(createParams, baseBetas);
         return guardRequestDelivery(
-          new AnthropicStreamedMessage(response, this._stream, this._hooks?.convertError),
+          new AnthropicStreamedMessage(
+            data,
+            this._stream,
+            this._hooks?.convertError,
+            undefined,
+            buildStreamNativeOptions(headers, { body: createParams, betas: baseBetas }),
+          ),
           this._guardDelivery,
         );
       } catch (error: unknown) {
@@ -1637,14 +2557,15 @@ export class AnthropicChatProvider implements ChatProvider {
           currentAttempt.kind === 'continue' ? breakpointPlan.serverFixedCount : 0,
           currentAttempt.kind === 'continue' ? breakpointPlan.serverSawFiveMinute : false,
         );
-        const response = await sendAttempt(currentAttempt.body, currentAttempt.betas);
+        const { data, headers } = await sendAttempt(currentAttempt.body, currentAttempt.betas);
         const settlementContext = commitThread ? extractAnthropicThreadSettlementContext(currentAttempt) : undefined;
         return guardRequestDelivery(
           new AnthropicStreamedMessage(
-            response,
+            data,
             this._stream,
             this._hooks?.convertError,
             settlementContext === undefined ? undefined : this._createThreadSettlementCallback(settlementContext),
+            buildStreamNativeOptions(headers),
           ),
           this._guardDelivery,
         );
@@ -1678,14 +2599,131 @@ export class AnthropicChatProvider implements ChatProvider {
     const unthreaded = this._threadTracker.buildUnthreaded(threadInput);
     assertAnthropicBreakpointsValid(unthreaded.body);
     try {
-      const response = await sendAttempt(unthreaded.body, unthreaded.betas);
+      const { data, headers } = await sendAttempt(unthreaded.body, unthreaded.betas);
       return guardRequestDelivery(
-        new AnthropicStreamedMessage(response, this._stream, this._hooks?.convertError),
+        new AnthropicStreamedMessage(
+          data,
+          this._stream,
+          this._hooks?.convertError,
+          undefined,
+          buildStreamNativeOptions(headers, { body: unthreaded.body, betas: unthreaded.betas }),
+        ),
         this._guardDelivery,
       );
     } catch (error: unknown) {
       throw convertAnthropicError(error, this._hooks?.convertError);
     }
+  }
+
+  private _convertHistoryWithNative(
+    history: readonly Message[],
+    ctx: {
+      readonly effectiveOrigin: string;
+      readonly targetSupportsImageInput?: boolean;
+      readonly summaryLimits?: NativeSummaryLimits;
+    },
+  ): { messages: MessageParam[]; usedDeferredImages: boolean } {
+    const filtered = history.filter((msg) => !isToolDeclarationOnlyMessage(msg));
+    const normalized = normalizeToolCallIdsForProvider(filtered, ANTHROPIC_TOOL_CALL_ID_POLICY);
+    const out: MessageParam[] = [];
+    let usedDeferredImages = false;
+    const convertStandard = (msg: Message): MessageParam =>
+      convertMessage(msg, this._model, this._acceptedImageMimes, this._isGemini, this._audioIn);
+    const bindDigest = (msg: Message, param: MessageParam): MessageParam => {
+      bindThreadMessageDigestKey(
+        param,
+        getMessageDigestToken(msg, this._model, this._acceptedImageMimes, this._isGemini, this._audioIn),
+      );
+      return param;
+    };
+
+    for (let i = 0; i < normalized.length; i += 1) {
+      const msg = normalized[i]!;
+      const orig = filtered[i] ?? msg;
+      if (msg.role !== 'assistant') {
+        const param = convertStandard(msg);
+        if (shouldKeepConvertedMessage(param)) out.push(param);
+        continue;
+      }
+
+      const replay = msg.native?.replay;
+      const digestMatches =
+        replay !== undefined &&
+        (replay.contentDigest === nativeReplayDigest(msg) ||
+          replay.contentDigest === nativeReplayDigest(orig));
+      const originMatches =
+        replay !== undefined &&
+        replay.protocol === 'anthropic' &&
+        replay.origin === ctx.effectiveOrigin;
+
+      if (
+        replay !== undefined &&
+        originMatches &&
+        digestMatches &&
+        msg.partial !== true &&
+        Array.isArray(replay.items) &&
+        replay.items.length > 0
+      ) {
+        const param: MessageParam = {
+          role: 'assistant',
+          content: structuredClone(replay.items) as unknown as ContentBlockParam[],
+        };
+        bindDigest(msg, param);
+        if (shouldKeepConvertedMessage(param)) out.push(param);
+        continue;
+      }
+
+      if (msg.native !== undefined && (msg.native.facts.length > 0 || msg.native.replay !== undefined)) {
+        const facts = readEffectiveMessageNativeFacts(msg);
+        const evidenceText = formatNativeFactsForCrossModelContext(facts, ctx.summaryLimits);
+        const blocks: ContentBlockParam[] = [];
+        for (const part of msg.content) {
+          if (part.type === 'text' && part.text.length > 0) {
+            blocks.push({ type: 'text', text: part.text });
+          } else if (
+            part.type === 'think' &&
+            part.encrypted === undefined &&
+            part.redacted === undefined &&
+            part.think.length > 0 &&
+            shouldPreserveUnsignedThinking(this._model)
+          ) {
+            blocks.push({ type: 'thinking', thinking: part.think } as unknown as ContentBlockParam);
+          }
+        }
+        if (evidenceText !== undefined && evidenceText.length > 0) {
+          blocks.push({ type: 'text', text: evidenceText });
+        }
+        for (const block of toolCallsToAnthropicBlocks(msg.toolCalls, this._isGemini)) {
+          blocks.push(block);
+        }
+        const assistantParam: MessageParam = { role: 'assistant', content: blocks };
+        bindDigest(msg, assistantParam);
+        if (shouldKeepConvertedMessage(assistantParam)) out.push(assistantParam);
+
+        const imageBlocks = msg.content.flatMap((part) =>
+          part.type === 'image_url'
+            ? [imageUrlPartToAnthropic(part.imageUrl.url, this._acceptedImageMimes) as unknown as ContentBlockParam]
+            : [],
+        );
+        if (imageBlocks.length > 0 && ctx.targetSupportsImageInput !== false) {
+          usedDeferredImages = true;
+          let j = i + 1;
+          while (j < normalized.length && normalized[j]!.role === 'tool') {
+            const toolParam = convertStandard(normalized[j]!);
+            if (shouldKeepConvertedMessage(toolParam)) out.push(toolParam);
+            j += 1;
+          }
+          i = j - 1;
+          out.push({ role: 'user', content: imageBlocks });
+        }
+        continue;
+      }
+
+      const param = convertStandard(msg);
+      if (shouldKeepConvertedMessage(param)) out.push(param);
+    }
+
+    return { messages: out, usedDeferredImages };
   }
 
   private _createThreadSettlementCallback(

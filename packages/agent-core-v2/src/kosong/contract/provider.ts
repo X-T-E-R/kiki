@@ -4,6 +4,11 @@ import type { TokenUsage } from './usage';
 import type { StreamDiagnostics } from './streamDiagnostics';
 import type { ResponsesRequestTransport, ResponsesWebSocketConfig } from './responsesTransport';
 import type { LLMStreamTapObserver, TransportJsonValue } from './extensionHooks';
+import type {
+  NativeMediaMaterializer,
+  NativeServerToolUsageEnvelope,
+  NativeToolRequestPlanEnvelope,
+} from './nativeTools';
 
 export type ThinkingEffort = 'off' | 'on' | (string & {});
 
@@ -52,7 +57,19 @@ export interface StreamedMessage {
   readonly continuationToken?: string;
   readonly thinkingOnlyRecoveryBlocked?: boolean;
   readonly hostedToolExecuted?: boolean;
+  readonly serverToolUsage?: NativeServerToolUsageEnvelope;
+  readonly observedReplayScope?: string;
+  readonly hasNativeArtifacts?: boolean;
   readonly canonicalToolCallOrder?: readonly (string | number)[];
+  setIdleActivityCallback?(onActivity: () => void): void;
+  finalizeNativeOutput?(
+    message: Message,
+    options?: {
+      readonly materializeMedia?: NativeMediaMaterializer;
+      readonly signal?: AbortSignal;
+      readonly onPart?: (part: StreamedMessagePart) => void | Promise<void>;
+    },
+  ): Promise<void>;
   commitMessage?(message: Message): void;
   discardMessage?(): void;
   cancel?(): void | Promise<void>;
@@ -173,6 +190,12 @@ export interface GenerateOptions {
   requestIdentity?: RequestIdentityWireOptions;
   responsesTransport?: ResponsesRequestTransport;
   responsesWebSocket?: ResponsesWebSocketConfig;
+  nativeTools?: NativeToolRequestPlanEnvelope;
+  nativeReplayOrigin?: string;
+  materializeNativeMedia?: NativeMediaMaterializer;
+  onNativeActivity?: () => void;
+  onObservedReplayScope?: (scope: string) => void;
+  targetSupportsImageInput?: boolean;
 }
 
 /** The L0 `ChatProvider` wire contract (the file is named `provider`, but this is the contract, not an

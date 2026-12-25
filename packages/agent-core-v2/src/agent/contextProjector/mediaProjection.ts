@@ -168,6 +168,10 @@ function mediaPlaceholder(part: DegradableMediaPart, fallback: string): ContentP
   return { type: 'text', text: truncated ? TRUNCATED_AUDIO_OMITTED_TEXT : fallback };
 }
 
+function withoutNativeReplay(native: Message['native']): Message['native'] {
+  return native !== undefined && native.facts.length > 0 ? { facts: native.facts } : undefined;
+}
+
 export function stripMediaPartsBySnapshot(
   messages: readonly Message[],
   snapshot: MediaStripSnapshot,
@@ -183,7 +187,7 @@ export function stripMediaPartsBySnapshot(
       messageChanged = true;
       return mediaPlaceholder(part, MEDIA_STRIPPED_PLACEHOLDERS[part.type]);
     });
-    return messageChanged ? { ...message, content, responsesNativeOutput: undefined } : message;
+    return messageChanged ? { ...message, content, responsesNativeOutput: undefined, native: withoutNativeReplay(message.native) } : message;
   });
   return changed ? result : messages;
 }
@@ -198,7 +202,7 @@ export function omitUnsupportedAudio(messages: readonly Message[]): readonly Mes
       messageChanged = true;
       return mediaPlaceholder(part, MEDIA_STRIPPED_PLACEHOLDERS.audio_url);
     });
-    return messageChanged ? { ...message, content, responsesNativeOutput: undefined } : message;
+    return messageChanged ? { ...message, content, responsesNativeOutput: undefined, native: withoutNativeReplay(message.native) } : message;
   });
   return changed ? result : messages;
 }
@@ -225,7 +229,7 @@ export function degradeOlderMediaParts(
       toDegrade -= 1;
       return mediaPlaceholder(part, placeholders[part.type]);
     });
-    return { ...message, content, responsesNativeOutput: undefined };
+    return { ...message, content, responsesNativeOutput: undefined, native: withoutNativeReplay(message.native) };
   });
 }
 
@@ -292,6 +296,6 @@ export function degradeOlderAudioVideoParts(
       toDegrade -= 1;
       return mediaPlaceholder(part, staleHeavyMediaPlaceholder(message.content, index, part));
     });
-    return { ...message, content, responsesNativeOutput: undefined };
+    return { ...message, content, responsesNativeOutput: undefined, native: withoutNativeReplay(message.native) };
   });
 }

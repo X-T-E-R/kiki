@@ -1,5 +1,6 @@
 import { Error2 } from '#/_base/errors/errors';
 import { CONFIG_INVALID_ERROR_CODE } from '#/kosong/contract/errors';
+import { mergeNativeToolsSlotLayer, type NativeToolsConfig } from '#/kosong/protocol/nativeTools';
 
 import type { ModelRecord } from './model';
 
@@ -12,8 +13,13 @@ const CONNECTION_FIELDS = new Set([
 export function mergeModelSettings(parent: Record<string, unknown>, child: Record<string, unknown>): Record<string, unknown> {
   const result = structuredClone(parent);
   for (const [key, value] of Object.entries(child)) {
-    if (value !== undefined) result[key] = isRecord(value) && isRecord(result[key])
-      ? mergeModelSettings(result[key], value) : structuredClone(value);
+    if (value === undefined) continue;
+    if (key === 'nativeTools' && isRecord(value) && isRecord(result[key])) {
+      result[key] = mergeNativeToolsSlotLayer(result[key] as NativeToolsConfig, value as NativeToolsConfig) ?? {};
+    } else {
+      result[key] = isRecord(value) && isRecord(result[key])
+        ? mergeModelSettings(result[key], value) : structuredClone(value);
+    }
   }
   return result;
 }
@@ -43,8 +49,14 @@ export function applyModelSettings(record: ModelRecord, settings?: Record<string
 
 function removeDeclaredKeys(target: Record<string, unknown>, declared: Record<string, unknown>): void {
   for (const [key, value] of Object.entries(declared)) {
-    if (isRecord(value) && isRecord(target[key])) removeDeclaredKeys(target[key], value);
-    else delete target[key];
+    if (key === 'nativeTools' && isRecord(value) && isRecord(target[key])) {
+      const targetSlots = target[key] as Record<string, unknown>;
+      for (const slot of Object.keys(value)) delete targetSlots[slot];
+    } else if (isRecord(value) && isRecord(target[key])) {
+      removeDeclaredKeys(target[key], value);
+    } else {
+      delete target[key];
+    }
   }
 }
 

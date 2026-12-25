@@ -1,5 +1,5 @@
 import type { LocalOriginalOAuthSourceRef } from '@kiki/oauth';
-import type { DecisionProtocol } from '@kiki/protocol';
+import type { DecisionProtocol, NativeToolsConfig } from '@kiki/protocol';
 
 import { createDecorator, type ServiceIdentifier } from '#/_base/di/instantiation';
 import type { Event, IWaitUntil } from '#/_base/event';
@@ -64,6 +64,7 @@ export interface ProviderConfig {
   responsesWebSocket?: ResponsesWebSocketLayer;
   anthropicMessageThreads?: AnthropicMessageThreadsLayer;
   images?: ImagePolicyConfig;
+  nativeTools?: NativeToolsConfig;
 
   type?: ProviderType;
   apiKey?: string;

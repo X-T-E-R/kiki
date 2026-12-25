@@ -40,11 +40,31 @@ import {
 } from '#/kosong/contract/audioMime';
 import type {
   ContentPart,
+  ImageURLPart,
   Message,
   StreamedMessagePart,
   ToolCall,
 } from '#/kosong/contract/message';
 import { extractText, isToolDeclarationOnlyMessage, isVacuousContentPart, TRUNCATED_AUDIO_OMITTED_TEXT } from '#/kosong/contract/message';
+import {
+  DEFAULT_REPLAY_SCOPE_HEADERS,
+  asNativeToolRequestPlan,
+  computeNativeContentDigest,
+  extractReplayScopeFromHeaders,
+  formatNativeFactsForCrossModelContext,
+  formatNativeReplayOrigin,
+  readEffectiveMessageNativeFacts,
+  sanitizeNativeRequestHeaders,
+  serverToolUsageFromFacts,
+  type MessageNativeReplay,
+  type NativeFact,
+  type NativeFactStatus,
+  type NativeMaterializedImage,
+  type NativeMediaMaterializer,
+  type NativeServerToolUsage,
+  type NativeSourceCitation,
+  type NativeSummaryLimits,
+} from '#/kosong/protocol/nativeTools';
 import type {
   ChatProvider,
   FinishReason,
@@ -58,7 +78,7 @@ import type {
 import type { Tool } from '#/kosong/contract/tool';
 import { sanitizeTokenCount, type TokenUsage } from '#/kosong/contract/usage';
 import type { RequestCompression } from '#/kosong/contract/requestCompression';
-import type { ResponsesOutputProjection, ResponsesTransportDiagnostics, ResponsesWebSocketConfig } from '#/kosong/contract/responsesTransport';
+import type { ResponsesOutputProjection, ResponsesRequestTransport, ResponsesTransportDiagnostics, ResponsesWebSocketConfig } from '#/kosong/contract/responsesTransport';
 import { hostedSearchHistory, hostedSearchOrigin, hostedSearchTools, isHostedSearchCall, projectHostedSearchCall } from './responses-hosted-search';
 import { ResponsesWebSocketError } from './responses-websocket';
 import { createRequestCompressionFetch, withRequestCompressionDelivery } from '../request-compression';
@@ -666,6 +686,119 @@ function responseFormatToResponsesText(format: ResponseFormat): Record<string, u
 
 const OMITTED_AUDIO_PLACEHOLDER = '(audio omitted: unsupported or unsendable audio source)';
 const OMITTED_VIDEO_PLACEHOLDER = '(video omitted: not supported by this provider)';
+const ASSISTANT_IMAGE_PROJECTION_TEXT = '[Previously generated assistant image]';
+
+function isNativeServerToolItemType(type: string): boolean {
+  return type !== 'function_call' && type.endsWith('_call');
+}
+
+function nonEmptyString(value: unknown): string | undefined {
+  return typeof value === 'string' && value.length > 0 ? value : undefined;
+}
+
+function nonNegativeNumber(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.floor(value) : undefined;
+}
+
+function stringList(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const out: string[] = [];
+  for (const entry of value) {
+    if (typeof entry === 'string' && entry.length > 0 && !out.includes(entry)) out.push(entry);
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function normalizeNativeFactStatus(rawStatus: unknown, fallback: NativeFactStatus): NativeFactStatus {
+  switch (rawStatus) {
+    case 'completed':
+      return 'completed';
+    case 'in_progress':
+    case 'in-progress':
+    case 'searching':
+    case 'generating':
+    case 'running':
+    case 'queued':
+      return 'in_progress';
+    case 'failed':
+    case 'error':
+      return 'failed';
+    case 'incomplete':
+    case 'cancelled':
+    case 'canceled':
+      return 'incomplete';
+    default:
+      return fallback;
+  }
+}
+
+function mergeCitationLists(
+  base: readonly NativeSourceCitation[] | undefined,
+  next: readonly NativeSourceCitation[] | undefined,
+): NativeSourceCitation[] | undefined {
+  const out: NativeSourceCitation[] = [];
+  const seen = new Set<string>();
+  for (const list of [base, next]) {
+    if (list === undefined) continue;
+    for (const citation of list) {
+      const key = `${citation.url ?? ''}\u0000${citation.title ?? ''}\u0000${citation.startIndex ?? ''}\u0000${citation.endIndex ?? ''}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(citation);
+    }
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function mergeStringIdLists(
+  base: readonly string[] | undefined,
+  next: readonly string[] | undefined,
+): string[] | undefined {
+  const out: string[] = [];
+  for (const list of [base, next]) {
+    if (list === undefined) continue;
+    for (const value of list) {
+      if (value.length > 0 && !out.includes(value)) out.push(value);
+    }
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function mergeNonNullRecords(base: RawObject | undefined, next: RawObject): RawObject {
+  const out: RawObject = base !== undefined ? { ...base } : {};
+  for (const [key, value] of Object.entries(next)) {
+    if (value !== undefined && value !== null) out[key] = value;
+  }
+  return out;
+}
+
+function imageMimeTypeFromFormat(rawFormat: unknown, data: Uint8Array): string {
+  const format = typeof rawFormat === 'string' ? rawFormat.toLowerCase() : undefined;
+  if (format === 'png') return 'image/png';
+  if (format === 'jpeg' || format === 'jpg') return 'image/jpeg';
+  if (format === 'webp') return 'image/webp';
+  if (data.length >= 4 && data[0] === 0x89 && data[1] === 0x50 && data[2] === 0x4e && data[3] === 0x47) return 'image/png';
+  if (data.length >= 3 && data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff) return 'image/jpeg';
+  if (
+    data.length >= 12 &&
+    data[0] === 0x52 && data[1] === 0x49 && data[2] === 0x46 && data[3] === 0x46 &&
+    data[8] === 0x57 && data[9] === 0x45 && data[10] === 0x42 && data[11] === 0x50
+  ) {
+    return 'image/webp';
+  }
+  return 'image/png';
+}
+
+function decodeImageResultBase64(rawResult: unknown): Uint8Array | undefined {
+  const result = nonEmptyString(rawResult)?.trim();
+  if (result === undefined || result.length === 0) return undefined;
+  const normalized = result.replaceAll('-', '+').replaceAll('_', '/');
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(normalized) || normalized.length % 4 === 1) return undefined;
+  const bytes = Buffer.from(normalized, 'base64');
+  if (bytes.byteLength === 0) return undefined;
+  if (bytes.toString('base64').replace(/=+$/, '') !== normalized.replace(/=+$/, '')) return undefined;
+  return new Uint8Array(bytes);
+}
 
 function contentPartsToInputItems(parts: ContentPart[], audioIn: boolean): unknown[] {
   const items: unknown[] = [];
@@ -828,17 +961,23 @@ function convertMessage(
     const flushPendingParts = (): void => {
       if (pendingParts.length === 0) return;
       if (role === 'assistant') {
-        result.push({
-          content: contentPartsToOutputItems(pendingParts),
-          role,
-          type: 'message',
-        });
+        const content = contentPartsToOutputItems(pendingParts);
+        if (content.length > 0) {
+          result.push({
+            content,
+            role,
+            type: 'message',
+          });
+        }
       } else {
-        result.push({
-          content: contentPartsToInputItems(pendingParts, audioIn),
-          role,
-          type: 'message',
-        });
+        const content = contentPartsToInputItems(pendingParts, audioIn);
+        if (content.length > 0) {
+          result.push({
+            content,
+            role,
+            type: 'message',
+          });
+        }
       }
       pendingParts.length = 0;
     };
@@ -1164,6 +1303,104 @@ function projectPersistedResponsesNativeOutput(
   return projected;
 }
 
+interface AssistantHistoryProjection {
+  readonly items: ResponseInputItem[];
+  readonly followUpImages: readonly string[];
+}
+
+function assistantImageUrls(message: Message): string[] {
+  const urls: string[] = [];
+  for (const part of message.content) {
+    if (part.type === 'image_url' && part.imageUrl.url.length > 0) urls.push(part.imageUrl.url);
+  }
+  return urls;
+}
+
+function stripAssistantOpaqueReasoningForCrossModel(message: Message): Message {
+  const content: ContentPart[] = [];
+  for (const part of message.content) {
+    if (part.type === 'text' && part.text.length > 0) {
+      content.push({ type: 'text', text: part.text });
+    }
+  }
+  return { ...message, content };
+}
+
+function cleanReplayAssistantItem(item: RawObject, committed: ToolCall | undefined): ResponseInputItem | undefined {
+  const type = readStringField(item, 'type');
+  if (type === 'function_call') {
+    if (committed === undefined) return undefined;
+    return {
+      arguments: committed.arguments ?? '{}',
+      call_id: committed.id,
+      name: committed.name,
+      type: 'function_call',
+    };
+  }
+  if (type === 'reasoning') {
+    const summaryItems: Array<{ type: 'summary_text'; text: string }> = [];
+    for (const rawSummary of readObjectArrayField(item, 'summary') ?? []) {
+      const text = readStringField(rawSummary, 'text');
+      if (text !== undefined && text.length > 0) summaryItems.push({ type: 'summary_text', text });
+    }
+    const encrypted = nonEmptyString(item['encrypted_content']);
+    if (summaryItems.length === 0 && encrypted === undefined) return undefined;
+    return { summary: summaryItems, type: 'reasoning', encrypted_content: encrypted };
+  }
+  if (type === 'message') {
+    const contentItems: Array<{ type: 'output_text'; text: string; annotations: unknown[] }> = [];
+    for (const rawContent of readObjectArrayField(item, 'content') ?? []) {
+      if (rawContent['type'] !== 'output_text') continue;
+      const text = readStringField(rawContent, 'text');
+      if (text !== undefined && text.length > 0) contentItems.push({ type: 'output_text', text, annotations: [] });
+    }
+    if (contentItems.length === 0) return undefined;
+    const phase = item['phase'];
+    return {
+      content: contentItems,
+      role: 'assistant',
+      type: 'message',
+      ...(phase === 'commentary' || phase === 'final_answer' ? { phase } : {}),
+    };
+  }
+  return undefined;
+}
+
+function projectUnifiedSameOriginReplayItems(
+  message: Message,
+  replayItems: readonly Readonly<Record<string, unknown>>[],
+): ResponseInputItem[] {
+  const items: ResponseInputItem[] = [];
+  let functionCallIndex = 0;
+  for (const raw of replayItems) {
+    const item = asRawObject(raw);
+    if (item === null) continue;
+    const type = readStringField(item, 'type');
+    if (type === undefined || type === 'image_generation_call') continue;
+    if (type === 'function_call') {
+      const clean = cleanReplayAssistantItem(item, message.toolCalls[functionCallIndex]);
+      functionCallIndex += 1;
+      if (clean !== undefined) items.push(clean);
+      continue;
+    }
+    if (type === 'reasoning' || type === 'message') {
+      const clean = cleanReplayAssistantItem(item, undefined);
+      if (clean !== undefined) items.push(clean);
+      continue;
+    }
+    if (type === 'web_search_call' || type === 'custom_tool_call') {
+      const hosted = projectHostedSearchCall(item);
+      if (hosted !== undefined) items.push(hosted);
+      continue;
+    }
+    if (isNativeServerToolItemType(type)) {
+      if (item['status'] !== undefined && item['status'] !== 'completed') continue;
+      items.push({ ...item });
+    }
+  }
+  return items;
+}
+
 function convertAssistantMessageForResponses(
   message: Message,
   modelName: string,
@@ -1171,10 +1408,71 @@ function convertAssistantMessageForResponses(
   audioIn: boolean,
   searchOrigin: string,
   nativeOutputOrigin: string = searchOrigin,
-): ResponseInputItem[] {
+  targetNativeOrigin: string = nativeOutputOrigin,
+  targetSupportsImageInput?: boolean,
+  summaryLimits?: NativeSummaryLimits,
+): AssistantHistoryProjection {
+  const followUpImages = targetSupportsImageInput !== false ? assistantImageUrls(message) : [];
+  const replay = message.native?.replay;
+  if (
+    message.role === 'assistant' &&
+    !message.partial &&
+    replay !== undefined &&
+    replay.protocol === 'openai_responses' &&
+    replay.origin === targetNativeOrigin &&
+    replay.contentDigest === computeNativeContentDigest(message) &&
+    Array.isArray(replay.items)
+  ) {
+    return {
+      items: projectUnifiedSameOriginReplayItems(message, replay.items),
+      followUpImages,
+    };
+  }
+  if (message.native !== undefined) {
+    const items = convertMessage(
+      stripAssistantOpaqueReasoningForCrossModel(message),
+      modelName,
+      toolMessageConversion,
+      audioIn,
+    );
+    const projectFactsNote =
+      replay === undefined ||
+      replay.protocol !== 'openai_responses' ||
+      splitNativeReplayOrigin(replay.origin).base === splitNativeReplayOrigin(targetNativeOrigin).base;
+    const factsNote = projectFactsNote
+      ? formatNativeFactsForCrossModelContext(readEffectiveMessageNativeFacts(message), summaryLimits)
+      : undefined;
+    if (factsNote !== undefined && factsNote.length > 0) {
+      let appended = false;
+      const nextItems: ResponseInputItem[] = [];
+      for (const item of items) {
+        if (!appended && item['type'] === 'message' && Array.isArray(item['content'])) {
+          nextItems.push({
+            ...item,
+            content: [...(item['content'] as unknown[]), { type: 'output_text', text: factsNote, annotations: [] }],
+          });
+          appended = true;
+        } else {
+          nextItems.push(item);
+        }
+      }
+      if (!appended) {
+        nextItems.unshift({
+          type: 'message',
+          role: 'assistant',
+          content: [{ type: 'output_text', text: factsNote, annotations: [] }],
+        });
+      }
+      return { items: nextItems, followUpImages };
+    }
+    return { items, followUpImages };
+  }
   const native = projectPersistedResponsesNativeOutput(message, searchOrigin, nativeOutputOrigin);
-  if (native !== undefined) return native;
-  return [...hostedSearchHistory(message, searchOrigin), ...convertMessage(message, modelName, toolMessageConversion, audioIn)];
+  if (native !== undefined) return { items: native, followUpImages };
+  return {
+    items: [...hostedSearchHistory(message, searchOrigin), ...convertMessage(message, modelName, toolMessageConversion, audioIn)],
+    followUpImages,
+  };
 }
 
 function projectRepresentableResponseOutput(output: readonly unknown[], model: string, toolConversion: ToolMessageConversion, audioIn: boolean): ResponsesOutputProjection | undefined {
@@ -1271,11 +1569,26 @@ function convertHistoryMessages(
   audioIn: boolean,
   searchOrigin: string,
   nativeOutputOrigin: string = searchOrigin,
+  targetNativeOrigin: string = nativeOutputOrigin,
+  targetSupportsImageInput?: boolean,
+  summaryLimits?: NativeSummaryLimits,
 ): unknown[] {
   const input: unknown[] = [];
   const pendingToolResultMedia: unknown[] = [];
+  const pendingAssistantImages: string[] = [];
 
   const flushPendingMedia = (): void => {
+    if (pendingAssistantImages.length > 0) {
+      input.push({
+        type: 'message',
+        role: 'user',
+        content: [
+          { type: 'input_text', text: ASSISTANT_IMAGE_PROJECTION_TEXT },
+          ...pendingAssistantImages.map((url) => ({ type: 'input_image', detail: 'auto', image_url: url })),
+        ],
+      });
+      pendingAssistantImages.length = 0;
+    }
     if (pendingToolResultMedia.length === 0) return;
     input.push({
       type: 'message',
@@ -1291,7 +1604,19 @@ function convertHistoryMessages(
       flushPendingMedia();
     }
     if (msg.role === 'assistant') {
-      input.push(...convertAssistantMessageForResponses(msg, modelName, toolMessageConversion, audioIn, searchOrigin, nativeOutputOrigin));
+      const converted = convertAssistantMessageForResponses(
+        msg,
+        modelName,
+        toolMessageConversion,
+        audioIn,
+        searchOrigin,
+        nativeOutputOrigin,
+        targetNativeOrigin,
+        targetSupportsImageInput,
+        summaryLimits,
+      );
+      input.push(...converted.items);
+      pendingAssistantImages.push(...converted.followUpImages);
     } else {
       input.push(...convertMessage(msg, modelName, toolMessageConversion, audioIn));
     }
@@ -1316,6 +1641,72 @@ function convertHistoryMessages(
   return input;
 }
 
+interface OpenAIResponsesStreamOptions {
+  readonly observedReplayScope?: string;
+  readonly replayScopeProvider?: () => string | undefined;
+  readonly baseNativeOrigin?: string;
+  readonly requestReplayScope?: string;
+  readonly onNativeActivity?: () => void;
+}
+
+function splitNativeReplayOrigin(origin: string): { base: string; scope?: string } {
+  const idx = origin.indexOf('\0scope:');
+  if (idx === -1) return { base: origin };
+  const scope = origin.slice(idx + '\0scope:'.length);
+  return { base: origin.slice(0, idx), ...(scope.length > 0 ? { scope } : {}) };
+}
+
+function parseNativeOriginTuple(base: string): readonly string[] | undefined {
+  try {
+    const parsed: unknown = JSON.parse(base);
+    if (Array.isArray(parsed) && parsed.length >= 5 && parsed.every((entry) => typeof entry === 'string')) {
+      return parsed;
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+function resolveNativeBaseOrigin(options: {
+  readonly nativeReplayOrigin?: string;
+  readonly authPrincipal: string;
+  readonly fallbackOrigin: string;
+}): { baseNativeOrigin: string; embeddedReplayScope?: string } {
+  const authPrincipal = options.authPrincipal;
+  const hasAuthPrincipal = authPrincipal.length > 0 && authPrincipal !== 'anonymous';
+  if (options.nativeReplayOrigin !== undefined) {
+    const { base, scope } = splitNativeReplayOrigin(options.nativeReplayOrigin);
+    const tuple = parseNativeOriginTuple(base);
+    if (tuple !== undefined && tuple.length >= 6) {
+      if (hasAuthPrincipal && tuple[5] !== authPrincipal) {
+        return {
+          baseNativeOrigin: JSON.stringify([...tuple.slice(0, 5), authPrincipal]),
+          ...(scope !== undefined ? { embeddedReplayScope: scope } : {}),
+        };
+      }
+      return { baseNativeOrigin: base, ...(scope !== undefined ? { embeddedReplayScope: scope } : {}) };
+    }
+    if (tuple !== undefined && tuple.length === 5 && hasAuthPrincipal) {
+      return {
+        baseNativeOrigin: JSON.stringify([...tuple, authPrincipal]),
+        ...(scope !== undefined ? { embeddedReplayScope: scope } : {}),
+      };
+    }
+    if (base.length > 0) {
+      return { baseNativeOrigin: base, ...(scope !== undefined ? { embeddedReplayScope: scope } : {}) };
+    }
+  }
+  return { baseNativeOrigin: options.fallbackOrigin };
+}
+
+interface NativeImageRecord {
+  item: RawObject;
+  readonly itemId?: string;
+  readonly outputIndex?: number;
+  materializedFileId?: string;
+}
+
 export class OpenAIResponsesStreamedMessage implements StreamedMessage {
   private _id: string | null = null;
   private _usage: TokenUsage | null = null;
@@ -1333,8 +1724,43 @@ export class OpenAIResponsesStreamedMessage implements StreamedMessage {
   private _canonicalToolCallOrder: (string | number)[] | undefined;
   private readonly _doneOutputItems: Array<{ readonly order: number; readonly item: RawObject }> = [];
   private _cancelled = false;
+  private _observedReplayScope: string | undefined;
+  private _hasNativeArtifacts = false;
+  private _nativeFinalized = false;
+  private readonly _replayScopeProvider?: () => string | undefined;
+  private readonly _baseNativeOrigin?: string;
+  private readonly _requestReplayScope?: string;
+  private _sawNativeToolItem = false;
+  private readonly _onNativeActivity?: () => void;
+  private _onIdleActivity?: () => void;
+  private readonly _factByKey = new Map<string, NativeFact>();
+  private readonly _imageRecords = new Map<string, NativeImageRecord>();
+  private readonly _replaySourceItems = new Map<string, { item: RawObject; order: number; imageKey?: string }>();
+  private readonly _webCitations: NativeSourceCitation[] = [];
+  private readonly _fileCitations: NativeSourceCitation[] = [];
+  private readonly _seenWebCitationKeys = new Set<string>();
+  private readonly _seenFileCitationKeys = new Set<string>();
+  private _replayOrderCounter = 0;
 
   get hostedToolExecuted(): boolean { return this._hostedToolExecuted; }
+
+  get serverToolUsage(): NativeServerToolUsage | undefined {
+    return serverToolUsageFromFacts(this._buildFacts());
+  }
+
+  get observedReplayScope(): string | undefined {
+    const latest = this._replayScopeProvider?.();
+    if (latest !== undefined) this._observedReplayScope = latest;
+    return this._observedReplayScope;
+  }
+
+  get hasNativeArtifacts(): boolean {
+    return this._hasNativeArtifacts;
+  }
+
+  setIdleActivityCallback(onActivity: () => void): void {
+    this._onIdleActivity = onActivity;
+  }
 
   get canonicalToolCallOrder(): readonly (string | number)[] | undefined {
     return this._canonicalToolCallOrder;
@@ -1367,13 +1793,94 @@ export class OpenAIResponsesStreamedMessage implements StreamedMessage {
     private readonly _searchOrigin?: string,
     private readonly _discardMessage?: () => void,
     private readonly _nativeOutputOrigin?: string,
+    streamOptions?: OpenAIResponsesStreamOptions,
   ) {
+    this._observedReplayScope = streamOptions?.observedReplayScope;
+    this._replayScopeProvider = streamOptions?.replayScopeProvider;
+    this._baseNativeOrigin = streamOptions?.baseNativeOrigin;
+    this._requestReplayScope = streamOptions?.requestReplayScope;
+    this._onNativeActivity = streamOptions?.onNativeActivity;
     if (isStream) {
       this._controller = (response as { controller?: AbortController }).controller;
       this._diagnostics = createStreamDiagnostics();
       this._iter = this._convertStreamResponse(response as AsyncIterable<RawObject>);
     } else {
       this._iter = this._convertNonStreamResponse(response as RawObject);
+    }
+  }
+
+  async finalizeNativeOutput(
+    message: Message,
+    options?: {
+      readonly materializeMedia?: NativeMediaMaterializer;
+      readonly signal?: AbortSignal;
+      readonly onPart?: (part: StreamedMessagePart) => void | Promise<void>;
+    },
+  ): Promise<void> {
+    if (this._nativeFinalized) return;
+    this._nativeFinalized = true;
+    for (const record of this._imageRecords.values()) {
+      this._hostedToolExecuted = true;
+      if (readStringField(record.item, 'status') === 'failed') continue;
+      const data = decodeImageResultBase64(record.item['result']);
+      if (data === undefined) continue;
+      const mimeType = imageMimeTypeFromFormat(record.item['output_format'], data);
+      const ext = mimeType === 'image/jpeg' ? 'jpg' : mimeType === 'image/webp' ? 'webp' : 'png';
+      const baseName = (record.itemId ?? 'native-image').replaceAll(/[^a-zA-Z0-9_-]/g, '_');
+      const name = `${baseName}.${ext}`;
+      this._notifyIdleActivity();
+      if (options?.materializeMedia !== undefined) {
+        let materialized: NativeMaterializedImage;
+        try {
+          materialized = await options.materializeMedia({
+            data,
+            mimeType,
+            name,
+            providerItemId: record.itemId,
+            signal: options.signal,
+          });
+        } catch (error) {
+          noteConfirmedRequestExecution(error);
+          attachErrorDetails(error, { server_tool_executed: true });
+          throw error;
+        }
+        record.materializedFileId = materialized.fileId;
+        const imagePart: ImageURLPart = {
+          type: 'image_url',
+          imageUrl: {
+            url: materialized.url,
+            id: materialized.fileId,
+            name: materialized.name,
+            mimeType: materialized.mimeType,
+            size: materialized.size,
+            attachment: {
+              fileId: materialized.fileId,
+              mimeType: materialized.mimeType,
+              size: materialized.size,
+              name: materialized.name,
+            },
+          },
+        };
+        message.content.push(imagePart);
+        this._hasNativeArtifacts = true;
+        await options.onPart?.(imagePart);
+      } else {
+        const imagePart: ImageURLPart = {
+          type: 'image_url',
+          imageUrl: {
+            url: `data:${mimeType};base64,${Buffer.from(data).toString('base64')}`,
+            name,
+            mimeType,
+            size: data.byteLength,
+          },
+        };
+        message.content.push(imagePart);
+        this._hasNativeArtifacts = true;
+        await options?.onPart?.(imagePart);
+      }
+    }
+    if (this._buildFacts().some((fact) => fact.status === 'completed')) {
+      this._hasNativeArtifacts = true;
     }
   }
 
@@ -1394,7 +1901,390 @@ export class OpenAIResponsesStreamedMessage implements StreamedMessage {
         message.responsesNativeOutput = { origin: nativeOrigin, items: nativeItems };
       }
     }
+    const facts = this._buildFacts();
+    if (facts.length > 0 || this._sawNativeToolItem) {
+      const replayItems = this._buildReplayItems(message);
+      const baseOrigin = this._baseNativeOrigin ?? nativeOrigin ?? '';
+      const canAttachReplay =
+        this._completedNormally && !this._continuationBlocked && replayItems.length > 0 && baseOrigin.length > 0;
+      const replay: MessageNativeReplay | undefined = canAttachReplay
+        ? {
+            protocol: 'openai_responses',
+            origin: formatNativeReplayOrigin(baseOrigin, this.observedReplayScope ?? this._requestReplayScope),
+            contentDigest: computeNativeContentDigest(message),
+            items: replayItems,
+          }
+        : undefined;
+      message.native = replay !== undefined ? { facts, replay } : { facts };
+    }
     if (this._id !== null) this._commitMessage?.(this._id, message);
+  }
+
+  private _notifyIdleActivity(): void {
+    this._onIdleActivity?.();
+    this._onNativeActivity?.();
+  }
+
+  private _upsertFact(key: string, next: NativeFact): void {
+    const prev = this._factByKey.get(key);
+    if (prev === undefined) {
+      this._factByKey.set(key, next);
+      return;
+    }
+    const sources = mergeCitationLists(prev.sources, next.sources);
+    const fileIds = mergeStringIdLists(prev.fileIds, next.fileIds);
+    const prevCe = prev.codeExecution;
+    const nextCe = next.codeExecution;
+    let codeExecution: NativeFact['codeExecution'];
+    if (prevCe !== undefined || nextCe !== undefined) {
+      const language = nextCe?.language ?? prevCe?.language;
+      const code = nonEmptyString(nextCe?.code) ?? nonEmptyString(prevCe?.code);
+      const stdout = nonEmptyString(nextCe?.stdout) ?? nonEmptyString(prevCe?.stdout);
+      const stderr = nonEmptyString(nextCe?.stderr) ?? nonEmptyString(prevCe?.stderr);
+      const outcome = nextCe?.outcome ?? prevCe?.outcome;
+      codeExecution = {
+        ...(language !== undefined ? { language } : {}),
+        ...(code !== undefined ? { code } : {}),
+        ...(stdout !== undefined ? { stdout } : {}),
+        ...(stderr !== undefined ? { stderr } : {}),
+        ...(outcome !== undefined ? { outcome } : {}),
+      };
+    }
+    const query = nonEmptyString(next.query) ?? nonEmptyString(prev.query);
+    const queries = next.queries !== undefined && next.queries.length > 0 ? next.queries : prev.queries;
+    const summary = nonEmptyString(next.summary) ?? nonEmptyString(prev.summary);
+    this._factByKey.set(key, {
+      id: next.id ?? prev.id,
+      protocol: 'openai_responses',
+      category: next.category,
+      toolName: next.toolName,
+      status: next.status === 'in_progress' && prev.status === 'completed' ? prev.status : next.status,
+      ...(query !== undefined ? { query } : {}),
+      ...(queries !== undefined && queries.length > 0 ? { queries } : {}),
+      ...(sources !== undefined ? { sources } : {}),
+      ...(fileIds !== undefined ? { fileIds } : {}),
+      ...(codeExecution !== undefined ? { codeExecution } : {}),
+      ...(summary !== undefined ? { summary } : {}),
+    });
+  }
+
+  private _buildFacts(): NativeFact[] {
+    const extraImageFileIds = new Map<string, string>();
+    for (const [imageKey, record] of this._imageRecords) {
+      if (record.materializedFileId !== undefined) extraImageFileIds.set(`img:${imageKey}`, record.materializedFileId);
+    }
+    const facts: NativeFact[] = [];
+    for (const [key, fact] of this._factByKey) {
+      const extraFileId = extraImageFileIds.get(key);
+      if (extraFileId !== undefined) {
+        const fileIds = mergeStringIdLists(fact.fileIds, [extraFileId]);
+        facts.push({ ...fact, ...(fileIds !== undefined ? { fileIds } : {}) });
+      } else {
+        facts.push(fact);
+      }
+    }
+    if (this._webCitations.length > 0) {
+      const webIndex = facts.findIndex((fact) => fact.category === 'web');
+      if (webIndex >= 0) {
+        const existing = facts[webIndex]!;
+        const sources = mergeCitationLists(existing.sources, this._webCitations);
+        facts[webIndex] = { ...existing, ...(sources !== undefined ? { sources } : {}) };
+      } else {
+        facts.push({
+          protocol: 'openai_responses',
+          category: 'web',
+          toolName: 'web_search',
+          status: 'completed',
+          sources: this._webCitations,
+        });
+      }
+    }
+    if (this._fileCitations.length > 0) {
+      const fileIndex = facts.findIndex((fact) => fact.category === 'files');
+      if (fileIndex >= 0) {
+        const existing = facts[fileIndex]!;
+        const sources = mergeCitationLists(existing.sources, this._fileCitations);
+        facts[fileIndex] = { ...existing, ...(sources !== undefined ? { sources } : {}) };
+      } else {
+        facts.push({
+          protocol: 'openai_responses',
+          category: 'files',
+          toolName: 'file_search',
+          status: 'completed',
+          sources: this._fileCitations,
+        });
+      }
+    }
+    return facts;
+  }
+
+  private _buildReplayItems(message: Message): Readonly<Record<string, unknown>>[] {
+    const entries = Array.from(this._replaySourceItems.values()).toSorted((a, b) => a.order - b.order);
+    const items: Readonly<Record<string, unknown>>[] = [];
+    let functionCallIndex = 0;
+    for (const entry of entries) {
+      const item = entry.item;
+      const type = readStringField(item, 'type');
+      if (type === undefined) continue;
+      if (type === 'image_generation_call') {
+        const fileId = entry.imageKey !== undefined ? this._imageRecords.get(entry.imageKey)?.materializedFileId : undefined;
+        items.push({
+          ...item,
+          result: undefined,
+          ...(fileId !== undefined ? { kiki_file_id: fileId } : {}),
+        });
+        continue;
+      }
+      if (type === 'function_call') {
+        const clean = cleanReplayAssistantItem(item, message.toolCalls[functionCallIndex]);
+        functionCallIndex += 1;
+        if (clean !== undefined) items.push(clean);
+        continue;
+      }
+      if (type === 'reasoning' || type === 'message') {
+        const clean = cleanReplayAssistantItem(item, undefined);
+        if (clean !== undefined) items.push(clean);
+        continue;
+      }
+      if (type === 'web_search_call' || type === 'custom_tool_call') {
+        const hosted = projectHostedSearchCall(item);
+        if (hosted !== undefined) items.push(hosted);
+        continue;
+      }
+      if (isNativeServerToolItemType(type)) {
+        if (item['status'] !== undefined && item['status'] !== 'completed') continue;
+        items.push({ ...item });
+      }
+    }
+    return items;
+  }
+
+  private _collectAnnotations(annotations: readonly RawObject[]): void {
+    for (const ann of annotations) {
+      const kind = readStringField(ann, 'type');
+      const startIndex = nonNegativeNumber(ann['start_index'] ?? ann['startIndex']);
+      const endIndex = nonNegativeNumber(ann['end_index'] ?? ann['endIndex']);
+      const title = readStringField(ann, 'title') ?? readStringField(ann, 'filename');
+      if (kind === 'url_citation') {
+        const url = nonEmptyString(ann['url']);
+        if (url === undefined) continue;
+        const citation: NativeSourceCitation = {
+          url,
+          ...(title !== undefined ? { title } : {}),
+          ...(startIndex !== undefined ? { startIndex } : {}),
+          ...(endIndex !== undefined ? { endIndex } : {}),
+        };
+        const key = `${url}\u0000${citation.title ?? ''}\u0000${startIndex ?? ''}\u0000${endIndex ?? ''}`;
+        if (this._seenWebCitationKeys.has(key)) continue;
+        this._seenWebCitationKeys.add(key);
+        this._webCitations.push(citation);
+      } else if (kind === 'file_citation' || kind === 'container_file_citation') {
+        const fileId = nonEmptyString(ann['file_id']);
+        const url = nonEmptyString(ann['url']);
+        const citationTitle = title ?? fileId;
+        if (citationTitle === undefined && url === undefined) continue;
+        const citation: NativeSourceCitation = {
+          ...(url !== undefined ? { url } : {}),
+          ...(citationTitle !== undefined ? { title: citationTitle } : {}),
+          ...(startIndex !== undefined ? { startIndex } : {}),
+          ...(endIndex !== undefined ? { endIndex } : {}),
+        };
+        const key = `${url ?? ''}\u0000${citationTitle ?? ''}\u0000${startIndex ?? ''}\u0000${endIndex ?? ''}`;
+        if (this._seenFileCitationKeys.has(key)) continue;
+        this._seenFileCitationKeys.add(key);
+        this._fileCitations.push(citation);
+      }
+    }
+  }
+
+  private _recordNativeItem(item: RawObject, outputIndex?: number, finalized = false): void {
+    const type = readStringField(item, 'type');
+    if (type === undefined) return;
+
+    if (type === 'message') {
+      for (const part of readObjectArrayField(item, 'content') ?? []) {
+        if (part['type'] === 'output_text') this._collectAnnotations(readObjectArrayField(part, 'annotations') ?? []);
+      }
+    }
+
+    const order = outputIndex ?? this._replayOrderCounter++;
+    if (outputIndex !== undefined) this._replayOrderCounter = Math.max(this._replayOrderCounter, outputIndex + 1);
+    const id = nonEmptyString(item['id']);
+
+    if (!isNativeServerToolItemType(type)) {
+      if (type === 'reasoning' || type === 'message' || type === 'function_call') {
+        const replayKey =
+          type === 'function_call'
+            ? `fc:${nonEmptyString(item['call_id']) ?? String(order)}`
+            : `${type}:${id ?? String(order)}`;
+        const prev = this._replaySourceItems.get(replayKey);
+        this._replaySourceItems.set(replayKey, {
+          item: mergeNonNullRecords(prev?.item, item),
+          order: prev?.order ?? order,
+        });
+      }
+      return;
+    }
+
+    this._hostedToolExecuted = true;
+    this._sawNativeToolItem = true;
+
+    if (type === 'image_generation_call') {
+      const itemId = id;
+      const imageKey = itemId !== undefined ? `id:${itemId}` : `idx:${outputIndex ?? order}`;
+      const prevRecord = this._imageRecords.get(imageKey);
+      const mergedItem = mergeNonNullRecords(prevRecord?.item, item);
+      this._imageRecords.set(imageKey, {
+        item: mergedItem,
+        ...(itemId !== undefined ? { itemId } : {}),
+        ...(outputIndex !== undefined ? { outputIndex } : prevRecord?.outputIndex !== undefined ? { outputIndex: prevRecord.outputIndex } : {}),
+        ...(prevRecord?.materializedFileId !== undefined ? { materializedFileId: prevRecord.materializedFileId } : {}),
+      });
+      const summary = nonEmptyString(mergedItem['revised_prompt']);
+      const hasImageResult =
+        decodeImageResultBase64(mergedItem['result']) !== undefined || prevRecord?.materializedFileId !== undefined;
+      const normalizedStatus = normalizeNativeFactStatus(
+        mergedItem['status'],
+        finalized ? (hasImageResult ? 'completed' : 'failed') : 'in_progress',
+      );
+      const status: NativeFactStatus = normalizedStatus === 'completed' && !hasImageResult ? 'failed' : normalizedStatus;
+      this._upsertFact(`img:${imageKey}`, {
+        ...(itemId !== undefined ? { id: itemId } : {}),
+        protocol: 'openai_responses',
+        category: 'media',
+        toolName: 'image_generation',
+        status,
+        ...(summary !== undefined ? { summary } : {}),
+      });
+      const prevReplayImage = this._replaySourceItems.get(`img:${imageKey}`);
+      this._replaySourceItems.set(`img:${imageKey}`, { item: mergedItem, order: prevReplayImage?.order ?? order, imageKey });
+      return;
+    }
+
+    let fact: NativeFact;
+    let key: string;
+    if (type === 'web_search_call') {
+      const action = readObjectField(item, 'action');
+      const query = action !== undefined ? nonEmptyString(action['query']) ?? nonEmptyString(action['pattern']) : undefined;
+      const queries = action !== undefined ? stringList(action['queries']) : undefined;
+      const sources: NativeSourceCitation[] = [];
+      const rawSources = action !== undefined && Array.isArray(action['sources']) ? action['sources'] : [];
+      for (const rawSource of rawSources) {
+        const sourceObj = asRawObject(rawSource);
+        const url = sourceObj !== null ? nonEmptyString(sourceObj['url']) : nonEmptyString(rawSource);
+        const title = sourceObj !== null ? nonEmptyString(sourceObj['title']) : undefined;
+        if (url !== undefined) sources.push({ url, ...(title !== undefined ? { title } : {}) });
+      }
+      const actionUrl = action !== undefined ? nonEmptyString(action['url']) : undefined;
+      if (actionUrl !== undefined) sources.push({ url: actionUrl });
+      const mergedSources = mergeCitationLists(undefined, sources);
+      fact = {
+        ...(id !== undefined ? { id } : {}),
+        protocol: 'openai_responses',
+        category: 'web',
+        toolName: 'web_search',
+        status: normalizeNativeFactStatus(item['status'], finalized ? 'completed' : 'in_progress'),
+        ...(query !== undefined ? { query } : {}),
+        ...(queries !== undefined ? { queries } : {}),
+        ...(mergedSources !== undefined ? { sources: mergedSources } : {}),
+      };
+      key = `web:${id ?? `idx:${order}`}`;
+    } else if (type === 'custom_tool_call') {
+      const name = nonEmptyString(item['name']) ?? 'custom_tool';
+      const customId = nonEmptyString(item['call_id']) ?? id;
+      const inputText = nonEmptyString(item['input']);
+      fact = {
+        ...(customId !== undefined ? { id: customId } : {}),
+        protocol: 'openai_responses',
+        category: name.startsWith('x_') ? 'web' : 'custom',
+        toolName: name,
+        status: normalizeNativeFactStatus(item['status'], 'completed'),
+        ...(inputText !== undefined ? { query: inputText } : {}),
+      };
+      key = `custom:${customId ?? `idx:${order}`}`;
+    } else if (type === 'code_interpreter_call') {
+      const code = nonEmptyString(item['code']);
+      const stdoutLogs: string[] = [];
+      const stderrLogs: string[] = [];
+      const sources: NativeSourceCitation[] = [];
+      const fileIds: string[] = [];
+      for (const output of readObjectArrayField(item, 'outputs') ?? []) {
+        const logs = nonEmptyString(output['logs']) ?? nonEmptyString(output['stdout']);
+        if (logs !== undefined) stdoutLogs.push(logs);
+        const stderr = nonEmptyString(output['stderr']);
+        if (stderr !== undefined) stderrLogs.push(stderr);
+        const url = nonEmptyString(output['url']);
+        if (url !== undefined) sources.push({ url });
+        const outputFileId = nonEmptyString(output['file_id']);
+        if (outputFileId !== undefined) fileIds.push(outputFileId);
+      }
+      const status = normalizeNativeFactStatus(item['status'], finalized ? 'completed' : 'in_progress');
+      fact = {
+        ...(id !== undefined ? { id } : {}),
+        protocol: 'openai_responses',
+        category: 'code',
+        toolName: 'code_interpreter',
+        status,
+        codeExecution: {
+          ...(code !== undefined ? { code } : {}),
+          ...(stdoutLogs.length > 0 ? { stdout: stdoutLogs.join('\n') } : {}),
+          ...(stderrLogs.length > 0 ? { stderr: stderrLogs.join('\n') } : {}),
+          outcome: status,
+        },
+      };
+      const mergedSources = mergeCitationLists(undefined, sources);
+      if (mergedSources !== undefined) fact = { ...fact, sources: mergedSources };
+      if (fileIds.length > 0) fact = { ...fact, fileIds };
+      key = `ci:${id ?? `idx:${order}`}`;
+    } else if (type === 'file_search_call') {
+      const query = nonEmptyString(item['query']);
+      const queries = stringList(item['queries']);
+      fact = {
+        ...(id !== undefined ? { id } : {}),
+        protocol: 'openai_responses',
+        category: 'files',
+        toolName: 'file_search',
+        status: normalizeNativeFactStatus(item['status'], finalized ? 'completed' : 'in_progress'),
+        ...(query !== undefined ? { query } : {}),
+        ...(queries !== undefined ? { queries } : {}),
+      };
+      key = `fs:${id ?? `idx:${order}`}`;
+    } else if (type === 'mcp_call') {
+      const name = nonEmptyString(item['name']) ?? 'mcp';
+      const query = nonEmptyString(item['arguments']);
+      const summary = nonEmptyString(item['error']) ?? nonEmptyString(item['server_label']);
+      fact = {
+        ...(id !== undefined ? { id } : {}),
+        protocol: 'openai_responses',
+        category: 'mcp',
+        toolName: name,
+        status: normalizeNativeFactStatus(item['status'], finalized ? 'completed' : 'in_progress'),
+        ...(query !== undefined ? { query } : {}),
+        ...(summary !== undefined ? { summary } : {}),
+      };
+      key = `mcp:${id ?? `idx:${order}`}`;
+    } else {
+      const callId = nonEmptyString(item['call_id']) ?? id;
+      const name = nonEmptyString(item['name']) ?? type;
+      const query = nonEmptyString(item['query']) ?? nonEmptyString(item['input']);
+      fact = {
+        ...(callId !== undefined ? { id: callId } : {}),
+        protocol: 'openai_responses',
+        category: 'custom',
+        toolName: name,
+        status: normalizeNativeFactStatus(item['status'], finalized ? 'completed' : 'in_progress'),
+        ...(query !== undefined ? { query } : {}),
+      };
+      key = `other:${type}:${callId ?? `idx:${order}`}`;
+    }
+
+    this._upsertFact(key, fact);
+    const replayKey = `${type}:${nonEmptyString(item['id']) ?? String(order)}`;
+    const prevReplay = this._replaySourceItems.get(replayKey);
+    this._replaySourceItems.set(replayKey, {
+      item: mergeNonNullRecords(prevReplay?.item, item),
+      order: prevReplay?.order ?? order,
+    });
   }
 
   get id(): string | null {
@@ -1469,26 +2359,29 @@ export class OpenAIResponsesStreamedMessage implements StreamedMessage {
     this._finishReason = normalized.finishReason;
     this._rawFinishReason = normalized.rawFinishReason;
     const output = readObjectArrayField(response, 'output');
-    for (const item of output ?? []) this._observeOutputItem(item, true);
+    for (const [index, item] of (output ?? []).entries()) this._observeOutputItem(item, true, index);
     this._completedNormally = status === 'completed' && incomplete === undefined &&
       readObjectField(response, 'error') === undefined && output !== undefined;
   }
 
-  private _observeOutputItem(item: RawObject, finalized = false): void {
+  private _observeOutputItem(item: RawObject, finalized = false, outputIndex?: number): void {
+    const itemType = String(item['type']);
+    const nativeToolItem = isNativeServerToolItemType(itemType);
     const hosted = isHostedSearchCall(item);
-    if (hosted) {
+    if (hosted || nativeToolItem) {
       this._hostedToolExecuted = true;
-      if (finalized) {
+      if (hosted && finalized) {
         const call = projectHostedSearchCall(item);
         if (call !== undefined) this._hostedCalls.set(call.type === 'web_search_call' ? `web:${call.id}` : `x:${call.call_id}`, call);
       }
     }
-    this._observedOutput ||= !['message', 'reasoning'].includes(String(item['type'])) ||
+    this._recordNativeItem(item, outputIndex, finalized);
+    this._observedOutput ||= !['message', 'reasoning'].includes(itemType) ||
       (readStringField(item, 'encrypted_content')?.length ?? 0) > 0 ||
       (readObjectArrayField(item, 'content') ?? []).some(part =>
         (readStringField(part, 'text')?.length ?? 0) > 0 || (readStringField(part, 'refusal')?.length ?? 0) > 0) ||
       (readObjectArrayField(item, 'summary') ?? []).some(part => (readStringField(part, 'text')?.length ?? 0) > 0);
-    if (item['status'] === 'incomplete' || (!hosted && !['message', 'reasoning', 'function_call'].includes(String(item['type'])))) {
+    if (item['status'] === 'incomplete' || (!hosted && !nativeToolItem && !['message', 'reasoning', 'function_call'].includes(itemType))) {
       this._continuationBlocked = true;
     }
     if ((readObjectArrayField(item, 'content') ?? []).some(part => part['type'] === 'refusal' && (readStringField(part, 'refusal')?.length ?? 0) > 0)) {
@@ -1497,9 +2390,21 @@ export class OpenAIResponsesStreamedMessage implements StreamedMessage {
   }
 
   private _observeStreamOutput(type: string, event: RawObject): void {
-    if (type.startsWith('response.web_search_call.') || type.startsWith('response.custom_tool_call')) {
+    if (
+      type.startsWith('response.web_search_call.') ||
+      type.startsWith('response.image_generation_call.') ||
+      type.startsWith('response.code_interpreter_call') ||
+      type.startsWith('response.file_search_call.') ||
+      type.startsWith('response.mcp_call.') ||
+      type.startsWith('response.custom_tool_call')
+    ) {
       this._hostedToolExecuted = true;
       this._observedOutput = true;
+      return;
+    }
+    if (type === 'response.output_text.annotation.added') {
+      const annotation = asRawObject(event['annotation']);
+      if (annotation !== null) this._collectAnnotations([annotation]);
       return;
     }
     switch (type) {
@@ -1530,9 +2435,11 @@ export class OpenAIResponsesStreamedMessage implements StreamedMessage {
         this._observedOutput = true;
         break;
       case 'response.created':
-      case 'response.in_progress':
-        for (const item of readObjectArrayField(readObjectField(event, 'response') ?? {}, 'output') ?? []) this._observeOutputItem(item);
+      case 'response.in_progress': {
+        const output = readObjectArrayField(readObjectField(event, 'response') ?? {}, 'output') ?? [];
+        for (const [index, item] of output.entries()) this._observeOutputItem(item, false, index);
         break;
+      }
     }
   }
 
@@ -1780,6 +2687,7 @@ export class OpenAIResponsesStreamedMessage implements StreamedMessage {
           failResponsesDecode('stream event.type', 'must be a string.');
         }
 
+        this._notifyIdleActivity();
         this._observeStreamOutput(type, chunk);
         switch (type) {
           case 'response.output_text.delta': {
@@ -1824,9 +2732,10 @@ export class OpenAIResponsesStreamedMessage implements StreamedMessage {
             break;
           }
           case 'response.output_item.added': {
-            this._observeOutputItem(requireObjectField(chunk, 'item', type));
-            const item = readResponseOutputItem(chunk['item'], `${type}.item`);
+            const addedRawItem = requireObjectField(chunk, 'item', type);
             const outputIndex = readNumberField(chunk, 'output_index');
+            this._observeOutputItem(addedRawItem, false, outputIndex);
+            const item = readResponseOutputItem(addedRawItem, `${type}.item`);
             yield* yieldFinalMessageText(item, outputIndex);
             if (item.type === 'function_call') {
               const name = requireFunctionCallName(item);
@@ -1851,9 +2760,9 @@ export class OpenAIResponsesStreamedMessage implements StreamedMessage {
           }
           case 'response.output_item.done': {
             const rawDoneItem = requireObjectField(chunk, 'item', type);
-            this._observeOutputItem(rawDoneItem, true);
-            const item = readResponseOutputItem(rawDoneItem, `${type}.item`);
             const outputIndex = readNumberField(chunk, 'output_index');
+            this._observeOutputItem(rawDoneItem, true, outputIndex);
+            const item = readResponseOutputItem(rawDoneItem, `${type}.item`);
             this._doneOutputItems.push({ order: outputIndex ?? this._doneOutputItems.length, item: rawDoneItem });
             yield* yieldFinalMessageText(item, outputIndex);
             if (item.type === 'reasoning') {
@@ -2171,7 +3080,7 @@ export class OpenAIResponsesStreamedMessage implements StreamedMessage {
             const usage = readObjectField(responseObject, 'usage');
             if (usage !== undefined) this._extractUsage(usage);
             const output = readObjectArrayField(responseObject, 'output') ?? [];
-            for (const item of output) this._observeOutputItem(item);
+            for (const [index, item] of output.entries()) this._observeOutputItem(item, false, index);
             const error = readResponsesFailedResponseError(responseObject);
             const failure = error === undefined
               ? attachErrorDetails(new ChatProviderError(
@@ -2206,7 +3115,10 @@ export class OpenAIResponsesStreamedMessage implements StreamedMessage {
       const failure = attachStreamDiagnostics(withTransportRetryDenial(converted, error), diagnostics);
       attachErrorDetails(failure, { responsesTransport: this._transportDiagnostics() });
       if (this._observedOutput) noteExecutedRequestDelivery(failure);
-      if (this._hostedToolExecuted) noteConfirmedRequestExecution(failure);
+      if (this._hostedToolExecuted) {
+        noteConfirmedRequestExecution(failure);
+        attachErrorDetails(failure, { server_tool_executed: true });
+      }
       if (this._continuationBlocked) attachErrorDetails(failure, { retry: false });
       throw failure;
     } finally {
@@ -2235,6 +3147,7 @@ export class OpenAIResponsesChatProvider implements ChatProvider {
   private readonly _httpClient: unknown;
   private readonly _clientFactory: ((auth: ProviderRequestAuth) => OpenAI) | undefined;
   private readonly _convertErrorHook: ((error: unknown) => ChatProviderError | undefined) | undefined;
+  private readonly _wsConnectionReplayScopes = new WeakMap<ResponsesRequestTransport, string>();
 
   constructor(options: OpenAIResponsesOptions) {
     const apiKey = options.apiKey ?? process.env['OPENAI_API_KEY'];
@@ -2351,7 +3264,12 @@ export class OpenAIResponsesChatProvider implements ChatProvider {
 
     let transportDiagnostics = sseTransportDiagnostics;
     try {
-      const auth = mergeProviderRequestAuth(options?.auth, options?.headers);
+      const nativeTools = asNativeToolRequestPlan(options?.nativeTools);
+      const nativeHeaders = sanitizeNativeRequestHeaders(nativeTools?.headers);
+      const authBase = options?.auth !== undefined || nativeHeaders !== undefined
+        ? { ...options?.auth, headers: mergeRequestHeaders(nativeHeaders, undefined, options?.auth?.headers) }
+        : undefined;
+      const auth = mergeProviderRequestAuth(authBase, options?.headers);
       const client = this._createClient(auth);
       const headers = finalizeProviderRequestHeaders(mergeRequestHeaders(this._defaultHeaders, undefined, auth?.headers), auth);
       const effectiveBaseUrl = client.baseURL ?? this._baseUrl;
@@ -2362,8 +3280,35 @@ export class OpenAIResponsesChatProvider implements ChatProvider {
       const nativeOutputOrigin = createHash('sha256')
         .update(JSON.stringify([searchOrigin, authPrincipal]))
         .digest('hex');
-      const input = convertHistoryMessages(normalizedHistory, this._model, this._toolMessageConversion, this._audioIn, searchOrigin, nativeOutputOrigin);
-      const wireTools = [...tools.map(convertTool), ...hostedSearchTools(tools, options?.requestParams?.['tools'])];
+      const replayScopeHeaders = nativeTools === undefined
+        ? DEFAULT_REPLAY_SCOPE_HEADERS
+        : (nativeTools.replayScopeHeaders ?? []);
+      const replayScopeEnabled = replayScopeHeaders.length > 0;
+      const { baseNativeOrigin, embeddedReplayScope } = resolveNativeBaseOrigin({
+        ...(options?.nativeReplayOrigin !== undefined ? { nativeReplayOrigin: options.nativeReplayOrigin } : {}),
+        authPrincipal,
+        fallbackOrigin: nativeOutputOrigin,
+      });
+      const requestHeaderReplayScope = replayScopeEnabled
+        ? extractReplayScopeFromHeaders(headers, replayScopeHeaders)
+        : undefined;
+      const targetReplayScope = replayScopeEnabled ? (requestHeaderReplayScope ?? embeddedReplayScope) : undefined;
+      const targetNativeOrigin = formatNativeReplayOrigin(baseNativeOrigin, targetReplayScope);
+      const input = convertHistoryMessages(
+        normalizedHistory,
+        this._model,
+        this._toolMessageConversion,
+        this._audioIn,
+        searchOrigin,
+        nativeOutputOrigin,
+        targetNativeOrigin,
+        options?.targetSupportsImageInput,
+        nativeTools?.summaryLimits,
+      );
+      const nativeWireTools = nativeTools !== undefined
+        ? nativeTools.descriptors.flatMap((descriptor) => descriptor.wire !== undefined ? [descriptor.wire] : [])
+        : hostedSearchTools(tools, options?.requestParams?.['tools']);
+      const wireTools: unknown[] = [...tools.map(convertTool), ...nativeWireTools];
       const createParams: Record<string, unknown> = {
         model: this._model,
         input,
@@ -2395,23 +3340,48 @@ export class OpenAIResponsesChatProvider implements ChatProvider {
       if (options?.requestIdentity?.responsesClientMetadata !== undefined) {
         createParams['client_metadata'] = options.requestIdentity.responsesClientMetadata;
       }
+      applyMissingProperties(createParams, nativeTools?.requestConfig);
       applyMissingProperties(createParams, options?.deterministicVendorFields);
       applyMissingProperties(createParams, options?.requestParams);
-      if (wireTools.length === 0) delete createParams['tools'];
+      const hasResponsesClientMetadata = options?.requestIdentity?.responsesClientMetadata !== undefined &&
+        options.requestIdentity.suppressIdentity !== true;
       if (isChatGptCodex) {
         createParams['instructions'] ??= 'You are a helpful assistant.';
         createParams['text'] ??= { verbosity: 'low' };
-        createParams['include'] ??= ['reasoning.encrypted_content'];
-        createParams['tool_choice'] ??= 'auto';
+        if (wireTools.length > 0) createParams['tool_choice'] ??= 'auto';
         createParams['parallel_tool_calls'] ??= true;
         delete createParams['max_output_tokens'];
-      } else if (
-        options?.requestIdentity?.responsesClientMetadata !== undefined &&
-        options.requestIdentity.suppressIdentity !== true
-      ) {
-        createParams['include'] ??= ['reasoning.encrypted_content'];
-        createParams['tool_choice'] ??= 'auto';
+      } else if (hasResponsesClientMetadata) {
+        if (wireTools.length > 0) createParams['tool_choice'] ??= 'auto';
         createParams['parallel_tool_calls'] ??= true;
+      }
+      const mergedInclude: string[] = [];
+      const seenInclude = new Set<string>();
+      const appendIncludeValues = (value: unknown): void => {
+        if (!Array.isArray(value)) return;
+        for (const entry of value) {
+          if (typeof entry !== 'string' || entry.length === 0 || seenInclude.has(entry)) continue;
+          seenInclude.add(entry);
+          mergedInclude.push(entry);
+        }
+      };
+      appendIncludeValues(kwargs['include']);
+      appendIncludeValues(nativeTools?.requestConfig?.['include']);
+      appendIncludeValues(options?.requestParams?.['include']);
+      appendIncludeValues(options?.deterministicVendorFields?.['include']);
+      appendIncludeValues(createParams['include']);
+      appendIncludeValues(nativeTools?.include);
+      if (reasoningEffort !== undefined || createParams['reasoning'] !== undefined || isChatGptCodex || hasResponsesClientMetadata) {
+        appendIncludeValues(['reasoning.encrypted_content']);
+      }
+      if (mergedInclude.length > 0) {
+        createParams['include'] = mergedInclude;
+      } else {
+        delete createParams['include'];
+      }
+      if (wireTools.length === 0) {
+        delete createParams['tools'];
+        delete createParams['tool_choice'];
       }
       if (options?.requestIdentity?.suppressIdentity === true) {
         delete createParams['prompt_cache_key'];
@@ -2453,6 +3423,9 @@ export class OpenAIResponsesChatProvider implements ChatProvider {
           }
         }
         let fullInput: readonly unknown[] | undefined;
+        let wsObservedReplayScope: string | undefined = replayScopeEnabled
+          ? this._wsConnectionReplayScopes.get(transport)
+          : undefined;
         transportDiagnostics = () => transport.diagnostics?.() ?? {
           transport: 'ws', webSocketCapabilities: null, webSocketCapabilityVersion: null, webSocketConnectionAgeMs: null,
         };
@@ -2469,15 +3442,34 @@ export class OpenAIResponsesChatProvider implements ChatProvider {
             baselinePolicyKey: options?.responsesBaselinePolicyKey,
             canonicalOutput: (output) => projectRepresentableResponseOutput(output, this._model, this._toolMessageConversion, this._audioIn),
             onFullInput: (input) => { fullInput = input; },
-            onResponseHeaders: options?.requestIdentity?.onResponseHeaders,
+            onResponseHeaders: (responseHeaders: Headers) => {
+              if (replayScopeEnabled) {
+                const scope = extractReplayScopeFromHeaders(responseHeaders, replayScopeHeaders);
+                wsObservedReplayScope = scope;
+                if (scope !== undefined) this._wsConnectionReplayScopes.set(transport, scope);
+                else this._wsConnectionReplayScopes.delete(transport);
+              }
+              options?.requestIdentity?.onResponseHeaders?.(responseHeaders);
+            },
           });
-          return guardRequestDelivery(new OpenAIResponsesStreamedMessage(response, true, this._convertErrorHook,
+          const wsStream = new OpenAIResponsesStreamedMessage(response, true, this._convertErrorHook,
             options?.responsesAuxiliaryNonCommitting === true
               ? undefined
-              : (id, message) => transport.commitResponse(
-                  id,
-                  convertAssistantMessageForResponses(message, this._model, this._toolMessageConversion, this._audioIn, searchOrigin, nativeOutputOrigin),
-                ), transportDiagnostics, searchOrigin, () => transport.discardPendingCommit?.(), nativeOutputOrigin), true);
+              : (id, message) => {
+                  const native = projectPersistedResponsesNativeOutput(message, searchOrigin, nativeOutputOrigin);
+                  const canonical = native ?? [
+                    ...hostedSearchHistory(message, searchOrigin),
+                    ...convertMessage(message, this._model, this._toolMessageConversion, this._audioIn),
+                  ];
+                  transport.commitResponse(id, canonical);
+                }, transportDiagnostics, searchOrigin, () => transport.discardPendingCommit?.(), nativeOutputOrigin, {
+                  observedReplayScope: wsObservedReplayScope,
+                  replayScopeProvider: () => wsObservedReplayScope,
+                  baseNativeOrigin,
+                  requestReplayScope: requestHeaderReplayScope,
+                  onNativeActivity: options?.onNativeActivity,
+                });
+          return guardRequestDelivery(wsStream, true);
         } catch (error) {
           if (isAbortError(error)) throw error;
           if (!(error instanceof ResponsesWebSocketError && error.safeHttpFallback)) {
@@ -2503,16 +3495,26 @@ export class OpenAIResponsesChatProvider implements ChatProvider {
         options.requestIdentity.suppressIdentity !== true
           ? options.requestIdentity.getTurnState?.()
           : undefined;
+      const sseOptionHeaders: Record<string, string> = {};
+      if (nativeHeaders !== undefined) {
+        for (const key of Object.keys(nativeHeaders)) {
+          const resolved = headers.get(key);
+          if (resolved !== null) sseOptionHeaders[key] = resolved;
+        }
+      }
+      if (fallbackTurnState !== undefined && fallbackTurnState.length > 0) {
+        sseOptionHeaders['x-codex-turn-state'] = fallbackTurnState;
+      }
+      const hasSseOptionHeaders = Object.keys(sseOptionHeaders).length > 0;
       const sseRequestOptions =
-        options?.signal !== undefined || (fallbackTurnState !== undefined && fallbackTurnState.length > 0)
+        options?.signal !== undefined || hasSseOptionHeaders
           ? {
               ...(options?.signal !== undefined ? { signal: options.signal } : {}),
-              ...(fallbackTurnState !== undefined && fallbackTurnState.length > 0
-                ? { headers: { 'x-codex-turn-state': fallbackTurnState } }
-                : {}),
+              ...(hasSseOptionHeaders ? { headers: sseOptionHeaders } : {}),
             }
           : undefined;
       options?.onRequestSent?.();
+      let httpObservedReplayScope: string | undefined;
       const response = await withRequestCompressionDelivery(options?.signal, async () => {
         const responsePromise = (
           client.responses as {
@@ -2521,15 +3523,25 @@ export class OpenAIResponsesChatProvider implements ChatProvider {
             };
           }
         ).create(createParams, sseRequestOptions);
-        return options?.requestIdentity?.onResponseHeaders !== undefined &&
-          responsePromise.withResponse !== undefined
-          ? responsePromise.withResponse().then(({ data, response: rawResponse }) => {
-              options.requestIdentity?.onResponseHeaders?.(rawResponse.headers);
-              return data;
-            })
-          : responsePromise;
+        if (responsePromise.withResponse !== undefined) {
+          return responsePromise.withResponse().then(({ data, response: rawResponse }) => {
+            httpObservedReplayScope = replayScopeEnabled
+              ? extractReplayScopeFromHeaders(rawResponse.headers, replayScopeHeaders)
+              : undefined;
+            options?.requestIdentity?.onResponseHeaders?.(rawResponse.headers);
+            return data;
+          });
+        }
+        return responsePromise;
       });
-      return guardRequestDelivery(new OpenAIResponsesStreamedMessage(response, this._stream, this._convertErrorHook, undefined, transportDiagnostics, searchOrigin, undefined, nativeOutputOrigin), this._guardDelivery);
+      const sseStream = new OpenAIResponsesStreamedMessage(response, this._stream, this._convertErrorHook, undefined,
+        transportDiagnostics, searchOrigin, undefined, nativeOutputOrigin, {
+          observedReplayScope: httpObservedReplayScope,
+          baseNativeOrigin,
+          requestReplayScope: requestHeaderReplayScope,
+          onNativeActivity: options?.onNativeActivity,
+        });
+      return guardRequestDelivery(sseStream, this._guardDelivery);
     } catch (error: unknown) {
       const diagnostics: StreamDiagnostics | undefined = this._stream ? {
         ...createStreamDiagnostics(),

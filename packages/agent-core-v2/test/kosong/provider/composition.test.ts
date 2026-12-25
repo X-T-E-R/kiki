@@ -829,7 +829,7 @@ describe('request identity final fetch projection', () => {
     );
     const body = await request.clone().json() as Record<string, unknown>;
     expect(body['include']).toEqual(['reasoning.encrypted_content']);
-    expect(body['tool_choice']).toBe('auto');
+    expect(body).not.toHaveProperty('tool_choice');
     expect(body['parallel_tool_calls']).toBe(true);
     expect(body).not.toHaveProperty('tools');
     expect(body['max_output_tokens']).toBe(512);

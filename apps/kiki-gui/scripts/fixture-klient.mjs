@@ -403,6 +403,50 @@ function projectModelCatalogItem(model) {
   return modelCatalogItemSchema.parse(model);
 }
 
+function applyFixtureNativeToolsPatch(current, patch) {
+  if (patch === undefined) return current;
+  if (patch === null) return undefined;
+  const next = current === undefined ? {} : structuredClone(current);
+  for (const [key, value] of Object.entries(patch)) {
+    if (value === undefined) continue;
+    if (value === null) delete next[key];
+    else next[key] = structuredClone(value);
+  }
+  return Object.keys(next).length > 0 ? next : undefined;
+}
+
+function projectFixtureNativeTools(model, provider) {
+  const providerTools = provider?.native_tools;
+  const modelTools = model?.native_tools;
+  const effective = {};
+  const sources = { openai_responses: 'none', anthropic: 'none', 'google-genai': 'none' };
+  for (const slot of ['openai_responses', 'anthropic', 'google-genai']) {
+    if (modelTools?.[slot] !== undefined) {
+      effective[slot] = structuredClone(modelTools[slot]);
+      sources[slot] = 'model';
+    } else if (providerTools?.[slot] !== undefined) {
+      effective[slot] = structuredClone(providerTools[slot]);
+      sources[slot] = 'provider';
+    } else if (model?.native_tool_sources?.[slot] !== undefined) {
+      sources[slot] = model.native_tool_sources[slot];
+      if (model.effective_native_tools?.[slot] !== undefined) {
+        effective[slot] = structuredClone(model.effective_native_tools[slot]);
+      }
+    }
+  }
+  const replay = modelTools?.replay_scope_headers ?? providerTools?.replay_scope_headers;
+  if (replay !== undefined) effective.replay_scope_headers = [...replay];
+  const maxPauseTurns = modelTools?.max_pause_turns ?? providerTools?.max_pause_turns;
+  if (maxPauseTurns !== undefined) effective.max_pause_turns = maxPauseTurns;
+  const summaryLimits = modelTools?.summary_limits ?? providerTools?.summary_limits;
+  if (summaryLimits !== undefined) effective.summary_limits = structuredClone(summaryLimits);
+  return {
+    ...(providerTools === undefined ? {} : { provider_native_tools: structuredClone(providerTools) }),
+    ...(Object.keys(effective).length > 0 ? { effective_native_tools: effective } : {}),
+    native_tool_sources: sources,
+  };
+}
+
 function revisionOf(value) {
   // Derived projections are the server's own answer rather than stored state, so
   // they must not move the revision: two reads of the same model have to produce
@@ -415,6 +459,9 @@ function revisionOf(value) {
     cognition_bodies: _cognitionBodies,
     effective_protocol: _effectiveProtocol,
     protocol_source: _protocolSource,
+    provider_native_tools: _providerNativeTools,
+    effective_native_tools: _effectiveNativeTools,
+    native_tool_sources: _nativeToolSources,
     issues: _issues,
     revision: _revision,
     ...stored
@@ -1251,6 +1298,7 @@ export class FixtureKlient {
           parameter_sources: {},
           ...item,
           ...explainFixtureModelProtocol(item, provider),
+          ...projectFixtureNativeTools(item, provider),
           max_input_size: item.max_input_size,
           issues: item.issues ?? [],
           revision: revisionOf(item),
@@ -1291,6 +1339,11 @@ export class FixtureKlient {
           const provider = providerItems().find((entry) => entry.id === next.provider_id);
           Object.assign(next, explainFixtureModelProtocol(next, provider));
         }
+        if (patch.native_tools !== undefined) {
+          const updatedNative = applyFixtureNativeToolsPatch(next.native_tools, patch.native_tools);
+          if (updatedNative === undefined) delete next.native_tools;
+          else next.native_tools = updatedNative;
+        }
         mergeUsagePolicy(next, patch.usage);
         applyPromptObjects(next, patch);
         applyRecipeBinding(next, patch.recipe, server.recipes);
@@ -1307,6 +1360,7 @@ export class FixtureKlient {
           parameter_sources: {},
           ...next,
           ...explainFixtureModelProtocol(next, provider),
+          ...projectFixtureNativeTools(next, provider),
           issues: next.issues ?? [],
           revision: revisionOf(next),
           provider_source: 'provider',
@@ -1381,6 +1435,11 @@ export class FixtureKlient {
             }
             next.decision_capabilities = Object.keys(caps).length === 0 ? undefined : caps;
           }
+        }
+        if (patch.native_tools !== undefined) {
+          const updatedNative = applyFixtureNativeToolsPatch(next.native_tools, patch.native_tools);
+          if (updatedNative === undefined) delete next.native_tools;
+          else next.native_tools = updatedNative;
         }
         // Header/env values are write-only: keep only the names, like kap-server.
         for (const [field, keys] of [['custom_headers', 'custom_header_keys'], ['env', 'env_keys']]) {

@@ -2572,8 +2572,8 @@ describe('Responses WebSocket v2 retirement', () => {
       ]);
       const turn1FrameBytes = Buffer.byteLength(gateway.frames[0]!.wire, 'utf8');
       const turn2FrameBytes = Buffer.byteLength(gateway.frames[1]!.wire, 'utf8');
-      expect(turn1FrameBytes).toBe(161_006);
-      expect(turn2FrameBytes).toBe(932);
+      expect(turn1FrameBytes).toBe(160_985);
+      expect(turn2FrameBytes).toBe(911);
       expect(gateway.frames[1]!.wire).not.toContain(historicalImageUrl);
 
       const frame2Metadata = gateway.frames[1]?.body['client_metadata'] as RawObject;

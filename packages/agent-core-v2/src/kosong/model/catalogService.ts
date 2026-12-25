@@ -9,6 +9,7 @@ import { IRequestAdmission, type RequestAdmissionPort } from './requestAdmission
 import { ref, type LiveRef } from '#/_base/di/instantiation';
 import { IModelAliasService } from '#/app/modelAliases/modelAlias';
 import { Disposable, type IDisposable } from '#/_base/di/lifecycle';
+import { IModelRecipeNativeToolsResolver } from './modelRecipeSettingsResolver';
 import { IPluginLlmDirectoryService, type PluginLlmProviderEntry, type PluginModelLookup } from './pluginLlmDirectory';
 import { applyModelSettings } from './modelSettings';
 import { explainModelProtocol, type ExplainedModelProtocol } from './modelProtocol';
@@ -60,6 +61,8 @@ import {
   type ModelPingResult,
   type ProviderCatalogItem,
   type ProviderCredentialState,
+  redactNativeToolsForCatalog,
+  resolveModelNativeToolsLayers,
   type SetDefaultModelResponse,
   StaticAuthProvider,
   toProtocolModel,
@@ -190,6 +193,7 @@ export class ModelCatalog extends Disposable implements IModelCatalog {
   private nameIndexPluginRevision = -1;
   private nameIndex: Map<string, string[]> | undefined;
   private pluginSubscription: IDisposable | undefined;
+  private recipeSubscription: IDisposable | undefined;
 
   constructor(
     @IProviderService private readonly providers: IProviderService,
@@ -201,6 +205,7 @@ export class ModelCatalog extends Disposable implements IModelCatalog {
     @IRequestAdmission private readonly admission: RequestAdmissionPort,
     @ref(IPluginLlmDirectoryService) private readonly pluginLlm?: LiveRef<IPluginLlmDirectoryService>,
     @ref(IModelAliasService) private readonly modelAliases?: LiveRef<IModelAliasService>,
+    @ref(IModelRecipeNativeToolsResolver) private readonly recipeNativeResolver?: LiveRef<IModelRecipeNativeToolsResolver>,
   ) {
     super();
     this._register(this.models.onDidChangeModels(() => this.notifyConfigChanged()));
@@ -217,6 +222,16 @@ export class ModelCatalog extends Disposable implements IModelCatalog {
       bindPluginDirectory();
       this._register(this.pluginLlm.onDidChange(bindPluginDirectory));
       this._register({ dispose: () => { void this.pluginSubscription?.dispose(); this.pluginSubscription = undefined; } });
+    }
+    const bindRecipeResolver = () => {
+      void this.recipeSubscription?.dispose();
+      this.recipeSubscription = this.recipeNativeResolver?.current?.onDidChange(() => this.notifyConfigChanged());
+      this.notifyConfigChanged();
+    };
+    if (this.recipeNativeResolver !== undefined) {
+      bindRecipeResolver();
+      this._register(this.recipeNativeResolver.onDidChange(bindRecipeResolver));
+      this._register({ dispose: () => { void this.recipeSubscription?.dispose(); this.recipeSubscription = undefined; } });
     }
   }
 
@@ -445,6 +460,10 @@ export class ModelCatalog extends Disposable implements IModelCatalog {
       return cached.items;
     }
 
+    const recipeNativeEntries = await Promise.all(
+      Object.entries(models).map(async ([modelId, record]) => [modelId, await this.resolveModelRecipeNativeSettings(modelId, record)] as const),
+    );
+    const recipeNativeByModel = new Map(recipeNativeEntries);
     const envKeys = new Set<string>();
     const capabilityResolvers = new Map<string, (wireName: string) => ModelCapability>();
     const providerProjections = this.buildProviderListProjections(providers, envKeys, capabilityResolvers);
@@ -476,6 +495,7 @@ export class ModelCatalog extends Disposable implements IModelCatalog {
           projection,
           envKeys,
           capabilityResolvers,
+          recipeNativeByModel.get(modelId),
         );
         emittedIds.add(modelId);
         if (result.managed === undefined) {
@@ -500,7 +520,7 @@ export class ModelCatalog extends Disposable implements IModelCatalog {
         }
       } catch {
         emittedIds.add(modelId);
-        items.push(toProtocolModelFallback(modelId, record, providerType, providerConfig));
+        items.push(toProtocolModelFallback(modelId, record, providerType, providerConfig, recipeNativeByModel.get(modelId)));
       }
     }
 
@@ -647,6 +667,7 @@ export class ModelCatalog extends Disposable implements IModelCatalog {
     projection: ProviderListProjection | undefined,
     envKeys: Set<string>,
     capabilityResolvers: Map<string, (wireName: string) => ModelCapability>,
+    recipeSettings?: Record<string, unknown>,
   ): { readonly item: ModelCatalogItem; readonly managed?: CatalogModelOption['model'] } {
     const providerConfig = projection?.providerConfig;
     const routingModel = record.overrides === undefined && record.maxInputSize === undefined
@@ -831,6 +852,7 @@ export class ModelCatalog extends Disposable implements IModelCatalog {
       : generation.values.serviceTier;
     const rawRecipe = record.recipe?.trim();
     const recipe = rawRecipe === undefined || rawRecipe === '' || rawRecipe === 'off' ? undefined : rawRecipe;
+    const resolvedNativeTools = resolveModelNativeToolsLayers(record, providerConfig, recipeSettings);
 
     const item: ModelCatalogItem = {
       id,
@@ -861,6 +883,9 @@ export class ModelCatalog extends Disposable implements IModelCatalog {
             accepted_types: record.images.acceptedTypes === undefined ? undefined : [...record.images.acceptedTypes],
             convert_unsupported: record.images.convertUnsupported,
           },
+      native_tools: redactNativeToolsForCatalog(record.nativeTools),
+      effective_native_tools: redactNativeToolsForCatalog(resolvedNativeTools.effective),
+      native_tool_sources: resolvedNativeTools.effective === undefined ? undefined : resolvedNativeTools.sources,
       recipe,
       recipe_options: recipe === undefined ? undefined : record.recipeOptions,
     };
@@ -1210,6 +1235,7 @@ export class ModelCatalog extends Disposable implements IModelCatalog {
       providerConfig?.type ?? configuredModel.protocol,
     );
     trace.capture(TRACE.effectiveModel, model);
+    const resolvedNativeTools = resolveModelNativeToolsLayers(savedModel, providerConfig, recipeSettings);
     const generation = resolveGenerationParameters(providerConfig, configuredModel);
     trace.capture(TRACE.generationParameters, generation);
     const wireName = model.name ?? model.model;
@@ -1332,6 +1358,11 @@ export class ModelCatalog extends Disposable implements IModelCatalog {
         switchMode: model.switchMode,
         maxCompletionTokens: generation.values.maxCompletionTokens,
         requestParams: model.requestParams,
+        ...(configuredModel.nativeTools !== undefined ? { nativeTools: configuredModel.nativeTools } : {}),
+        ...(providerConfig?.nativeTools !== undefined ? { providerNativeTools: providerConfig.nativeTools } : {}),
+        ...(resolvedNativeTools.effective !== undefined
+          ? { effectiveNativeTools: resolvedNativeTools.effective, nativeToolSources: resolvedNativeTools.sources }
+          : {}),
         serviceTier: isApiDefault(generation.values.serviceTier) ? undefined : generation.values.serviceTier,
         generationParameters: generation.values,
         usageParameters: {
@@ -1352,6 +1383,12 @@ export class ModelCatalog extends Disposable implements IModelCatalog {
       },
       credentials: probeCredentials(auth),
     };
+  }
+
+  private async resolveModelRecipeNativeSettings(id: string, record: ModelRecord): Promise<Record<string, unknown> | undefined> {
+    const resolver = this.recipeNativeResolver?.current;
+    if (resolver === undefined) return undefined;
+    return resolver.resolveModelRecipeNativeSettings(id, record);
   }
 
   private resolveProviderContext(

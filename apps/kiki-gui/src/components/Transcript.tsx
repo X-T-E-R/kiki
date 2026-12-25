@@ -58,6 +58,7 @@ import {
   type DisclosureHoldHandle,
 } from './timeline/useDisclosureHold';
 import { MessageFooterSlots } from './plugins/WorkbenchPluginSlots';
+import { NativeFactsRow } from './timeline/NativeFactsRow';
 import {
   AGENT_LANE,
   EMPTY_STRING_ARRAY,
@@ -1332,6 +1333,11 @@ const AssistantMessage = memo(function AssistantMessage({
         ) : null}
         <DedupedAssistantMedia media={block.media} />
         </RenderedImageScope>
+        <NativeFactsRow
+          facts={block.nativeFacts}
+          usage={block.serverToolUsage}
+          streaming={block.streaming}
+        />
         {/* The turn tail's "Stopped by you" divider already states the stop
             of the latest turn; the inline mark stays for older stopped turns. */}
         {block.stopped === true && !stopShownByTail ? (
@@ -2056,6 +2062,12 @@ const BlockView = memo(function BlockView({
           className="kiki-prose py-1 text-[13px] leading-[1.6] text-ink-soft [overflow-wrap:anywhere]"
         >
           <Markdown text={block.text} mode="static" />
+          <NativeFactsRow
+            nested
+            facts={block.nativeFacts}
+            usage={block.serverToolUsage}
+            streaming={block.streaming}
+          />
         </div>
       ) : (
         <AssistantMessage
@@ -2356,10 +2368,20 @@ const MessageViewRow = memo(function MessageViewRow({
           ) : member.kind === 'thinking' ? (
             <ThinkingMessage block={member} />
           ) : member.kind === 'assistant' ? (
-            <p className="line-clamp-3 text-[12.5px] leading-snug text-ink-faint">
-              <span className="mr-1.5 text-[11px] font-normal">{t('message.internal')}</span>
-              {member.text}
-            </p>
+            <div className="space-y-1">
+              {member.text !== '' ? (
+                <p className="line-clamp-3 text-[12.5px] leading-snug text-ink-faint">
+                  <span className="mr-1.5 text-[11px] font-normal">{t('message.internal')}</span>
+                  {member.text}
+                </p>
+              ) : null}
+              <NativeFactsRow
+                nested
+                facts={member.nativeFacts}
+                usage={member.serverToolUsage}
+                streaming={member.streaming}
+              />
+            </div>
           ) : member.kind === 'subagent' ? (
             <SubagentEventLine block={member} onOpen={onOpenAgent === undefined ? undefined : () => { onOpenAgent(member.subagentId); }} />
           ) : member.kind === 'subagent-ended' ? (

@@ -3,6 +3,7 @@ import { isDraft, original } from 'immer';
 import type { FinishReason } from '#/kosong/contract/provider';
 import { createToolMessage, type ContentPart, type ThinkPart, type ToolCall } from '#/kosong/contract/message';
 import type { TokenUsage } from '#/kosong/contract/usage';
+import type { NativeServerToolUsage } from '#/kosong/protocol/nativeTools';
 
 import type { ContextMessage, ContextMessageSource } from './types';
 import { isSubstantiveContentPart, isVacuousContentPart } from './vacuousContent';
@@ -35,6 +36,8 @@ export type LoopRecordedEvent =
       readonly rawFinishReason?: string;
       readonly responsesHostedSearch?: ContextMessage['responsesHostedSearch'];
       readonly responsesNativeOutput?: ContextMessage['responsesNativeOutput'];
+      readonly native?: ContextMessage['native'];
+      readonly serverToolUsage?: NativeServerToolUsage;
     }
   | {
       readonly type: 'content.part';
@@ -82,6 +85,7 @@ export interface LoopEventFoldSink {
   sealOpenAssistant(
     search?: ContextMessage['responsesHostedSearch'],
     nativeOutput?: ContextMessage['responsesNativeOutput'],
+    native?: ContextMessage['native'],
   ): void;
   pushToolMessage(message: ContextMessage, time: number | undefined, source?: ContextMessageSource): void;
   pushMessage(message: ContextMessage, time: number | undefined): void;
@@ -136,13 +140,21 @@ function createLoopEventFoldWithState(
     time: number | undefined,
     search?: ContextMessage['responsesHostedSearch'],
     nativeOutput?: ContextMessage['responsesNativeOutput'],
+    native?: ContextMessage['native'],
   ): void => {
     if (openStepUuid === undefined) return;
     closePending(time);
-    if (!openHasToolCalls && openVacuous && !search?.length && !nativeOutput?.items.length) {
+    if (
+      !openHasToolCalls &&
+      openVacuous &&
+      !search?.length &&
+      !nativeOutput?.items.length &&
+      !native?.facts.length &&
+      !native?.replay?.items.length
+    ) {
       sink.dropOpenAssistant();
     } else {
-      sink.sealOpenAssistant(search, nativeOutput);
+      sink.sealOpenAssistant(search, nativeOutput, native);
     }
     openStepUuid = undefined;
   };
@@ -189,6 +201,7 @@ function createLoopEventFoldWithState(
             time,
             matchedStep ? event.responsesHostedSearch : undefined,
             matchedStep ? event.responsesNativeOutput : undefined,
+            matchedStep ? event.native : undefined,
           );
           flushDeferred();
           return;
@@ -417,12 +430,13 @@ function createMutableSilentFoldSink(initial: readonly ContextMessage[]): Immuta
       current.splice(openIndex, 1);
       openIndex = -1;
     },
-    sealOpenAssistant: (search, nativeOutput) => {
+    sealOpenAssistant: (search, nativeOutput, native) => {
       if (openIndex === -1) return;
       const open = current[openIndex]! as { partial?: true };
       delete open.partial;
       if (search !== undefined) current[openIndex]!.responsesHostedSearch = search;
       if (nativeOutput !== undefined) current[openIndex]!.responsesNativeOutput = nativeOutput;
+      if (native !== undefined) current[openIndex]!.native = native;
       openIndex = -1;
     },
     pushToolMessage: (message, _time, source) => {
@@ -501,12 +515,13 @@ function createImmutableFoldSink(initial: readonly ContextMessage[]): ImmutableF
       current = [...current.slice(0, openIndex), ...current.slice(openIndex + 1)];
       openIndex = -1;
     },
-    sealOpenAssistant: (search, nativeOutput) => {
+    sealOpenAssistant: (search, nativeOutput, native) => {
       updateOpen((message) => ({
         ...message,
         partial: undefined,
         responsesHostedSearch: search,
         ...(nativeOutput !== undefined ? { responsesNativeOutput: nativeOutput } : {}),
+        ...(native !== undefined ? { native } : {}),
       }));
       openIndex = -1;
     },

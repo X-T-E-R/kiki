@@ -19,6 +19,11 @@ import type {
 import type { ResponsesRequestTransport, ResponsesTransportSelection } from '#/kosong/contract/responsesTransport';
 import type { Tool } from '#/kosong/contract/tool';
 import type { TokenUsage } from '#/kosong/contract/usage';
+import type {
+  NativeMediaMaterializer,
+  NativeServerToolUsage,
+  NativeToolRequestPlan,
+} from '#/kosong/protocol/nativeTools';
 
 import type { Model } from './catalog';
 import type { RequestAttribution } from './requestAdmission';
@@ -56,7 +61,7 @@ export interface ModelRequestTiming {
 export type ModelRequestEvent =
   | { readonly type: 'attempt.discarded'; readonly responseInstanceId: string }
   | { readonly type: 'part'; readonly part: StreamedMessagePart; readonly responseInstanceId?: string }
-  | { readonly type: 'usage'; readonly usage: TokenUsage; readonly model?: string }
+  | { readonly type: 'usage'; readonly usage: TokenUsage; readonly model?: string; readonly serverToolUsage?: NativeServerToolUsage }
   | {
       readonly type: 'finish';
       readonly message: Message;
@@ -65,6 +70,9 @@ export type ModelRequestEvent =
       readonly rawFinishReason?: string;
       readonly id?: string;
       readonly traceId?: string;
+      readonly serverToolUsage?: NativeServerToolUsage;
+      readonly observedReplayScope?: string;
+      readonly hostedToolExecuted?: boolean;
     }
   | ({ readonly type: 'timing' } & ModelRequestTiming);
 
@@ -105,6 +113,13 @@ export interface ModelRequestParams {
   readonly preDispatchAbortSignal?: AbortSignal;
   readonly streamIdleTimeoutMs?: number;
   readonly unmarkedOpaquePolicy?: import('./reasoningOrigin').UnmarkedOpaqueReasoningPolicy;
+  readonly nativeTools?: NativeToolRequestPlan;
+  readonly nativeReplayOrigin?: string;
+  readonly materializeNativeMedia?: NativeMediaMaterializer;
+  readonly onObservedReplayScope?: (scope: string) => void;
+  readonly resolveObservedReplayScope?: (baseOrigin: string) => string | undefined;
+  readonly onObservedReplayScopeForOrigin?: (baseOrigin: string, scope: string) => void;
+  readonly targetSupportsImageInput?: boolean;
 }
 
 /** The `ModelRequester` contract: per-turn input, the streamed `ModelRequestEvent` output, and the

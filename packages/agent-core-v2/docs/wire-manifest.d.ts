@@ -336,49 +336,7 @@ interface ContextAppendLoopEventPayload {
 interface ContextAppendMessagePayload {
   _name: 'context.append_message';
   /** ContextMessage */
-  message: {
-    role: 'system' | 'user' | 'assistant' | 'tool';
-    name?: string;
-    content: ('text' | 'think' | 'image_url' | 'audio_url' | 'video_url')[];
-    toolCalls: {
-      type: 'function';
-      id: string;
-      name: string;
-      arguments: string | null;
-      wireName?: string;
-      wireArguments?: string | null;
-      wireRedacted?: boolean;
-      extras?: Record<string, unknown>;
-      _streamIndex?: number | string;
-    }[];
-    toolCallId?: string;
-    partial?: boolean;
-    tools?: {
-      name: string;
-      description: string;
-      parameters: Record<string, unknown>;
-      deferred?: true;
-    }[];
-    responsesHostedSearch?: {
-      origin: string;
-      call: Readonly<Record<string, unknown>>;
-    }[];
-    responsesNativeOutput?: {
-      origin: string;
-      items: Readonly<Record<string, unknown>>[];
-    };
-    id?: string;
-    providerMessageId?: string;
-    origin?: import('../src/agent/contextMemory/types').PromptOrigin | undefined;
-    inheritedSeed?: boolean;
-    isError?: boolean;
-    note?: string;
-    runtimeId?: string;
-    fileRead?: import('#/agent/agentsMdReminder/instructionCoverage').FileReadDisclosure;
-    memoryReceipt?: import('#/tool/toolContract').MemoryWriteReceipt;
-    source?: import('../src/agent/contextMemory/types').ContextMessageSource;
-    toolCallSources?: Readonly<Record<string, import('../src/agent/contextMemory/types').ContextMessageSource>>;
-  };
+  message: { role: 'system' | 'user' | 'assistant' | 'tool', name?: string, content: ('text' | 'think' | 'image_url' | 'audio_url' | 'video_url')[], toolCalls: ({ type: 'function', id: string, name: string, arguments: string | null, wireName?: string, wireArguments?: string | null, wireRedacted?: boolean, extras?: Record<string, unknown>, _streamIndex?: number | string })[], toolCallId?: string, partial?: boolean, tools?: { name: string, description: string, parameters: Record<string, unknown>, deferred?: true }[], responsesHostedSearch?: { origin: string, call: Readonly<Record<string, unknown>> }[], responsesNativeOutput?: { origin: string, items: Readonly<Record<string, unknown>>[] }, native?: import('../src/kosong/contract/nativeTools').MessageNative } & object;
   delivery?: {
     deliveryId: string;
     messageId: string;
@@ -1151,49 +1109,7 @@ interface PromptEnqueuedPayload {
   userMessageId: string;
   createdAt: string;
   /** ContextMessage */
-  message: {
-    role: 'system' | 'user' | 'assistant' | 'tool';
-    name?: string;
-    content: ('text' | 'think' | 'image_url' | 'audio_url' | 'video_url')[];
-    toolCalls: {
-      type: 'function';
-      id: string;
-      name: string;
-      arguments: string | null;
-      wireName?: string;
-      wireArguments?: string | null;
-      wireRedacted?: boolean;
-      extras?: Record<string, unknown>;
-      _streamIndex?: number | string;
-    }[];
-    toolCallId?: string;
-    partial?: boolean;
-    tools?: {
-      name: string;
-      description: string;
-      parameters: Record<string, unknown>;
-      deferred?: true;
-    }[];
-    responsesHostedSearch?: {
-      origin: string;
-      call: Readonly<Record<string, unknown>>;
-    }[];
-    responsesNativeOutput?: {
-      origin: string;
-      items: Readonly<Record<string, unknown>>[];
-    };
-    id?: string;
-    providerMessageId?: string;
-    origin?: import('../src/agent/contextMemory/types').PromptOrigin | undefined;
-    inheritedSeed?: boolean;
-    isError?: boolean;
-    note?: string;
-    runtimeId?: string;
-    fileRead?: import('#/agent/agentsMdReminder/instructionCoverage').FileReadDisclosure;
-    memoryReceipt?: import('#/tool/toolContract').MemoryWriteReceipt;
-    source?: import('../src/agent/contextMemory/types').ContextMessageSource;
-    toolCallSources?: Readonly<Record<string, import('../src/agent/contextMemory/types').ContextMessageSource>>;
-  };
+  message: { role: 'system' | 'user' | 'assistant' | 'tool', name?: string, content: ('text' | 'think' | 'image_url' | 'audio_url' | 'video_url')[], toolCalls: ({ type: 'function', id: string, name: string, arguments: string | null, wireName?: string, wireArguments?: string | null, wireRedacted?: boolean, extras?: Record<string, unknown>, _streamIndex?: number | string })[], toolCallId?: string, partial?: boolean, tools?: { name: string, description: string, parameters: Record<string, unknown>, deferred?: true }[], responsesHostedSearch?: { origin: string, call: Readonly<Record<string, unknown>> }[], responsesNativeOutput?: { origin: string, items: Readonly<Record<string, unknown>>[] }, native?: import('../src/kosong/contract/nativeTools').MessageNative } & object;
   /** PromptExecutionBinding */
   execution?: {
     execution?: import('@kiki/protocol').ExecutionSelection;
@@ -1207,6 +1123,7 @@ interface PromptEnqueuedPayload {
     permissionMode?: 'manual' | 'auto' | 'review' | 'yolo';
     planGate?: z.infer<typeof PlanGateSchema>;
     goalObjective?: string;
+    goalReplace?: boolean;
     goalFollowUpTiming?: 'subagents_done' | 'tasks_done';
     goalInitialStatus?: 'active' | 'paused';
     outputSchema?: Record<string, unknown>;
@@ -1362,49 +1279,7 @@ interface PromptReplacedPayload {
   promptId: string;
   content: ContentPart[];
   /** ContextMessage */
-  message: {
-    role: 'system' | 'user' | 'assistant' | 'tool';
-    name?: string;
-    content: ('text' | 'think' | 'image_url' | 'audio_url' | 'video_url')[];
-    toolCalls: {
-      type: 'function';
-      id: string;
-      name: string;
-      arguments: string | null;
-      wireName?: string;
-      wireArguments?: string | null;
-      wireRedacted?: boolean;
-      extras?: Record<string, unknown>;
-      _streamIndex?: number | string;
-    }[];
-    toolCallId?: string;
-    partial?: boolean;
-    tools?: {
-      name: string;
-      description: string;
-      parameters: Record<string, unknown>;
-      deferred?: true;
-    }[];
-    responsesHostedSearch?: {
-      origin: string;
-      call: Readonly<Record<string, unknown>>;
-    }[];
-    responsesNativeOutput?: {
-      origin: string;
-      items: Readonly<Record<string, unknown>>[];
-    };
-    id?: string;
-    providerMessageId?: string;
-    origin?: import('../src/agent/contextMemory/types').PromptOrigin | undefined;
-    inheritedSeed?: boolean;
-    isError?: boolean;
-    note?: string;
-    runtimeId?: string;
-    fileRead?: import('#/agent/agentsMdReminder/instructionCoverage').FileReadDisclosure;
-    memoryReceipt?: import('#/tool/toolContract').MemoryWriteReceipt;
-    source?: import('../src/agent/contextMemory/types').ContextMessageSource;
-    toolCallSources?: Readonly<Record<string, import('../src/agent/contextMemory/types').ContextMessageSource>>;
-  };
+  message: { role: 'system' | 'user' | 'assistant' | 'tool', name?: string, content: ('text' | 'think' | 'image_url' | 'audio_url' | 'video_url')[], toolCalls: ({ type: 'function', id: string, name: string, arguments: string | null, wireName?: string, wireArguments?: string | null, wireRedacted?: boolean, extras?: Record<string, unknown>, _streamIndex?: number | string })[], toolCallId?: string, partial?: boolean, tools?: { name: string, description: string, parameters: Record<string, unknown>, deferred?: true }[], responsesHostedSearch?: { origin: string, call: Readonly<Record<string, unknown>> }[], responsesNativeOutput?: { origin: string, items: Readonly<Record<string, unknown>>[] }, native?: import('../src/kosong/contract/nativeTools').MessageNative } & object;
   /** PromptExecutionBinding */
   execution?: {
     execution?: import('@kiki/protocol').ExecutionSelection;
@@ -1418,6 +1293,7 @@ interface PromptReplacedPayload {
     permissionMode?: 'manual' | 'auto' | 'review' | 'yolo';
     planGate?: z.infer<typeof PlanGateSchema>;
     goalObjective?: string;
+    goalReplace?: boolean;
     goalFollowUpTiming?: 'subagents_done' | 'tasks_done';
     goalInitialStatus?: 'active' | 'paused';
     outputSchema?: Record<string, unknown>;

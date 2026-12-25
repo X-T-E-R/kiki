@@ -1,6 +1,7 @@
 import { ToolResultEvent } from '#/agent/toolExecutor/toolExecutorEvents';
 import { IAdhocEndpointVault } from '#/session/adhocEndpoint/adhocEndpointVault';
 import { createHash, randomUUID } from 'node:crypto';
+import { Readable } from 'node:stream';
 import { isRequestGovernanceError } from '#/app/requestGovernance/errors';
 import { ref, type LiveRef } from '#/_base/di/instantiation';
 import { LifecycleScope } from '#/app/scopes';
@@ -29,7 +30,7 @@ import { captureMediaStripSnapshot, MEDIA_DEGRADE_KEEP_RECENT } from '#/agent/co
 import { IAgentTokenCountingService } from '#/agent/tokenCounting/tokenCounting';
 import { wrapSystemReminder } from '#/agent/systemReminder/systemReminder';
 import { IAgentCognitionAnchorService, resolveEffectiveCognitionAnchor } from '#/agent/cognition/cognitionAnchor';
-import { IAgentProfileService, type ProfileModelContext } from '#/agent/profile/profile';
+import { IAgentProfileService, type ProfileData, type ProfileModelContext } from '#/agent/profile/profile';
 import { resolveAgentEffectiveTrustTier } from '#/agent/profile/trustTier';
 import { injectDelegationContext } from '#/agent/profile/delegationContext';
 import { IAgentLifecycleService } from '#/session/agentLifecycle/agentLifecycle';
@@ -39,6 +40,8 @@ import { IAgentToolRegistryService } from '#/agent/toolRegistry/toolRegistry';
 import { IAgentToolPolicyService } from '#/agent/toolPolicy/toolPolicy';
 import { CALL_TOOL_NAME, IAgentToolSelectService } from '#/agent/toolSelect/toolSelect';
 import { IAgentMediaResolverService } from '#/agent/media/mediaResolver';
+import { buildDaemonFileUrl, mediaExtensionForMime } from '#/agent/media/mediaRef';
+import { ISessionMediaStore } from '#/agent/media/sessionMediaStore';
 import { IAgentUsageService } from '#/agent/usage/usage';
 import { RETRY_SECTION, type RetryConfig } from '#/agent/stepRetry/configSection';
 import { LOOP_CONTROL_SECTION, type LoopControl } from '#/agent/loop/configSection';
@@ -84,6 +87,10 @@ import { safeResponsesTransportDiagnostics } from '#/kosong/contract/streamDiagn
 import { type AnthropicThreadDisposition, type ProviderCacheEvidence, type ResponseFormat, type ThinkingEffort } from '#/kosong/contract/provider';
 import { inferAnthropicModelProfile } from '#/kosong/provider/bases/anthropic/anthropic-profile';
 import { type Tool } from '#/kosong/contract/tool';
+import {
+  type NativeMediaMaterializer,
+  type NativeServerToolUsage,
+} from '#/kosong/protocol/nativeTools';
 import { emptyUsage, inputTotal, type TokenUsage } from '#/kosong/contract/usage';
 import { ILogService, type LogContext } from '#/_base/log/log';
 import { type Model } from '#/kosong/model/catalog';
@@ -209,6 +216,7 @@ import {
   type LlmRequestPayload,
   type LlmRequestToolSchema,
 } from './llmRequestOps';
+import { resolveToolPlan, type ToolPlan } from './toolPlan';
 import { isAbortError } from '#/_base/utils/abort';
 import { parseBooleanEnv } from '#/_base/utils/env';
 import { ErrorCodes, Error2, attachErrorDetails, readAttachedErrorDetails, unwrapErrorCause } from '#/errors';
@@ -314,6 +322,7 @@ interface ToolsetDigest {
   readonly wireTools: readonly Tool[];
   readonly tools: readonly LlmRequestToolSchema[];
   readonly hash: string;
+  readonly planDigest?: string;
 }
 
 interface LLMRequestLogInput {
@@ -326,6 +335,7 @@ interface LLMRequestLogInput {
   readonly maxTokens?: number;
   readonly systemPrompt: string;
   readonly tools: readonly Tool[];
+  readonly planDigest?: string;
   readonly messages: readonly Message[];
   readonly fields?: AgentLLMRequestLogFields;
 }
@@ -383,6 +393,41 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
   private readonly rawBridgeCalls = new Map<string, RawBridgeCallRecord>();
   private readonly turnOrigins = new Map<number, PromptOrigin>();
   private readonly sealedToolBatchAppendixCounts = new Map<string, number>();
+  private readonly observedReplayScopes = new Map<string, string>();
+  private readonly materializeNativeMedia: NativeMediaMaterializer = async (input) => {
+    const fileId = `f_${randomUUID()}`;
+    const ext = mediaExtensionForMime(input.mimeType) ?? '.bin';
+    const name = input.name !== undefined && input.name.length > 0 ? input.name : `native-media-${fileId}${ext}`;
+    const size = input.data.byteLength;
+    const store = this.sessionMediaStore?.current;
+    if (store !== undefined) {
+      await store.materialize({
+        fileId,
+        size,
+        name,
+        mimeType: input.mimeType,
+        stream: () => Readable.from([input.data]),
+        data: input.data,
+        signal: input.signal,
+      });
+      return {
+        fileId,
+        url: buildDaemonFileUrl(fileId),
+        mimeType: input.mimeType,
+        size,
+        name,
+        ...(input.providerItemId !== undefined ? { providerItemId: input.providerItemId } : {}),
+      };
+    }
+    return {
+      fileId,
+      url: `data:${input.mimeType};base64,${Buffer.from(input.data).toString('base64')}`,
+      mimeType: input.mimeType,
+      size,
+      name,
+      ...(input.providerItemId !== undefined ? { providerItemId: input.providerItemId } : {}),
+    };
+  };
 
   armAnthropicResponseCapture(input: AnthropicResponseCaptureInput): AnthropicResponseCaptureStatus {
     if (input?.sessionId !== this.sessionContext.sessionId || input?.agentId !== this.agentContext.agentId) {
@@ -441,6 +486,7 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
     @ref(IAgentPluginStateService) private readonly pluginStates?: LiveRef<IAgentPluginStateService>,
     @ref(IProtocolAdapterRegistry) private readonly protocolAdapters?: LiveRef<IProtocolAdapterRegistry>,
     @ref(IAgentLifecycleService) private readonly agentLifecycle?: LiveRef<IAgentLifecycleService>,
+    @ref(ISessionMediaStore) private readonly sessionMediaStore?: LiveRef<ISessionMediaStore>,
   ) {
     super();
     this._register(toDisposable(() => {
@@ -635,6 +681,29 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
     return { thinkingEffort: config.resolved.thinkingLevel };
   }
 
+  prepareStepToolPolicy(overrides: Pick<AgentLLMRequestOverrides, 'tools' | 'toolChoice'> = {}): void {
+    const run = (): void => {
+      const resolved = this.profile.resolveModelContext();
+      const model = this.profile.getRuntimeRequester(
+        resolved.modelAlias,
+        this.profile.getRecipeModelSettings(resolved.modelAlias),
+      ).model;
+      const baseParams = this.profile.resolveRequestParams();
+      const plan = this.resolveTurnToolPlan(
+        model,
+        overrides.tools ?? this.defaultTools(),
+        { toolChoice: overrides.toolChoice ?? baseParams.toolChoice, requestParams: baseParams.requestParams },
+        false,
+      );
+      this.toolPolicy.setNativeSuppressedLocalTools?.(plan.suppressedLocalToolNames);
+    };
+    if (typeof this.toolPolicy.withSnapshot === 'function') {
+      this.toolPolicy.withSnapshot(run);
+    } else {
+      run();
+    }
+  }
+
   supportsAssistantPrefill(): boolean {
     try {
       if (!this.profile.hasProvider()) return true;
@@ -697,8 +766,16 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
     const startedAt = Date.now();
     trace.set(undefined);
     try {
+      const resolvedRequest = await this.resolveRequest(overrides);
+      const initialToolPlan = this.resolveTurnToolPlan(
+        resolvedRequest.model,
+        resolvedRequest.tools,
+        resolvedRequest.params,
+        resolvedRequest.cacheInheritance?.requireTextOnly === true,
+      );
+      this.toolPolicy.setNativeSuppressedLocalTools?.(initialToolPlan.suppressedLocalToolNames);
       return await this.runRequest(
-        await this.resolveRequest(overrides),
+        resolvedRequest,
         onPart,
         signal,
         (traceId) => {
@@ -892,6 +969,13 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
               },
             }
           : projectionBasePolicy;
+      const attemptToolPlan = this.resolveTurnToolPlan(request.model, request.tools, params, isReadonlyCompaction);
+      this.toolPolicy.setNativeSuppressedLocalTools?.(attemptToolPlan.suppressedLocalToolNames);
+      const plannedLocalTools = attemptToolPlan.localTools;
+      const inputLocalTools = isReadonlyCompaction || params.toolChoice === 'none' ||
+        (plannedLocalTools.length === request.tools.length && plannedLocalTools.every((tool, index) => tool === request.tools[index]))
+        ? request.tools
+        : plannedLocalTools;
       const rawProjected = this.projector.project(shaped, effectivePolicy, currentTurnId);
       if (policy?.media === undefined) lastNonDegradedProjected = rawProjected;
       const projected = useExactMediaReplacements
@@ -938,7 +1022,7 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
       );
       const input = {
         systemPrompt: request.systemPrompt,
-        tools: request.tools,
+        tools: inputLocalTools,
         responseFormat: request.responseFormat,
         messages: withMalformedFunctionCallRetryNudge(
           targetMessages,
@@ -992,6 +1076,7 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
         maxTokens: effectiveMaxCompletionTokens(request.params),
         systemPrompt: input.systemPrompt,
         tools: input.tools,
+        planDigest: attemptToolPlan.digest,
         messages: input.messages,
         fields: effectiveCacheStatus === undefined ? fields : { ...fields, cacheInheritance: effectiveCacheStatus },
       };
@@ -1001,6 +1086,7 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
 
       let message: Message | undefined;
       let usage: TokenUsage | undefined;
+      let serverToolUsage: NativeServerToolUsage | undefined;
       let timing: ModelRequestTiming | undefined;
       let finish: Extract<ModelRequestEvent, { type: 'finish' }> | undefined;
       let handlingPart = false;
@@ -1049,6 +1135,11 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
           }
         }
         const declaredTools = params.requestParams?.['tools'] ?? request.model.requestParams?.['tools'];
+        const admittedNativeTypes = new Set(
+          (attemptToolPlan.nativePlan?.descriptors ?? []).flatMap((descriptor) =>
+            [descriptor.rawType, descriptor.rawName, descriptor.policyName]
+              .filter((value): value is string => typeof value === 'string')),
+        );
         const requestParams: ModelRequestParams & {
           readonly attribution: typeof attribution;
           readonly preBaselinePatch?: PreBaselineRequestPatch;
@@ -1058,11 +1149,18 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
           requestParams: request.model.protocol === 'openai_responses' && Array.isArray(declaredTools)
             ? {
               ...params.requestParams,
-              tools: isReadonlyCompaction || params.toolChoice === 'none'
+              tools: attemptToolPlan.nativePlan === undefined
                 ? []
-                : declaredTools.filter(tool => this.toolPolicy.isToolActive(tool.type)),
+                : declaredTools.filter((tool) => admittedNativeTypes.has(tool.type)),
             }
             : params.requestParams,
+          nativeTools: attemptToolPlan.nativePlan,
+          materializeNativeMedia: this.materializeNativeMedia,
+          resolveObservedReplayScope: (baseOrigin: string) => this.observedReplayScopes.get(baseOrigin),
+          onObservedReplayScopeForOrigin: (baseOrigin: string, scope: string) => {
+            this.observedReplayScopes.set(baseOrigin, scope);
+          },
+          targetSupportsImageInput: request.model.capabilities?.image_in !== false,
           preBaselinePatch: appliedPreBaselinePatch,
           streamTaps: extensions?.activeStreamTaps(),
           unmarkedOpaquePolicy,
@@ -1154,10 +1252,12 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
               break;
             case 'usage':
               usage = event.usage;
+              if (event.serverToolUsage !== undefined) serverToolUsage = event.serverToolUsage;
               break;
             case 'finish':
               finish = event;
               message = event.message;
+              if (event.serverToolUsage !== undefined) serverToolUsage = event.serverToolUsage;
               setTraceId(event.traceId);
               break;
             case 'timing': {
@@ -1207,12 +1307,20 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
         if (
           finalizedCalls !== preRemapCalls ||
           routedCalls.some((call, index) => call !== finalizedCalls[index]) ||
-          (responseRedacted && message.responsesNativeOutput !== undefined)
+          (responseRedacted && message.responsesNativeOutput !== undefined) ||
+          (responseRedacted && message.native?.replay !== undefined)
         ) {
           message = {
             ...message,
             toolCalls: routedCalls,
-            ...(responseRedacted ? { responsesNativeOutput: undefined } : {}),
+            ...(responseRedacted
+              ? {
+                  responsesNativeOutput: undefined,
+                  native: message.native !== undefined && message.native.facts.length > 0
+                    ? { facts: message.native.facts }
+                    : undefined,
+                }
+              : {}),
           };
         }
         responseComplete = true;
@@ -1291,7 +1399,10 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
         )[0] ?? message;
         this.lastTurnEnvelope = Object.freeze({
           id: randomUUID(),
-          scope: request.envelopeScope,
+          scope: {
+            ...request.envelopeScope,
+            activeToolPolicyKey: this.computeActiveToolPolicyKey(this.profile.data(), input.tools, attemptToolPlan.digest),
+          },
           turnId: source.turnId,
           step: source.step ?? 1,
           turnKey: request.turnKey,
@@ -1332,6 +1443,8 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
       return {
         message,
         usage: usage ?? emptyUsage(),
+        serverToolUsage,
+        ...(finish.hostedToolExecuted === true ? { hostedToolExecuted: true } : {}),
         usageKnown: usage !== undefined,
         model: request.modelAlias,
         providerFinishReason: finish.providerFinishReason,
@@ -1882,19 +1995,38 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
     });
   }
 
+  private computeActiveToolPolicyKey(
+    profileData: ProfileData,
+    localTools: readonly Tool[],
+    planDigest: string,
+  ): string {
+    const activeTools = localTools.map((tool) => [tool.name, tool.parameters ?? EMPTY_TOOL_PARAMETERS, tool.deferred]);
+    return createHash('sha256')
+      .update(JSON.stringify([profileData.toolOverride ?? null, profileData.disallowedTools ?? null, profileData.activeToolNames ?? null, activeTools, planDigest]))
+      .digest('hex');
+  }
+
   private buildEnvelopeScope(
     resolved: ProfileModelContext,
     model: Model,
     bindingRevision: string | undefined,
     providerConfig: ProviderConfig | undefined,
+    scopeLocalTools: readonly Tool[],
+    scopeParams: { readonly toolChoice?: ModelRequestParams['toolChoice']; readonly requestParams?: Readonly<Record<string, unknown>> },
+    promptFields?: ResolvedPromptFieldOverrides,
   ): TurnCacheEnvelopeScope {
     const profileData = this.profile.data();
-    const activeTools = this.toolSelect
-      .shapeTools(this.tools.list())
-      .map((tool) => [tool.name, tool.parameters ?? EMPTY_TOOL_PARAMETERS, tool.deferred]);
-    const activeToolPolicyKey = createHash('sha256')
-      .update(JSON.stringify([profileData.toolOverride ?? null, profileData.disallowedTools ?? null, profileData.activeToolNames ?? null, activeTools]))
-      .digest('hex');
+    const effectivePromptFields = promptFields ?? this.profile.getPromptFieldSnapshot();
+    const promptVariables = customPromptVariables(
+      profileData.boundProfile?.promptBase?.inputs?.variables ?? this.config.get<PromptConfig>(PROMPT_SECTION)?.variables,
+    );
+    const renderedScopeTools = this.renderToolsWithPromptFields(scopeLocalTools, effectivePromptFields, promptVariables);
+    const scopeToolPlan = this.resolveTurnToolPlan(model, renderedScopeTools, scopeParams, false);
+    const activeToolPolicyKey = this.computeActiveToolPolicyKey(
+      profileData,
+      scopeToolPlan.localTools,
+      scopeToolPlan.digest,
+    );
     const endpointKey = createHash('sha256')
       .update(JSON.stringify(
         profileData.endpoint === undefined
@@ -1966,7 +2098,16 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
     const scopeProviderConfig =
       turnConfig?.providerConfig ??
       this.config.get<ProvidersSection>(PROVIDERS_SECTION)?.[requester.model.providerName];
-    const envelopeScope = this.buildEnvelopeScope(resolved, requester.model, bindingRevision, scopeProviderConfig);
+    const scopeBaseParams = turnConfig?.params ?? this.profile.resolveRequestParams();
+    const envelopeScope = this.buildEnvelopeScope(
+      resolved,
+      requester.model,
+      bindingRevision,
+      scopeProviderConfig,
+      overrides.tools ?? this.defaultTools(),
+      { toolChoice: overrides.toolChoice ?? scopeBaseParams.toolChoice, requestParams: scopeBaseParams.requestParams },
+      turnConfig?.promptFields,
+    );
     const allowWarmEnvelope = cacheInheritance?.allowWarmEnvelope !== false;
     const candidateEnvelope = wantsEnvelope && allowWarmEnvelope ? this.lastTurnEnvelope : undefined;
     const matchedEnvelope =
@@ -2446,16 +2587,24 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
     };
   }
 
+  private renderToolsWithPromptFields(
+    rawTools: readonly Tool[],
+    promptFields: ResolvedPromptFieldOverrides,
+    promptVariables: ReturnType<typeof customPromptVariables>,
+  ): readonly Tool[] {
+    return rawTools.map((tool) => ({
+      ...tool,
+      description: applyToolPromptFields(tool.name, tool.description, promptFields, promptVariables),
+    }));
+  }
+
   private toolsForRequest(
     overrides: AgentLLMRequestOverrides,
     promptFields: ResolvedPromptFieldOverrides,
     promptVariables: ReturnType<typeof customPromptVariables>,
     window: PromptCacheWindow,
   ): readonly Tool[] {
-    const tools = (overrides.tools ?? this.defaultTools()).map((tool) => ({
-      ...tool,
-      description: applyToolPromptFields(tool.name, tool.description, promptFields, promptVariables),
-    }));
+    const tools = this.renderToolsWithPromptFields(overrides.tools ?? this.defaultTools(), promptFields, promptVariables);
     if (overrides.source?.type !== 'turn' || overrides.tools !== undefined) return tools;
     return window.toolsForTurn(overrides.source.turnId, tools, JSON.stringify([promptFields.values, promptVariables]));
   }
@@ -2541,9 +2690,29 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
     );
   }
 
+  private resolveTurnToolPlan(
+    model: Model,
+    localTools: readonly Tool[],
+    params: { readonly toolChoice?: ModelRequestParams['toolChoice']; readonly requestParams?: Readonly<Record<string, unknown>> },
+    requireTextOnly: boolean,
+  ): ToolPlan {
+    const legacyTools = params.requestParams?.['tools'] ?? model.requestParams?.['tools'];
+    const legacyEntries = Array.isArray(legacyTools) ? (legacyTools as Readonly<Record<string, unknown>>[]) : undefined;
+    return resolveToolPlan({
+      protocol: model.protocol,
+      modelNativeTools: model.effectiveNativeTools ?? model.nativeTools,
+      legacyRequestParamsTools: legacyEntries,
+      localTools,
+      requireTextOnly,
+      isReadonlyCompaction: requireTextOnly,
+      toolChoice: params.toolChoice,
+      admitNativeToolDescriptor: (descriptor) => this.toolPolicy.admitNativeToolDescriptor(descriptor),
+    });
+  }
+
   private logRequest(input: LLMRequestLogInput): void {
     const logFields: AgentLLMRequestLogFields = input.fields ?? {};
-    const toolset = this.toolsetDigest(input.tools);
+    const toolset = this.toolsetDigest(input.tools, input.planDigest);
     const config = {
       provider: input.protocol,
       model: input.modelName,
@@ -2568,12 +2737,17 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
     this.log.info('llm request', requestFields);
   }
 
-  private toolsetDigest(tools: readonly Tool[]): ToolsetDigest {
+  private toolsetDigest(tools: readonly Tool[], planDigest?: string): ToolsetDigest {
     const cached = this.toolsetDigests.get(tools);
-    if (cached !== undefined) return cached;
+    if (cached !== undefined && cached.planDigest === planDigest) return cached;
     const wireTools = providerVisibleTools(tools);
     const signature = toolSignature(wireTools);
-    const digest = { wireTools, tools: signature, hash: fingerprint(JSON.stringify(signature)) };
+    const digest = {
+      wireTools,
+      tools: signature,
+      hash: fingerprint(JSON.stringify(planDigest === undefined ? signature : [signature, planDigest])),
+      planDigest,
+    };
     this.toolsetDigests.set(tools, digest);
     return digest;
   }
@@ -2587,7 +2761,7 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
 
   private recordRequest(input: LLMRequestLogInput): void {
     const fields = input.fields ?? {};
-    const { tools, hash: toolsHash } = this.toolsetDigest(input.tools);
+    const { tools, hash: toolsHash } = this.toolsetDigest(input.tools, input.planDigest);
     const previous = this.previousToolset;
     if (previous !== undefined && previous.hash !== toolsHash) {
       const beforeNames = new Set(previous.tools.map((tool) => tool.name));

@@ -17,7 +17,9 @@ import type {
   ToolInputDisplay,
   UsageStatus,
 } from '@kiki/protocol';
-import type { TranscriptGlobalCoverage, TranscriptRead, TranscriptTodoNotes, TranscriptTodoNotesMeta, TranscriptTodoNotesStatus } from '@kiki/transcript';
+import type { NativeFact, NativeServerToolUsage, TranscriptGlobalCoverage, TranscriptRead, TranscriptTodoNotes, TranscriptTodoNotesMeta, TranscriptTodoNotesStatus } from '@kiki/transcript';
+
+export type { NativeFact, NativeSourceCitation, NativeCodeExecutionFact, NativeServerToolUsage } from '@kiki/transcript';
 
 import type { I18nKey, I18nParams } from '../../i18n/locale';
 import type { MediaRef } from '../../composer/media';
@@ -232,6 +234,8 @@ export interface AssistantBlock {
   readonly turnId?: string;
   readonly stopped?: boolean;
   readonly messageId?: string;
+  readonly nativeFacts?: readonly NativeFact[];
+  readonly serverToolUsage?: NativeServerToolUsage;
 }
 
 export interface ThinkingBlock {

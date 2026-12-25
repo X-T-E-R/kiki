@@ -16,6 +16,9 @@ import type {
   ModelCatalogItem,
   ModelBehaviorWire,
   ModelSwitchMode,
+  NativeToolsConfig,
+  NativeToolsPatch,
+  NativeToolSources,
   PatchConfigRequest,
   PatchModelRequest,
   PatchProviderRequest,
@@ -505,11 +508,16 @@ export interface ProviderModelDraft extends RequestIdentityLayerDraft, ImagePoli
   supportEfforts: string[];
   defaultEffort?: string;
   behavior?: ModelBehaviorWire;
+  nativeTools?: NativeToolsConfig;
+  providerNativeTools?: NativeToolsConfig;
+  effectiveNativeTools?: NativeToolsConfig;
+  nativeToolSources?: NativeToolSources;
 }
 
 export interface ProviderDraft extends RequestIdentityLayerDraft, ImagePolicyDraft {
   id: string;
   type: ProviderWireType;
+  nativeTools?: NativeToolsConfig;
   baseUrl: string;
   /**
    * The starred default row, as that row identified itself when it was
@@ -1712,6 +1720,12 @@ export function providerModelDraftFromCatalog(
     supportEfforts: [...(model.support_efforts ?? [])],
     defaultEffort: model.default_effort,
     behavior: model.behavior,
+    nativeTools: model.native_tools === undefined ? undefined : structuredClone(model.native_tools),
+    providerNativeTools: 'provider_native_tools' in model && model.provider_native_tools !== undefined
+      ? structuredClone(model.provider_native_tools)
+      : undefined,
+    effectiveNativeTools: model.effective_native_tools === undefined ? undefined : structuredClone(model.effective_native_tools),
+    nativeToolSources: model.native_tool_sources === undefined ? undefined : structuredClone(model.native_tool_sources),
     ...requestIdentityLayerDraftFromPolicy(model.request_identity),
     ...imagePolicyDraftFromWire(model.images),
   };
@@ -1728,6 +1742,7 @@ export function providerDraftFromCatalog(
   return {
     id: provider.id,
     type: provider.type,
+    nativeTools: provider.native_tools === undefined ? undefined : structuredClone(provider.native_tools),
     baseUrl: provider.base_url ?? '',
     defaultModel: provider.default_model ?? '',
     apiKey: provider.api_key ?? '',
@@ -1917,6 +1932,7 @@ export function providerModelDraftsEqual(
     && model.displayName === other.displayName
     && (model.pricingModel ?? '') === (other.pricingModel ?? '')
     && JSON.stringify(model.behavior) === JSON.stringify(other.behavior)
+    && jsonValuesEqual(model.nativeTools, other.nativeTools)
     && model.requestIdentityChoice === other.requestIdentityChoice
     && model.requestIdentityOverridesJson === other.requestIdentityOverridesJson
     && imagePolicyDraftsEqual(model, other)
@@ -1929,6 +1945,7 @@ export function providerDraftsEqual(a: ProviderDraft, b: ProviderDraft): boolean
   if (a.id !== b.id || a.type !== b.type || a.baseUrl !== b.baseUrl) return false;
   if (a.defaultModel !== b.defaultModel || a.apiKey !== b.apiKey) return false;
   if (a.clearApiKey !== b.clearApiKey) return false;
+  if (!jsonValuesEqual(a.nativeTools, b.nativeTools)) return false;
   if (a.requestIdentityChoice !== b.requestIdentityChoice) return false;
   if (a.requestIdentityOverridesJson !== b.requestIdentityOverridesJson) return false;
   if (!imagePolicyDraftsEqual(a, b)) return false;
@@ -1970,6 +1987,7 @@ export function providerCreateBody(draft: ProviderDraft): CreateProviderRequest 
     default_model: defaultRow?.remoteId,
     request_identity: requestIdentity,
     images,
+    native_tools: draft.nativeTools === undefined ? undefined : structuredClone(draft.nativeTools),
     models: draft.models.map((model) => {
       const modelIdentity = requestIdentityPolicyFromDraft(model);
       const modelImages = imagePolicyFromDraft(model);
@@ -1987,9 +2005,75 @@ export function providerCreateBody(draft: ProviderDraft): CreateProviderRequest 
         request_identity: modelIdentity,
         behavior: model.behavior,
         images: modelImages,
+        native_tools: model.nativeTools === undefined ? undefined : structuredClone(model.nativeTools),
       };
     }),
   };
+}
+
+function jsonValuesEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (typeof a !== 'object' || typeof b !== 'object' || a === null || b === null) return false;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    return Array.isArray(a) && Array.isArray(b) && a.length === b.length
+      && a.every((item, index) => jsonValuesEqual(item, b[index]));
+  }
+  const aRecord = a as Record<string, unknown>;
+  const bRecord = b as Record<string, unknown>;
+  const aKeys = Object.keys(aRecord).filter((key) => aRecord[key] !== undefined);
+  const bKeys = Object.keys(bRecord).filter((key) => bRecord[key] !== undefined);
+  return aKeys.length === bKeys.length
+    && aKeys.every((key) => Object.hasOwn(bRecord, key) && jsonValuesEqual(aRecord[key], bRecord[key]));
+}
+
+function nativeToolsPatchFromDraft(
+  draft: NativeToolsConfig | undefined,
+  baseline: NativeToolsConfig | undefined,
+): NativeToolsPatch | null | undefined {
+  const hasSlot = (value: NativeToolsConfig | undefined): boolean =>
+    value?.openai_responses !== undefined
+    || value?.anthropic !== undefined
+    || value?.['google-genai'] !== undefined
+    || value?.replay_scope_headers !== undefined
+    || value?.max_pause_turns !== undefined
+    || value?.summary_limits !== undefined;
+  if (!hasSlot(draft)) return hasSlot(baseline) ? null : undefined;
+
+  const patch: NativeToolsPatch = {};
+  const diffSlot = (slot: 'openai_responses' | 'anthropic' | 'google-genai'): void => {
+    const nextValue = draft?.[slot];
+    const prevValue = baseline?.[slot];
+    if (nextValue === undefined) {
+      if (prevValue !== undefined) patch[slot] = null;
+    } else if (!jsonValuesEqual(nextValue, prevValue)) {
+      patch[slot] = structuredClone(nextValue);
+    }
+  };
+  diffSlot('openai_responses');
+  diffSlot('anthropic');
+  diffSlot('google-genai');
+  const nextScope = draft?.replay_scope_headers;
+  const prevScope = baseline?.replay_scope_headers;
+  if (nextScope === undefined) {
+    if (prevScope !== undefined) patch.replay_scope_headers = null;
+  } else if (!jsonValuesEqual(nextScope, prevScope)) {
+    patch.replay_scope_headers = [...nextScope];
+  }
+  const nextMaxPause = draft?.max_pause_turns;
+  const prevMaxPause = baseline?.max_pause_turns;
+  if (nextMaxPause === undefined) {
+    if (prevMaxPause !== undefined) patch.max_pause_turns = null;
+  } else if (nextMaxPause !== prevMaxPause) {
+    patch.max_pause_turns = nextMaxPause;
+  }
+  const nextSummaryLimits = draft?.summary_limits;
+  const prevSummaryLimits = baseline?.summary_limits;
+  if (nextSummaryLimits === undefined) {
+    if (prevSummaryLimits !== undefined) patch.summary_limits = null;
+  } else if (!jsonValuesEqual(nextSummaryLimits, prevSummaryLimits)) {
+    patch.summary_limits = structuredClone(nextSummaryLimits);
+  }
+  return Object.keys(patch).length === 0 ? undefined : patch;
 }
 
 /**
@@ -2016,6 +2100,8 @@ export function providerPatchBody(
   }
   const imagePatch = imagePolicyPatchFromDraft(draft, baseline);
   if (imagePatch !== undefined) patch.images = imagePatch;
+  const nativeToolsPatch = nativeToolsPatchFromDraft(draft.nativeTools, baseline.nativeTools);
+  if (nativeToolsPatch !== undefined) patch.native_tools = nativeToolsPatch;
   if (draft.clearApiKey) {
     patch.api_key = '';
   } else if (draft.apiKey !== baseline.apiKey) {
@@ -2069,6 +2155,8 @@ export function modelPatchBody(
   if (imagePatch !== undefined) patch.images = imagePatch;
   const behaviorPatch = questionGuardModelPatch(questionGuardDraftFromBehavior(draft.behavior), questionGuardDraftFromBehavior(baseline.behavior));
   if (behaviorPatch !== undefined) patch.behavior = behaviorPatch;
+  const nativeToolsPatch = nativeToolsPatchFromDraft(draft.nativeTools, baseline.nativeTools);
+  if (nativeToolsPatch !== undefined) patch.native_tools = nativeToolsPatch;
   return Object.keys(patch).length === 0 ? null : patch;
 }
 
@@ -2096,6 +2184,7 @@ export function modelCreateBody(
     behavior: row.behavior,
     request_identity: requestIdentity,
     images,
+    native_tools: row.nativeTools === undefined ? undefined : structuredClone(row.nativeTools),
   };
 }
 

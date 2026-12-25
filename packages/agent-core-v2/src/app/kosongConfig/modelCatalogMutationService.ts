@@ -9,6 +9,7 @@ import {
   createProviderRequestSchema,
   patchModelRequestSchema,
   patchProviderRequestSchema,
+  nativeToolsConfigSchema,
   type CreateModelRequest,
   type CreateProviderRequest,
   type DecisionCapabilitiesPatch,
@@ -18,6 +19,7 @@ import {
   type ModelEntity,
   type ModelIssue,
   type ModelProviderSource,
+  type NativeToolsConfig,
   type PatchModelRequest,
   type PatchProviderRequest,
 } from '@kiki/protocol';
@@ -33,7 +35,18 @@ import { deepEqual } from '#/_base/utils/recordDiff';
 import { withoutUndefined } from '#/app/config/configPure';
 import { camelToSnake, transformPlainObject } from '#/app/config/toml';
 import { CONFIG_INVALID_ERROR_CODE } from '#/kosong/contract/errors';
-import { modelBindingOriginFields, toProtocolProvider } from '#/kosong/model/catalog';
+import {
+  applyNativeToolsPatch,
+  restoreRedactedNativeToolsConfig,
+  restoreRedactedNativeToolsPatch,
+} from '#/kosong/protocol/nativeTools';
+import {
+  modelBindingOriginFields,
+  redactNativeToolsForCatalog,
+  redactNativeToolSecretsInTree,
+  resolveModelNativeToolsLayers,
+  toProtocolProvider,
+} from '#/kosong/model/catalog';
 import { resolveProviderCredentialState } from '#/kosong/model/catalogService';
 import { ModelCatalogErrors } from '#/kosong/model/errors';
 import { deriveProviderId, nonEmpty, resolveConfiguredModelBaseUrl } from '#/kosong/model/modelAuth';
@@ -60,7 +73,9 @@ import {
   DEFAULT_MODEL_SECTION,
   DEFAULT_PROVIDER_SECTION,
   MODELS_SECTION,
+  ModelRecordSchema,
   PROVIDERS_SECTION,
+  ProviderConfigSchema,
   cognitionFromToml,
   cognitionToToml,
 } from './configSection';
@@ -97,15 +112,42 @@ function parseOrThrow<T>(schema: ParsedLike<T>, value: unknown): T {
   }
 }
 
+function collectZodLeafIssues(issue: unknown, prefix: readonly unknown[] = []): Array<{ path: string; message: string }> {
+  if (typeof issue !== 'object' || issue === null) return [];
+  const record = issue as { path?: unknown; message?: unknown; errors?: unknown; unionErrors?: unknown };
+  const fullPath = [...prefix, ...(Array.isArray(record.path) ? record.path : [])];
+  const branches: unknown[] = [];
+  if (Array.isArray(record.errors)) {
+    for (const branch of record.errors) {
+      if (Array.isArray(branch)) branches.push(...branch);
+    }
+  }
+  if (Array.isArray(record.unionErrors)) {
+    for (const unionError of record.unionErrors) {
+      const nested = (unionError as { issues?: unknown } | null)?.issues;
+      if (Array.isArray(nested)) branches.push(...nested);
+    }
+  }
+  if (branches.length > 0) {
+    const leaves = branches.flatMap((branch) => collectZodLeafIssues(branch, fullPath));
+    if (leaves.length > 0) {
+      const seen = new Set<string>();
+      return leaves.filter((leaf) => {
+        const key = `${leaf.path}\u0000${leaf.message}`;
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      });
+    }
+  }
+  return [{ path: fullPath.map(String).join('.'), message: typeof record.message === 'string' ? record.message : 'invalid' }];
+}
+
 function zodIssues(error: unknown): Array<{ path: string; message: string }> {
   if (typeof error !== 'object' || error === null) return [];
   const issues = (error as { issues?: unknown }).issues;
   if (!Array.isArray(issues)) return [];
-  return issues.map((issue) => {
-    const record = issue as { path?: unknown; message?: unknown };
-    const path = Array.isArray(record.path) ? record.path.map(String).join('.') : '';
-    return { path, message: typeof record.message === 'string' ? record.message : 'invalid' };
-  });
+  return issues.flatMap((issue) => collectZodLeafIssues(issue));
 }
 
 function canonicalJson(value: unknown): string {
@@ -263,6 +305,19 @@ function modelEntity(
   const usageSources = (position: keyof typeof usage) => Object.fromEntries(Object.entries(usage[position].sources).filter(([, source]) => source !== undefined).map(([key, source]) => [
     key.replaceAll(/[A-Z]/g, (letter) => `_${letter.toLowerCase()}`), source?.detail ?? source?.kind ?? 'unknown',
   ]));
+  const resolvedNativeTools = resolveModelNativeToolsLayers(record, provider);
+  const nativeToolsCheck = record.nativeTools === undefined ? undefined : nativeToolsConfigSchema.safeParse(record.nativeTools);
+  const nativeToolsIssue = nativeToolsCheck !== undefined && !nativeToolsCheck.success
+    ? {
+        code: 'native_tools_invalid',
+        severity: 'error' as const,
+        path: 'native_tools',
+        message: nativeToolsCheck.error.issues
+          .map((issue) => `${issue.path.length > 0 ? `${issue.path.map(String).join('.')}: ` : ''}${issue.message}`)
+          .join('; ') || 'Invalid native_tools configuration',
+      }
+    : undefined;
+  const storedOverrides = shallowSnake(record.overrides);
   return {
     id,
     provider_id: ref.providerId,
@@ -293,6 +348,10 @@ function modelEntity(
     ])),
     request_identity: requestIdentityToWire(record.requestIdentity),
     images: imagePolicyToWire(record.images),
+    native_tools: redactNativeToolsForCatalog(record.nativeTools),
+    provider_native_tools: redactNativeToolsForCatalog(provider?.nativeTools),
+    effective_native_tools: redactNativeToolsForCatalog(resolvedNativeTools.effective),
+    native_tool_sources: resolvedNativeTools.effective === undefined ? undefined : resolvedNativeTools.sources,
     aliases: record.aliases,
     reasoning_key: record.reasoningKey,
     off_effort: record.offEffort,
@@ -302,7 +361,7 @@ function modelEntity(
     prompt_overrides: record.promptOverrides as ModelEntity['prompt_overrides'],
     recipe: record.recipe,
     recipe_options: record.recipeOptions,
-    overrides: shallowSnake(record.overrides),
+    overrides: storedOverrides === undefined ? undefined : (redactNativeToolSecretsInTree(storedOverrides) as Record<string, unknown>),
     protocol: record.protocol,
     effective_protocol: explained?.protocol,
     protocol_source: explained?.source,
@@ -312,6 +371,7 @@ function modelEntity(
     revision: revisionOf(record),
     issues: [
       ...modelIssues(record, providers, ref),
+      ...(nativeToolsIssue === undefined ? [] : [nativeToolsIssue]),
       ...(rejected === undefined ? [] : [{
         code: ModelIssueCodes.OVERRIDE_ROUTING_REJECTED,
         severity: 'warning' as const,
@@ -424,7 +484,20 @@ function applyModelPatch(record: ModelRecord, patch: PatchModelRequest): ModelRe
   setOrClear('recipeOptions', patch.recipe_options);
   setOrClear('cognition', patch.cognition === null || patch.cognition === undefined ? patch.cognition : cognitionFromToml(patch.cognition));
   if (patch.steering_sources_patch !== undefined) next['cognition'] = patchModelSteeringSources(next['cognition'] as ModelRecord['cognition'], patch.steering_sources_patch);
-  setOrClear('overrides', patch.overrides === null || patch.overrides === undefined ? patch.overrides : transformPlainObject(patch.overrides));
+  if (patch.overrides === undefined || patch.overrides === null) {
+    setOrClear('overrides', patch.overrides);
+  } else {
+    const overridesInput: Record<string, unknown> = { ...patch.overrides };
+    for (const key of ['native_tools', 'nativeTools'] as const) {
+      if (Object.hasOwn(overridesInput, key)) {
+        overridesInput[key] = restoreRedactedNativeToolsConfig(
+          overridesInput[key] as NativeToolsConfig | undefined,
+          record.overrides?.nativeTools,
+        );
+      }
+    }
+    setOrClear('overrides', transformPlainObject(overridesInput));
+  }
   if (patch.parameters !== undefined) {
     next['parameters'] = patchGenerationParameters(record.parameters, patch.parameters);
   }
@@ -446,6 +519,17 @@ function applyModelPatch(record: ModelRecord, patch: PatchModelRequest): ModelRe
       setCleared(next, 'images');
     } else {
       next['images'] = applyImagePolicyPatch(record.images, patch.images);
+    }
+  }
+  if (patch.native_tools !== undefined) {
+    const nextNativeTools = applyNativeToolsPatch(
+      record.nativeTools,
+      restoreRedactedNativeToolsPatch(patch.native_tools, record.nativeTools),
+    );
+    if (nextNativeTools === undefined) {
+      setCleared(next, 'nativeTools');
+    } else {
+      next['nativeTools'] = nextNativeTools;
     }
   }
   return next as ModelRecord;
@@ -594,6 +678,17 @@ function applyProviderPatch(provider: ProviderConfig, patch: PatchProviderReques
       next.images = applyImagePolicyPatch(provider.images, patch.images);
     }
   }
+  if (patch.native_tools !== undefined) {
+    const nextNativeTools = applyNativeToolsPatch(
+      provider.nativeTools,
+      restoreRedactedNativeToolsPatch(patch.native_tools, provider.nativeTools),
+    );
+    if (nextNativeTools === undefined) {
+      setCleared(next, 'nativeTools');
+    } else {
+      next.nativeTools = nextNativeTools;
+    }
+  }
   if (patch.model_source !== undefined) {
     if (patch.model_source === null) setCleared(next, 'modelSource');
     else next.modelSource = patch.model_source;
@@ -638,7 +733,7 @@ function conflictError(
         id,
         expected_revision: expected,
         actual_revision: actual,
-        current,
+        current: redactNativeToolSecretsInTree(current) as Record<string, unknown>,
       },
     },
   );
@@ -718,9 +813,18 @@ export class ModelCatalogMutationService
         const origin = path === undefined ? undefined : recipe.model_origins[path];
         return [key, origin === undefined ? source === '[models.*.parameters]' ? localSources[field] ?? source : source : `Recipe ${origin.manifest_id}@${origin.version} (${origin.source})`];
       }));
+      const nativeProviderRef = resolveProviderRef(record, defaultProviderOf(this.config));
+      const nativeProviders = effectiveProvidersOf(this.config);
+      const nativeProvider = nativeProviderRef.source === 'flat' ? undefined : nativeProviders[nativeProviderRef.providerId];
+      const resolvedRecipeNative = resolveModelNativeToolsLayers(record, nativeProvider, {
+        ...resolved.model,
+        nativeTools: recipe.model['nativeTools'],
+      });
       return { ...saved, issues: [...effective.issues, ...recipeDiagnostics], effective_parameters: effective.effective_parameters, parameter_sources: sources(effective.parameter_sources), usage_effective: effective.usage_effective,
+        effective_native_tools: redactNativeToolsForCatalog(resolvedRecipeNative.effective),
+        native_tool_sources: resolvedRecipeNative.effective === undefined ? undefined : resolvedRecipeNative.sources,
         usage_sources: effective.usage_sources === undefined ? undefined : { main: sources(effective.usage_sources.main), sub: sources(effective.usage_sources.sub), independent: sources(effective.usage_sources.independent) },
-        recipe_model_binding: { installation_id: saved.recipe, revision: resolved.revision, model: recipe.model, model_origins: recipe.model_origins, options: resolved.options, option_values: resolved.option_values, diagnostics: resolved.diagnostics, references: recipeReferences(recipe) } };
+        recipe_model_binding: { installation_id: saved.recipe, revision: resolved.revision, model: redactNativeToolSecretsInTree(recipe.model) as Record<string, unknown>, model_origins: recipe.model_origins, options: resolved.options, option_values: resolved.option_values, diagnostics: resolved.diagnostics, references: recipeReferences(recipe) } };
     } catch (error) {
       return { ...saved, issues: [...saved.issues, { code: 'recipe-unavailable', severity: 'error', path: 'recipe', message: error instanceof Error ? error.message : String(error) }] };
     }
@@ -758,7 +862,7 @@ export class ModelCatalogMutationService
       }
       if (decisionProtocolForProviderType(providers[providerId]?.type) !== undefined) throw new Error2(CONFIG_INVALID_ERROR_CODE, 'Decision connections do not contain chat models');
       const id = nonEmpty(request.id) ?? `${providerId}/${request.remote_id}`;
-      if (effectiveModelsOf(this.config)[id] !== undefined) {
+      if (models[id] !== undefined) {
         throw new Error2(ModelCatalogErrors.codes.MODEL_ALREADY_EXISTS, `model ${id} already exists`);
       }
       if (request.max_context_size !== undefined) {
@@ -786,6 +890,10 @@ export class ModelCatalogMutationService
       if (request.usage !== undefined) record.usage = usagePolicyFromWire(request.usage);
       if (request.behavior !== undefined) record.behavior = modelBehaviorFromWire(request.behavior);
       if (request.images !== undefined) record.images = imagePolicyFromWire(request.images);
+      if (request.native_tools !== undefined) {
+        const restoredNative = restoreRedactedNativeToolsConfig(request.native_tools, undefined);
+        if (restoredNative !== undefined) record.nativeTools = structuredClone(restoredNative);
+      }
       if (request.request_identity !== undefined) {
         const policy = requestIdentityFromWire(request.request_identity);
         resolveProviderRequestIdentity({ requestIdentity: policy });
@@ -804,13 +912,14 @@ export class ModelCatalogMutationService
       const request = parseOrThrow(patchModelRequestSchema, patch);
       const localModels = this.config.inspect<ModelsSection>(MODELS_SECTION).userValue;
       const models = localModels ?? {};
-      const record = effectiveModelsOf(this.config)[id];
+      const local = models[id];
+      const record = effectiveModelsOf(this.config)[id] ?? (local?.['enabled'] === false ? undefined : local);
       if (record === undefined) {
         throw new Error2(ModelCatalogErrors.codes.MODEL_NOT_FOUND, `model ${id} does not exist`);
       }
       const currentRevision = revisionOf(record);
-      const local = models[id] ?? {};
-      const next = applyModelPatch(local, request);
+      const next = applyModelPatch(local ?? {}, request);
+      parseOrThrow(ModelRecordSchema, next);
       if (request.base_revision !== undefined && request.base_revision !== currentRevision) {
         throw conflictError('model', id, request.base_revision, currentRevision, {
           ...this.currentModelEntity(id),
@@ -888,6 +997,10 @@ export class ModelCatalogMutationService
       if (baseUrl !== undefined) provider.baseUrl = baseUrl;
       if (request.defaults !== undefined) provider.defaults = parametersFromWire(request.defaults);
       if (request.images !== undefined) provider.images = imagePolicyFromWire(request.images);
+      if (request.native_tools !== undefined) {
+        const restoredNative = restoreRedactedNativeToolsConfig(request.native_tools, undefined);
+        if (restoredNative !== undefined) provider.nativeTools = structuredClone(restoredNative);
+      }
       if (request.request_identity !== undefined) {
         const policy = requestIdentityFromWire(request.request_identity);
         resolveProviderRequestIdentity({ requestIdentity: policy });
@@ -926,6 +1039,10 @@ export class ModelCatalogMutationService
           record.adaptiveThinking = entry.adaptive_thinking;
         }
         if (entry.images !== undefined) record.images = imagePolicyFromWire(entry.images);
+        if (entry.native_tools !== undefined) {
+          const restoredNative = restoreRedactedNativeToolsConfig(entry.native_tools, undefined);
+          if (restoredNative !== undefined) record.nativeTools = structuredClone(restoredNative);
+        }
         if (entry.behavior !== undefined) record.behavior = modelBehaviorFromWire(entry.behavior);
         if (entry.request_identity !== undefined) {
           const policy = requestIdentityFromWire(entry.request_identity);
@@ -970,6 +1087,7 @@ export class ModelCatalogMutationService
         }
       }
       const next = applyProviderPatch(provider, request);
+      parseOrThrow(ProviderConfigSchema, next);
       validateDecisionConnection(next);
       if (decisionProtocolForProviderType(next.type) !== undefined && Object.values(modelsOf(this.config)).some((record) => providerRefOf(record) === id))
         throw new Error2(CONFIG_INVALID_ERROR_CODE, 'Remove chat models before changing this connection to a decision service');
@@ -1054,7 +1172,13 @@ export class ModelCatalogMutationService
           : Object.fromEntries(Object.entries(structuredClone(expected)).map(([domain, value]) => [domain, withoutUndefined(value)])),
       );
     } catch (error) {
-      if (onStale !== undefined && error instanceof Error2 && error.code === CONFIG_INVALID_ERROR_CODE) {
+      if (
+        onStale !== undefined &&
+        error instanceof Error2 &&
+        (error.details?.['reason'] === 'expected_values_mismatch' ||
+          error.details?.['reason'] === 'write_conflict' ||
+          error.message === 'Configuration changed during validation. Reload settings and retry.')
+      ) {
         throw await onStale();
       }
       throw error;

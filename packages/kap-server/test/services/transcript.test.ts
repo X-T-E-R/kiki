@@ -4515,7 +4515,7 @@ describe('TranscriptService live integration', () => {
         }));
         expect(recovered).toEqual(expected);
         expect(starts).toEqual([undefined, undefined]);
-        expect((await query.get<{ format: number }>('__transcript_projection_checkpoint__', key))?.format).toBe(37);
+        expect((await query.get<{ format: number }>('__transcript_projection_checkpoint__', key))?.format).toBe(38);
         expect(await read()).toEqual(expected);
         expect(starts).toEqual([undefined, undefined, originalWire.byteLength]);
         expect(await fsPromises.readFile(wirePath)).toEqual(originalWire);
@@ -4561,7 +4561,7 @@ describe('TranscriptService live integration', () => {
           nextByteOffset: number;
           snapshot: AgentTranscriptSnapshot;
         }>('__transcript_projection_checkpoint__', key);
-        expect(saved?.format).toBe(37);
+        expect(saved?.format).toBe(38);
         expect(saved?.nextByteOffset).toBe(originalWire.byteLength);
 
         const legacy = {
@@ -4582,7 +4582,7 @@ describe('TranscriptService live integration', () => {
         const recovered = await read();
         expect(recovered?.meta.agent?.contextTokens).toBe(61_234);
         expect(starts).toEqual([undefined, undefined]);
-        expect((await query.get<{ format: number }>('__transcript_projection_checkpoint__', key))?.format).toBe(37);
+        expect((await query.get<{ format: number }>('__transcript_projection_checkpoint__', key))?.format).toBe(38);
 
         const cached = await read();
         expect(cached?.meta.agent?.contextTokens).toBe(61_234);
@@ -4592,7 +4592,7 @@ describe('TranscriptService live integration', () => {
       }
     });
 
-    it.each([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36])('rebuilds projection checkpoint format %s to recover current wire facts', async (format) => {
+    it.each([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37])('rebuilds projection checkpoint format %s to recover current wire facts', async (format) => {
       const home = await seedWireHomeWithTool();
       const wirePath = join(home, 'sessions', 'ws', 's1', 'agents', 'main', 'wire.jsonl');
       const ref = { refId: 'ar:message-1:worker', profile: 'worker', executor: 'example-acp', configuration: 'profile', label: 'Worker' };
@@ -4695,7 +4695,7 @@ describe('TranscriptService live integration', () => {
         const accepted = expected?.prompts.find(prompt => prompt.promptId === 'accepted-not-delivered');
         expect(accepted).toMatchObject({ status: 'queued', steerAccepted: true, userMessageId: 'logical-accepted' });
         expect(accepted?.steeredAt).toBeUndefined();
-        expect(checkpoint?.format).toBe(37);
+        expect(checkpoint?.format).toBe(38);
         const boundary = expected?.items.find((item) => item.kind === 'turn' && item.turnId === 't5');
         expect(boundary).toMatchObject({ state: 'failed',
           error: 'example_stream_reset: Example worker connection was reset.',
@@ -4779,6 +4779,130 @@ describe('TranscriptService live integration', () => {
       } finally {
         first.dispose();
         second?.dispose();
+        await rm(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
+      }
+    });
+
+    it('invalidates format 37 EOF checkpoints to recover legacy responsesHostedSearch nativeFacts and serverToolUsage without rewriting wire', async () => {
+      const home = await seedWireHomeWithTool();
+      const wirePath = join(home, 'sessions', 'ws', 's1', 'agents', 'main', 'wire.jsonl');
+      await appendFile(wirePath, `${[
+        { type: 'turn.ended', turnId: 0, reason: 'completed', time: 5_500 },
+        { type: 'turn.prompt', turnId: 1, promptId: 'p-hosted', origin: { kind: 'user' }, input: [{ type: 'text', text: 'Search latest release' }], time: 6_000 },
+        { type: 'context.append_loop_event', event: { type: 'step.begin', turnId: 1, step: 1, uuid: 'step-hosted-1' }, time: 6_010 },
+        { type: 'context.append_loop_event', event: { type: 'content.part', turnId: 1, stepUuid: 'step-hosted-1', uuid: 'hosted-text-1', part: { type: 'text', text: 'Found release notes.' } }, time: 6_020 },
+        { type: 'context.append_loop_event', event: {
+          type: 'step.end',
+          turnId: 1,
+          step: 1,
+          uuid: 'step-hosted-1',
+          finishReason: 'completed',
+          responsesHostedSearch: [
+            {
+              call: {
+                id: 'ws_legacy_37',
+                type: 'web_search_call',
+                status: 'completed',
+                action: {
+                  type: 'search',
+                  query: 'kiki native tools release',
+                  sources: [{ type: 'url', url: 'https://example.test/release' }],
+                },
+              },
+            },
+          ],
+        }, time: 6_030 },
+        { type: 'turn.ended', turnId: 1, reason: 'completed', time: 6_040 },
+        ...Array.from({ length: 300 }, (_, index) => ({ type: 'executor.runtime.update', kind: 'stable', index })),
+      ].map((record) => JSON.stringify(record)).join('\n')}\n`);
+      const originalWire = await fsPromises.readFile(wirePath);
+      const queryValues = new Map<string, unknown>();
+      const query = {
+        get: async <T>(collection: string, key: string) => queryValues.get(`${collection}\0${key}`) as T | undefined,
+        put: async <T>(collection: string, key: string, value: T) => {
+          queryValues.set(`${collection}\0${key}`, structuredClone(value));
+        },
+        delete: async (collection: string, key: string) => {
+          queryValues.delete(`${collection}\0${key}`);
+        },
+      } as unknown as IQueryStore;
+      const core = {
+        accessor: {
+          get: (token: unknown) => {
+            if (token === ISessionManager) return { get: () => undefined, list: () => [] };
+            if (token === IWorkspaceInstanceManager) {
+              return { list: () => [], onDidChange: () => ({ dispose: () => undefined }) };
+            }
+            if (token === ISessionIndex) return { get: async () => ({ workspaceId: 'ws' }) };
+            if (token === IQueryStore) return query;
+            return undefined;
+          },
+        },
+      } as unknown as Scope;
+      const key = 'ws\0s1\0main';
+      const starts: (number | undefined)[] = [];
+      const read = async () => {
+        const service = new TranscriptService({
+          homeDir: home,
+          core,
+          wireRecordReader: async (path, options) => {
+            starts.push(options.startByteOffset);
+            return streamWireRecords(path, options);
+          },
+        });
+        try { return await service.readColdSnapshot('s1', 'main'); }
+        finally { service.dispose(); }
+      };
+      try {
+        const expected = await read();
+        const hostedTurn = expected?.items.find((item) => item.kind === 'turn' && item.turnId === 't1');
+        const hostedStep = hostedTurn?.kind === 'turn' ? hostedTurn.steps.find((step) => step.stepId === 'step-hosted-1') : undefined;
+        expect(hostedStep?.nativeFacts).toEqual([
+          expect.objectContaining({
+            id: 'ws_legacy_37',
+            protocol: 'openai_responses',
+            category: 'web',
+            toolName: 'web_search',
+            status: 'completed',
+            query: 'kiki native tools release',
+            sources: [{ url: 'https://example.test/release' }],
+          }),
+        ]);
+        expect(hostedStep?.serverToolUsage).toEqual({ webSearchCalls: 1 });
+
+        const saved = await query.get<{
+          format: number;
+          nextByteOffset: number;
+          recordCount: number;
+          snapshot: AgentTranscriptSnapshot;
+          adapter: TranscriptWireAdapterCheckpoint;
+        }>('__transcript_projection_checkpoint__', key);
+        expect(saved?.format).toBe(38);
+        expect(saved?.nextByteOffset).toBe(originalWire.byteLength);
+        expect(saved?.recordCount).toBeGreaterThanOrEqual(256);
+
+        const legacyV37 = structuredClone(saved!);
+        legacyV37.format = 37;
+        for (const item of legacyV37.snapshot.items) {
+          if (item.kind !== 'turn') continue;
+          for (const step of item.steps) {
+            const mutableStep: { nativeFacts?: unknown; serverToolUsage?: unknown } = step;
+            delete mutableStep.nativeFacts;
+            delete mutableStep.serverToolUsage;
+          }
+        }
+        await query.put('__transcript_projection_checkpoint__', key, legacyV37);
+
+        const recovered = await read();
+        expect(recovered).toEqual(expected);
+        expect(starts).toEqual([undefined, undefined]);
+        expect((await query.get<{ format: number }>('__transcript_projection_checkpoint__', key))?.format).toBe(38);
+
+        const cached = await read();
+        expect(cached).toEqual(expected);
+        expect(starts).toEqual([undefined, undefined, originalWire.byteLength]);
+        expect(await fsPromises.readFile(wirePath)).toEqual(originalWire);
+      } finally {
         await rm(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
       }
     });

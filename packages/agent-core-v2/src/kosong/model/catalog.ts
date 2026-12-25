@@ -8,15 +8,24 @@ import {
   modelBehaviorToWire,
   modelBehaviorWireSchema,
   modelProtocolSourceSchema,
+  nativeToolsConfigSchema,
+  nativeToolSourcesSchema,
   providerPluginInfoSchema,
   type DecisionCapabilitiesWire,
   type DecisionProtocol,
   type DecisionSourceStatus,
+  type NativeToolSources,
+  type NativeToolsConfig,
   type ProviderPluginInfo,
 } from '@kiki/protocol';
 
 import { createDecorator, type ServiceIdentifier } from '#/_base/di/instantiation';
 import type { ModelCapability } from '#/kosong/contract/capability';
+import {
+  redactNativeToolsConfig,
+  resolveLayeredNativeTools,
+  type ResolvedNativeToolsResult,
+} from '#/kosong/protocol/nativeTools';
 import type { ProviderRequestAuth, ServiceTier } from '#/kosong/contract/provider';
 import type { TokenUsage } from '#/kosong/contract/usage';
 import type { AnthropicMessageThreadsConfig } from '#/kosong/contract/anthropicThreads';
@@ -96,6 +105,10 @@ export interface Model {
   readonly switchMode?: 'direct' | 'compact' | 'fresh';
   readonly maxCompletionTokens?: number;
   readonly requestParams?: ModelRecord['requestParams'];
+  readonly nativeTools?: NativeToolsConfig;
+  readonly providerNativeTools?: NativeToolsConfig;
+  readonly effectiveNativeTools?: NativeToolsConfig;
+  readonly nativeToolSources?: NativeToolSources;
   readonly serviceTier?: ServiceTier;
   readonly generationParameters?: GenerationParameters;
   readonly usageParameters?: Readonly<Record<ModelUsagePosition, ResolvedModelUsage>>;
@@ -154,6 +167,9 @@ export const modelCatalogItemSchema = z.object({
   behavior: modelBehaviorWireSchema.optional(),
   request_identity: RequestIdentityPolicyWireSchema.optional(),
   images: imagePolicyWireSchema.optional(),
+  native_tools: nativeToolsConfigSchema.optional(),
+  effective_native_tools: nativeToolsConfigSchema.optional(),
+  native_tool_sources: nativeToolSourcesSchema.optional(),
   recipe: z.string().min(1).optional(),
   recipe_options: z.record(z.string(), z.boolean()).optional(),
 });
@@ -184,6 +200,7 @@ export const providerCatalogItemSchema = z.object({
   responses_web_socket: ResponsesWebSocketWireSchema.optional(),
   anthropic_message_threads: AnthropicMessageThreadsWireSchema.optional(),
   images: imagePolicyWireSchema.optional(),
+  native_tools: nativeToolsConfigSchema.optional(),
   api_key: z.string().min(1).optional(),
   api_key_env: z.string().min(1).optional(),
   has_api_key: z.boolean(),
@@ -246,10 +263,13 @@ export function toProtocolModel(
     | 'overrides'
     | 'defaultEffort'
     | 'serviceTier'
+    | 'nativeTools'
+    | 'effectiveNativeTools'
+    | 'nativeToolSources'
   >,
   record: ModelRecord,
   providerType?: string,
-  provider?: Pick<ProviderConfig, 'baseUrl' | 'type' | 'env' | 'apiKey' | 'apiKeyEnv' | 'oauth'>,
+  provider?: Pick<ProviderConfig, 'baseUrl' | 'type' | 'env' | 'apiKey' | 'apiKeyEnv' | 'oauth' | 'nativeTools'>,
   precomputed?: PrecomputedProtocolModelFields,
 ): ModelCatalogItem {
   const effective = precomputed?.effective ?? effectiveModelConfig(record, providerType ?? model.providerType);
@@ -287,6 +307,9 @@ export function toProtocolModel(
     behavior: modelBehaviorToWire(record.behavior),
     request_identity: requestIdentityToWire(record.requestIdentity),
     images: imagePolicyToWire(record.images),
+    native_tools: redactNativeToolsForCatalog(model.nativeTools),
+    effective_native_tools: redactNativeToolsForCatalog(model.effectiveNativeTools),
+    native_tool_sources: model.effectiveNativeTools === undefined ? undefined : model.nativeToolSources,
     recipe: recipeReferenceOf(record.recipe),
     recipe_options: recipeReferenceOf(record.recipe) === undefined ? undefined : record.recipeOptions,
   };
@@ -296,11 +319,13 @@ export function toProtocolModelFallback(
   modelId: string,
   record: ModelRecord,
   providerType?: string,
-  provider?: Pick<ProviderConfig, 'baseUrl' | 'type' | 'env' | 'apiKey' | 'apiKeyEnv' | 'oauth'>,
+  provider?: Pick<ProviderConfig, 'baseUrl' | 'type' | 'env' | 'apiKey' | 'apiKeyEnv' | 'oauth' | 'nativeTools'>,
+  recipeSettings?: Record<string, unknown>,
 ): ModelCatalogItem {
   const effective = effectiveModelConfig(record, providerType);
   const explained = explainModelProtocol(record, providerOf(providerType));
   const remoteId = effective.name ?? effective.model ?? modelId;
+  const resolvedNativeTools = resolveModelNativeToolsLayers(record, provider, recipeSettings);
   return {
     id: modelId,
     protocol: record.protocol,
@@ -324,9 +349,63 @@ export function toProtocolModelFallback(
     behavior: modelBehaviorToWire(record.behavior),
     request_identity: requestIdentityToWire(record.requestIdentity),
     images: imagePolicyToWire(record.images),
+    native_tools: redactNativeToolsForCatalog(record.nativeTools),
+    effective_native_tools: redactNativeToolsForCatalog(resolvedNativeTools.effective),
+    native_tool_sources: resolvedNativeTools.effective === undefined ? undefined : resolvedNativeTools.sources,
     recipe: recipeReferenceOf(record.recipe),
     recipe_options: recipeReferenceOf(record.recipe) === undefined ? undefined : record.recipeOptions,
   };
+}
+
+/** Extracts legacy `request_params.tools` array entries for native tool resolution. */
+export function legacyNativeToolsOf(
+  requestParams: ModelRecord['requestParams'] | Record<string, unknown> | undefined,
+): readonly Readonly<Record<string, unknown>>[] | undefined {
+  const tools = requestParams?.['tools'];
+  return Array.isArray(tools) ? (tools as readonly Readonly<Record<string, unknown>>[]) : undefined;
+}
+
+/** Resolves layered native tools across provider, stored model, overrides, and optional recipe settings. */
+export function resolveModelNativeToolsLayers(
+  record: ModelRecord,
+  provider?: Pick<ProviderConfig, 'nativeTools'>,
+  recipeSettings?: Record<string, unknown>,
+): ResolvedNativeToolsResult {
+  return resolveLayeredNativeTools({
+    provider: provider?.nativeTools,
+    model: record.nativeTools,
+    modelLegacyTools: legacyNativeToolsOf(record.requestParams),
+    overrides: record.overrides?.nativeTools,
+    overridesLegacyTools: legacyNativeToolsOf(record.overrides?.requestParams),
+    recipe: recipeSettings?.['nativeTools'] as NativeToolsConfig | undefined,
+    recipeLegacyTools: legacyNativeToolsOf(recipeSettings?.['requestParams'] as ModelRecord['requestParams'] | undefined),
+  });
+}
+
+/** Returns a redacted, schema-valid copy of native tools for ordinary catalog DTOs, omitting invalid configs. */
+export function redactNativeToolsForCatalog(config: NativeToolsConfig | undefined): NativeToolsConfig | undefined {
+  if (config === undefined || !nativeToolsConfigSchema.safeParse(config).success) return undefined;
+  return redactNativeToolsConfig(config);
+}
+
+/** Recursively redacts native tool secrets in catalog DTO trees while preserving non-sensitive fields. */
+export function redactNativeToolSecretsInTree(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map((entry) => redactNativeToolSecretsInTree(entry));
+  if (typeof value !== 'object' || value === null) return value;
+  const out: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(value)) {
+    if (
+      (key === 'native_tools' || key === 'nativeTools') &&
+      typeof entry === 'object' &&
+      entry !== null &&
+      !Array.isArray(entry)
+    ) {
+      out[key] = redactNativeToolsConfig(entry as NativeToolsConfig);
+    } else {
+      out[key] = redactNativeToolSecretsInTree(entry);
+    }
+  }
+  return out;
 }
 
 function recipeReferenceOf(recipe: string | undefined): string | undefined {
@@ -391,6 +470,7 @@ export function toProtocolProvider(
     responses_web_socket: responsesWebSocketToWire(provider.responsesWebSocket),
     anthropic_message_threads: anthropicMessageThreadsToWire(provider.anthropicMessageThreads),
     images: imagePolicyToWire(provider.images),
+    native_tools: redactNativeToolsForCatalog(provider.nativeTools),
     api_key_env: key.api_key_env,
     has_api_key: credential.hasApiKey,
     status: credential.hasApiKey || credential.hasOAuthToken ? 'connected' : 'unconfigured',

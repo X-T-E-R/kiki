@@ -34,6 +34,7 @@ import { streamingMessageText } from '../../lib/partialJson';
 import { useOptionalConnection } from '../../state/connection';
 import { Markdown } from '../Markdown';
 import { MessageFooterSlots } from '../plugins/WorkbenchPluginSlots';
+import { NativeFactsRow } from '../timeline/NativeFactsRow';
 import { ContentContinuation, frameContentSource, INPUT_ROOTS, INPUT_TEXT_ROOTS, MESSAGE_TEXT_ROOTS } from '../ContentContinuation';
 import { isOnKikiComputer, isRemoteConnection } from '../imageActions';
 import {
@@ -711,6 +712,11 @@ export const MessageRow = memo(function MessageRow({
               ))}
             </div>
           ) : null}
+          <NativeFactsRow
+            facts={block.sourceBlock?.nativeFacts}
+            usage={block.sourceBlock?.serverToolUsage}
+            streaming={sending}
+          />
           {spokenElsewhere || unconfirmed ? null : <DeliveryNotes block={block} onOpenProcess={onOpenProcess} />}
           {sending ? null : <MessageFooterSlots role="assistant" sessionId={currentSessionId} />}
         </div>

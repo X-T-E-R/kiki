@@ -100,14 +100,22 @@ export function authPrincipalFingerprint(
   };
   collect(headers);
   collect(auth?.headers);
+  const apiKey = auth?.apiKey ?? defaultApiKey;
+  const jwtPrincipal =
+    extractStableJwtPrincipal(apiKey) ??
+    extractStableJwtPrincipal(tokenHeaders.get('authorization')) ??
+    extractStableJwtPrincipal(tokenHeaders.get('x-api-key'));
   if (stableHeaders.size > 0) {
     const normalizedEntries = [...stableHeaders.entries()].toSorted(([left], [right]) => left.localeCompare(right));
+    if (jwtPrincipal !== undefined) {
+      return createHash('sha256')
+        .update(JSON.stringify({ kind: 'account_headers_and_jwt', headers: normalizedEntries, principal: jwtPrincipal }))
+        .digest('hex');
+    }
     return createHash('sha256')
       .update(JSON.stringify({ kind: 'account_headers', headers: normalizedEntries }))
       .digest('hex');
   }
-  const apiKey = auth?.apiKey ?? defaultApiKey;
-  const jwtPrincipal = extractStableJwtPrincipal(apiKey) ?? extractStableJwtPrincipal(tokenHeaders.get('authorization'));
   if (jwtPrincipal !== undefined) {
     return createHash('sha256')
       .update(JSON.stringify({ kind: 'jwt_principal', principal: jwtPrincipal }))

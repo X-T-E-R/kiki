@@ -745,6 +745,23 @@ merge_all_available_skills = true
   # max_completion_tokens: integer
   # service_tier: "auto" | "default" | "flex" | "priority"
   # request_params: record<string, string | number | boolean | object[]>
+  # native_tools: object
+    # openai_responses: object[] | object
+    # anthropic: object[] | object
+    # google-genai: object[] | object
+    # replay_scope_headers: string[]
+    # max_pause_turns: integer
+    # summary_limits: object
+      # max_sources: integer
+      # max_sources: integer
+      # max_stdout_chars: integer
+      # max_stdout_chars: integer
+      # max_stderr_chars: integer
+      # max_stderr_chars: integer
+      # max_tool_input_chars: integer
+      # max_tool_input_chars: integer
+      # max_tool_output_chars: integer
+      # max_tool_output_chars: integer
   # parameters: object
     # temperature: number | object
     # top_p: number | object
@@ -773,6 +790,23 @@ merge_all_available_skills = true
     # max_completion_tokens: integer
     # service_tier: "auto" | "default" | "flex" | "priority"
     # request_params: record<string, string | number | boolean | object[]>
+    # native_tools: object
+      # openai_responses: object[] | object
+      # anthropic: object[] | object
+      # google-genai: object[] | object
+      # replay_scope_headers: string[]
+      # max_pause_turns: integer
+      # summary_limits: object
+        # max_sources: integer
+        # max_sources: integer
+        # max_stdout_chars: integer
+        # max_stdout_chars: integer
+        # max_stderr_chars: integer
+        # max_stderr_chars: integer
+        # max_tool_input_chars: integer
+        # max_tool_input_chars: integer
+        # max_tool_output_chars: integer
+        # max_tool_output_chars: integer
   # usage: object
     # main: object
       # thinking_effort: string
@@ -1052,6 +1086,23 @@ enter_approval_timeout_ms = 60000
   # images: object
     # accepted_types: "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/bmp" | "image/heic" | "image/heif" | "image/avif" | "image/tiff" | "image/x-icon"[]
     # convert_unsupported: "off" | "auto" | "png" | "jpeg"
+  # native_tools: object
+    # openai_responses: object[] | object
+    # anthropic: object[] | object
+    # google-genai: object[] | object
+    # replay_scope_headers: string[]
+    # max_pause_turns: integer
+    # summary_limits: object
+      # max_sources: integer
+      # max_sources: integer
+      # max_stdout_chars: integer
+      # max_stdout_chars: integer
+      # max_stderr_chars: integer
+      # max_stderr_chars: integer
+      # max_tool_input_chars: integer
+      # max_tool_input_chars: integer
+      # max_tool_output_chars: integer
+      # max_tool_output_chars: integer
   # type: string
   # api_key: string
   # api_key_env: string

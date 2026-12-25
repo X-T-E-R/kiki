@@ -7,7 +7,13 @@ import { bundledSkillActivations, isUndoAnchorOrigin, isVisibleLegacyTurnOrigin,
 import { projectTranscriptUserOrigin } from '../contract/origin';
 import { contentTextPresentation, readTextPresentation } from '../contract/presentation';
 import { mediaUrlFromPart, parseDaemonFileRefFileId, sessionMediaIdFromBlobUrl } from '../contract/mediaRef';
-import { todoNotesUpdateSchema, transcriptPromptRuntimeControlsSchema, transcriptTaskSchema } from '../contract/schema';
+import { nativeFactSchema, nativeServerToolUsageSchema, todoNotesUpdateSchema, transcriptPromptRuntimeControlsSchema, transcriptTaskSchema } from '../contract/schema';
+import {
+  extractLegacyHostedSearchFacts,
+  serverToolUsageFromFacts,
+  type NativeFact,
+  type NativeServerToolUsage,
+} from '../model/native';
 import type { AttachmentSource } from '../model/attachment';
 import { releaseFramePayload, releaseToolFramePayload, type MessageDelivery, type ToolCallFrame } from '../model/frame';
 import { projectInteractionEndState, type TranscriptInteraction } from '../model/interaction';
@@ -150,6 +156,59 @@ export interface TranscriptWireAdapterCheckpoint {
   readonly promptQueuedAtTurnOrdinal?: readonly [string, number][];
   readonly deliveries?: readonly [string, MessageDelivery][];
   readonly messageProjection?: MessageProjectionCheckpoint;
+}
+
+function withoutUndefinedFields(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(withoutUndefinedFields);
+  if (value !== null && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(value)) {
+      if (entry !== undefined) out[key] = withoutUndefinedFields(entry);
+    }
+    return out;
+  }
+  return value;
+}
+
+/** Validates and normalizes unknown native tool facts, dropping malformed entries and undefined-only keys. */
+export function normalizeTranscriptNativeFacts(value: unknown): NativeFact[] {
+  if (!Array.isArray(value)) return [];
+  const facts: NativeFact[] = [];
+  for (const item of value) {
+    const parsed = nativeFactSchema.safeParse(item);
+    if (parsed.success) facts.push(withoutUndefinedFields(parsed.data) as NativeFact);
+  }
+  return facts;
+}
+
+/** Validates and normalizes an unknown NativeServerToolUsage payload. */
+export function normalizeTranscriptServerToolUsage(value: unknown): NativeServerToolUsage | undefined {
+  if (value === undefined) return undefined;
+  const parsed = nativeServerToolUsageSchema.safeParse(value);
+  return parsed.success ? (withoutUndefinedFields(parsed.data) as NativeServerToolUsage) : undefined;
+}
+
+/** Derives deduplicated server-side native tool call counts from structured NativeFact entries. */
+export function serverToolUsageFromNativeFacts(facts: readonly NativeFact[]): NativeServerToolUsage | undefined {
+  return serverToolUsageFromFacts(facts);
+}
+
+/** Resolves effective step NativeFact list from persisted message.native with legacy responsesHostedSearch fallback. */
+export function resolveStepNativeFacts(native: unknown, legacyHostedSearch?: unknown): readonly NativeFact[] | undefined {
+  const facts = normalizeTranscriptNativeFacts(objectOf(native)?.['facts']);
+  const effective = facts.length > 0 ? facts : normalizeTranscriptNativeFacts(extractLegacyHostedSearchFacts(legacyHostedSearch));
+  return effective.length > 0 ? effective : undefined;
+}
+
+/** Resolves explicit serverToolUsage or derives it from effective NativeFact entries. */
+export function resolveStepServerToolUsage(
+  serverToolUsage: unknown,
+  nativeFacts: readonly NativeFact[] | undefined,
+): NativeServerToolUsage | undefined {
+  return (
+    normalizeTranscriptServerToolUsage(serverToolUsage) ??
+    (nativeFacts !== undefined && nativeFacts.length > 0 ? serverToolUsageFromNativeFacts(nativeFacts) : undefined)
+  );
 }
 
 export class TranscriptWireAdapter {
@@ -2419,6 +2478,8 @@ export class TranscriptWireAdapter {
       stringOf(event['providerFinishReason']);
     const interrupted = finishReason === 'interrupted' || finishReason === 'error';
     const providerResponseId = stringOf(event['messageId']);
+    const nativeFacts = resolveStepNativeFacts(event['native'], event['responsesHostedSearch']);
+    const serverToolUsage = resolveStepServerToolUsage(event['serverToolUsage'], nativeFacts);
     const step: StepHeader = {
       kind: 'step',
       stepId,
@@ -2439,6 +2500,8 @@ export class TranscriptWireAdapter {
         llmServerDecodeMs: numberOf(event['llmServerDecodeMs']),
         llmClientConsumeMs: numberOf(event['llmClientConsumeMs']),
       },
+      ...(nativeFacts !== undefined ? { nativeFacts } : {}),
+      ...(serverToolUsage !== undefined ? { serverToolUsage } : {}),
     };
     this.storeStep(stepId, step);
     const operations: TranscriptOperation[] = [{ op: 'step.upsert', turnId, step }];

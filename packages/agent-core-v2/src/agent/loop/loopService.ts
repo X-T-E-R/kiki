@@ -65,6 +65,7 @@ import type { ContextMessage, PromptOrigin } from '#/agent/contextMemory/types';
 import { deliveryOriginOf, newDeliveryId } from '#/agent/contextMemory/messageDelivery';
 import { newMessageId } from '#/agent/contextMemory/messageId';
 import { isVacuousContentPart } from '#/agent/contextMemory/vacuousContent';
+import { readEffectiveMessageNativeFacts, serverToolUsageFromFacts } from '#/kosong/protocol/nativeTools';
 import { isDeliveryVisibleMessage } from '#/agent/contextMemory/messageDelivery';
 import { IAgentStateService } from '#/agent/state/agentState';
 import { IAgentTelemetryContextService } from '#/app/telemetry/agentTelemetryContext';
@@ -1643,6 +1644,7 @@ export class AgentLoopService extends Disposable implements IAgentLoopService {
       if (proposal.action === 'override_step_thinking') thinkingEffort = proposal.thinkingEffort;
       await this.pauseAtBoundary(continuationBudget);
     }
+    this.llmRequester.prepareStepToolPolicy?.();
     await timeRestorePhase(this.log, { agentId: this.scope.agentId, turnId, step: currentStep, firstStepOfTurn },
       'turn_context_ready', () => this.hooks.onWillBeginStep.run({ turnId, step: currentStep, firstStepOfTurn, signal, ...stepIdentity,
         continuedParentPhase: continuationBudget.current?.continuedParentPhase }));
@@ -1850,6 +1852,7 @@ export class AgentLoopService extends Disposable implements IAgentLoopService {
         response.providerFinishReason === 'completed' &&
         response.message.content.length === 0 &&
         response.message.toolCalls.length === 0 &&
+        !hasNativeArtifacts(response) &&
         !(this.zeroOutputContinuationEnabled() && isZeroOutputCompletion(response))
       ) {
         markStepStarted();
@@ -2180,6 +2183,8 @@ export class AgentLoopService extends Disposable implements IAgentLoopService {
       rawFinishReason: event.rawFinishReason,
       responsesHostedSearch: event.responsesHostedSearch,
       responsesNativeOutput: event.responsesNativeOutput,
+      native: event.native,
+      serverToolUsage: event.serverToolUsage,
     });
   }
 
@@ -2242,6 +2247,8 @@ export class AgentLoopService extends Disposable implements IAgentLoopService {
       rawFinishReason: response.rawFinishReason,
       responsesHostedSearch: response.message.responsesHostedSearch,
       responsesNativeOutput: response.message.responsesNativeOutput,
+      native: response.message.native,
+      serverToolUsage: response.serverToolUsage,
     });
     this.emitStepCompleted(
       turnId,
@@ -2312,6 +2319,9 @@ export class AgentLoopService extends Disposable implements IAgentLoopService {
     finishReason: string,
     response?: AgentLLMRequestFinish,
   ): void {
+    const nativeFacts = response === undefined ? undefined : readEffectiveMessageNativeFacts(response.message);
+    const serverToolUsage =
+      response?.serverToolUsage ?? (nativeFacts !== undefined ? serverToolUsageFromFacts(nativeFacts) : undefined);
     void this.dispatcher.dispatch(
       new TurnStepCompleted({
         turnId,
@@ -2328,6 +2338,8 @@ export class AgentLoopService extends Disposable implements IAgentLoopService {
         providerFinishReason: response?.providerFinishReason,
         rawFinishReason: response?.rawFinishReason,
         providerMessageId: response?.providerMessageId,
+        ...(nativeFacts !== undefined && nativeFacts.length > 0 ? { nativeFacts } : {}),
+        ...(serverToolUsage !== undefined ? { serverToolUsage } : {}),
       }),
     );
   }
@@ -2776,11 +2788,25 @@ function evaluateStepBatchDelivery(batch: StepRequestBatch): {
   return { invalidatesUserDelivery, allowsSilentPostDelivery, hasBackgroundNotification };
 }
 
+function hasCompletedNativeFacts(response: AgentLLMRequestFinish): boolean {
+  return readEffectiveMessageNativeFacts(response.message).some((fact) => fact.status === 'completed');
+}
+
+function hasNativeArtifacts(response: AgentLLMRequestFinish): boolean {
+  return (
+    response.message.content.some((part) => part.type !== 'think' && !isVacuousContentPart(part)) ||
+    hasCompletedNativeFacts(response)
+  );
+}
+
 function isThinkOnlyCompletion(response: AgentLLMRequestFinish): boolean {
+  if (response.hostedToolExecuted === true) return false;
+  if ((response.message.native?.facts.length ?? 0) > 0) return false;
   if (response.completionAuthority !== 'normal') return false;
   if (response.message.partial === true) return false;
   if (response.providerFinishReason !== 'completed') return false;
   if (response.message.toolCalls.length > 0) return false;
+  if (hasCompletedNativeFacts(response)) return false;
   let realThink = false;
   for (const part of response.message.content) {
     if (part.type === 'text') {
@@ -2797,10 +2823,13 @@ function isThinkOnlyCompletion(response: AgentLLMRequestFinish): boolean {
 }
 
 function isZeroOutputCompletion(response: AgentLLMRequestFinish): boolean {
+  if (response.hostedToolExecuted === true) return false;
+  if ((response.message.native?.facts.length ?? 0) > 0) return false;
   if (response.completionAuthority !== 'normal') return false;
   if (response.message.partial === true) return false;
   if (response.providerFinishReason !== 'completed') return false;
   if (response.message.toolCalls.length > 0) return false;
+  if (hasNativeArtifacts(response)) return false;
   return response.message.content.every(isZeroOutputContentPart);
 }
 
@@ -2846,8 +2875,7 @@ function interruptedThinkingOnly(
 }
 
 function hasAnswerOrToolCall(response: AgentLLMRequestFinish): boolean {
-  return response.message.toolCalls.length > 0 || response.message.content.some((part) =>
-    part.type !== 'think' && !isVacuousContentPart(part));
+  return response.message.toolCalls.length > 0 || hasNativeArtifacts(response);
 }
 
 function hasCompletedModelResponse(response: AgentLLMRequestFinish, finishReason: FinishReason): boolean {

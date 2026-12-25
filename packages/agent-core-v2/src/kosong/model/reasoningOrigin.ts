@@ -58,9 +58,18 @@ export function formatReasoningOrigin(
   return JSON.stringify(tuple);
 }
 
+const NATIVE_SCOPE_MARKER = '\u0000scope:';
+
+function splitReasoningOriginScope(origin: string): { readonly base: string; readonly scope?: string } {
+  const idx = origin.indexOf(NATIVE_SCOPE_MARKER);
+  if (idx === -1) return { base: origin };
+  const scope = origin.slice(idx + NATIVE_SCOPE_MARKER.length);
+  return { base: origin.slice(0, idx), ...(scope.length > 0 ? { scope } : {}) };
+}
+
 function parseReasoningOriginTuple(origin: string): readonly string[] | undefined {
   try {
-    const parsed: unknown = JSON.parse(origin);
+    const parsed: unknown = JSON.parse(splitReasoningOriginScope(origin).base);
     if (Array.isArray(parsed) && parsed.length >= 5 && parsed.every((item) => typeof item === 'string')) {
       return parsed;
     }
@@ -71,9 +80,10 @@ function parseReasoningOriginTuple(origin: string): readonly string[] | undefine
 }
 
 function parseReasoningOriginProtocol(origin: string): string | undefined {
-  const tuple = parseReasoningOriginTuple(origin);
+  const base = splitReasoningOriginScope(origin).base;
+  const tuple = parseReasoningOriginTuple(base);
   if (tuple !== undefined && tuple[0]!.length > 0) return tuple[0];
-  return origin.split('\u0000')[0] || undefined;
+  return base.split('\u0000')[0] || undefined;
 }
 
 function isReasoningOriginCompatible(
@@ -82,9 +92,11 @@ function isReasoningOriginCompatible(
   targetTuple: readonly string[] | undefined,
   allowAuthScopedPrefix: boolean,
 ): boolean {
-  if (partOrigin === targetOrigin) return true;
+  const partBase = splitReasoningOriginScope(partOrigin).base;
+  const targetBase = splitReasoningOriginScope(targetOrigin).base;
+  if (partBase === targetBase) return true;
   if (!allowAuthScopedPrefix || targetTuple === undefined || targetTuple.length !== 5) return false;
-  const partTuple = parseReasoningOriginTuple(partOrigin);
+  const partTuple = parseReasoningOriginTuple(partBase);
   if (partTuple === undefined || partTuple.length !== 6) return false;
   for (let i = 0; i < 5; i += 1) {
     if (partTuple[i] !== targetTuple[i]) return false;
@@ -144,17 +156,54 @@ export function stampMessageReasoningOriginInPlace(message: Message, origin: str
   }
 }
 
+function withoutNativeReplay(native: Message['native']): Message['native'] {
+  return native !== undefined && native.facts.length > 0 ? { facts: native.facts } : undefined;
+}
+
+function isNativeReplayOriginCompatible(
+  replayOrigin: string,
+  targetOrigin: string,
+  targetTuple: readonly string[] | undefined,
+  allowAuthScopedPrefix: boolean,
+): boolean {
+  const replayParts = splitReasoningOriginScope(replayOrigin);
+  const targetParts = splitReasoningOriginScope(targetOrigin);
+  if (
+    replayParts.scope !== undefined &&
+    targetParts.scope !== undefined &&
+    replayParts.scope !== targetParts.scope
+  ) {
+    return false;
+  }
+  if (replayParts.base === targetParts.base) return true;
+  const parsedReplay = parseReasoningOriginTuple(replayParts.base);
+  const parsedTarget = targetTuple ?? parseReasoningOriginTuple(targetParts.base);
+  if (parsedReplay === undefined || parsedTarget === undefined) return false;
+  if (parsedReplay.length < 5 || parsedTarget.length < 5) return false;
+  for (let i = 0; i < 5; i += 1) {
+    if (parsedReplay[i] !== parsedTarget[i]) return false;
+  }
+  if (parsedTarget.length >= 6) {
+    return parsedReplay.length >= 6 && parsedReplay[5] === parsedTarget[5];
+  }
+  if (parsedReplay.length >= 6) {
+    return allowAuthScopedPrefix && parsedTarget.length === 5;
+  }
+  return true;
+}
+
 export function projectMessagesForModelTarget(
   messages: readonly Message[],
   target: Pick<Model, 'protocol' | 'providerType' | 'providerName' | 'baseUrl' | 'name'> | string,
   options?: ProjectReasoningOptions,
 ): Message[] {
   const targetOrigin = typeof target === 'string' ? target : formatReasoningOrigin(target);
+  const targetBaseOrigin = splitReasoningOriginScope(targetOrigin).base;
   const allowAuthScopedPrefix = typeof target !== 'string';
-  const targetTuple = allowAuthScopedPrefix ? parseReasoningOriginTuple(targetOrigin) : undefined;
+  const targetTuple = parseReasoningOriginTuple(targetBaseOrigin);
   const targetProtocol =
     typeof target === 'string'
-      ? parseReasoningOriginProtocol(target)
+      ? parseReasoningOriginProtocol(targetBaseOrigin)
       : target.protocol;
   const unmarkedPolicy = options?.unmarkedOpaquePolicy ?? 'retain';
   let anyChanged = false;
@@ -163,7 +212,9 @@ export function projectMessagesForModelTarget(
   for (const message of messages) {
     if (
       message.role !== 'assistant' ||
-      (message.content.length === 0 && message.responsesNativeOutput === undefined)
+      (message.content.length === 0 &&
+        message.responsesNativeOutput === undefined &&
+        (message.native === undefined || (message.native.facts.length === 0 && message.native.replay === undefined)))
     ) {
       projected.push(message);
       continue;
@@ -180,7 +231,7 @@ export function projectMessagesForModelTarget(
       const compatible =
         part.reasoningOrigin === undefined
           ? unmarkedPolicy === 'retain'
-          : isReasoningOriginCompatible(part.reasoningOrigin, targetOrigin, targetTuple, allowAuthScopedPrefix);
+          : isReasoningOriginCompatible(part.reasoningOrigin, targetBaseOrigin, targetTuple, allowAuthScopedPrefix);
 
       if (compatible) {
         nextContent.push(part);
@@ -202,7 +253,13 @@ export function projectMessagesForModelTarget(
     const dropNativeOutput =
       message.responsesNativeOutput !== undefined &&
       (messageChanged || (targetProtocol !== undefined && targetProtocol !== 'openai_responses'));
-    if (!messageChanged && !dropNativeOutput) {
+    const replay = message.native?.replay;
+    const dropNativeReplay =
+      replay !== undefined &&
+      (messageChanged ||
+        (targetProtocol !== undefined && targetProtocol !== replay.protocol) ||
+        !isNativeReplayOriginCompatible(replay.origin, targetOrigin, targetTuple, allowAuthScopedPrefix));
+    if (!messageChanged && !dropNativeOutput && !dropNativeReplay) {
       projected.push(message);
       continue;
     }
@@ -212,7 +269,8 @@ export function projectMessagesForModelTarget(
       messageChanged &&
       nextContent.length === 0 &&
       message.toolCalls.length === 0 &&
-      !isToolDeclarationOnlyMessage(message)
+      !isToolDeclarationOnlyMessage(message) &&
+      (message.native === undefined || message.native.facts.length === 0)
     ) {
       continue;
     }
@@ -220,6 +278,7 @@ export function projectMessagesForModelTarget(
       ...message,
       content: messageChanged ? nextContent : message.content,
       responsesNativeOutput: dropNativeOutput ? undefined : message.responsesNativeOutput,
+      native: dropNativeReplay ? withoutNativeReplay(message.native) : message.native,
     });
   }
 

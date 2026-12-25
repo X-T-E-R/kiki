@@ -46,6 +46,22 @@ import {
   stampStreamPartReasoningOrigin,
 } from './reasoningOrigin';
 import { verifyAndApplyPreBaselinePatch } from './requestInvariantGuard';
+import {
+  DEFAULT_REPLAY_SCOPE_HEADERS,
+  extractNativeRequestHeaders,
+  extractReplayScopeFromHeaders,
+  formatNativeReplayOrigin,
+  readNativeServerToolUsage,
+} from '#/kosong/protocol/nativeTools';
+
+const AUXILIARY_TOOL_ISOLATION_PURPOSES: ReadonlySet<string> = new Set([
+  'connectivity_probe',
+  'permission_review',
+  'session_title',
+  'memory_advice',
+  'memory_advice_probe',
+  'full_compaction',
+]);
 
 /** The request executor — the only production code that calls
  *  `IProtocolAdapterRegistry.createChatProvider`: it lazily composes exactly one immutable
@@ -212,10 +228,16 @@ export class ModelRequesterImpl implements ModelRequester {
     const requestedTokens = params?.maxCompletionTokens;
     const limit = Math.min(preferredTokens ?? Infinity, requestedTokens ?? Infinity, this.model.maxOutputSize ?? Infinity);
     const maxContextTokens = params?.maxContextTokens ?? this.model.maxContextSize;
+    const isolateAuxiliaryTools = params.nativeTools === undefined &&
+      params.attribution !== undefined &&
+      AUXILIARY_TOOL_ISOLATION_PURPOSES.has(params.attribution.purpose);
     const modelRequestParams = { ...this.model.requestParams };
+    const nativeHeaders = extractNativeRequestHeaders(params.nativeTools);
+    if (params.nativeTools !== undefined || isolateAuxiliaryTools) delete modelRequestParams['tools'];
     if (isApiDefault(configured?.temperature)) delete modelRequestParams['temperature'];
     if (isApiDefault(configured?.topP)) delete modelRequestParams['top_p'];
     const rawRequestParams = { ...modelRequestParams, ...params?.requestParams };
+    if (isolateAuxiliaryTools) delete rawRequestParams['tools'];
     if (this.model.protocol !== 'openai_responses' && Array.isArray(rawRequestParams['tools'])) {
       delete rawRequestParams['tools'];
     }
@@ -241,6 +263,7 @@ export class ModelRequesterImpl implements ModelRequester {
         async (auth, requestSignal) => {
           const initialAuthScope = authPrincipalFingerprint(auth, {
             ...this.model.headers,
+            ...nativeHeaders,
             ...params?.headers,
           });
           const initialReasoningOrigin = formatReasoningOrigin(this.model, initialAuthScope);
@@ -307,6 +330,9 @@ export class ModelRequesterImpl implements ModelRequester {
             anthropicThinkingBudgetOverride: params?.anthropicThinkingBudgetOverride,
             onProviderCacheEvidence: params?.onProviderCacheEvidence,
             responseFormat: input.responseFormat,
+            nativeTools: params.nativeTools,
+            materializeNativeMedia: params.materializeNativeMedia,
+            targetSupportsImageInput: params.targetSupportsImageInput,
           };
           const options = verifyAndApplyPreBaselinePatch({
             ...input,
@@ -358,29 +384,16 @@ export class ModelRequesterImpl implements ModelRequester {
             }
             let attemptHeaders = options.headers;
             let attemptRequestIdentity = options.requestIdentity;
-            const authScope =
-              options.headers === params?.headers
-                ? initialAuthScope
-                : authPrincipalFingerprint(auth, {
-                    ...this.model.headers,
-                    ...options.headers,
-                  });
-            const attemptReasoningOrigin =
-              authScope === initialAuthScope
-                ? initialReasoningOrigin
-                : formatReasoningOrigin(this.model, authScope);
-            activeReasoningOrigin = attemptReasoningOrigin;
-            const attemptMessages =
-              attemptReasoningOrigin === initialReasoningOrigin
-                ? projectedMessages
-                : projectMessagesForModelTarget(input.messages, attemptReasoningOrigin, {
-                    unmarkedOpaquePolicy: params?.unmarkedOpaquePolicy,
-                  });
+            const baseAuthScope = authPrincipalFingerprint(auth, {
+              ...this.model.headers,
+              ...nativeHeaders,
+              ...attemptHeaders,
+            });
             if (attemptRequestIdentity?.getTurnState !== undefined) {
-              const scopedTurnState = attemptRequestIdentity.getTurnState(authScope);
+              const scopedTurnState = attemptRequestIdentity.getTurnState(baseAuthScope);
               const baseHeaders: Record<string, string> = {};
-              if (options.headers !== undefined) {
-                for (const [key, value] of Object.entries(options.headers)) {
+              if (attemptHeaders !== undefined) {
+                for (const [key, value] of Object.entries(attemptHeaders)) {
                   if (key.toLowerCase() === 'x-codex-turn-state') continue;
                   baseHeaders[key] = value;
                 }
@@ -392,13 +405,36 @@ export class ModelRequesterImpl implements ModelRequester {
               const baseRequestIdentity = attemptRequestIdentity;
               attemptRequestIdentity = {
                 ...baseRequestIdentity,
-                getTurnState: () => baseRequestIdentity.getTurnState?.(authScope),
+                getTurnState: () => baseRequestIdentity.getTurnState?.(baseAuthScope),
                 onResponseHeaders:
                   baseRequestIdentity.onResponseHeaders === undefined
                     ? undefined
-                    : (responseHeaders) => baseRequestIdentity.onResponseHeaders?.(responseHeaders, authScope),
+                    : (responseHeaders) => baseRequestIdentity.onResponseHeaders?.(responseHeaders, baseAuthScope),
               };
             }
+            const attemptAuthPrincipal = authPrincipalFingerprint(auth, {
+              ...this.model.headers,
+              ...nativeHeaders,
+              ...attemptHeaders,
+            });
+            const attemptReasoningOrigin = formatReasoningOrigin(this.model, attemptAuthPrincipal);
+            activeReasoningOrigin = attemptReasoningOrigin;
+            const replayScopeHeaders = params.nativeTools?.replayScopeHeaders ?? DEFAULT_REPLAY_SCOPE_HEADERS;
+            const replayScopeEnabled = replayScopeHeaders.length > 0;
+            const requestReplayScope = replayScopeEnabled
+              ? extractReplayScopeFromHeaders(nativeHeaders, replayScopeHeaders) ??
+                extractReplayScopeFromHeaders(attemptHeaders, replayScopeHeaders) ??
+                extractReplayScopeFromHeaders(this.model.headers, replayScopeHeaders)
+              : undefined;
+            const observedScope = replayScopeEnabled
+              ? params.resolveObservedReplayScope?.(attemptReasoningOrigin)
+              : undefined;
+            const attemptNativeReplayOrigin = replayScopeEnabled
+              ? formatNativeReplayOrigin(attemptReasoningOrigin, requestReplayScope ?? observedScope)
+              : attemptReasoningOrigin;
+            const attemptMessages = projectMessagesForModelTarget(input.messages, attemptNativeReplayOrigin, {
+              unmarkedOpaquePolicy: params?.unmarkedOpaquePolicy,
+            });
             return await generate(
               provider,
               input.systemPrompt,
@@ -419,6 +455,12 @@ export class ModelRequesterImpl implements ModelRequester {
                 headers: attemptHeaders,
                 requestIdentity: attemptRequestIdentity,
                 onProviderCacheEvidence: providerEvidenceHandler,
+                nativeReplayOrigin: attemptNativeReplayOrigin,
+                onObservedReplayScope: (scope) => {
+                  if (!replayScopeEnabled) return;
+                  params.onObservedReplayScopeForOrigin?.(attemptReasoningOrigin, scope);
+                  params.onObservedReplayScope?.(scope);
+                },
                 signal: requestSignal,
                 auth,
                 responsesTransport,
@@ -453,8 +495,14 @@ export class ModelRequesterImpl implements ModelRequester {
       throw translateProviderError(error);
     }
 
+    const serverToolUsage = readNativeServerToolUsage(result.serverToolUsage);
     if (result.usage !== undefined && result.usage !== null) {
-      queue.push({ type: 'usage', usage: result.usage, model: this.model.name });
+      queue.push({
+        type: 'usage',
+        usage: result.usage,
+        model: this.model.name,
+        ...(serverToolUsage !== undefined ? { serverToolUsage } : {}),
+      });
     }
     queue.push({
       type: 'finish',
@@ -464,6 +512,9 @@ export class ModelRequesterImpl implements ModelRequester {
       rawFinishReason: result.rawFinishReason ?? undefined,
       id: result.id ?? undefined,
       traceId: result.traceId ?? undefined,
+      ...(serverToolUsage !== undefined ? { serverToolUsage } : {}),
+      ...(result.observedReplayScope !== undefined ? { observedReplayScope: result.observedReplayScope } : {}),
+      ...(result.hostedToolExecuted === true ? { hostedToolExecuted: true } : {}),
     });
     if (firstChunkAt !== undefined) {
       queue.push({

@@ -2,6 +2,7 @@ import type { ContentWindow } from '../contract/content';
 import type { MessageDelivery, TranscriptFrame, TranscriptUserOriginVia } from './frame';
 import type { AttachmentId, StepId, TaskId, TurnId } from './ids';
 import type { TranscriptMessageIdentity } from './identity';
+import type { NativeFact, NativeServerToolUsage } from './native';
 
 /**
  * What triggered this turn. Drives `inputRenderers` at the view layer. The
@@ -139,4 +140,8 @@ export interface TranscriptStep {
   /** `turn.step.interrupted` reason / message. */
   readonly endReason?: string;
   readonly endMessage?: string;
+  /** Structured provider-native tool facts recorded for this step. */
+  readonly nativeFacts?: readonly NativeFact[];
+  /** Deduplicated server-side native tool call counts for this step. */
+  readonly serverToolUsage?: NativeServerToolUsage;
 }

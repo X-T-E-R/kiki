@@ -24,6 +24,17 @@ import { IAgentScopeContext } from '#/agent/scopeContext/scopeContext';
 import { MAIN_AGENT_ID } from '#/session/agentLifecycle/agentLifecycle';
 import { SUBAGENT_SECTION, type SubagentConfig } from '#/session/subagent/configSection';
 import type { SubagentToolPolicy } from '@kiki/agent-profiles/subagentToolPolicy';
+import {
+  isToolActive as isProfileToolActive,
+  isToolExplicitlyNamed,
+} from '@kiki/agent-profiles/toolPolicy';
+import {
+  stripDeniedNativeEffectsFromDescriptor,
+  type NativeToolDescriptor,
+  type NativeToolEffect,
+} from '#/kosong/protocol/nativeTools';
+import picomatch from 'picomatch';
+import { OPTIONAL_CAPABILITIES_SECTION, type OptionalCapabilitiesConfig } from '#/app/optionalCapability/configSection';
 
 import { isToolActiveComposed, type ToolActivationPolicy } from './evaluate';
 import { isPlatformDefaultDisabledTool, platformDefaultDisabledTools } from './platformDefaults';
@@ -51,6 +62,7 @@ export class AgentToolPolicyService extends Disposable implements IAgentToolPoli
   private cachedBootstrap: { readonly value: IBootstrapService | undefined } | undefined;
   private cachedOptionalPolicy: { readonly value: IOptionalCapabilityPolicy | undefined } | undefined;
   private cachedShippedProfileManager: { readonly value: IShippedAgentProfileManager | undefined } | undefined;
+  private nativeSuppressedLocalToolKeys: ReadonlySet<string> = new Set();
 
   constructor(
     @IAgentProfileService private readonly profile: IAgentProfileService,
@@ -142,6 +154,172 @@ export class AgentToolPolicyService extends Disposable implements IAgentToolPoli
       isMainOrBranch ? undefined : this.subagentPolicy(profile.toolOverride?.tools ?? (profile.boundProfile === undefined ? profile.activeToolNames : profile.boundProfile.tools)),
       profile,
     );
+  }
+
+  setNativeSuppressedLocalTools(names: readonly string[]): void {
+    const next = new Set(names.map((name) => name.toLowerCase()));
+    if (
+      next.size === this.nativeSuppressedLocalToolKeys.size &&
+      [...next].every((key) => this.nativeSuppressedLocalToolKeys.has(key))
+    ) {
+      return;
+    }
+    this.nativeSuppressedLocalToolKeys = next;
+  }
+
+  isLocalToolSuppressedByNative(name: string): boolean {
+    return this.nativeSuppressedLocalToolKeys.has(name.toLowerCase());
+  }
+
+  isNativeToolAllowed(descriptor: NativeToolDescriptor): boolean {
+    return this.admitNativeToolDescriptor(descriptor) !== undefined;
+  }
+
+  admitNativeToolDescriptor(descriptor: NativeToolDescriptor): NativeToolDescriptor | undefined {
+    return this.withSnapshot(() => {
+      const data = this.profileData();
+      const effects = this.nativeEffectsForDescriptor(descriptor);
+      if (effects.length === 0) return undefined;
+      const deniedEffects: NativeToolEffect[] = [];
+      for (const effect of effects) {
+        if (!this.isNativeEffectAllowed(effect, data)) deniedEffects.push(effect);
+      }
+      if (deniedEffects.length === 0) return descriptor;
+      if (deniedEffects.length === effects.length) return undefined;
+      return stripDeniedNativeEffectsFromDescriptor(
+        descriptor.effects !== undefined && descriptor.effects.length > 0
+          ? descriptor
+          : { ...descriptor, effects },
+        deniedEffects,
+      );
+    });
+  }
+
+  private nativeEffectsForDescriptor(descriptor: NativeToolDescriptor): readonly NativeToolEffect[] {
+    if (Array.isArray(descriptor.effects) && descriptor.effects.length > 0) {
+      return descriptor.effects;
+    }
+    const categories: readonly NativeToolEffect['category'][] = descriptor.categories.length > 0
+      ? descriptor.categories
+      : descriptor.category !== undefined
+        ? [descriptor.category]
+        : ['custom'];
+    return categories.map((category) => ({
+      category,
+      policyNames: uniqueNonEmptyStrings([
+        descriptor.policyName,
+        descriptor.rawType,
+        descriptor.rawName,
+        ...descriptor.matchNames,
+      ]),
+      source: 'explicit',
+    }));
+  }
+
+  private isNativeEffectAllowed(
+    effect: NativeToolEffect,
+    data: ProfileData,
+  ): boolean {
+    const category = effect.category;
+    const names = uniqueNonEmptyStrings(effect.policyNames);
+    if (names.length === 0) return false;
+    if (data.executionRestriction === 'research-readonly' && category !== 'web') {
+      return false;
+    }
+    if (category === 'web' && !this.isNativeWebCapabilityAdmitted(data)) {
+      return false;
+    }
+
+    const disabledGroups = data.disabledToolGroups;
+    if (disabledGroups !== undefined && disabledGroups.length > 0) {
+      const explicitlyNamed = names.some((name) =>
+        isToolExplicitlyNamed(data.activeToolNames, name, 'builtin'));
+      if (category === 'web' && disabledGroups.includes('web') && !explicitlyNamed) {
+        return false;
+      }
+      if (category === 'code' && disabledGroups.includes('shell') && !explicitlyNamed) {
+        return false;
+      }
+    }
+
+    const globalTools = this.nativeGlobalToolsConfig();
+    const sessionDisabledTools = this.snapshot === undefined
+      ? this.sessionToolPolicy.disabledTools()
+      : (this.snapshot.sessionDisabledTools ??= this.sessionToolPolicy.disabledTools());
+    const denyLists: (readonly string[] | undefined)[] = [
+      this.toolPolicyGate.disabledTools,
+      platformDefaultDisabledTools(this.mobilePlatform()),
+      data.disallowedTools,
+      globalTools?.disabled,
+      sessionDisabledTools,
+    ];
+    if (category === 'mcp') {
+      for (const denyList of denyLists) {
+        if (denyList === undefined || denyList.length === 0) continue;
+        if (
+          names.some((name) => !isProfileToolActive({ disallowedTools: denyList }, name, 'mcp')) ||
+          denyList.some((pattern) => names.some((name) => matchesNativeToolPattern(name, pattern)))
+        ) {
+          return false;
+        }
+      }
+    } else {
+      for (const denyList of denyLists) {
+        if (denyList === undefined || denyList.length === 0) continue;
+        if (names.some((name) => !isProfileToolActive({ disallowedTools: denyList }, name, 'builtin'))) {
+          return false;
+        }
+      }
+    }
+
+    const isMainOrBranch = this.scope.parentAgentId === undefined || this.scope.isBranch === true;
+    const allowLists: (readonly string[] | undefined)[] = [
+      data.activeToolNames,
+      ...(data.toolAllowPolicies ?? []),
+      globalTools?.enabled !== undefined && globalTools.enabled.length > 0 ? globalTools.enabled : undefined,
+      isMainOrBranch ? undefined : this.subagentPolicy(undefined).allowedTools,
+    ];
+    for (const allowList of allowLists) {
+      if (allowList === undefined || allowList.includes('*')) continue;
+      const permitted = category === 'mcp'
+        ? names.some((name) => isProfileToolActive({ tools: allowList }, name, 'mcp')) ||
+          allowList.some((pattern) => names.some((name) => matchesNativeToolPattern(name, pattern)))
+        : names.some((name) => isProfileToolActive({ tools: allowList }, name, 'builtin'));
+      if (!permitted) return false;
+    }
+    return true;
+  }
+
+  private isNativeWebCapabilityAdmitted(data: ProfileData): boolean {
+    const session = this.session.current;
+    const optional = this.optionalPolicy();
+    if (session !== undefined && optional !== undefined) {
+      this.note(optional, session.sessionId, session.workspaceId, data);
+      const admitKey = `web\0${session.sessionId}\0${session.workspaceId}\0${this.scope.agentId}`;
+      if (this.snapshot !== undefined && this.snapshot.optionalAdmissions?.has(admitKey)) {
+        return this.snapshot.optionalAdmissions.get(admitKey)!;
+      }
+      const admitted = optional.admit('web', {
+        sessionId: session.sessionId,
+        workspaceId: session.workspaceId,
+        agentId: this.scope.agentId,
+      }).admitted;
+      if (this.snapshot !== undefined) {
+        (this.snapshot.optionalAdmissions ??= new Map()).set(admitKey, admitted);
+      }
+      return admitted;
+    }
+    try {
+      return this.config.get<OptionalCapabilitiesConfig>(OPTIONAL_CAPABILITIES_SECTION)?.web?.allowed !== false;
+    } catch {
+      return false;
+    }
+  }
+
+  private nativeGlobalToolsConfig(): ToolsConfig | undefined {
+    return this.snapshot === undefined
+      ? this.config.get<ToolsConfig>(TOOLS_SECTION)
+      : (this.snapshot.toolsConfig ??= { value: this.config.get<ToolsConfig>(TOOLS_SECTION) }).value;
   }
 
   isToolActiveForProfile(
@@ -375,6 +553,31 @@ export class AgentToolPolicyService extends Disposable implements IAgentToolPoli
   override dispose(): void | Promise<void> {
     this.closing = true;
     return super.dispose();
+  }
+}
+
+const NATIVE_NAME_GLOB_RE = /[*?[\]{}]/;
+
+function uniqueNonEmptyStrings(values: readonly (string | undefined)[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const value of values) {
+    if (value === undefined || value.length === 0 || seen.has(value)) continue;
+    seen.add(value);
+    out.push(value);
+  }
+  return out;
+}
+
+function matchesNativeToolPattern(name: string, pattern: string): boolean {
+  const trimmed = pattern.trim();
+  if (trimmed.length === 0 || name.length === 0) return false;
+  if (trimmed.toLowerCase() === name.toLowerCase()) return true;
+  if (!NATIVE_NAME_GLOB_RE.test(trimmed)) return false;
+  try {
+    return picomatch.isMatch(name, trimmed, { nocase: true });
+  } catch {
+    return false;
   }
 }
 

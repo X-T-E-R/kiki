@@ -197,7 +197,12 @@ function pairBlocks(
     }
 
     const content = projectedContent(message, onAnomaly);
-    if (message.toolCalls.length === 0 && !hasDeclaredTools(message) && !message.responsesHostedSearch?.length) {
+    if (
+      message.toolCalls.length === 0 &&
+      !hasDeclaredTools(message) &&
+      !message.responsesHostedSearch?.length &&
+      (message.native?.facts.length ?? 0) === 0
+    ) {
       if (content.length === 0) {
         blocks.push({ kind: 'boundary' });
         continue;
@@ -329,8 +334,12 @@ function dedupeDuplicateToolCalls(messages: readonly Message[], onAnomaly?: OnAn
       });
       if (kept.length === message.toolCalls.length) {
         out.push(message);
-      } else if (kept.length > 0 || !message.content.every(isVacuousContentPart)) {
-        out.push({ ...message, toolCalls: kept, responsesNativeOutput: undefined });
+      } else if (
+        kept.length > 0 ||
+        !message.content.every(isVacuousContentPart) ||
+        (message.native?.facts.length ?? 0) > 0
+      ) {
+        out.push({ ...message, toolCalls: kept, responsesNativeOutput: undefined, native: withoutNativeReplay(message.native) });
       } else if (message.content.length > 0) {
         onAnomaly?.({ kind: 'vacuous_message_dropped', role: message.role });
       }
@@ -361,6 +370,7 @@ function mergeConsecutiveAssistantMessages(
   for (const message of messages) {
     const previous = out.at(-1);
     if (previous !== undefined && previous.role === 'assistant' && message.role === 'assistant') {
+      const mergedFacts = [...(previous.native?.facts ?? []), ...(message.native?.facts ?? [])];
       out[out.length - 1] = {
         ...previous,
         content: [...previous.content, ...message.content],
@@ -368,6 +378,7 @@ function mergeConsecutiveAssistantMessages(
         responsesHostedSearch: message.responsesHostedSearch === undefined ? previous.responsesHostedSearch
           : [...(previous.responsesHostedSearch ?? []), ...message.responsesHostedSearch],
         responsesNativeOutput: undefined,
+        native: mergedFacts.length > 0 ? { facts: mergedFacts } : undefined,
       };
       onAnomaly?.({ kind: 'consecutive_assistants_merged' });
       continue;
@@ -546,6 +557,10 @@ function hasDeclaredTools(message: ContextMessage): boolean {
   return message.tools !== undefined && message.tools.length > 0;
 }
 
+function withoutNativeReplay(native: Message['native']): Message['native'] {
+  return native !== undefined && native.facts.length > 0 ? { facts: native.facts } : undefined;
+}
+
 function toWireMessage(message: ContextMessage, content: ContentPart[]): Message {
   const contentMutated =
     content.length !== message.content.length ||
@@ -560,6 +575,7 @@ function toWireMessage(message: ContextMessage, content: ContentPart[]): Message
     tools: message.tools,
     responsesHostedSearch: message.responsesHostedSearch,
     responsesNativeOutput: contentMutated ? undefined : message.responsesNativeOutput,
+    native: contentMutated ? withoutNativeReplay(message.native) : message.native,
   };
 }
 

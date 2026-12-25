@@ -1,5 +1,6 @@
 import { Error2 } from '#/_base/errors/errors';
 import { CONFIG_INVALID_ERROR_CODE } from '#/kosong/contract/errors';
+import { mergeNativeToolsSlotLayer } from '#/kosong/protocol/nativeTools';
 import type { ResolutionTrace } from '#/kosong/contract/inspection';
 import type { ProviderAdapterDefinition } from '#/kosong/protocol/extensionRegistry';
 
@@ -92,6 +93,7 @@ export function effectiveModelConfig(
     ...overrides,
     requestParams: base.requestParams === undefined && overrides.requestParams === undefined
       ? undefined : { ...base.requestParams, ...overrides.requestParams },
+    nativeTools: mergeNativeToolsSlotLayer(base.nativeTools, overrides.nativeTools),
   };
   if (
     overrides?.supportEfforts !== undefined &&

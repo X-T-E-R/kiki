@@ -1,4 +1,5 @@
 import type { Tool } from './tool';
+import type { MessageNative } from './nativeTools';
 
 export type Role = 'system' | 'user' | 'assistant' | 'tool';
 
@@ -102,6 +103,7 @@ export interface Message {
   readonly tools?: readonly Tool[];
   responsesHostedSearch?: readonly ResponsesHostedSearchEntry[];
   responsesNativeOutput?: ResponsesNativeOutput;
+  native?: MessageNative;
 }
 
 export function isContentPart(part: StreamedMessagePart): part is ContentPart {

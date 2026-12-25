@@ -6,7 +6,7 @@ import { computerControlPreference, computerControlPreferencePatch, computerCont
 import { isBrowserControlEnabled, browserControlEnabledPatch, browserControlVerdict, isBrowserToolPolicyDenied, isBrowserToolPolicyPartiallyDenied, isBrowserConnectionEffectiveAllowed, effectiveAllowedBrowserCount, browserSourceOfConnectionType } from './browserControl';
 import { branchAllowPatch, branchUsagePreference, branchUsagePreferencePatch, isBranchEnabled } from './branchControl';
 import { normalizeSelectableModelAlias, projectedProfileModelRuleSource, projectedProfileModelState } from './agentSettings';
-import { patchConfigRequestSchema, settingsTransferPreferencesSchema } from '@kiki/protocol';
+import { createModelRequestSchema, createProviderRequestSchema, patchConfigRequestSchema, patchModelRequestSchema, patchProviderRequestSchema, settingsTransferPreferencesSchema, type NativeToolsConfig } from '@kiki/protocol';
 import { MEMORY_ADVISOR_RANGES, memoryAdvisorEndpointIssue, memoryAdvisorModelBaseUrl, memoryAdvisorModePatch, memoryAdvisorNumberValue, memoryAdvisorOn, memoryAdvisorSelectorFromDraft, memoryAdvisorView, parseMemoryAdvisorNumber } from './memoryAdvisor';
 import {
   DECISION_JUDGES_ROUTE,
@@ -1123,6 +1123,195 @@ describe('settings persistence and validation', () => {
     modelEdited.models[0]!.requestIdentityChoice = 'kimi_code';
     expect(isProviderDraftDirty(modelEdited, initial)).toBe(true);
     expect(isProviderDraftDirty(providerDraft(), initial)).toBe(false);
+  });
+});
+
+describe('native tools settings drafts', () => {
+  const providerNative: NativeToolsConfig = {
+    openai_responses: [{ type: 'web_search_preview', search_context_size: 'low' }],
+    'google-genai': [{ googleSearch: {} }],
+    replay_scope_headers: ['x-cpr-replay-scope', 'x-vendor-scope'],
+  };
+  const modelNative: NativeToolsConfig = {
+    anthropic: [{ type: 'web_search_20250305', max_uses: 4, allowed_domains: ['example.test'] }],
+  };
+
+  it('reads native tool fields from catalog items and model entities with defensive clones', () => {
+    const providerItem = {
+      id: 'example', type: 'openai', has_api_key: false, status: 'unconfigured' as const,
+      native_tools: providerNative,
+    };
+    const catalogModel = {
+      id: 'example/chat', provider_id: 'example', remote_id: 'chat', max_context_size: 128000,
+      native_tools: modelNative,
+      effective_native_tools: { ...modelNative, openai_responses: providerNative.openai_responses },
+      native_tool_sources: { openai_responses: 'provider' as const, anthropic: 'model' as const, 'google-genai': 'none' as const },
+    };
+    const draft = providerDraftFromCatalog(providerItem, [catalogModel])!;
+    expect(draft.nativeTools).toEqual(providerNative);
+    expect(draft.models[0]?.nativeTools).toEqual(modelNative);
+    expect(draft.models[0]?.effectiveNativeTools).toEqual(catalogModel.effective_native_tools);
+    expect(draft.models[0]?.nativeToolSources).toEqual(catalogModel.native_tool_sources);
+    expect(draft.models[0]?.providerNativeTools).toBeUndefined();
+
+    draft.nativeTools!.openai_responses = [{ type: 'mutated' }];
+    expect(providerNative.openai_responses).toHaveLength(1);
+
+    const entityRow = providerModelDraftFromCatalog({
+      ...catalogModel,
+      provider_source: 'provider', effective_parameters: {}, parameter_sources: {}, revision: 'rev-1', issues: [],
+      provider_native_tools: providerNative,
+    });
+    expect(entityRow.providerNativeTools).toEqual(providerNative);
+    expect(entityRow.nativeTools).toEqual(modelNative);
+
+    const noNative = providerDraftFromCatalog({ id: 'plain', type: 'openai', has_api_key: false, status: 'unconfigured' }, []);
+    expect(noNative?.nativeTools).toBeUndefined();
+    expect(providerModelDraftFromCatalog({ id: 'm', provider_id: 'plain', remote_id: 'm', max_context_size: 1 }).nativeTools).toBeUndefined();
+  });
+
+  it('marks only editable nativeTools changes as dirty, ignoring server-derived readback fields', () => {
+    const baseline = providerDraft({ nativeTools: providerNative });
+    baseline.models[0]!.nativeTools = modelNative;
+    expect(providerPatchBody(baseline, baseline)).toBeNull();
+    expect(modelPatchBody(baseline.models[0]!, baseline.models[0]!)).toBeNull();
+
+    const providerEdited = { ...baseline, nativeTools: { ...providerNative, replay_scope_headers: ['x-other'] } };
+    expect(isProviderDraftDirty(providerEdited, baseline)).toBe(true);
+    const modelEdited = providerDraft({
+      nativeTools: providerNative,
+      models: [{ ...baseline.models[0]!, nativeTools: { anthropic: [] } }],
+    });
+    expect(isProviderDraftDirty(modelEdited, baseline)).toBe(true);
+
+    const serverDerivedOnly: typeof baseline = {
+      ...baseline,
+      models: [{
+        ...baseline.models[0]!,
+        providerNativeTools: providerNative,
+        effectiveNativeTools: providerNative,
+        nativeToolSources: { openai_responses: 'provider' },
+      }],
+    };
+    expect(isProviderDraftDirty(serverDerivedOnly, baseline)).toBe(false);
+  });
+
+  it('serializes verbatim native_tools on provider and model create bodies and omits absent layers', () => {
+    const richModel: NativeToolsConfig = {
+      'google-genai': [{ googleSearch: { timeRangeFilter: { startTime: '2026-01-01T00:00:00Z' } }, allowed_domains: ['g.example.test'] }],
+      openai_responses: { tools: [{ type: 'mcp', server_label: 'docs', customVendorKey: { a_b: 1 } }], local_policy: 'skip_when_client_tools_present', conflict_names: ['WebSearch'] },
+    };
+    const row = { ...providerDraft().models[0]!, nativeTools: richModel };
+    const modelBody = modelCreateBody('example', row);
+    expect(modelBody.native_tools).toEqual(richModel);
+    expect(createModelRequestSchema.parse(modelBody).native_tools).toEqual(richModel);
+
+    const draft = providerDraft({ nativeTools: providerNative, models: [row] });
+    const createBody = providerCreateBody(draft);
+    expect(createBody.native_tools).toEqual(providerNative);
+    expect(createBody.models?.[0]?.native_tools).toEqual(richModel);
+    expect(createProviderRequestSchema.parse(createBody).models?.[0]?.native_tools).toEqual(richModel);
+
+    const emptyBody = JSON.parse(JSON.stringify(modelCreateBody('example', providerDraft().models[0]!))) as Record<string, unknown>;
+    expect('native_tools' in emptyBody).toBe(false);
+    const emptyProviderBody = JSON.parse(JSON.stringify(providerCreateBody(providerDraft()))) as Record<string, unknown>;
+    expect('native_tools' in emptyProviderBody).toBe(false);
+  });
+
+  it('emits sparse per-slot patch entries with null for removed slots and undefined/null for unchanged/cleared layers', () => {
+    const baselineNative: NativeToolsConfig = {
+      openai_responses: [{ type: 'web_search', filters: { allowed_domains: ['a.test'], max_uses: 2 } }],
+      anthropic: [{ type: 'web_search_20250305', max_uses: 5 }],
+      replay_scope_headers: ['x-scope-a'],
+    };
+    const baseline = providerDraft({ nativeTools: baselineNative });
+
+    const reorderedKeys: NativeToolsConfig = {
+      openai_responses: [{ type: 'web_search', filters: { max_uses: 2, allowed_domains: ['a.test'] } }],
+      anthropic: [{ type: 'web_search_20250305', max_uses: 5 }],
+      replay_scope_headers: ['x-scope-a'],
+    };
+    expect(providerPatchBody(providerDraft({ nativeTools: reorderedKeys }), baseline)).toBeNull();
+
+    const nextNative: NativeToolsConfig = {
+      openai_responses: baselineNative.openai_responses,
+      'google-genai': [{ googleSearch: {} }],
+      replay_scope_headers: ['x-scope-b'],
+    };
+    const sparseProviderPatch = providerPatchBody(providerDraft({ nativeTools: nextNative }), baseline);
+    expect(sparseProviderPatch).toEqual({
+      native_tools: {
+        anthropic: null,
+        'google-genai': [{ googleSearch: {} }],
+        replay_scope_headers: ['x-scope-b'],
+      },
+    });
+    expect(sparseProviderPatch?.native_tools).not.toHaveProperty('openai_responses');
+    expect(patchProviderRequestSchema.parse(sparseProviderPatch)).toEqual(sparseProviderPatch);
+
+    const rowBaseline = { ...baseline.models[0]!, nativeTools: baselineNative };
+    const rowNext = { ...rowBaseline, nativeTools: { anthropic: [] } };
+    const sparseModelPatch = modelPatchBody(rowNext, rowBaseline);
+    expect(sparseModelPatch).toEqual({
+      native_tools: {
+        openai_responses: null,
+        anthropic: [],
+        replay_scope_headers: null,
+      },
+    });
+    expect(patchModelRequestSchema.parse(sparseModelPatch)).toEqual(sparseModelPatch);
+
+    expect(providerPatchBody(providerDraft({ nativeTools: undefined }), baseline)).toEqual({ native_tools: null });
+    expect(providerPatchBody(providerDraft({ nativeTools: {} }), baseline)).toEqual({ native_tools: null });
+    expect(modelPatchBody({ ...rowBaseline, nativeTools: undefined }, rowBaseline)).toEqual({ native_tools: null });
+    expect(modelPatchBody(rowBaseline, providerDraft().models[0]!)).toEqual({ native_tools: baselineNative });
+  });
+
+  it('emits sparse patch and dirty state for top-level max_pause_turns and summary_limits', () => {
+    const baselineNative: NativeToolsConfig = {
+      anthropic: [{ type: 'web_search_20250305' }],
+      max_pause_turns: 16,
+      summary_limits: { max_sources: 8, max_stdout_chars: 600 },
+    };
+    const baseline = providerDraft({ nativeTools: baselineNative });
+    const rowBaseline = { ...baseline.models[0]!, nativeTools: baselineNative };
+
+    expect(providerPatchBody(providerDraft({ nativeTools: { ...baselineNative, summary_limits: { max_stdout_chars: 600, max_sources: 8 } } }), baseline)).toBeNull();
+    expect(isProviderDraftDirty(providerDraft({ nativeTools: { ...baselineNative, max_pause_turns: 0 } }), baseline)).toBe(true);
+
+    const updatedPatch = providerPatchBody(
+      providerDraft({
+        nativeTools: {
+          anthropic: [{ type: 'web_search_20250305' }],
+          max_pause_turns: 0,
+          summary_limits: { max_sources: 0, max_stdout_chars: 0 },
+        },
+      }),
+      baseline,
+    );
+    expect(updatedPatch).toEqual({
+      native_tools: {
+        max_pause_turns: 0,
+        summary_limits: { max_sources: 0, max_stdout_chars: 0 },
+      },
+    });
+    expect(updatedPatch?.native_tools).not.toHaveProperty('anthropic');
+    expect(patchProviderRequestSchema.parse(updatedPatch)).toEqual(updatedPatch);
+
+    const clearedModelPatch = modelPatchBody(
+      { ...rowBaseline, nativeTools: { anthropic: [{ type: 'web_search_20250305' }] } },
+      rowBaseline,
+    );
+    expect(clearedModelPatch).toEqual({
+      native_tools: {
+        max_pause_turns: null,
+        summary_limits: null,
+      },
+    });
+    expect(patchModelRequestSchema.parse(clearedModelPatch)).toEqual(clearedModelPatch);
+
+    const onlyLimitsBaseline = providerDraft({ nativeTools: { max_pause_turns: 0 } });
+    expect(providerPatchBody(providerDraft({ nativeTools: undefined }), onlyLimitsBaseline)).toEqual({ native_tools: null });
   });
 });
 

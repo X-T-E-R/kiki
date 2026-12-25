@@ -651,25 +651,27 @@ export class ConfigService extends Disposable implements IConfigService {
     await this.ready;
     if (target === ConfigTarget.Memory) {
       const next = this.registry.merge(domain, this.memory[domain], patch);
-      const validated = this.validateWrite(domain, this.registry.validate(domain, next));
+      const validated = this.validateWrite(domain, this.validateMemoryCandidate(domain, next, this.memory[domain]));
       if (validated === undefined) {
         delete this.memory[domain];
       } else {
         this.memory[domain] = validated;
       }
       this.commit('set', [domain]);
+      this.emitDiagnosticsIfChanged();
       return;
     }
     if (target === ConfigTarget.Local) {
       await this.enqueueStateTransition(async () => {
         this.assertPersistable();
         await this.persistLocalDomains([domain], (stagedRaw, stagedRawSnake) => {
-          const next = this.registry.merge(domain, stagedRaw[domain], patch);
+          const previousRaw = stagedRaw[domain];
+          const next = this.registry.merge(domain, previousRaw, patch);
           const stripped = this.stripEnv(domain, next, stagedRaw, stagedRawSnake);
           if (stripped === undefined) {
             delete stagedRaw[domain];
           } else {
-            this.validateWrite(domain, this.validateLocalLayeredWrite(domain, stripped));
+            this.validateWrite(domain, this.validateLocalLayeredWrite(domain, stripped, previousRaw));
             stagedRaw[domain] = stripped;
           }
         });
@@ -680,14 +682,19 @@ export class ConfigService extends Disposable implements IConfigService {
     await this.enqueueStateTransition(async () => {
       this.assertPersistable();
       await this.persist(domain, (stagedRaw, stagedRawSnake) => {
-        const next = this.registry.merge(domain, stagedRaw[domain], patch);
-        const writing = this.bootstrap.baseConfigDocumentStore === undefined ? this.registry.validate(domain, next) : next;
-        this.validateLayeredWrite(domain, writing);
+        const previousRaw = stagedRaw[domain];
+        const next = this.registry.merge(domain, previousRaw, patch);
+        const writing =
+          this.bootstrap.baseConfigDocumentStore === undefined &&
+          this.registry.getSection(domain)?.entryKeyed === undefined
+            ? this.registry.validate(domain, next)
+            : next;
+        this.validateLayeredWrite(domain, writing, previousRaw);
         const stripped = this.stripEnv(domain, writing, stagedRaw, stagedRawSnake);
         if (stripped === undefined) {
           delete stagedRaw[domain];
         } else {
-          this.validateWrite(domain, this.validateLayeredWrite(domain, stripped));
+          this.validateWrite(domain, this.validateLayeredWrite(domain, stripped, previousRaw));
           stagedRaw[domain] = stripped;
         }
       });
@@ -706,20 +713,22 @@ export class ConfigService extends Disposable implements IConfigService {
       if (effectiveValue === undefined) {
         delete this.memory[domain];
       } else {
-        this.memory[domain] = this.validateWrite(domain, this.registry.validate(domain, effectiveValue));
+        this.memory[domain] = this.validateWrite(domain, this.validateMemoryCandidate(domain, effectiveValue, this.memory[domain]));
       }
       this.commit('set', [domain]);
+      this.emitDiagnosticsIfChanged();
       return;
     }
     if (target === ConfigTarget.Local) {
       await this.enqueueStateTransition(async () => {
         this.assertPersistable();
         await this.persistLocalDomains([domain], (stagedRaw, stagedRawSnake) => {
+          const previousRaw = stagedRaw[domain];
           const stripped = this.stripEnv(domain, effectiveValue, stagedRaw, stagedRawSnake);
           if (stripped === undefined) {
             delete stagedRaw[domain];
           } else {
-            this.validateWrite(domain, this.validateLocalLayeredWrite(domain, stripped));
+            this.validateWrite(domain, this.validateLocalLayeredWrite(domain, stripped, previousRaw));
             stagedRaw[domain] = stripped;
           }
         }, true);
@@ -730,11 +739,12 @@ export class ConfigService extends Disposable implements IConfigService {
     await this.enqueueStateTransition(async () => {
       this.assertPersistable();
       await this.persist(domain, (stagedRaw, stagedRawSnake) => {
+        const previousRaw = stagedRaw[domain];
         const stripped = this.stripEnv(domain, effectiveValue, stagedRaw, stagedRawSnake);
         if (stripped === undefined) {
           delete stagedRaw[domain];
         } else {
-          this.validateWrite(domain, this.validateLayeredWrite(domain, stripped));
+          this.validateWrite(domain, this.validateLayeredWrite(domain, stripped, previousRaw));
           stagedRaw[domain] = stripped;
         }
       }, true);
@@ -758,11 +768,12 @@ export class ConfigService extends Disposable implements IConfigService {
         if (value === undefined || value === null) {
           delete staged[domain];
         } else {
-          staged[domain] = this.validateWrite(domain, this.registry.validate(domain, value));
+          staged[domain] = this.validateWrite(domain, this.validateMemoryCandidate(domain, value, this.memory[domain]));
         }
       }
       this.memory = staged;
       this.commit('set', domains);
+      this.emitDiagnosticsIfChanged();
       return;
     }
     await this.enqueueStateTransition(async () => {
@@ -770,12 +781,13 @@ export class ConfigService extends Disposable implements IConfigService {
       await this.persistDomains(domains, (stagedRaw, stagedRawSnake) => {
         assertExpectedConfigValues(stagedRaw, expectedValues);
         for (const domain of domains) {
+          const previousRaw = stagedRaw[domain];
           const value = sections[domain] === null ? undefined : sections[domain];
           const stripped = this.stripEnv(domain, value, stagedRaw, stagedRawSnake);
           if (stripped === undefined) {
             delete stagedRaw[domain];
           } else {
-            this.validateWrite(domain, this.validateLayeredWrite(domain, stripped));
+            this.validateWrite(domain, this.validateLayeredWrite(domain, stripped, previousRaw));
             stagedRaw[domain] = stripped;
           }
         }
@@ -805,19 +817,63 @@ export class ConfigService extends Disposable implements IConfigService {
     return merged;
   }
 
-  private validateLayeredWrite(domain: string, value: unknown): unknown {
+  private validateLayeredWrite(domain: string, value: unknown, previousRaw?: unknown): unknown {
     const lower = transformTomlData(this.mergeLayers(this.presetSnake, this.baseSnake), this.registry);
     const candidate = this.registry.merge(domain, lower[domain], value);
-    return this.registry.validate(domain, candidate);
+    return this.validateEntryWriteCandidate(domain, value, candidate, previousRaw);
   }
 
-  private validateLocalLayeredWrite(domain: string, value: unknown): unknown {
+  private validateLocalLayeredWrite(domain: string, value: unknown, previousRaw?: unknown): unknown {
     const lower = transformTomlData(
       this.mergeLayers(this.mergeLayers(this.presetSnake, this.baseSnake), this.homeSnake),
       this.registry,
     );
     const candidate = this.registry.merge(domain, lower[domain], value);
-    return this.registry.validate(domain, candidate);
+    return this.validateEntryWriteCandidate(domain, value, candidate, previousRaw);
+  }
+
+  private validateMemoryCandidate(domain: string, value: unknown, previousRaw: unknown): unknown {
+    return this.validateEntryWriteCandidate(domain, value, value, previousRaw);
+  }
+
+  private validateEntryWriteCandidate(domain: string, value: unknown, candidate: unknown, previousRaw: unknown): unknown {
+    const entryKeyed = this.registry.getSection(domain)?.entryKeyed;
+    if (entryKeyed === undefined) return this.registry.validate(domain, candidate);
+    if (!isPlainObject(value)) return this.registry.validate(domain, value);
+    const prevEntries = isPlainObject(previousRaw) ? previousRaw : {};
+    const skipped = new Set<string>();
+    const offending: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(value)) {
+      try {
+        entryKeyed.parse(entry);
+      } catch (error) {
+        if (Object.hasOwn(prevEntries, key) && deepEqual(entry, prevEntries[key])) {
+          skipped.add(key);
+          this.pushDiagnostic({
+            domain,
+            severity: 'warning',
+            message: `Ignored invalid [${domain}] entry '${key}': ${describeUnknownError(error)}`,
+          });
+        } else {
+          offending[key] = entry;
+        }
+      }
+    }
+    if (Object.keys(offending).length > 0) {
+      this.registry.validate(domain, offending);
+    }
+    const cleanedCandidate: Record<string, unknown> = isPlainObject(candidate) ? { ...candidate } : {};
+    for (const key of skipped) delete cleanedCandidate[key];
+    for (const key of Object.keys(cleanedCandidate)) {
+      if (Object.hasOwn(value, key)) continue;
+      try {
+        entryKeyed.parse(cleanedCandidate[key]);
+      } catch {
+        delete cleanedCandidate[key];
+      }
+    }
+    this.registry.validate(domain, cleanedCandidate);
+    return value;
   }
 
   private validateWrite<T>(domain: string, value: T): T {
@@ -1464,7 +1520,7 @@ export class ConfigService extends Disposable implements IConfigService {
 function assertExpectedConfigValues(current: ResolvedConfig, expected: Readonly<Record<string, unknown>> | undefined): void {
   for (const [domain, value] of Object.entries(expected ?? {})) {
     if (!deepEqual(current[domain], value)) {
-      throw new Error2(ErrorCodes.CONFIG_INVALID, 'Configuration changed during validation. Reload settings and retry.');
+      throw new Error2(ErrorCodes.CONFIG_INVALID, 'Configuration changed during validation. Reload settings and retry.', { details: { reason: 'expected_values_mismatch' } });
     }
   }
 }

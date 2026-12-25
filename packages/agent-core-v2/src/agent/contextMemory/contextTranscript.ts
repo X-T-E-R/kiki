@@ -38,6 +38,7 @@ interface MutableMessage {
   toolCalls: ToolCall[];
   responsesHostedSearch?: ContextMessage['responsesHostedSearch'];
   responsesNativeOutput?: ContextMessage['responsesNativeOutput'];
+  native?: ContextMessage['native'];
   toolCallId?: string;
   isError?: boolean;
   note?: string;
@@ -103,11 +104,13 @@ export function createContextTranscriptReducer(): ContextTranscriptReducer {
     sealOpenAssistant: (
       search?: ContextMessage['responsesHostedSearch'],
       nativeOutput?: ContextMessage['responsesNativeOutput'],
+      native?: ContextMessage['native'],
     ) => {
       if (openEntry !== undefined) {
         openEntry.message.partial = undefined;
         if (search !== undefined) openEntry.message.responsesHostedSearch = search;
         if (nativeOutput !== undefined) openEntry.message.responsesNativeOutput = nativeOutput;
+        if (native !== undefined) openEntry.message.native = native;
       }
       openEntry = undefined;
     },
@@ -296,6 +299,7 @@ function toMutableEntry(message: ContextMessage, time: number | undefined): Muta
       toolCalls: Array.isArray(message.toolCalls) ? [...message.toolCalls] : [],
       responsesHostedSearch: message.responsesHostedSearch,
       ...(message.responsesNativeOutput !== undefined ? { responsesNativeOutput: message.responsesNativeOutput } : {}),
+      ...(message.native !== undefined ? { native: message.native } : {}),
       ...(message.toolCallId !== undefined ? { toolCallId: message.toolCallId } : {}),
       ...(message.isError !== undefined ? { isError: message.isError } : {}),
       ...(message.note !== undefined ? { note: message.note } : {}),

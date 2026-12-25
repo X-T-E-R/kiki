@@ -24,6 +24,8 @@ import type {
   AgentTranscriptSnapshot,
   ContentRef,
   ContentWindow,
+  NativeFact,
+  NativeServerToolUsage,
   TextPresentation,
   TranscriptItem,
   TranscriptPrompt,
@@ -4700,6 +4702,41 @@ export function agentTranscriptToBlocks(
             break;
           }
         }
+      }
+      const { nativeFacts: rawNativeFacts, serverToolUsage } = step as {
+        readonly nativeFacts?: readonly NativeFact[];
+        readonly serverToolUsage?: NativeServerToolUsage;
+      };
+      const nativeFacts = Array.isArray(rawNativeFacts) && rawNativeFacts.length > 0 ? rawNativeFacts : undefined;
+      let lastStepAssistantIndex = -1;
+      for (let index = blocks.length - 1; index >= stepBlockStart; index -= 1) {
+        if (blocks[index]?.kind === 'assistant') {
+          lastStepAssistantIndex = index;
+          break;
+        }
+      }
+      if (lastStepAssistantIndex !== -1) {
+        if (nativeFacts !== undefined || serverToolUsage !== undefined) {
+          const target = blocks[lastStepAssistantIndex] as AssistantBlock;
+          blocks[lastStepAssistantIndex] = {
+            ...target,
+            ...(nativeFacts !== undefined ? { nativeFacts } : {}),
+            ...(serverToolUsage !== undefined ? { serverToolUsage } : {}),
+          };
+        }
+      } else if (nativeFacts !== undefined) {
+        blocks.push({
+          kind: 'assistant',
+          id: `agent-step-native-${step.stepId}`,
+          stepId: step.stepId,
+          text: '',
+          streaming: false,
+          createdAt: step.endedAt ?? item.endedAt,
+          turnId: item.turnId,
+          messageId: step.stepId,
+          nativeFacts,
+          ...(serverToolUsage !== undefined ? { serverToolUsage } : {}),
+        });
       }
       openingVia ??= stepOpeningVia;
       if (stepCacheContextKey !== undefined && isSettledCacheableStep(step)) {

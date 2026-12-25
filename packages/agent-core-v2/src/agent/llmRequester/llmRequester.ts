@@ -5,6 +5,7 @@ import type { FinishReason, ResponseFormat, ThinkingEffort, ToolChoice } from '#
 import type { Message, StreamedMessagePart } from '#/kosong/contract/message';
 import type { Tool } from '#/kosong/contract/tool';
 import type { TokenUsage } from '#/kosong/contract/usage';
+import type { NativeServerToolUsage } from '#/kosong/protocol/nativeTools';
 import type { LLMRequestTrace } from '#/kosong/contract/requestTrace';
 import type { ModelRequestTiming } from '#/kosong/model/modelRequester';
 import type { LogContext } from '#/_base/log/log';
@@ -52,6 +53,8 @@ export interface LLMRequestCacheInheritanceOptions {
 export interface AgentLLMRequestFinish {
   message: Message;
   usage: TokenUsage;
+  serverToolUsage?: NativeServerToolUsage;
+  hostedToolExecuted?: boolean;
   usageKnown?: boolean;
   model?: string | undefined;
   providerFinishReason?: FinishReason;
@@ -109,6 +112,7 @@ export interface IAgentLLMRequesterService {
 
   turnCognitionBinding?(turnId: number): Promise<import('#/agent/cognition/cognitionConfig').CognitionBinding>;
   prepareTurnConfig(turnId: number): PreparedTurnRequestConfig | undefined;
+  prepareStepToolPolicy?(overrides?: Pick<AgentLLMRequestOverrides, 'tools' | 'toolChoice'>): void;
   supportsAssistantPrefill?(): boolean;
   invalidatePromptSnapshots(): number;
   getTurnCacheEnvelopeSummary?(): TurnCacheEnvelopeSummary | undefined;

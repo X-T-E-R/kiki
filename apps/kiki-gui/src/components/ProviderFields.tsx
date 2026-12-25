@@ -72,6 +72,7 @@ import { ConfirmDialog } from './ConfirmDialog';
 import { FeedbackLine, Hint, type Feedback } from './controls';
 import { useDirtyReporter } from './dirtyGuard';
 import { RequestIdentityLayerEditor } from './RequestIdentityLayerEditor';
+import { NativeToolsEditor } from './settings/NativeToolsEditor';
 import { LIST_ROW_HEIGHT, type ListDensity } from './settings/list';
 import { useCustomIdentityChoices } from './settings/identityCatalog';
 import { ConnectionMethodPicker } from './ConnectionMethodPicker';
@@ -1302,6 +1303,22 @@ export function ProviderFields({
       </div>
       {decisionCapabilitiesExtra}
       <AdvancedDisclosure
+        id={`provider-native-tools-${draft.id || 'new'}`}
+        label={locale.startsWith('zh') ? '原生服务端工具（渠道基线）' : 'Native server tools (provider baseline)'}
+        summary={locale.startsWith('zh')
+          ? '可选：为本渠道下未单独覆盖的模型设置默认原生工具'
+          : 'Optional baseline inherited by models on this provider'}
+        defaultOpen={draft.nativeTools !== undefined}
+      >
+        <NativeToolsEditor
+          scope="provider"
+          entityId={idLocked ? draft.id : 'new'}
+          value={draft.nativeTools}
+          onChange={(nativeTools) => { onChange({ ...draft, nativeTools }); }}
+          effectiveProtocol={draft.type}
+        />
+      </AdvancedDisclosure>
+      <AdvancedDisclosure
         id={`provider-${draft.id || 'new'}`}
         label={t('st.providers.advancedProtocol')}
         summary={t('st.providers.advancedSummary')}
@@ -1878,7 +1895,7 @@ export function ProviderEditor({
           />
         </fieldset>
         <div className="flex flex-wrap items-center gap-2">
-          <button type="button" className={PRIMARY_BUTTON} disabled={saving || revisions === null || !dirty} onClick={() => void save()}>
+          <button type="button" data-provider-save={provider.id} className={PRIMARY_BUTTON} disabled={saving || revisions === null || !dirty} onClick={() => void save()}>
             {saving ? t('common.saving') : t('st.providers.save')}
           </button>
           {dirty ? <span className="text-[12px] text-ink-faint">{t('st.tools.unsaved')}</span> : null}

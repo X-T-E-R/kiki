@@ -74,8 +74,8 @@ export class AgentNbSearchCapabilitiesService
         NB_SEARCH_CAPABILITIES_VARIANT,
         async ({ lastDisclosure, step }) => {
           const prev = isValidDisclosure(lastDisclosure) ? lastDisclosure : undefined;
-          const hasSearch = policy.isToolActive('WebSearch');
-          const hasFetch = policy.isToolActive('FetchURL');
+          const hasSearch = policy.isToolActive('WebSearch') && policy.isLocalToolSuppressedByNative?.('WebSearch') !== true;
+          const hasFetch = policy.isToolActive('FetchURL') && policy.isLocalToolSuppressedByNative?.('FetchURL') !== true;
           if (!hasSearch && !hasFetch) {
             if (prev === undefined || (prev.search === undefined && prev.fetch === undefined)) {
               return undefined;

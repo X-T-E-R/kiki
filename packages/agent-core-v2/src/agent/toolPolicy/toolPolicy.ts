@@ -1,4 +1,5 @@
 import { createDecorator } from '#/_base/di/instantiation';
+import type { NativeToolDescriptor } from '#/kosong/protocol/nativeTools';
 import type { ToolSource } from '#/tool/toolContract';
 
 import type { ToolActivationPolicy } from './evaluate';
@@ -20,6 +21,14 @@ export interface IAgentToolPolicyService {
     source?: ToolSource,
   ): boolean;
   setSessionDisabledTools(names: readonly string[]): Promise<void>;
+  /** Evaluates whether a native server-side tool descriptor is admitted by this agent's policy layers. */
+  isNativeToolAllowed?(descriptor: NativeToolDescriptor): boolean;
+  /** Evaluates a native tool descriptor across all reachable capability effects, stripping disallowed optional effects when allowed ones remain. */
+  admitNativeToolDescriptor(descriptor: NativeToolDescriptor): NativeToolDescriptor | undefined;
+  /** Records local tool names suppressed by native tool local-policy rules for the current turn. */
+  setNativeSuppressedLocalTools?(names: readonly string[]): void;
+  /** Returns true when a local tool is currently suppressed by native tool coexistence policy. */
+  isLocalToolSuppressedByNative?(name: string): boolean;
 }
 
 export const IAgentToolPolicyService =

@@ -551,7 +551,7 @@ function insertTurn(
 ): readonly TranscriptItem[] {
   const reusable = scratch !== undefined && scratch.ownedItems === items;
   const next = reusable ? (items as TranscriptItem[]) : [...items];
-  const last = next[next.length - 1];
+  const last = next.at(-1);
   let at = next.length;
   if (last === undefined || (last.kind === 'turn' && last.ordinal <= turn.ordinal)) {
     next.push(turn);
@@ -651,7 +651,7 @@ function insertStepOrdered(
 ): TranscriptStep[] {
   const reusable = scratch !== undefined && scratch.ownedSteps.has(steps);
   const next = reusable ? (steps as TranscriptStep[]) : [...steps];
-  const last = next[next.length - 1];
+  const last = next.at(-1);
   let at = next.length;
   if (last === undefined || last.ordinal <= step.ordinal) {
     next.push(step);
@@ -731,19 +731,20 @@ function applyStepUpsert(
   let changed = true;
   if (stepIndex >= 0) {
     const current = turn.steps[stepIndex];
-    if (current && stepEquals(current, header)) {
+    const merged = mergeStepHeader(current, header);
+    if (current && stepEquals(current, merged)) {
       changed = false;
       steps = turn.steps;
     } else {
       steps = replaceStepAt(
         turn.steps,
         stepIndex,
-        { ...header, kind: 'step' as const, frames: current?.frames ?? [] },
+        { ...merged, kind: 'step' as const, frames: current?.frames ?? [] },
         scratch,
       );
     }
   } else {
-    steps = insertStepOrdered(turn.steps, { ...header, kind: 'step' as const, frames: [] }, scratch);
+    steps = insertStepOrdered(turn.steps, { ...mergeStepHeader(undefined, header), kind: 'step' as const, frames: [] }, scratch);
   }
   if (!changed) return { state, changed: false };
   const nextTurn: TranscriptTurn = carryContentHydration(turn, { ...turn, steps });
@@ -752,6 +753,17 @@ function applyStepUpsert(
       ? replaceItemAt(state.items, located.index, nextTurn, scratch)
       : insertTurn(state.items, nextTurn, scratch);
   return { state: { ...state, items }, changed: true };
+}
+
+function mergeStepHeader(current: TranscriptStep | undefined, header: StepHeader): StepHeader {
+  const { nativeFacts: headerFacts, serverToolUsage: headerUsage, ...rest } = header;
+  const nativeFacts = headerFacts !== undefined ? headerFacts : current?.nativeFacts;
+  const serverToolUsage = headerUsage !== undefined ? headerUsage : current?.serverToolUsage;
+  return {
+    ...rest,
+    ...(nativeFacts !== undefined ? { nativeFacts } : {}),
+    ...(serverToolUsage !== undefined ? { serverToolUsage } : {}),
+  };
 }
 
 function stepEquals(step: TranscriptStep, header: StepHeader): boolean {

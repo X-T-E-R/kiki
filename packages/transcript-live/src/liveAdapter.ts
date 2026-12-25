@@ -67,6 +67,8 @@ import {
   projectInteractionEndState,
   projectGoalChange,
   projectTurnError,
+  normalizeTranscriptNativeFacts,
+  resolveStepServerToolUsage,
   type GoalMeta,
   mediaUrlFromPart,
   parseDaemonFileRefFileId,
@@ -76,6 +78,8 @@ import {
   transcriptResidentValueEquals,
   type AgentRef,
   type AgentUsageMeta,
+  type NativeFact,
+  type NativeServerToolUsage,
   type StepHeader,
   type StepUsage,
   type TextFrame,
@@ -699,6 +703,8 @@ export class AgentTranscriptLiveAdapter {
     llmServerFirstTokenMs?: number;
     llmServerDecodeMs?: number;
     llmClientConsumeMs?: number;
+    nativeFacts?: readonly NativeFact[];
+    serverToolUsage?: NativeServerToolUsage;
   }): TranscriptOperation[] {
     const ops: TranscriptOperation[] = [];
     this.flushOpenFrames(ops);
@@ -721,6 +727,9 @@ export class AgentTranscriptLiveAdapter {
       interrupted || finishReason === undefined
         ? undefined
         : (eventProviderResponseId ?? persisted?.providerResponseId ?? prev?.providerResponseId);
+    const normalizedNativeFacts = normalizeTranscriptNativeFacts(event.nativeFacts);
+    const nativeFacts = normalizedNativeFacts.length > 0 ? normalizedNativeFacts : undefined;
+    const serverToolUsage = resolveStepServerToolUsage(event.serverToolUsage, nativeFacts);
     this.currentStep = {
       kind: 'step',
       stepId,
@@ -740,6 +749,8 @@ export class AgentTranscriptLiveAdapter {
         llmServerDecodeMs: event.llmServerDecodeMs,
         llmClientConsumeMs: event.llmClientConsumeMs,
       },
+      ...(nativeFacts !== undefined ? { nativeFacts } : {}),
+      ...(serverToolUsage !== undefined ? { serverToolUsage } : {}),
     };
     ops.push({ op: 'step.upsert', turnId, step: this.currentStep });
     return ops;

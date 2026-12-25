@@ -83,6 +83,7 @@ import {
 import { MainUsagePolicyFields, type SharedUsageEdit, type UsagePolicyView } from './MainUsagePolicyFields';
 import { ModelEditScopeSwitch } from './ModelEditScopeSwitch';
 import { ModelProtocolField } from './ModelProtocolField';
+import { NativeToolsEditor } from './NativeToolsEditor';
 import { protocolChoiceFrom, protocolCreateField, protocolPatchField, type ModelProtocolChoice } from './modelProtocolDraft';
 import { ModelRecipeField } from './ModelRecipeField';
 import { RecipeOptionsField } from './RecipeOptionsField';
@@ -1554,6 +1555,7 @@ function ModelCatalogRowEditor({
   // override the first time someone saved an unrelated field.
   const [protocol, setProtocol] = useState<ModelProtocolChoice>('inherit');
   const [protocolBaseline, setProtocolBaseline] = useState<ModelProtocolChoice>('inherit');
+  const [nativeToolsResetSeq, setNativeToolsResetSeq] = useState(0);
   const protocolDirty = protocol !== protocolBaseline;
   useEffect(() => {
     if (entity === undefined || protocolDirty) return;
@@ -2110,6 +2112,7 @@ function ModelCatalogRowEditor({
     setSharedGeneration(sharedGenerationBaseline);
     setBehavior(behaviorBaseline);
     setProtocol(protocolBaseline);
+    setNativeToolsResetSeq((count) => count + 1);
     setFeedback(null);
   };
 
@@ -2388,6 +2391,23 @@ function ModelCatalogRowEditor({
             />
           </div>
         </EditorSection>
+        <EditorSection
+          id={sectionId('nativeTools')}
+          title={locale.startsWith('zh') ? '原生服务端工具' : 'Native server tools'}
+        >
+          <NativeToolsEditor
+            scope="model"
+            entityId={entity.id}
+            value={draft.nativeTools}
+            onChange={(nativeTools) => { setDraft((cur) => (cur === null ? null : { ...cur, nativeTools })); }}
+            effectiveProtocol={protocol === 'inherit' ? entity.effective_protocol : protocol}
+            providerNativeTools={entity.provider_native_tools}
+            effectiveNativeTools={entity.effective_native_tools}
+            nativeToolSources={entity.native_tool_sources}
+            disabled={saving}
+            resetSeq={nativeToolsResetSeq}
+          />
+        </EditorSection>
       </div>
       <div id={panelId('prompts')} role="tabpanel" aria-labelledby={tabId('prompts')} hidden={activeEditorTab !== 'prompts'} className="space-y-6">
         <ModelEditScopeSwitch scope={editScope} customized={customizedScopes} onScopeChange={setEditScope} />
@@ -2465,7 +2485,7 @@ function ModelCatalogRowEditor({
 }
 
 type EditorTab = 'basics' | 'prompts' | 'recipe' | 'advanced';
-type EditorSectionName = 'basics' | 'usage' | 'capabilities';
+type EditorSectionName = 'basics' | 'usage' | 'capabilities' | 'nativeTools';
 
 /** One named group inside a tab: a quiet heading, an optional action at its end. */
 function EditorSection({ id, title, aside, children }: {

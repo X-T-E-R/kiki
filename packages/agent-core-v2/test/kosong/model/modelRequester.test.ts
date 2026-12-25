@@ -376,15 +376,17 @@ describe('ModelRequesterImpl request execution', () => {
     await collect(requester.request(INPUT, undefined, { maxCompletionTokens: 512 }));
     expect(payloads[0]).toMatchObject({
       model: 'gpt-5.5', instructions: 'sys', text: { verbosity: 'low' },
-      include: ['reasoning.encrypted_content'], tool_choice: 'auto', parallel_tool_calls: true,
+      include: ['reasoning.encrypted_content'], parallel_tool_calls: true,
       store: false, stream: true,
     });
     expect(payloads[0]).not.toHaveProperty('max_output_tokens');
     expect(payloads[0]).not.toHaveProperty('tools');
+    expect(payloads[0]).not.toHaveProperty('tool_choice');
     await collect(requester.request({ ...INPUT, tools: [{ name: 'probe', description: 'Probe', parameters: {} }] }));
     expect(payloads[1]?.['tools']).toEqual([{
       type: 'function', name: 'probe', description: 'Probe', parameters: {}, strict: false,
     }]);
+    expect(payloads[1]?.['tool_choice']).toBe('auto');
   });
 
   it('passes configured static keys through the normal auth path', async () => {

@@ -1,5 +1,5 @@
 import type { PromptOverrides } from '@kiki/agent-profiles/promptOverrides';
-import type { ModelBehaviorConfig, ModelProtocol, ModelRequestParamsWire, ModelSwitchMode } from '@kiki/protocol';
+import type { ModelBehaviorConfig, ModelProtocol, ModelRequestParamsWire, ModelSwitchMode, NativeToolsConfig } from '@kiki/protocol';
 
 import { createDecorator, type ServiceIdentifier } from '#/_base/di/instantiation';
 import type { Event, IWaitUntil } from '#/_base/event';
@@ -33,6 +33,7 @@ export interface ModelParameterDefaults {
   maxCompletionTokens?: number;
   serviceTier?: ServiceTier;
   requestParams?: ModelRequestParamsWire;
+  nativeTools?: NativeToolsConfig;
 }
 
 export interface ModelOverride extends ModelParameterDefaults {

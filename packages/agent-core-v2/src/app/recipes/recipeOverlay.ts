@@ -13,7 +13,15 @@ export function composeRecipeLayers(layers: RecipeResolvedLayer[], overrides?: M
     model_origins = { ...model_origins, ...layer.resolved.model_origins };
     if (layer.surface === 'model' && overrides !== undefined) {
       const parameters = Object.fromEntries(Object.entries(resolveGenerationParameters(undefined, { overrides }).values).filter(([, value]) => value !== undefined));
-      const local = { ...overrides, parameters };
+      const localOverrides = { ...overrides };
+      delete localOverrides.nativeTools;
+      if (localOverrides.requestParams !== undefined) {
+        const requestParams = { ...localOverrides.requestParams };
+        delete requestParams['tools'];
+        if (Object.keys(requestParams).length > 0) localOverrides.requestParams = requestParams;
+        else delete localOverrides.requestParams;
+      }
+      const local = { ...localOverrides, parameters };
       model = mergeRecipeModelSettings(model, local);
       for (const key of recipeModelLeaves(local)) delete model_origins[key];
     }

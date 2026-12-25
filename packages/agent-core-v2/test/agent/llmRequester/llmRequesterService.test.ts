@@ -62,7 +62,10 @@ import addFormats from 'ajv-formats';
 import { IAgentToolSelectService } from '#/agent/toolSelect/toolSelect';
 import { AgentToolSelectService } from '#/agent/toolSelect/toolSelectService';
 import { IAgentToolPolicyService } from '#/agent/toolPolicy/toolPolicy';
-import { isToolActive, type ToolActivationPolicy } from '#/agent/toolPolicy/evaluate';
+import { AgentToolPolicyService } from '#/agent/toolPolicy/toolPolicyService';
+import { ISessionToolPolicy } from '#/session/sessionToolPolicy/sessionToolPolicy';
+import { ISessionToolPolicyGate } from '#/session/sessionToolPolicyGate/sessionToolPolicyGate';
+import { type ToolActivationPolicy } from '#/agent/toolPolicy/evaluate';
 import { IAgentToolExecutorService } from '#/agent/toolExecutor/toolExecutor';
 import { IFlagService } from '#/app/flag/flag';
 import { IAgentMediaResolverService } from '#/agent/media/mediaResolver';
@@ -378,6 +381,11 @@ function createService(
       modelCapabilities: capabilities,
       thinkingLevel,
       systemPrompt: 'system',
+      activeToolNames: options.toolPolicy?.tools,
+      toolAllowPolicies: options.toolPolicy?.toolAllowPolicies,
+      disallowedTools: options.toolPolicy?.disallowedTools,
+      disabledToolGroups: options.toolPolicy?.disabledToolGroups,
+      executionRestriction: options.toolPolicy?.executionRestriction,
     }),
   };
   const measuredCalls: { readonly messages: number; readonly usage: TokenUsage }[] = [];
@@ -577,18 +585,20 @@ function createService(
     ix.get(IAgentStateService).set(contextMemoryKey, (options.contextMessages ?? history) as ContextMessage[]);
     ix.set(IAgentTokenCountingService, new SyncDescriptor(AgentTokenCountingService));
   }
-  ix.stub(IAgentToolPolicyService, {
-    isToolActive: (name, source) => isToolActive(options.toolPolicy ?? {}, name, source),
-    isToolActiveForDisclosure: (name, source) => isToolActive(options.toolPolicy ?? {}, name, source),
-  });
+  ix.stub(ISessionToolPolicy, { disabledTools: () => [] });
+  ix.stub(ISessionToolPolicyGate, { disabledTools: [] });
   if (options.realToolSelect) {
     ix.stub(IFlagService, { enabled: () => true });
     ix.stub(IAgentToolExecutorService, {
+      registerToolCallGuard: () => toDisposable(() => {}),
       registerUnavailableToolDescriber: () => toDisposable(() => {}),
       registerMissingToolDescriber: () => toDisposable(() => {}),
     });
     ix.set(IAgentToolSelectService, new SyncDescriptor(AgentToolSelectService));
+  } else {
+    ix.stub(IAgentToolExecutorService, { registerToolCallGuard: () => toDisposable(() => {}) });
   }
+  ix.set(IAgentToolPolicyService, new SyncDescriptor(AgentToolPolicyService));
   ix.set(IAgentLLMRequesterService, new SyncDescriptor(AgentLLMRequesterService));
   ix.stub(IAppendLogStore, { append: () => {}, flush: async () => {} });
 

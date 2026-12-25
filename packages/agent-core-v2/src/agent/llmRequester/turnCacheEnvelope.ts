@@ -139,6 +139,9 @@ interface SinglePartFingerprintEntry {
   readonly partial: boolean | undefined;
   readonly hasEmptyToolCalls: boolean;
   readonly textSnapshot: string | undefined;
+  readonly native: Message['native'];
+  readonly responsesHostedSearch: Message['responsesHostedSearch'];
+  readonly responsesNativeOutput: Message['responsesNativeOutput'];
   readonly digest: string;
 }
 
@@ -151,6 +154,9 @@ interface MultiPartFingerprintEntry {
   readonly textSnapshots: readonly (string | undefined)[];
   readonly toolCallsKind: 'undefined' | 'empty' | 'ref';
   readonly toolCallsRef: readonly unknown[] | undefined;
+  readonly native: Message['native'];
+  readonly responsesHostedSearch: Message['responsesHostedSearch'];
+  readonly responsesNativeOutput: Message['responsesNativeOutput'];
   readonly digest: string;
 }
 
@@ -189,6 +195,21 @@ function isImmutableValue(value: unknown, depth: number): boolean {
   return true;
 }
 
+function stableSerialize(value: unknown): string {
+  if (value === undefined || value === null) return 'null';
+  if (typeof value === 'number' || typeof value === 'boolean' || typeof value === 'string') {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => stableSerialize(item)).join(',')}]`;
+  }
+  if (typeof value !== 'object') return JSON.stringify(typeof value);
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, item]) => item !== undefined)
+    .toSorted(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0));
+  return `{${entries.map(([key, item]) => `${JSON.stringify(key)}:${stableSerialize(item)}`).join(',')}}`;
+}
+
 function computeCanonicalMessageDigest(message: Message): string {
   const normalized = {
     role: message.role,
@@ -197,8 +218,27 @@ function computeCanonicalMessageDigest(message: Message): string {
     partial: message.partial,
     content: message.content,
     toolCalls: message.toolCalls,
+    native: message.native === undefined
+      ? undefined
+      : {
+          facts: message.native.facts,
+          replay: message.native.replay === undefined
+            ? undefined
+            : {
+                protocol: message.native.replay.protocol,
+                origin: message.native.replay.origin,
+                contentDigest: message.native.replay.contentDigest,
+                items: message.native.replay.items,
+              },
+        },
+    responsesHostedSearch: message.responsesHostedSearch,
+    responsesNativeOutput: message.responsesNativeOutput,
   };
-  return createHash('sha256').update(JSON.stringify(normalized)).digest('hex');
+  return createHash('sha256').update(stableSerialize(normalized)).digest('hex');
+}
+
+function withoutNativeReplay(native: Message['native']): Message['native'] {
+  return native !== undefined && native.facts.length > 0 ? { facts: native.facts } : undefined;
 }
 
 export function fingerprintCanonicalMessage(message: Message): string {
@@ -217,7 +257,10 @@ export function fingerprintCanonicalMessage(message: Message): string {
         cached.toolCallId === message.toolCallId &&
         cached.partial === message.partial &&
         cached.hasEmptyToolCalls === hasEmptyToolCalls &&
-        cached.textSnapshot === part.text
+        cached.textSnapshot === part.text &&
+        cached.native === message.native &&
+        cached.responsesHostedSearch === message.responsesHostedSearch &&
+        cached.responsesNativeOutput === message.responsesNativeOutput
       ) {
         return cached.digest;
       }
@@ -229,6 +272,9 @@ export function fingerprintCanonicalMessage(message: Message): string {
         partial: message.partial,
         hasEmptyToolCalls,
         textSnapshot: part.text,
+        native: message.native,
+        responsesHostedSearch: message.responsesHostedSearch,
+        responsesNativeOutput: message.responsesNativeOutput,
         digest,
       });
       return digest;
@@ -242,7 +288,10 @@ export function fingerprintCanonicalMessage(message: Message): string {
         cached.name === message.name &&
         cached.toolCallId === message.toolCallId &&
         cached.partial === message.partial &&
-        cached.hasEmptyToolCalls === hasEmptyToolCalls
+        cached.hasEmptyToolCalls === hasEmptyToolCalls &&
+        cached.native === message.native &&
+        cached.responsesHostedSearch === message.responsesHostedSearch &&
+        cached.responsesNativeOutput === message.responsesNativeOutput
       ) {
         return cached.digest;
       }
@@ -254,6 +303,9 @@ export function fingerprintCanonicalMessage(message: Message): string {
         partial: message.partial,
         hasEmptyToolCalls,
         textSnapshot: undefined,
+        native: message.native,
+        responsesHostedSearch: message.responsesHostedSearch,
+        responsesNativeOutput: message.responsesNativeOutput,
         digest,
       });
       return digest;
@@ -282,7 +334,10 @@ export function fingerprintCanonicalMessage(message: Message): string {
         cached.partial === message.partial &&
         cached.toolCallsKind === toolCallsKind &&
         (toolCallsKind !== 'ref' || cached.toolCallsRef === toolCalls) &&
-        cached.parts.length === content.length
+        cached.parts.length === content.length &&
+        cached.native === message.native &&
+        cached.responsesHostedSearch === message.responsesHostedSearch &&
+        cached.responsesNativeOutput === message.responsesNativeOutput
       ) {
         let matched = true;
         for (let i = 0; i < content.length; i += 1) {
@@ -311,6 +366,9 @@ export function fingerprintCanonicalMessage(message: Message): string {
         textSnapshots,
         toolCallsKind,
         toolCallsRef: toolCallsKind === 'ref' ? toolCalls : undefined,
+        native: message.native,
+        responsesHostedSearch: message.responsesHostedSearch,
+        responsesNativeOutput: message.responsesNativeOutput,
         digest,
       });
       return digest;
@@ -483,7 +541,7 @@ export function applyMediaReplacements(
       msgChanged = true;
       return { type: 'text' as const, text: replacementText };
     });
-    return msgChanged ? { ...msg, content, responsesNativeOutput: undefined } : msg;
+    return msgChanged ? { ...msg, content, responsesNativeOutput: undefined, native: withoutNativeReplay(msg.native) } : msg;
   });
   return changed ? out : messages;
 }

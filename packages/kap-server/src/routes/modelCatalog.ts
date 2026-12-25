@@ -1,4 +1,5 @@
 import {
+  Error2,
   IConfigService,
   IKosongConfigService,
   IModelAliasService,
@@ -53,6 +54,7 @@ import {
 } from '@kiki/protocol';
 import { IMemorySelector } from '@kiki/agent-core-v2/app/memory/memorySelector';
 import { moveReviewerKeyToConnection } from '@kiki/agent-core-v2/app/kosongConfig/reviewerConnection';
+import { redactNativeToolSecretsInTree } from '@kiki/agent-core-v2/kosong/model/catalog';
 
 import type { FastifyReply } from 'fastify';
 import { errEnvelope, okEnvelope } from '../envelope';
@@ -728,6 +730,9 @@ function toReadonlyPluginModelEntity(item: ModelCatalogItem): ModelEntity {
   if (item.capabilities !== undefined) entity.capabilities = [...item.capabilities];
   if (item.support_efforts !== undefined) entity.support_efforts = [...item.support_efforts];
   if (item.default_effort !== undefined) entity.default_effort = item.default_effort;
+  if (item.native_tools !== undefined) entity.native_tools = item.native_tools;
+  if (item.effective_native_tools !== undefined) entity.effective_native_tools = item.effective_native_tools;
+  if (item.native_tool_sources !== undefined) entity.native_tool_sources = item.native_tool_sources;
   return entity;
 }
 
@@ -736,7 +741,15 @@ function sendMappedError(
   requestId: string,
   err: unknown,
 ): boolean {
-  return trySendMappedError(reply, requestId, err, {
+  let mapped: unknown = err;
+  if (isError2(err) && err.details !== undefined) {
+    const safeError = new Error2(err.code, err.message, {
+      details: redactNativeToolSecretsInTree(err.details) as Record<string, unknown>,
+    });
+    safeError.stack = err.stack;
+    mapped = safeError;
+  }
+  return trySendMappedError(reply, requestId, mapped, {
     codes: ENGINE_ERROR_CODES,
     includeDetails: true,
   });

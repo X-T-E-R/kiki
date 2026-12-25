@@ -1,5 +1,5 @@
 import { PromptOverridesSchema } from '@kiki/agent-profiles/promptOverrides';
-import { modelBehaviorConfigSchema, modelRequestParamsSchema, modelSteeringCadenceSchema, modelSteeringSourcesSchema, recipeOptionValuesSchema } from '@kiki/protocol';
+import { modelBehaviorConfigSchema, modelRequestParamsSchema, modelSteeringCadenceSchema, modelSteeringSourcesSchema, nativeToolsConfigSchema, recipeOptionValuesSchema } from '@kiki/protocol';
 import { OAuthRefSchema } from '#/kosong/provider/oauthRef';
 import { z } from 'zod';
 
@@ -141,6 +141,7 @@ const ProviderConfigObjectSchema = z.object({
   responsesWebSocket: ResponsesWebSocketLayerSchema.optional(),
   anthropicMessageThreads: AnthropicMessageThreadsLayerSchema.optional(),
   images: ImagePolicyConfigSchema.optional(),
+  nativeTools: nativeToolsConfigSchema.optional(),
 
   type: ProviderTypeSchema.optional(),
   apiKey: z.string().optional(),
@@ -216,6 +217,8 @@ function providerEntryFromToml(data: Record<string, unknown>): Record<string, un
       out[targetKey] = isPlainObject(value) ? providerDecisionFromToml(value) : value;
     } else if (targetKey === 'env' || targetKey === 'customHeaders') {
       out[targetKey] = isPlainObject(value) ? cloneRecord(value) : value;
+    } else if (targetKey === 'nativeTools') {
+      out[targetKey] = isPlainObject(value) ? structuredClone(value) : value;
     } else {
       out[targetKey] = value;
     }
@@ -249,6 +252,8 @@ function providerEntryToToml(
       out['decision'] = providerDecisionToToml(value);
     } else if ((key === 'env' || key === 'customHeaders') && value !== undefined) {
       out[camelToSnake(key)] = cloneRecord(value);
+    } else if (key === 'nativeTools' && isPlainObject(value)) {
+      out['native_tools'] = structuredClone(value);
     } else {
       setDefined(out, camelToSnake(key), value);
     }
@@ -371,6 +376,7 @@ const ModelBaseSchema = z.object({
   maxCompletionTokens: z.number().int().min(1).optional(),
   serviceTier: z.enum(['auto', 'default', 'flex', 'priority']).optional(),
   requestParams: modelRequestParamsSchema.optional(),
+  nativeTools: nativeToolsConfigSchema.optional(),
   parameters: GenerationParametersSchema.optional(),
   images: ImagePolicyConfigSchema.optional(),
 });
@@ -575,6 +581,12 @@ export const modelsFromToml = (rawSnake: unknown): unknown => {
       converted['usage'] = deepSnakeToCamel(converted['usage']);
     }
     if (isPlainObject(converted['behavior'])) converted['behavior'] = deepSnakeToCamel(converted['behavior']);
+    if (isPlainObject(converted['nativeTools'])) {
+      converted['nativeTools'] = structuredClone(converted['nativeTools']);
+    }
+    if (isPlainObject(converted['overrides']) && isPlainObject(converted['overrides']['nativeTools'])) {
+      converted['overrides']['nativeTools'] = structuredClone(converted['overrides']['nativeTools']);
+    }
     out[id] = converted;
   }
   return out;
@@ -603,6 +615,8 @@ export const modelsToToml = (value: unknown, rawSnake: unknown): unknown => {
         merged['images'] = deepCamelToSnake(field);
       } else if ((key === 'parameters' || key === 'usage' || key === 'oauth' || key === 'behavior') && isPlainObject(field)) {
         merged[key] = deepCamelToSnake(field);
+      } else if (key === 'nativeTools' && isPlainObject(field)) {
+        merged['native_tools'] = structuredClone(field);
       } else {
         setDefined(merged, camelToSnake(key), field);
       }
@@ -620,6 +634,8 @@ function modelOverridesToToml(
   for (const [key, value] of Object.entries(overrides)) {
     if (key === 'capabilities' && Array.isArray(value)) {
       out[camelToSnake(key)] = [...value];
+    } else if (key === 'nativeTools' && isPlainObject(value)) {
+      out['native_tools'] = structuredClone(value);
     } else {
       setDefined(out, camelToSnake(key), value);
     }

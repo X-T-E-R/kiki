@@ -4,6 +4,7 @@ import { textPresentationSchema } from './presentation';
 import { transcriptReadSchema } from './read';
 import { agentRunSourceSchema } from './agentReference';
 import { transcriptUserOriginViaSchema } from './origin';
+import { NATIVE_TOOL_CATEGORIES, NATIVE_TOOL_PROTOCOLS } from '../model/native';
 
 export const turnIdSchema = z.string().min(1);
 export const stepIdSchema = z.string().min(1);
@@ -239,6 +240,54 @@ export const transcriptFrameSchema = z.discriminatedUnion('kind', [
   noticeFrameSchema,
 ]);
 
+export const nativeToolProtocolSchema = z.enum(NATIVE_TOOL_PROTOCOLS);
+
+export const nativeToolCategorySchema = z.enum(NATIVE_TOOL_CATEGORIES);
+
+export const nativeFactCategorySchema = z.enum([...NATIVE_TOOL_CATEGORIES, 'custom']);
+
+export const nativeFactStatusSchema = z.enum(['completed', 'in_progress', 'failed', 'incomplete']);
+
+export const nativeSourceCitationSchema = z.object({
+  url: z.string().min(1).optional(),
+  title: z.string().optional(),
+  snippet: z.string().optional(),
+  startIndex: z.number().int().nonnegative().optional(),
+  endIndex: z.number().int().nonnegative().optional(),
+});
+
+export const nativeCodeExecutionFactSchema = z.object({
+  language: z.string().optional(),
+  code: z.string().optional(),
+  stdout: z.string().optional(),
+  stderr: z.string().optional(),
+  outcome: z.string().optional(),
+});
+
+export const nativeFactSchema = z.object({
+  id: z.string().min(1).optional(),
+  protocol: nativeToolProtocolSchema,
+  category: nativeFactCategorySchema,
+  toolName: z.string().min(1),
+  status: nativeFactStatusSchema,
+  query: z.string().optional(),
+  queries: z.array(z.string()).readonly().optional(),
+  sources: z.array(nativeSourceCitationSchema).readonly().optional(),
+  fileIds: z.array(z.string().min(1)).readonly().optional(),
+  codeExecution: nativeCodeExecutionFactSchema.optional(),
+  summary: z.string().optional(),
+});
+
+export const nativeServerToolUsageSchema = z.object({
+  webSearchCalls: z.number().int().nonnegative().optional(),
+  webFetchCalls: z.number().int().nonnegative().optional(),
+  imageGenerationCalls: z.number().int().nonnegative().optional(),
+  codeExecutionCalls: z.number().int().nonnegative().optional(),
+  fileSearchCalls: z.number().int().nonnegative().optional(),
+  mcpCalls: z.number().int().nonnegative().optional(),
+  otherCalls: z.number().int().nonnegative().optional(),
+});
+
 export const transcriptStepSchema = z.object({
   kind: z.literal('step'),
   stepId: stepIdSchema,
@@ -255,6 +304,8 @@ export const transcriptStepSchema = z.object({
   retry: stepRetrySchema.optional(),
   endReason: z.string().optional(),
   endMessage: z.string().optional(),
+  nativeFacts: z.array(nativeFactSchema).readonly().optional(),
+  serverToolUsage: nativeServerToolUsageSchema.optional(),
 });
 
 export const transcriptTurnSchema = z.object({

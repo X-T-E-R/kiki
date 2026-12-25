@@ -11,6 +11,16 @@ function isValidContentPart(value: unknown): boolean {
   return isPlainObject(value) && typeof value['type'] === 'string' && value['type'].length > 0;
 }
 
+const SERVER_TOOL_USAGE_KEYS = [
+  'webSearchCalls',
+  'webFetchCalls',
+  'imageGenerationCalls',
+  'codeExecutionCalls',
+  'fileSearchCalls',
+  'mcpCalls',
+  'otherCalls',
+] as const;
+
 /** Validates that a decoded value has the structural shape required of a `ContextMessage`. */
 export function isValidContextMessage(value: unknown): value is ContextMessage {
   if (!isPlainObject(value)) return false;
@@ -39,6 +49,28 @@ export function isValidLoopRecordedEvent(value: unknown): value is LoopRecordedE
         if (!isPlainObject(nativeOutput) || typeof nativeOutput['origin'] !== 'string') return false;
         const items = nativeOutput['items'];
         if (!Array.isArray(items) || !items.every(isPlainObject)) return false;
+      }
+      const native = value['native'];
+      if (native !== undefined) {
+        if (!isPlainObject(native) || !Array.isArray(native['facts']) || !native['facts'].every(isPlainObject)) return false;
+        const replay = native['replay'];
+        if (replay !== undefined) {
+          if (
+            !isPlainObject(replay) ||
+            typeof replay['protocol'] !== 'string' ||
+            typeof replay['origin'] !== 'string' ||
+            typeof replay['contentDigest'] !== 'string' ||
+            !Array.isArray(replay['items'])
+          ) return false;
+        }
+      }
+      const serverToolUsage = value['serverToolUsage'];
+      if (serverToolUsage !== undefined) {
+        if (!isPlainObject(serverToolUsage)) return false;
+        for (const key of SERVER_TOOL_USAGE_KEYS) {
+          const count = serverToolUsage[key];
+          if (count !== undefined && (typeof count !== 'number' || !Number.isFinite(count) || count < 0)) return false;
+        }
       }
       return true;
     }

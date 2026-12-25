@@ -26,8 +26,25 @@ export function applyRecipeModelSettings(record: ModelRecord, settings?: Record<
 
 export function snapshotRecipeModelSettings(record: ModelRecord, settings: Record<string, unknown>): Record<string, unknown> {
   const effective = effectiveModelConfig(applyRecipeModelSettings(record, settings));
+  const settingsRequestParams = settings['requestParams'];
+  const recipeDeclaresLegacyTools =
+    isRecord(settingsRequestParams) && Object.hasOwn(settingsRequestParams, 'tools') && settingsRequestParams['tools'] !== undefined;
+  let snapshotRequestParams: ModelRecord['requestParams'] | undefined;
+  if (effective.requestParams !== undefined) {
+    if (recipeDeclaresLegacyTools) {
+      snapshotRequestParams = effective.requestParams;
+    } else {
+      const requestParams = { ...effective.requestParams };
+      delete requestParams['tools'];
+      snapshotRequestParams = Object.keys(requestParams).length > 0 ? requestParams : undefined;
+    }
+  }
   return RecipeModelSettingsSchema.parse(Object.fromEntries(Object.keys(RecipeModelSettingsSchema.shape).flatMap((key) => {
-    const value = effective[key as keyof ModelRecord];
+    const value = key === 'nativeTools'
+      ? settings['nativeTools']
+      : key === 'requestParams'
+        ? snapshotRequestParams
+        : effective[key as keyof ModelRecord];
     return value === undefined ? [] : [[key, value]];
   })));
 }
@@ -35,6 +52,10 @@ export function snapshotRecipeModelSettings(record: ModelRecord, settings: Recor
 export function recipeModelLeaves(value: Record<string, unknown>, prefix = ''): string[] {
   return Object.entries(value).flatMap(([key, leaf]) => {
     const path = prefix === '' ? key : `${prefix}.${key}`;
+    if (prefix === 'nativeTools') return [path];
+    if (path === 'nativeTools') {
+      return isRecord(leaf) ? Object.keys(leaf).map((slot) => `${path}.${slot}`) : [path];
+    }
     return isRecord(leaf) && !('kind' in leaf) ? recipeModelLeaves(leaf, path) : [path];
   });
 }

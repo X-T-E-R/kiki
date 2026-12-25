@@ -682,6 +682,12 @@ export class TranscriptProjector {
                 usage: payload.usage ?? existingStep?.usage,
                 timing: payload.timing ?? existingStep?.timing,
                 finishReason: payload.finishReason ?? existingStep?.finishReason,
+                ...(payload.nativeFacts !== undefined || existingStep?.nativeFacts !== undefined
+                  ? { nativeFacts: payload.nativeFacts ?? existingStep?.nativeFacts }
+                  : {}),
+                ...(payload.serverToolUsage !== undefined || existingStep?.serverToolUsage !== undefined
+                  ? { serverToolUsage: payload.serverToolUsage ?? existingStep?.serverToolUsage }
+                  : {}),
               },
             },
           ],
@@ -1598,14 +1604,30 @@ export function seedMessages(projector, messages, options = {}) {
     if (current === null) continue;
     const step = current.steps[0];
     if (message.role === 'assistant') {
+      const assistantAttachmentIds = [];
+      for (const part of message.content ?? []) {
+        const url = imageUrlOf(part);
+        if (url === undefined) continue;
+        const attachmentId = `att-asst-${current.turnId}-${assistantAttachmentIds.length}`;
+        assistantAttachmentIds.push(attachmentId);
+        upsertList(agent.snapshot.attachments, 'attachmentId', attachmentId, {
+          attachmentId,
+          mediaType: mediaTypeOf(url),
+          source: { kind: 'url', url },
+        });
+      }
+      let attached = false;
       for (const part of message.content ?? []) {
         if (part.type === 'text') {
           const seq = nextFrameSeq(current.turnId);
+          const attachmentIds = !attached && assistantAttachmentIds.length > 0 ? assistantAttachmentIds : undefined;
+          attached = true;
           step.frames.push({
             kind: 'text',
             frameId: `asst-${current.turnId}-${seq}`,
             role: 'assistant',
             text: part.text,
+            ...(attachmentIds === undefined ? {} : { attachmentIds }),
             part: {
               partId: `part-asst-${current.turnId}-${seq}`,
               messageId: message.id,
@@ -1630,6 +1652,28 @@ export function seedMessages(projector, messages, options = {}) {
             ...(part.display === undefined ? {} : { display: part.display }),
           });
         }
+      }
+      if (!attached && assistantAttachmentIds.length > 0) {
+        const seq = nextFrameSeq(current.turnId);
+        step.frames.push({
+          kind: 'text',
+          frameId: `asst-${current.turnId}-${seq}`,
+          role: 'assistant',
+          text: '',
+          attachmentIds: assistantAttachmentIds,
+          part: {
+            partId: `part-asst-${current.turnId}-${seq}`,
+            messageId: message.id,
+            revision: 1,
+            provenance: { source: 'engine' },
+          },
+        });
+      }
+      if (Array.isArray(message.nativeFacts) && message.nativeFacts.length > 0) {
+        step.nativeFacts = structuredClone(message.nativeFacts);
+      }
+      if (message.serverToolUsage !== undefined) {
+        step.serverToolUsage = structuredClone(message.serverToolUsage);
       }
     } else if (message.role === 'tool') {
       for (const part of message.content ?? []) {

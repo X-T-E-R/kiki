@@ -7,6 +7,7 @@ import { Event2, registerEvent2Class } from '#/app/event/event2';
 import type { FinishReason } from '#/kosong/contract/provider';
 import type { ContentPart, TextPart } from '#/kosong/contract/message';
 import type { TokenUsage } from '#/kosong/contract/usage';
+import type { NativeFact, NativeServerToolUsage } from '#/kosong/protocol/nativeTools';
 
 export type TurnEndReason = 'completed' | 'cancelled' | 'failed' | 'blocked';
 
@@ -131,6 +132,8 @@ export interface TurnStepCompletedPayload {
   readonly providerFinishReason?: FinishReason;
   readonly rawFinishReason?: string;
   readonly providerMessageId?: string;
+  readonly nativeFacts?: readonly NativeFact[];
+  readonly serverToolUsage?: NativeServerToolUsage;
 }
 
 export class TurnStepCompleted extends Event2<TurnStepCompletedPayload> {

@@ -18,6 +18,7 @@ import {
 import type { ChatProvider, FinishReason, GenerateOptions, StreamedMessage } from './provider';
 import type { Tool } from './tool';
 import type { TokenUsage } from './usage';
+import type { NativeServerToolUsageEnvelope } from './nativeTools';
 
 type StoredToolCall = Omit<ToolCall, '_streamIndex'>;
 
@@ -25,6 +26,9 @@ export interface GenerateResult {
   readonly id: string | null;
   readonly message: Message;
   readonly usage: TokenUsage | null;
+  readonly serverToolUsage?: NativeServerToolUsageEnvelope;
+  readonly observedReplayScope?: string;
+  readonly hostedToolExecuted?: boolean;
   readonly finishReason: FinishReason | null;
   readonly rawFinishReason: string | null;
   readonly traceId?: string | null;
@@ -126,8 +130,17 @@ export async function generate(
       : options?.signal === undefined
         ? watchdog.signal
         : AbortSignal.any([options.signal, watchdog.signal]);
-  const providerOptions =
-    effectiveSignal === options?.signal ? options : { ...options, signal: effectiveSignal };
+  const providerOptions: GenerateOptions | undefined =
+    watchdog === undefined
+      ? options
+      : {
+          ...options,
+          signal: effectiveSignal,
+          onNativeActivity: () => {
+            watchdog.arm();
+            options?.onNativeActivity?.();
+          },
+        };
   let stream: StreamedMessage;
   try {
     watchdog?.arm();
@@ -155,6 +168,12 @@ export async function generate(
   };
   effectiveSignal?.addEventListener('abort', onAbort, { once: true });
   if (effectiveSignal?.aborted) onAbort();
+  if (watchdog !== undefined) {
+    stream.setIdleActivityCallback?.(() => {
+      watchdog.arm();
+      options?.onNativeActivity?.();
+    });
+  }
   let messageCommitted = false;
   try {
     if (stream.traceId !== undefined) {
@@ -250,6 +269,14 @@ export async function generate(
 
     flushPending();
     orderToolCalls(message.toolCalls, toolCallIndexMap, stream.canonicalToolCallOrder, toolCallOrder);
+    if (stream.finalizeNativeOutput !== undefined) {
+      await throwIfAborted(effectiveSignal);
+      await stream.finalizeNativeOutput(message, {
+        materializeMedia: options?.materializeNativeMedia,
+        signal: effectiveSignal,
+        onPart: callbacks?.onMessagePart,
+      });
+    }
     if (stream.rawFinishReason === 'MALFORMED_FUNCTION_CALL') {
       throw new APIEmptyResponseError('The provider returned a malformed function call.', {
         finishReason: stream.finishReason,
@@ -263,7 +290,8 @@ export async function generate(
       )
     );
     const googleContinuation = stream.rawFinishReason === 'CONTINUATION';
-    if (!googleContinuation && !normallyCompleted && message.content.length === 0 && message.toolCalls.length === 0) {
+    const hasNativeArtifacts = stream.hasNativeArtifacts === true;
+    if (!googleContinuation && !normallyCompleted && !hasNativeArtifacts && message.content.length === 0 && message.toolCalls.length === 0) {
       throw new APIEmptyResponseError(
         'The API returned an empty response (no content, no tool calls).' +
           formatFinishReasonHint(stream) +
@@ -277,10 +305,13 @@ export async function generate(
 
     const hasThink = message.content.some((p) => p.type === 'think');
     const hasText = message.content.some((p) => p.type === 'text' && p.text.trim().length > 0);
+    const hasMedia = message.content.some(
+      (p) => p.type === 'image_url' || p.type === 'audio_url' || p.type === 'video_url',
+    );
     const hasToolCalls = message.toolCalls.length > 0;
 
     const blockedThinking = stream.thinkingOnlyRecoveryBlocked === true && message.content.some(part => part.type === 'think' && !isVacuousContentPart(part));
-    if (!googleContinuation && (!normallyCompleted || blockedThinking) && hasThink && !hasText && !hasToolCalls) {
+    if (!googleContinuation && (!normallyCompleted || blockedThinking) && hasThink && !hasText && !hasMedia && !hasNativeArtifacts && !hasToolCalls) {
       throw new APIEmptyResponseError(
         'The API returned a response containing only thinking content ' +
           'without any text or tool calls. This usually indicates the ' +
@@ -305,6 +336,9 @@ export async function generate(
     await throwIfAborted(options?.signal);
     stream.commitMessage?.(message);
     messageCommitted = true;
+    if (stream.observedReplayScope !== undefined) {
+      options?.onObservedReplayScope?.(stream.observedReplayScope);
+    }
 
     let result: GenerateResult = {
       id: stream.id,
@@ -314,6 +348,9 @@ export async function generate(
       rawFinishReason: stream.rawFinishReason,
       completionAuthority: stream.completionAuthority,
     };
+    if (stream.serverToolUsage !== undefined) result = { ...result, serverToolUsage: stream.serverToolUsage };
+    if (stream.observedReplayScope !== undefined) result = { ...result, observedReplayScope: stream.observedReplayScope };
+    if (stream.hostedToolExecuted === true) result = { ...result, hostedToolExecuted: true };
     if (stream.diagnostics !== undefined) result = { ...result, diagnostics: stream.diagnostics };
     if (stream.traceId !== undefined) {
       return { ...result, traceId: stream.traceId };

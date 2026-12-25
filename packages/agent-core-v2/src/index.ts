@@ -8,6 +8,7 @@ import './app/workAdmission/workAdmissionService';
 export * from './app/outputLayer/index';
 export * from './app/recipes/recipes';
 import './app/recipes/recipeService';
+import './app/recipes/modelRecipeNativeToolsResolverService';
 import './app/recipes/configSection';
 import './os/backends/node-fs/recipeSourceReader';
 import './os/backends/node-fs/modelPromptReader';

@@ -1,10 +1,15 @@
-import { ref, type LiveRef } from '#/_base/di/instantiation';
+import { IInstantiationService, ref, type LiveRef } from '#/_base/di/instantiation';
 import { Disposable, type IDisposable } from '#/_base/di/lifecycle';
 import { ScopeActivation, registerScopedService } from '#/_base/di/scope';
 import { LifecycleScope } from '#/app/scopes';
 import { IConfigService } from '#/app/config/config';
 import { BRANCH_CONFIG_SECTION, type BranchConfig } from '#/app/branch/configSection';
 import { MEMORY_SECTION, memoryEnabled, type MemoryConfig } from '#/app/memory/configSection';
+import {
+  OPTIONAL_CAPABILITIES_SECTION,
+  type OptionalCapabilitiesConfig,
+} from '#/app/optionalCapability/configSection';
+import { IOptionalCapabilityPolicy } from '#/app/optionalCapability/policy';
 import { ISessionManager } from '#/app/sessionManager/sessionManager';
 import { THREAD_COMMUNICATION_SECTION, type ThreadCommunicationConfig } from '#/app/threadCommunication/configSection';
 
@@ -26,11 +31,13 @@ export class CapabilitySnapshotService extends Disposable implements ICapability
   declare readonly _serviceBrand: undefined;
   private readonly bySession = new Map<string, SessionSnapshot>();
   private sessionDeleteSubscription: IDisposable | undefined;
+  private cachedOptionalPolicy: { readonly value: IOptionalCapabilityPolicy | undefined } | undefined;
   readonly ready: Promise<void>;
 
   constructor(
     @IConfigService private readonly config: IConfigService,
     @ref(ISessionManager) private readonly sessions?: LiveRef<ISessionManager>,
+    @IInstantiationService private readonly instantiation?: IInstantiationService,
   ) {
     super();
     this.bindSessionDeletion(this.sessions?.current);
@@ -81,6 +88,20 @@ export class CapabilitySnapshotService extends Disposable implements ICapability
     if (MEMORY_TOOLS.has(name)) return this.memoryAvailable(workspaceId, sessionId);
     if (THREAD_TOOLS.has(name)) return this.threadEnabled(workspaceId, sessionId);
     if (BRANCH_TOOLS.has(name)) return this.config.get<BranchConfig>(BRANCH_CONFIG_SECTION)?.enabled !== false;
+    if (name === 'WebSearch' || name === 'FetchURL') {
+      const optional = this.optionalPolicy();
+      if (optional !== undefined) {
+        if (!optional.admit('web', { sessionId, workspaceId }).admitted) return false;
+      } else {
+        try {
+          if (this.config.get<OptionalCapabilitiesConfig>(OPTIONAL_CAPABILITIES_SECTION)?.web?.allowed === false) {
+            return false;
+          }
+        } catch {
+          return false;
+        }
+      }
+    }
     return true;
   }
 
@@ -113,6 +134,18 @@ export class CapabilitySnapshotService extends Disposable implements ICapability
       this.bySession.set(sessionId, snapshot);
     }
     return snapshot;
+  }
+
+  private optionalPolicy(): IOptionalCapabilityPolicy | undefined {
+    if (this.cachedOptionalPolicy !== undefined) return this.cachedOptionalPolicy.value;
+    if (this.instantiation === undefined) return undefined;
+    try {
+      const value = this.instantiation.invokeFunction((accessor) => accessor.get(IOptionalCapabilityPolicy)) ?? undefined;
+      this.cachedOptionalPolicy = { value };
+      return value;
+    } catch {
+      return undefined;
+    }
   }
 
   private readThread(): boolean {

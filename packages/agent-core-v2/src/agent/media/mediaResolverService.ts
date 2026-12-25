@@ -14,6 +14,7 @@ import { ICpuWorkerService } from '#/app/cpuWorker/cpuWorkerService';
 import { IFlagService } from '#/app/flag/flag';
 import { mediaUrlKey } from '#/_base/utils/mediaUrlKey';
 import { TRUNCATED_AUDIO_OMITTED_TEXT, type ContentPart, type Message } from '#/kosong/contract/message';
+import { computeNativeContentDigest } from '#/kosong/protocol/nativeTools';
 import { decodeValidatedBase64DataUrl } from '#/kosong/contract/dataUrl';
 import {
   normalizeAudioMimeType,
@@ -147,7 +148,7 @@ export class AgentMediaResolverService implements IAgentMediaResolverService {
 
   private readonly imageMemo = new Map<
     string,
-    { part: ContentPart; bytes: number; mimeType: string }
+    { part: ContentPart; bytes: number; mimeType: string; lossless: boolean }
   >();
   private imageMemoBytes = 0;
   private readonly imageUploadUnsupported = new WeakSet<ModelRequester>();
@@ -282,44 +283,81 @@ export class AgentMediaResolverService implements IAgentMediaResolverService {
         out.push(message);
         continue;
       }
+      let destructiveMediaChange = false;
       const content: ContentPart[] = [];
       for (const part of message.content) {
         if (part.type === 'audio_url' && part.audioUrl.truncated === true) {
           content.push({ type: 'text', text: TRUNCATED_AUDIO_OMITTED_TEXT });
+          destructiveMediaChange = true;
           changed = true;
           continue;
         }
         const rawUrl = mediaPartUrl(part);
         if (rawUrl !== undefined && this.isPoisoned(rawUrl, isolatedKeys)) {
           content.push({ type: 'text', text: POISONED_MEDIA_TEXT });
+          destructiveMediaChange = true;
           changed = true;
           continue;
         }
         const daemonPart = daemonFileRefFromPart(part);
-        let resolved =
-          daemonPart?.kind === 'video'
-            ? await this.resolveVideoPart(daemonPart.ref, requester, signal, rawUrl)
-            : daemonPart?.kind === 'image'
-              ? await this.resolveImagePart(daemonPart.ref, requester, signal, headers, rawUrl)
-              : daemonPart?.kind === 'audio'
-                ? await this.resolveAudioPart(daemonPart.ref, requester, signal, rawUrl)
-                : part.type === 'image_url'
-                  ? await this.resolveInlineImagePart(part, requester, signal)
-                  : part.type === 'video_url'
-                    ? await this.resolveInlineVideoPart(part, requester, signal)
-                    : part.type === 'audio_url'
-                      ? await this.resolveInlineAudioPart(part, requester, signal)
-                      : part;
+        let losslessTransfer = false;
+        let resolved: ContentPart;
+        if (daemonPart?.kind === 'video') {
+          resolved = await this.resolveVideoPart(daemonPart.ref, requester, signal, rawUrl);
+        } else if (daemonPart?.kind === 'image') {
+          const imageOutcome = await this.resolveImagePart(daemonPart.ref, requester, signal, headers, rawUrl);
+          resolved = imageOutcome.part;
+          losslessTransfer = imageOutcome.lossless && part.type === 'image_url' && resolved.type === 'image_url';
+        } else if (daemonPart?.kind === 'audio') {
+          resolved = await this.resolveAudioPart(daemonPart.ref, requester, signal, rawUrl);
+        } else if (part.type === 'image_url') {
+          resolved = await this.resolveInlineImagePart(part, requester, signal);
+        } else if (part.type === 'video_url') {
+          resolved = await this.resolveInlineVideoPart(part, requester, signal);
+        } else if (part.type === 'audio_url') {
+          resolved = await this.resolveInlineAudioPart(part, requester, signal);
+        } else {
+          resolved = part;
+        }
+        if (
+          losslessTransfer &&
+          part.type === 'image_url' &&
+          resolved.type === 'image_url' &&
+          daemonPart?.kind === 'image' &&
+          (part.imageUrl.id !== undefined || message.native?.replay !== undefined)
+        ) {
+          resolved = {
+            type: 'image_url',
+            imageUrl: { ...resolved.imageUrl, id: part.imageUrl.id ?? daemonPart.ref.fileId },
+          };
+        }
         const resolvedUrl = mediaPartUrl(resolved);
         if (resolvedUrl !== undefined && this.isPoisoned(resolvedUrl, isolatedKeys)) {
           resolved = { type: 'text', text: POISONED_MEDIA_TEXT };
+          losslessTransfer = false;
         }
         content.push(resolved);
-        changed ||= resolved !== part;
+        if (resolved !== part) {
+          changed = true;
+          if (!losslessTransfer) destructiveMediaChange = true;
+        }
       }
-      out.push(content.some((part, index) => part !== message.content[index])
-        ? { ...message, content }
-        : message);
+      if (!content.some((part, index) => part !== message.content[index])) {
+        out.push(message);
+        continue;
+      }
+      const nextNative = destructiveMediaChange
+        ? withoutNativeReplay(message.native)
+        : message.native?.replay !== undefined
+          ? {
+              facts: message.native.facts,
+              replay: {
+                ...message.native.replay,
+                contentDigest: computeNativeContentDigest({ content, toolCalls: message.toolCalls }),
+              },
+            }
+          : message.native;
+      out.push({ ...message, content, responsesNativeOutput: undefined, native: nextNative });
     }
     return changed ? out : messages;
   }
@@ -602,9 +640,9 @@ export class AgentMediaResolverService implements IAgentMediaResolverService {
     signal: AbortSignal | undefined,
     headers: Readonly<Record<string, string>> | undefined,
     rawUrl: string | undefined,
-  ): Promise<ContentPart> {
+  ): Promise<{ readonly part: ContentPart; readonly lossless: boolean }> {
     if (!requester.model.capabilities.image_in) {
-      return degradedImage(await this.displayPath(ref));
+      return { part: degradedImage(await this.displayPath(ref)), lossless: false };
     }
     const policy = imagePolicyFor(
       requester,
@@ -613,7 +651,9 @@ export class AgentMediaResolverService implements IAgentMediaResolverService {
     const cacheKey = `image\0${ref.fileId}\0${policy.convertUnsupported}`;
     const uploader = this.imageUploadUnsupported.has(requester) ? undefined : requester.uploadImage?.bind(requester);
     const memoed = uploader === undefined ? this.memoedImage(cacheKey, policy) : undefined;
-    if (memoed !== undefined) return memoed;
+    if (memoed !== undefined) {
+      return { part: memoed.part, lossless: memoed.lossless };
+    }
     const path = await this.displayPath(ref);
 
     let source: { readonly bytes: Buffer; readonly filename: string };
@@ -621,10 +661,10 @@ export class AgentMediaResolverService implements IAgentMediaResolverService {
       source = await this.readMedia(ref, signal);
     } catch {
       signal?.throwIfAborted();
-      return degradedImage(path);
+      return { part: degradedImage(path), lossless: false };
     }
     if (source.bytes.length === 0) {
-      return { type: 'text', text: IMAGE_CORRUPT_TEXT };
+      return { part: { type: 'text', text: IMAGE_CORRUPT_TEXT }, lossless: false };
     }
 
     const fileType = detectFileType(
@@ -632,7 +672,7 @@ export class AgentMediaResolverService implements IAgentMediaResolverService {
       source.bytes.subarray(0, MEDIA_SNIFF_BYTES),
       'media',
     );
-    if (fileType.kind !== 'image') return degradedImage(path);
+    if (fileType.kind !== 'image') return { part: degradedImage(path), lossless: false };
     const resolved = await prepareImageBytes(
       source.bytes,
       normalizeImageMime(fileType.mimeType),
@@ -642,7 +682,7 @@ export class AgentMediaResolverService implements IAgentMediaResolverService {
       this.cpuWorkerRef?.current,
       this.imageConfigRef?.current?.maxEdgePx,
     );
-    if (resolved === undefined) return degradedImage(path);
+    if (resolved === undefined) return { part: degradedImage(path), lossless: false };
     if (uploader !== undefined) {
       const variant = `${cacheKey}\0${resolved.mimeType}`;
       const uploadKey = await imageUploadCacheKey(requester, variant, headers);
@@ -664,7 +704,7 @@ export class AgentMediaResolverService implements IAgentMediaResolverService {
               }
               this.rememberUploadCache([rawUrl, uploaded.imageUrl.url], IMAGE_UPLOAD_CACHE_SCOPE, blobKey(uploadKey));
             }
-            return uploaded;
+            return { part: uploaded, lossless: false };
           }
         } else {
           this.imageUploadUnsupported.add(requester);
@@ -675,15 +715,16 @@ export class AgentMediaResolverService implements IAgentMediaResolverService {
       }
     }
 
+    const lossless = resolved.bytes.equals(source.bytes);
     const part: ContentPart = {
       type: 'image_url',
       imageUrl: { url: `data:${resolved.mimeType};base64,${resolved.bytes.toString('base64')}` },
     };
     if (resolved.bytes.length <= IMAGE_MEMO_MAX_BYTES) {
-      this.memoizeImage(cacheKey, part, resolved.bytes.length, resolved.mimeType);
+      this.memoizeImage(cacheKey, part, resolved.bytes.length, resolved.mimeType, lossless);
       this.rememberMemoKey([rawUrl, part.imageUrl.url], 'image', cacheKey);
     }
-    return part;
+    return { part, lossless };
   }
 
   private async resolveInlineImagePart(
@@ -785,13 +826,16 @@ export class AgentMediaResolverService implements IAgentMediaResolverService {
       : { type: 'image_url', imageUrl: { ...effectivePart.imageUrl, url } };
   }
 
-  private memoedImage(cacheKey: string, policy: ResolvedImagePolicy): ContentPart | undefined {
+  private memoedImage(
+    cacheKey: string,
+    policy: ResolvedImagePolicy,
+  ): { part: ContentPart; bytes: number; mimeType: string; lossless: boolean } | undefined {
     const entry = this.imageMemo.get(cacheKey);
     if (entry === undefined) return undefined;
     if (!isModelAcceptedImageMime(entry.mimeType, undefined, policy.acceptedTypes)) return undefined;
     this.imageMemo.delete(cacheKey);
     this.imageMemo.set(cacheKey, entry);
-    return entry.part;
+    return entry;
   }
 
   private memoizeImage(
@@ -799,11 +843,12 @@ export class AgentMediaResolverService implements IAgentMediaResolverService {
     part: ContentPart,
     bytes: number,
     mimeType: string,
+    lossless: boolean,
   ): void {
     const previous = this.imageMemo.get(cacheKey);
     if (previous !== undefined) this.imageMemoBytes -= previous.bytes;
     this.imageMemo.delete(cacheKey);
-    this.imageMemo.set(cacheKey, { part, bytes, mimeType });
+    this.imageMemo.set(cacheKey, { part, bytes, mimeType, lossless });
     this.imageMemoBytes += bytes;
     for (const [key, entry] of this.imageMemo) {
       if (this.imageMemoBytes <= IMAGE_MEMO_MAX_TOTAL_BYTES) return;
@@ -1367,6 +1412,10 @@ function hasResolvableMediaPart(message: Message): boolean {
       part.type === 'audio_url' ||
       daemonFileRefFromPart(part) !== undefined,
   );
+}
+
+function withoutNativeReplay(native: Message['native']): Message['native'] {
+  return native !== undefined && native.facts.length > 0 ? { facts: native.facts } : undefined;
 }
 
 function mediaPartUrl(part: ContentPart): string | undefined {

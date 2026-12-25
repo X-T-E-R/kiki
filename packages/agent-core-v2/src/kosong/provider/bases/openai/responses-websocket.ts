@@ -140,8 +140,9 @@ function asObject(value: unknown): RawObject | undefined {
 /**
  * Returns true when the frame body carries inline media bytes inside a
  * Responses media content block: an `input_image.image_url` or
- * `input_audio.audio_url` starting with `data:`, or any `input_file.file_data`
- * (which is inline base64 by definition). Text fields such as `input_text.text`
+ * `input_audio.audio_url` starting with `data:`, any `input_file.file_data`
+ * (which is inline base64 by definition), or a non-empty `image_generation_call.result`
+ * base64 payload. Text fields such as `input_text.text`
  * or `instructions` never count, even when they start with `data:`.
  */
 export function frameCarriesInlineMedia(body: unknown): boolean {
@@ -166,6 +167,9 @@ export function frameCarriesInlineMedia(body: unknown): boolean {
       return true;
     }
     if (type === 'input_file' && typeof record['file_data'] === 'string' && record['file_data'].length > 0) {
+      return true;
+    }
+    if (type === 'image_generation_call' && typeof record['result'] === 'string' && record['result'].length > 0) {
       return true;
     }
     for (const value of Object.values(record)) {
