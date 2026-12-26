@@ -442,7 +442,7 @@ class RuntimeStdioTransport implements Transport {
             await child.kill('SIGTERM');
           } catch (error) {
             throw new Error2(ErrorCodes.MCP_COMPUTER_STOP_UNCONFIRMED,
-              'Computer driver cleanup failed; occupancy is retained', { error });
+              'Computer driver cleanup failed; occupancy is retained', { cause: error });
           }
           if (!(await exitedWithin(child, 2_000))) {
             let exitedAfterForceKill = false;
@@ -451,7 +451,7 @@ class RuntimeStdioTransport implements Transport {
                 await child.kill('SIGKILL');
               } catch (error) {
                 throw new Error2(ErrorCodes.MCP_COMPUTER_STOP_UNCONFIRMED,
-                  'Computer driver cleanup failed; occupancy is retained', { error });
+                  'Computer driver cleanup failed; occupancy is retained', { cause: error });
               }
               exitedAfterForceKill = await exitedWithin(child, 2_000);
             }
