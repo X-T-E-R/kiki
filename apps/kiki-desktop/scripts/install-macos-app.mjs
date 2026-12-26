@@ -3,8 +3,9 @@
 import { existsSync, mkdtempSync, renameSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
+import { isDirectCliInvocation } from './lib/is-direct-run.mjs';
 import {
   defaultRunCommand,
   formatCodesignSummary,
@@ -326,7 +327,7 @@ export function parseInstallMacosArgs(argv) {
   };
 }
 
-if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
+if (isDirectCliInvocation(import.meta.url)) {
   try {
     const cliOptions = parseInstallMacosArgs(process.argv.slice(2));
     await installMacosApp(cliOptions);

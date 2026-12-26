@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os';
 import { dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { pathToFileURL } from 'node:url';
+import { isDirectCliInvocation } from './lib/is-direct-run.mjs';
 import { build } from 'tsdown';
 import { rawTextPlugin } from '../../../build/raw-text-plugin.mjs';
 import { buildWindowsProcessHelper } from '../../../packages/agent-core-v2/scripts/build-windows-process-helper.mjs';
@@ -630,7 +631,7 @@ export async function stageDesktopServer({ skipGuiBuild = false, env = process.e
   console.log(`[stage-server] Complete: ${join(serverOutDir, 'server-entry.mjs')} (${(serverStat.size / 1024 / 1024).toFixed(2)} MiB)`);
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+if (isDirectCliInvocation(import.meta.url)) {
   const { values } = parseArgs({
     args: process.argv.slice(2).filter((arg) => arg !== '--'),
     options: {

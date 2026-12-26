@@ -2,8 +2,8 @@
 /* eslint-disable no-console -- CLI verification script. */
 import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
 import { FuseState, FuseV1Options, getCurrentFuseWire } from '@electron/fuses';
+import { isDirectCliInvocation } from './lib/is-direct-run.mjs';
 
 export const REQUIRED_ELECTRON_FUSES = Object.freeze({
   [FuseV1Options.RunAsNode]: FuseState.DISABLE,
@@ -60,6 +60,6 @@ async function main() {
   console.log(`verify-fuses OK: ${result.binaryPath}`);
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+if (isDirectCliInvocation(import.meta.url)) {
   await main();
 }

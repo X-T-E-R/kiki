@@ -1,7 +1,10 @@
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
+import { isDirectCliInvocation } from '../scripts/lib/is-direct-run.mjs';
 import {
   formatCodesignSummary,
   parseCodesignDetails,
@@ -462,6 +465,59 @@ describe('install-macos-app', () => {
     expect(existsSync(join(appsDir, 'Kiki.prev.app'))).toBe(false);
     expect(readdirSync(rollbackTmp)).toEqual([]);
     expect(readdirSync(appsDir)).toEqual(['Kiki.app']);
+  });
+
+  it('detects direct CLI invocation and rejects missing argv1 or other scripts', () => {
+    const scriptsDir = fileURLToPath(new URL('../scripts', import.meta.url));
+    const scriptPath = join(scriptsDir, 'install-macos-app.mjs');
+    const scriptUrl = pathToFileURL(scriptPath).href;
+    expect(isDirectCliInvocation(scriptUrl, scriptPath)).toBe(true);
+    expect(isDirectCliInvocation(scriptUrl, '')).toBe(false);
+    expect(isDirectCliInvocation(scriptUrl, join(scriptsDir, 'verify-fuses.mjs'))).toBe(false);
+    expect(isDirectCliInvocation('not-a-file-url', scriptPath)).toBe(false);
+  });
+
+  it('enters the real CLI entrypoint when invoked through a symlinked scripts directory', () => {
+    const root = makeTempDir('kiki-macos-symlink-');
+    const scriptsDir = resolve(fileURLToPath(new URL('../scripts', import.meta.url)));
+    const linkedScriptsDir = join(root, 'linked-scripts');
+    symlinkSync(scriptsDir, linkedScriptsDir, process.platform === 'win32' ? 'junction' : 'dir');
+    const linkedScript = join(linkedScriptsDir, 'install-macos-app.mjs');
+    const missingSource = join(root, 'Missing.app');
+    expect(
+      isDirectCliInvocation(
+        pathToFileURL(join(scriptsDir, 'install-macos-app.mjs')).href,
+        linkedScript,
+      ),
+    ).toBe(true);
+    let status: number | null = null;
+    let stdout = '';
+    let stderr = '';
+    try {
+      const output = execFileSync(
+        process.execPath,
+        [linkedScript, '--source', missingSource],
+        { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+      );
+      stdout = output;
+    } catch (error) {
+      const failure = error as { status?: number | null; stdout?: string; stderr?: string };
+      status = failure.status ?? null;
+      stdout = failure.stdout ?? '';
+      stderr = failure.stderr ?? '';
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+    expect(status).toBe(1);
+    expect(stdout).toBe('');
+    if (process.platform === 'darwin') {
+      expect(stderr).toContain('[install-macos-app] Candidate macOS app bundle not found:');
+      expect(stderr).toContain('Missing.app');
+    } else {
+      expect(stderr).toContain(
+        `[install-macos-app] install-macos-app can only run on macOS (darwin); current platform is ${process.platform}.`,
+      );
+    }
   });
 
   it('cleans up failed fresh-install destination bundle when post-swap codesign verify fails', async () => {

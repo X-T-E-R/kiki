@@ -13,6 +13,7 @@ import {
   RECEIPT_FILE_NAME,
 } from '../../kiki-gui/scripts/desktop-receipt-contract.mjs';
 import { assertWebBundleIntegrity } from '../../kiki-gui/scripts/web-bundle-integrity.mjs';
+import { isDirectCliInvocation } from './lib/is-direct-run.mjs';
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const APP_DIR = resolve(SCRIPT_DIR, '..');
@@ -166,7 +167,7 @@ export async function writeElectronBuildReceipt(options = {}) {
   };
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isDirectCliInvocation(import.meta.url)) {
   const parsed = parseArgs({
     args: process.argv.slice(2),
     options: {
