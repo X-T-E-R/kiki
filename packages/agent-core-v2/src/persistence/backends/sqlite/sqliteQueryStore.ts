@@ -31,10 +31,11 @@ import {
 } from '#/persistence/interface/queryStore';
 import { isStorageError, StorageErrors, type IStorageLock } from '#/persistence/interface/storage';
 import { trackQueryStoreDisposal } from '#/persistence/queryStoreDisposals';
-import { QueryStoreWorker } from './host';
+import { QueryStoreWorker, type QueryStoreWorkerStat } from './host';
 import type { ReadQuery, StoreOperation } from './protocol';
 
-export { configureQueryStoreWorkerRuntime } from './protocol';
+export { configureQueryStoreWorkerRuntime, type QueryStoreCollectionCategory } from './protocol';
+export type { QueryStoreWorkerStat } from './host';
 export const SQLITE_QUERY_STORE_SUBDIR = 'query-store-sqlite-v1';
 const STAGING = '__query_staging_v1__';
 
@@ -150,6 +151,10 @@ export class SqliteQueryStore extends Disposable implements IQueryStore {
   async batch(ops: readonly WriteOp[]): Promise<void> { if (ops.length > 0) await this.request({ type: 'batch', ops }); }
   batchIf(conditions: readonly WriteCondition[], ops: readonly WriteOp[], staged?: StagedWrite): Promise<boolean> { return this.request({ type: 'batch', conditions, ops, staged }); }
   async delete(collection: string, key: string): Promise<void> { await this.batch([{ kind: 'delete', collection, key }]); }
+  workerStats(): readonly QueryStoreWorkerStat[] {
+    return this.worker?.stats() ?? [];
+  }
+
   async get<T>(collection: string, key: string, signal?: AbortSignal, options?: { readonly priority?: boolean }): Promise<T | undefined> {
     return (await this.request<Array<[string, T]>>({ type: 'get', collection, keys: [key], priority: options?.priority }, signal))[0]?.[1];
   }

@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import * as fsPromises from 'node:fs/promises';
 import { EventEmitter } from 'node:events';
+import { channel } from 'node:diagnostics_channel';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { NOTE_SECTIONS } from '@kiki/agent-core-v2/session/todo/todoNotes';
@@ -20,6 +21,9 @@ import {
   IAgentPromptService,
   IAgentTaskService,
   IEventBus,
+  IEventService,
+  ISessionActivityView,
+  ISessionContext,
   ISessionIndex,
   ISessionInteractionService,
   ISessionStateService,
@@ -80,6 +84,7 @@ import { HistoryLocatorStore } from '../../src/services/history/historyLocatorSt
 import { CanonicalEntityPreparingError } from '../../src/services/history/historyCanonicalReader';
 import { registerTranscriptRoutes } from '../../src/routes/transcript';
 import { readColdSessionViewBaseline, readSessionViewCanonicalEntity, readSessionViewTranscriptContent, readSessionViewTranscriptDetail, readSessionViewTranscriptDetails, readSessionViewTranscriptPage, resolveFreshTailResetBaseline } from '../../src/transport/klient/sessionViewReads';
+import { SessionEventBroadcaster, type BroadcastTarget } from '../../src/transport/ws/v1/sessionEventBroadcaster';
 import { FullCompactionBegin, FullCompactionComplete } from '@kiki/agent-core-v2/agent/fullCompaction/compactionOps';
 import { ContextApplyCompaction } from '@kiki/agent-core-v2/agent/contextMemory/contextEvents';
 import { TestInstantiationService } from '../../../agent-core-v2/src/_base/di/test';
@@ -713,10 +718,15 @@ describe('TranscriptService live integration', () => {
     interactions: ISessionInteractionService,
     agents?: FakeAgents,
     rosterReady = Promise.resolve(),
+    homeDir?: string,
   ): ISessionScopeHandle {
     return {
       accessor: {
         get: (token: unknown) => {
+          if (token === ISessionContext && homeDir !== undefined) {
+            const sessionDir = join(homeDir, 'sessions', 'ws', 's1');
+            return { workspaceId: 'ws', sessionDir, ephemeral: false, scope: () => 'sessions/ws/s1' };
+          }
           if (token === IAgentLifecycleService) {
             return (
               agents ?? {
@@ -728,6 +738,12 @@ describe('TranscriptService live integration', () => {
           }
           if (token === ISessionInteractionService) return interactions;
           if (token === ISessionMetadata) return { ready: rosterReady, snapshot: () => ({ agents: {} }), read: async () => ({ agents: {} }) };
+          if (token === ISessionActivityView) {
+            return {
+              state: () => ({ busy: false, executing: false, mainTurnActive: false, pendingInteraction: 'none' }),
+              onDidChange: () => ({ dispose: () => undefined }),
+            };
+          }
           return undefined;
         },
       },
@@ -766,7 +782,7 @@ describe('TranscriptService live integration', () => {
     return home;
   }
 
-  function fakeCoreWithAgents(interactions: ISessionInteractionService, agents: FakeAgents, rosterReady?: Promise<void>): Scope {
+  function fakeCoreWithAgents(interactions: ISessionInteractionService, agents: FakeAgents, rosterReady?: Promise<void>, homeDir?: string): Scope {
     const queryValues = new Map<string, unknown>();
     const queryStore = {
       get: async <T>(collection: string, key: string) => queryValues.get(`${collection}\0${key}`) as T | undefined,
@@ -777,10 +793,12 @@ describe('TranscriptService live integration', () => {
         queryValues.delete(`${collection}\0${key}`);
       },
     } as unknown as IQueryStore;
+    const coreEventBus = { subscribe: () => ({ dispose: () => undefined }) };
     const sessionLifecycle = {
       onDidCloseSession: () => ({ dispose: () => undefined }),
       onDidArchiveSession: () => ({ dispose: () => undefined }),
-      get: (sid: string) => (sid === 's1' ? fakeSession(interactions, agents, rosterReady) : undefined),
+      onDidDeleteSession: () => ({ dispose: () => undefined }),
+      get: (sid: string) => (sid === 's1' ? fakeSession(interactions, agents, rosterReady, homeDir) : undefined),
     };
     const handler = {
       id: 'ws',
@@ -793,8 +811,15 @@ describe('TranscriptService live integration', () => {
     return {
       accessor: {
         get: (token: unknown) => {
+          if (token === IEventService) return coreEventBus;
           if (token === ISessionManager) {
-            return { get: sessionLifecycle.get, list: () => [sessionLifecycle.get('s1')] };
+            return {
+              get: sessionLifecycle.get,
+              list: () => [sessionLifecycle.get('s1')],
+              onDidCloseSession: sessionLifecycle.onDidCloseSession,
+              onDidArchiveSession: sessionLifecycle.onDidArchiveSession,
+              onDidDeleteSession: sessionLifecycle.onDidDeleteSession,
+            };
           }
           if (token === IWorkspaceInstanceManager) {
             return {
@@ -2066,7 +2091,7 @@ describe('TranscriptService live integration', () => {
         reads.push({ start: options.startByteOffset, end: options.endByteOffset });
         return streamWireRecords(wirePath, options);
       },
-      core: fakeCoreWithAgents(new SessionInteractionService(new TestSessionStateService()), agents) });
+      core: fakeCoreWithAgents(new SessionInteractionService(new TestSessionStateService()), agents, undefined, home) });
     try {
       service.forSessionLive('s1');
       await vi.waitFor(() => expect(verify).toHaveBeenCalled());
@@ -2174,6 +2199,551 @@ describe('TranscriptService live integration', () => {
       expect(baseline?.snapshot.items.filter(item => item.kind === 'turn').map(item => item.turnId)).toEqual(Array.from({ length: 20 }, (_, index) => `t${index}`));
     } finally { service.dispose(); await rm(home, { recursive: true, force: true }); }
   });
+
+  it('stops the first-screen tail scan at twenty turns through runTranscriptSeed when tail user appends omit delivery', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'transcript-seed-tail-stop-'));
+    const path = join(home, 'sessions', 'ws', 's1', 'agents', 'main', 'wire.jsonl');
+    await mkdir(dirname(path), { recursive: true });
+    const line = (record: object) => `${JSON.stringify(record)}\n`;
+    const turnRecords = (turnId: number, withTool = false): object[] => {
+      const promptId = `p-${turnId}`;
+      const records: object[] = [
+        { type: 'turn.prompt', turnId, promptId, input: [{ type: 'text', text: `question ${turnId}` }], origin: { kind: 'user' }, time: 10_000 + turnId * 10 },
+        { type: 'context.append_message', message: { id: promptId, role: 'user', origin: { kind: 'user' }, content: [{ type: 'text', text: `question ${turnId}` }] }, time: 10_000 + turnId * 10 + 1 },
+      ];
+      if (withTool) {
+        records.push(
+          { type: 'context.append_loop_event', event: { type: 'step.begin', turnId, uuid: `step-${turnId}`, step: 1 } },
+          { type: 'context.append_loop_event', event: { type: 'tool.call', turnId, stepUuid: `step-${turnId}`, uuid: `call-${turnId}`, toolCallId: `call-${turnId}`, name: 'Read', args: {} } },
+          { type: 'context.append_loop_event', event: { type: 'tool.result', toolCallId: `call-${turnId}`, uuid: `result-${turnId}`, result: { output: `tool output ${turnId}`, isError: false } } },
+        );
+      }
+      records.push({ type: 'turn.ended', turnId, reason: 'completed', time: 10_000 + turnId * 10 + 5 });
+      return records;
+    };
+    const cutTurnId = 60;
+    const tailStart = cutTurnId + 1;
+    const tailCount = 24;
+    const head = Array.from({ length: cutTurnId }, (_, turnId) => turnRecords(turnId)).flat().map(line).join('');
+    const cutPromptLine = JSON.stringify({ type: 'turn.prompt', turnId: cutTurnId, promptId: `p-${cutTurnId}`,
+      input: [{ type: 'text', text: `question ${cutTurnId}` }], origin: { kind: 'user' }, time: 10_000 + cutTurnId * 10 }) + '\n';
+    const cutRest = [
+      { type: 'context.append_message', message: { id: `p-${cutTurnId}`, role: 'user', origin: { kind: 'user' }, content: [{ type: 'text', text: `question ${cutTurnId}` }] }, time: 10_000 + cutTurnId * 10 + 1 },
+      { type: 'turn.ended', turnId: cutTurnId, reason: 'completed', time: 10_000 + cutTurnId * 10 + 5 },
+    ].map(line).join('');
+    const tail = Array.from({ length: tailCount }, (_, index) => {
+      const turnId = tailStart + index;
+      return turnRecords(turnId, turnId === tailStart + tailCount - 2).map(line).join('');
+    }).join('');
+    const padLine = (padding: number) => JSON.stringify({ type: 'fixture.padding', padding: 'x'.repeat(padding) }) + '\n';
+    const promptLen = Buffer.byteLength(cutPromptLine);
+    const targetAfterCut = (32 << 20) - promptLen + Math.floor(promptLen / 2);
+    const fixedAfterCut = Buffer.byteLength(cutRest + tail);
+    const padOverhead = Buffer.byteLength(padLine(0));
+    const mediumPadLen = padOverhead + 200_000;
+    const mediumCount = Math.floor((targetAfterCut - fixedAfterCut - padOverhead - 1024) / mediumPadLen);
+    const finalPad = targetAfterCut - fixedAfterCut - mediumCount * mediumPadLen - padOverhead;
+    expect(finalPad).toBeGreaterThan(0);
+    const afterCut = cutRest + padLine(200_000).repeat(mediumCount) + padLine(finalPad) + tail;
+    const content = head + cutPromptLine + afterCut;
+    await writeFixtureFile(path, content);
+    const totalSize = Buffer.byteLength(content);
+    const promptStart = Buffer.byteLength(head);
+    const floor = totalSize - (32 << 20);
+    expect(floor).toBeGreaterThan(promptStart);
+    expect(floor).toBeLessThan(promptStart + promptLen);
+    await writeFixtureFile(join(dirname(path), WIRE_TRANSCRIPT_RECEIPT_KEY), JSON.stringify({ format: 1, epoch: 'legacy-open', state: 'open', trusted: false }));
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const verify = vi.fn(async () => { await gate; return false; });
+    const agents = new FakeAgents();
+    const main = agents.add('main', { wire: { ...stubAgentWire(), verifyTranscriptLiveEpoch: verify, isTranscriptLiveEpochVerified: () => false } });
+    const core = fakeCoreWithAgents(new SessionInteractionService(new TestSessionStateService()), agents, undefined, home);
+    const readerReads: Array<{ start?: number; end?: number }> = [];
+    const service = new TranscriptService({ homeDir: home, core,
+      wireRecordReader: async (wirePath, options) => {
+        readerReads.push({ start: options.startByteOffset, end: options.endByteOffset });
+        return streamWireRecords(wirePath, options);
+      } });
+    const atReads: Array<{ position: number; length: number }> = [];
+    const open = logicalWire.openLogicalWire;
+    const positioned = vi.spyOn(logicalWire, 'openLogicalWire').mockImplementation(async (...args) => {
+      const source = await open(...args);
+      return source === undefined ? undefined : { ...source, readAt: async (position, length) => {
+        if (args[0] === path) atReads.push({ position, length });
+        return source.readAt(position, length);
+      } };
+    });
+    const eventsDir = join(home, 'events');
+    await mkdir(eventsDir, { recursive: true });
+    const logger = { warn: vi.fn() };
+    const broadcaster = new SessionEventBroadcaster({ eventsDir, core, transcriptService: service, logger });
+    const envelopes: Array<Record<string, any>> = [];
+    const target: BroadcastTarget = { send: (envelope) => { envelopes.push(envelope as unknown as Record<string, any>); } };
+    const timingChannel = channel('kiki.session-view.timing');
+    const timingRecords: Array<Record<string, any>> = [];
+    const onTiming = (message: unknown) => {
+      const record = message as Record<string, any>;
+      if (record['sessionId'] === 's1') timingRecords.push(record);
+    };
+    timingChannel.subscribe(onTiming);
+    try {
+      await broadcaster.subscribe('s1', target, undefined, { main: 'delta' }, { timing: { generation: 5, viewId: 'view-1' } });
+      await vi.waitFor(() => expect(envelopes.some((envelope) => {
+        const payload = envelope['payload'] as Record<string, any> | undefined;
+        return payload?.['type'] === 'transcript.reset' && payload['agent_id'] === 'main';
+      })).toBe(true), { timeout: 15_000 });
+      const windowReads = atReads.slice();
+      const streamReads = readerReads.slice();
+      const totalWindowBytes = windowReads.reduce((sum, read) => sum + read.length, 0);
+      const chunkReads = windowReads.filter((read) => read.length > (64 << 10));
+      const reset = envelopes.find((envelope) => {
+        const payload = envelope['payload'] as Record<string, any> | undefined;
+        return payload?.['type'] === 'transcript.reset' && payload['agent_id'] === 'main';
+      });
+      const snapshot = (reset?.['payload'] as Record<string, any>)['snapshot'] as AgentTranscriptSnapshot;
+      const turns = snapshot.items.filter((item): item is TranscriptTurn => item.kind === 'turn');
+      const expectedIds = Array.from({ length: 20 }, (_, index) => `t${tailStart + tailCount - 20 + index}`);
+      expect(streamReads.filter((read) => read.start === undefined)).toEqual([]);
+      expect(chunkReads.length).toBeGreaterThan(0);
+      expect(chunkReads.every((read) => read.position >= totalSize - (2 << 20))).toBe(true);
+      expect(totalWindowBytes).toBeLessThan(2 << 20);
+      expect(turns.map((turn) => turn.turnId)).toEqual(expectedIds);
+      expect(turns.map((turn) => turn.prompt)).toEqual(expectedIds.map((_, index) => `question ${tailStart + tailCount - 20 + index}`));
+      expect(turns.every((turn) => turn.state === 'completed' && turn.origin?.kind === 'user')).toBe(true);
+      const toolTurn = turns.find((turn) => turn.turnId === `t${tailStart + tailCount - 2}`);
+      const toolFrames = toolTurn?.steps.flatMap((step) => step.frames) ?? [];
+      expect(toolFrames).toContainEqual(expect.objectContaining({ kind: 'tool', toolCallId: `call-${tailStart + tailCount - 2}`, output: `tool output ${tailStart + tailCount - 2}` }));
+      expect(snapshot).toMatchObject({ hasMoreOlder: true });
+      const mainHistory = timingRecords.find((record) => record['stage'] === 'main_history' && record['outcome'] === 'succeeded');
+      const agentBackfill = timingRecords.find((record) => record['stage'] === 'agent_backfill' && record['agentId'] === 'main' && record['outcome'] === 'succeeded');
+      expect(mainHistory).toMatchObject({
+        tailBytes: expect.any(Number), scannedRecords: expect.any(Number), stopReason: 'tail_turns', flightRole: 'leader',
+        laneWaitMs: expect.any(Number), tailScanMs: expect.any(Number), tailScanWallMs: expect.any(Number),
+        projectionMs: expect.any(Number), projectionWallMs: expect.any(Number), mergeMs: expect.any(Number),
+      });
+      expect((mainHistory?.['tailBytes'] as number) ?? 0).toBeGreaterThan(0);
+      expect((mainHistory?.['scannedRecords'] as number) ?? 0).toBeGreaterThan(0);
+      expect((mainHistory?.['tailScanWallMs'] as number) ?? -1).toBeGreaterThanOrEqual((mainHistory?.['tailScanMs'] as number) ?? 0);
+      expect((mainHistory?.['projectionWallMs'] as number) ?? -1).toBeGreaterThanOrEqual((mainHistory?.['projectionMs'] as number) ?? 0);
+      expect((mainHistory?.['mergeMs'] as number) ?? -1).toBeGreaterThanOrEqual(0);
+      expect(mainHistory?.['fallbackReason']).toBeUndefined();
+      expect(agentBackfill).toMatchObject({
+        agentId: 'main', viewId: 'view-1', generation: 5, transcriptGeneration: expect.any(Number),
+        flightRole: 'waiter', waitExistingMs: expect.any(Number), stopReason: 'tail_turns',
+      });
+      expect((agentBackfill?.['waitExistingMs'] as number) ?? -1).toBeGreaterThanOrEqual(0);
+      expect(agentBackfill?.['tailBytes']).toBeUndefined();
+      expect(agentBackfill?.['scannedRecords']).toBeUndefined();
+      expect(agentBackfill?.['projectionMs']).toBeUndefined();
+      expect(agentBackfill?.['laneWaitMs']).toBeUndefined();
+      const secondEnvelopes: Array<Record<string, any>> = [];
+      await broadcaster.subscribe('s1', { send: (envelope) => { secondEnvelopes.push(envelope as unknown as Record<string, any>); } }, undefined, { main: 'delta' }, { timing: { generation: 6, viewId: 'view-2' } });
+      await vi.waitFor(() => expect(secondEnvelopes.some((envelope) => (envelope['payload'] as Record<string, any> | undefined)?.['type'] === 'transcript.reset')).toBe(true));
+      const secondBackfill = timingRecords.find((record) => record['stage'] === 'agent_backfill' && record['viewId'] === 'view-2' && record['outcome'] === 'succeeded');
+      expect(secondBackfill?.['flightRole']).toBeUndefined();
+      expect(secondBackfill?.['waitExistingMs']).toBeUndefined();
+      expect(secondBackfill?.['tailBytes']).toBeUndefined();
+      const timingJson = JSON.stringify(timingRecords);
+      expect(timingJson).not.toContain('question');
+      expect(timingJson).not.toContain('fixture.padding');
+      expect(timingJson).not.toContain('wire.jsonl');
+      expect(timingJson).not.toContain('tool output');
+      const transcript = await service.ensureAgentHistory('s1', 'main', { tailFirst: true });
+      expect(transcript?.snapshot().hasMoreOlder).toBe(true);
+      main.bus.emit(ev({ type: 'turn.started', turnId: 85, origin: { kind: 'user' }, prompt: 'live after seeded tail' }));
+      await vi.waitFor(() => expect(service.forSessionLive('s1')?.getAgent('main')?.getTurn('t85')).toMatchObject({ prompt: 'live after seeded tail' }));
+      release();
+      await service.whenReady('s1');
+      const full = await service.ensureAgentHistory('s1', 'main', { fullHistory: true });
+      const fullTurns = full!.snapshot().items.filter((item): item is TranscriptTurn => item.kind === 'turn' && item.turnId !== 't85');
+      const fullTail20 = fullTurns.slice(-20);
+      expect(turns.map((turn) => ({
+        turnId: turn.turnId, prompt: turn.prompt, state: turn.state, originKind: turn.origin.kind,
+        tools: turn.steps.flatMap((step) => step.frames).filter((frame) => frame.kind === 'tool').map((frame) => ({ id: frame.toolCallId, output: frame.output })),
+      }))).toEqual(fullTail20.map((turn) => ({
+        turnId: turn.turnId, prompt: turn.prompt, state: turn.state, originKind: turn.origin.kind,
+        tools: turn.steps.flatMap((step) => step.frames).filter((frame) => frame.kind === 'tool').map((frame) => ({ id: frame.toolCallId, output: frame.output })),
+      })));
+      expect(full?.getTurn('t0')).toMatchObject({ prompt: 'question 0' });
+      expect(full?.getTurn('t85')).toMatchObject({ prompt: 'live after seeded tail' });
+    } finally {
+      release();
+      timingChannel.unsubscribe(onTiming);
+      await broadcaster.close().catch(() => undefined);
+      positioned.mockRestore();
+      await service.whenReady('s1').catch(() => undefined);
+      service.dispose();
+      await rm(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
+    }
+  }, 90_000);
+
+  it.each([
+    'implicit_user_append',
+    'legacy_turn_begin',
+    'missing_turn_id',
+    'ambiguous_undo_replacement',
+  ] as const)('falls back to full replay through runTranscriptSeed for %s without losing turns', async (variant) => {
+    const home = await mkdtemp(join(tmpdir(), `transcript-seed-implicit-${variant}-`));
+    const path = join(home, 'sessions', 'ws', 's1', 'agents', 'main', 'wire.jsonl');
+    await mkdir(dirname(path), { recursive: true });
+    const line = (record: object) => `${JSON.stringify(record)}\n`;
+    const explicitTurn = (turnId: number): object[] => [
+      { type: 'turn.prompt', turnId, promptId: `p-${turnId}`, input: [{ type: 'text', text: `explicit ${turnId}` }], origin: { kind: 'user' }, time: 10_000 + turnId * 10 },
+      { type: 'context.append_message', message: { id: `p-${turnId}`, role: 'user', origin: { kind: 'user' }, content: [{ type: 'text', text: `explicit ${turnId}` }] }, time: 10_000 + turnId * 10 + 1 },
+      { type: 'turn.ended', turnId, reason: 'completed', time: 10_000 + turnId * 10 + 5 },
+    ];
+    const implicitOnlyTurn = (index: number): object[] => [
+      { type: 'context.append_message', message: { id: `legacy-u-${index}`, role: 'user', origin: { kind: 'user' }, content: [{ type: 'text', text: `implicit legacy turn ${index}` }] }, time: 10_000 + index * 10 },
+      { type: 'context.append_message', message: { id: `legacy-a-${index}`, role: 'assistant', content: [{ type: 'text', text: `reply ${index}` }] }, time: 10_000 + index * 10 + 5 },
+    ];
+    const padChunk = `${JSON.stringify({ type: 'fixture.padding', padding: 'p'.repeat(200_000) })}\n`;
+    const prefix = variant === 'implicit_user_append'
+      ? [...implicitOnlyTurn(0), ...implicitOnlyTurn(1)].map(line).join('')
+      : [...explicitTurn(0), ...explicitTurn(1)].map(line).join('');
+    const tail: object[] = [];
+    if (variant === 'implicit_user_append') {
+      for (let index = 2; index < 24; index += 1) tail.push(...implicitOnlyTurn(index));
+    } else {
+      for (let turnId = 2; turnId < 24; turnId += 1) {
+        if (turnId === 10 && variant === 'legacy_turn_begin') {
+          tail.push(
+            { type: 'turn_begin', turnId, user_input: 'legacy begin prompt', time: 10_000 + turnId * 10 },
+            { type: 'turn.ended', turnId, reason: 'completed', time: 10_000 + turnId * 10 + 5 },
+          );
+          continue;
+        }
+        if (turnId === 10 && variant === 'missing_turn_id') {
+          tail.push(
+            { type: 'turn.prompt', promptId: 'no-id-prompt', input: [{ type: 'text', text: 'missing id prompt' }], origin: { kind: 'user' }, time: 10_000 + turnId * 10 },
+            { type: 'context.append_message', message: { id: 'no-id-prompt', role: 'user', origin: { kind: 'user' }, content: [{ type: 'text', text: 'missing id prompt' }] }, time: 10_000 + turnId * 10 + 1 },
+          );
+          continue;
+        }
+        tail.push(...explicitTurn(turnId));
+        if (turnId === 15 && variant === 'ambiguous_undo_replacement') {
+          tail.push({ type: 'context.undo', count: 1, replacementPrompt: 'edited replacement prompt', time: 10_000 + turnId * 10 + 8 });
+        }
+      }
+    }
+    const tailText = tail.map(line).join('');
+    const padCount = Math.ceil(((33 << 20) - Buffer.byteLength(prefix) - Buffer.byteLength(tailText)) / Buffer.byteLength(padChunk));
+    const wireText = prefix + padChunk.repeat(padCount) + tailText;
+    expect(Buffer.byteLength(wireText)).toBeGreaterThan(32 << 20);
+    await writeFixtureFile(path, wireText);
+    const agents = new FakeAgents();
+    agents.add('main', { wire: { ...stubAgentWire(), verifyTranscriptLiveEpoch: async () => false, isTranscriptLiveEpochVerified: () => false } });
+    const core = fakeCoreWithAgents(new SessionInteractionService(new TestSessionStateService()), agents, undefined, home);
+    const readerReads: Array<{ start?: number; end?: number }> = [];
+    const service = new TranscriptService({ homeDir: home, core,
+      wireRecordReader: async (wirePath, options) => {
+        readerReads.push({ start: options.startByteOffset, end: options.endByteOffset });
+        return streamWireRecords(wirePath, options);
+      } });
+    const eventsDir = join(home, 'events');
+    await mkdir(eventsDir, { recursive: true });
+    const broadcaster = new SessionEventBroadcaster({ eventsDir, core, transcriptService: service, logger: { warn: vi.fn() } });
+    const envelopes: Array<Record<string, any>> = [];
+    const timingChannel = channel('kiki.session-view.timing');
+    const timingRecords: Array<Record<string, any>> = [];
+    const onTiming = (message: unknown) => {
+      const record = message as Record<string, any>;
+      if (record['sessionId'] === 's1') timingRecords.push(record);
+    };
+    timingChannel.subscribe(onTiming);
+    try {
+      await broadcaster.subscribe('s1', { send: (envelope) => { envelopes.push(envelope as unknown as Record<string, any>); } }, undefined, { main: 'delta' }, { timing: { generation: 2, viewId: `view-${variant}` } });
+      await vi.waitFor(() => expect(envelopes.some((envelope) => (envelope['payload'] as Record<string, any> | undefined)?.['type'] === 'transcript.reset')).toBe(true), { timeout: 15_000 });
+      const reset = envelopes.find((envelope) => (envelope['payload'] as Record<string, any> | undefined)?.['type'] === 'transcript.reset');
+      const seededSnapshot = (reset?.['payload'] as Record<string, any>)['snapshot'] as AgentTranscriptSnapshot;
+      const seededTurns = seededSnapshot.items.filter((item): item is TranscriptTurn => item.kind === 'turn');
+      const full = await service.ensureAgentHistory('s1', 'main', { fullHistory: true });
+      const fullTurns = full!.snapshot().items.filter((item): item is TranscriptTurn => item.kind === 'turn');
+      const fullTail = fullTurns.slice(-seededTurns.length);
+      expect(seededTurns.length).toBeGreaterThan(0);
+      expect(seededTurns.map((turn) => ({ turnId: turn.turnId, prompt: turn.prompt, state: turn.state })))
+        .toEqual(fullTail.map((turn) => ({ turnId: turn.turnId, prompt: turn.prompt, state: turn.state })));
+      if (variant === 'implicit_user_append') {
+        expect(fullTurns.length).toBe(24);
+        expect(fullTurns[0]).toMatchObject({ turnId: 't0', prompt: 'implicit legacy turn 0' });
+        expect(fullTurns.at(-1)).toMatchObject({ turnId: 't23', prompt: 'implicit legacy turn 23' });
+      }
+      if (variant === 'missing_turn_id') {
+        expect(fullTurns.some((turn) => turn.prompt === 'missing id prompt')).toBe(true);
+      }
+      expect(readerReads.some((read) => read.start === undefined)).toBe(true);
+      const mainHistory = timingRecords.find((record) => record['stage'] === 'main_history' && record['outcome'] === 'succeeded');
+      expect(mainHistory).toMatchObject({
+        flightRole: 'leader',
+        stopReason: 'window_floor',
+        fallbackReason: 'implicit_history',
+        replayStartOffset: 0,
+        replayBytes: expect.any(Number),
+        projectionMs: expect.any(Number),
+        projectionWallMs: expect.any(Number),
+        mergeMs: expect.any(Number),
+      });
+      expect((mainHistory?.['replayBytes'] as number) ?? 0).toBeGreaterThan(32 << 20);
+      expect((mainHistory?.['projectionWallMs'] as number) ?? -1).toBeGreaterThanOrEqual((mainHistory?.['projectionMs'] as number) ?? 0);
+      expect(JSON.stringify(timingRecords)).not.toContain('wire.jsonl');
+      expect(JSON.stringify(timingRecords)).not.toContain('implicit legacy turn');
+    } finally {
+      timingChannel.unsubscribe(onTiming);
+      await broadcaster.close().catch(() => undefined);
+      await service.whenReady('s1').catch(() => undefined);
+      service.dispose();
+      await rm(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
+    }
+  }, 60_000);
+
+  it('handles managed format, long single turn, undo with steer, and context.clear early stop through runTranscriptSeed', async () => {
+    const runSeedScenario = async (
+      name: string,
+      records: object[],
+      expectedStopReason: 'tail_turns' | 'context_clear',
+      verifySnapshot: (seeded: AgentTranscriptSnapshot, full: AgentTranscriptSnapshot) => void,
+    ) => {
+      const home = await mkdtemp(join(tmpdir(), `transcript-seed-${name}-`));
+      const path = join(home, 'sessions', 'ws', 's1', 'agents', 'main', 'wire.jsonl');
+      await mkdir(dirname(path), { recursive: true });
+      const content = records.map((record) => `${JSON.stringify(record)}\n`).join('');
+      const totalSize = Buffer.byteLength(content);
+      expect(totalSize).toBeGreaterThan(2 << 20);
+      await writeFixtureFile(path, content);
+      const agents = new FakeAgents();
+      agents.add('main', { wire: { ...stubAgentWire(), verifyTranscriptLiveEpoch: async () => false, isTranscriptLiveEpochVerified: () => false } });
+      const core = fakeCoreWithAgents(new SessionInteractionService(new TestSessionStateService()), agents, undefined, home);
+      const readerReads: Array<{ start?: number; end?: number }> = [];
+      const service = new TranscriptService({ homeDir: home, core,
+        wireRecordReader: async (wirePath, options) => {
+          readerReads.push({ start: options.startByteOffset, end: options.endByteOffset });
+          return streamWireRecords(wirePath, options);
+        } });
+      const atReads: Array<{ position: number; length: number }> = [];
+      const open = logicalWire.openLogicalWire;
+      const positioned = vi.spyOn(logicalWire, 'openLogicalWire').mockImplementation(async (...args) => {
+        const source = await open(...args);
+        return source === undefined ? undefined : { ...source, readAt: async (position, length) => {
+          if (args[0] === path) atReads.push({ position, length });
+          return source.readAt(position, length);
+        } };
+      });
+      const eventsDir = join(home, 'events');
+      await mkdir(eventsDir, { recursive: true });
+      const broadcaster = new SessionEventBroadcaster({ eventsDir, core, transcriptService: service, logger: { warn: vi.fn() } });
+      const envelopes: Array<Record<string, any>> = [];
+      const timingChannel = channel('kiki.session-view.timing');
+      const timingRecords: Array<Record<string, any>> = [];
+      const onTiming = (message: unknown) => {
+        const record = message as Record<string, any>;
+        if (record['sessionId'] === 's1') timingRecords.push(record);
+      };
+      timingChannel.subscribe(onTiming);
+      try {
+        await broadcaster.subscribe('s1', { send: (envelope) => { envelopes.push(envelope as unknown as Record<string, any>); } }, undefined, { main: 'delta' }, { timing: { generation: 1, viewId: `view-${name}` } });
+        await vi.waitFor(() => expect(envelopes.some((envelope) => (envelope['payload'] as Record<string, any> | undefined)?.['type'] === 'transcript.reset')).toBe(true), { timeout: 15_000 });
+        expect(readerReads.filter((read) => read.start === undefined)).toEqual([]);
+        const totalWindowBytes = atReads.reduce((sum, read) => sum + read.length, 0);
+        expect(totalWindowBytes).toBeLessThan(totalSize);
+        const reset = envelopes.find((envelope) => (envelope['payload'] as Record<string, any> | undefined)?.['type'] === 'transcript.reset');
+        const seededSnapshot = (reset?.['payload'] as Record<string, any>)['snapshot'] as AgentTranscriptSnapshot;
+        const mainHistory = timingRecords.find((record) => record['stage'] === 'main_history' && record['outcome'] === 'succeeded');
+        expect(mainHistory).toMatchObject({ flightRole: 'leader', stopReason: expectedStopReason, mergeMs: expect.any(Number) });
+        expect(mainHistory?.['fallbackReason']).toBeUndefined();
+        const full = await service.ensureAgentHistory('s1', 'main', { fullHistory: true });
+        verifySnapshot(seededSnapshot, full!.snapshot());
+      } finally {
+        timingChannel.unsubscribe(onTiming);
+        await broadcaster.close().catch(() => undefined);
+        positioned.mockRestore();
+        await service.whenReady('s1').catch(() => undefined);
+        service.dispose();
+        await rm(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
+      }
+    };
+
+    const bigPrefix = [
+      { type: 'turn.prompt', turnId: 0, promptId: 'p-0', input: [{ type: 'text', text: 'oldest turn' }], origin: { kind: 'user' }, time: 1_000 },
+      { type: 'turn.ended', turnId: 0, reason: 'completed', time: 1_005 },
+      ...Array.from({ length: 14 }, () => ({ type: 'fixture.padding', padding: 'x'.repeat(200_000) })),
+    ];
+
+    const managedRecords: object[] = [...bigPrefix];
+    for (let turnId = 1; turnId <= 24; turnId += 1) {
+      managedRecords.push(
+        { type: 'turn.prompt', turnId, promptId: `m-${turnId}`, input: [{ type: 'text', text: `managed ${turnId}` }], origin: { kind: 'user' }, time: 2_000 + turnId * 10 },
+        { type: 'context.append_message', delivery: 'turn_input', message: { id: `m-${turnId}`, role: 'user', origin: { kind: 'user' }, content: [{ type: 'text', text: `managed ${turnId}` }] }, time: 2_000 + turnId * 10 + 1 },
+        { type: 'turn.ended', turnId, reason: 'completed', time: 2_000 + turnId * 10 + 5 },
+      );
+    }
+    await runSeedScenario('managed', managedRecords, 'tail_turns', (seeded, full) => {
+      const seededTurns = seeded.items.filter((item): item is TranscriptTurn => item.kind === 'turn');
+      const fullTail = full.items.filter((item): item is TranscriptTurn => item.kind === 'turn').slice(-20);
+      expect(seededTurns.map((turn) => turn.turnId)).toEqual(fullTail.map((turn) => turn.turnId));
+      expect(seeded.hasMoreOlder).toBe(true);
+    });
+
+    const longTurnRecords: object[] = [...bigPrefix];
+    for (let turnId = 1; turnId <= 22; turnId += 1) {
+      longTurnRecords.push(
+        { type: 'turn.prompt', turnId, promptId: `l-${turnId}`, input: [{ type: 'text', text: `long ${turnId}` }], origin: { kind: 'user' }, time: 2_000 + turnId * 10 },
+        { type: 'context.append_message', message: { id: `l-${turnId}`, role: 'user', origin: { kind: 'user' }, content: [{ type: 'text', text: `long ${turnId}` }] }, time: 2_000 + turnId * 10 + 1 },
+      );
+      if (turnId === 22) {
+        longTurnRecords.push({ type: 'context.append_loop_event', event: { type: 'step.begin', turnId, uuid: 'long-step', step: 1 } });
+        for (let chunk = 0; chunk < 14; chunk += 1) {
+          longTurnRecords.push({ type: 'context.append_loop_event', event: { type: 'assistant.delta', turnId, stepUuid: 'long-step', uuid: `ld-${chunk}`, delta: 'z'.repeat(128 << 10) } });
+        }
+      }
+      longTurnRecords.push({ type: 'turn.ended', turnId, reason: 'completed', time: 2_000 + turnId * 10 + 5 });
+    }
+    await runSeedScenario('long-single-turn', longTurnRecords, 'tail_turns', (seeded, full) => {
+      const seededTurns = seeded.items.filter((item): item is TranscriptTurn => item.kind === 'turn');
+      const fullTail = full.items.filter((item): item is TranscriptTurn => item.kind === 'turn').slice(-20);
+      expect(seededTurns.map((turn) => turn.turnId)).toEqual(fullTail.map((turn) => turn.turnId));
+      expect(seededTurns.at(-1)?.stepsPartial).toBe(true);
+    });
+
+    const undoSteerRecords: object[] = [...bigPrefix];
+    for (let turnId = 1; turnId <= 25; turnId += 1) {
+      undoSteerRecords.push(
+        { type: 'turn.prompt', turnId, promptId: `u-${turnId}`, input: [{ type: 'text', text: `undo-steer ${turnId}` }], origin: { kind: 'user' }, time: 2_000 + turnId * 10 },
+        { type: 'context.append_message', message: { id: `u-${turnId}`, role: 'user', origin: { kind: 'user' }, content: [{ type: 'text', text: `undo-steer ${turnId}` }] }, time: 2_000 + turnId * 10 + 1 },
+      );
+      if (turnId === 20) {
+        undoSteerRecords.push(
+          { type: 'turn.steer', turnId, promptId: 'steer-20', input: [{ type: 'text', text: 'mid-turn steer' }], origin: { kind: 'user' }, time: 2_000 + turnId * 10 + 2 },
+          { type: 'context.append_message', message: { id: 'steer-20', role: 'user', origin: { kind: 'user' }, content: [{ type: 'text', text: 'mid-turn steer' }] }, time: 2_000 + turnId * 10 + 3 },
+        );
+      }
+      undoSteerRecords.push({ type: 'turn.ended', turnId, reason: 'completed', time: 2_000 + turnId * 10 + 5 });
+    }
+    undoSteerRecords.push({ type: 'context.undo', count: 2, time: 9_000 });
+    await runSeedScenario('undo-steer', undoSteerRecords, 'tail_turns', (seeded, full) => {
+      const seededTurns = seeded.items.filter((item): item is TranscriptTurn => item.kind === 'turn');
+      const fullTail = full.items.filter((item): item is TranscriptTurn => item.kind === 'turn').slice(-20);
+      expect(seededTurns.length).toBe(20);
+      expect(seededTurns.map((turn) => ({ turnId: turn.turnId, prompt: turn.prompt })))
+        .toEqual(fullTail.map((turn) => ({ turnId: turn.turnId, prompt: turn.prompt })));
+    });
+
+    const clearRecords: object[] = [
+      ...bigPrefix,
+      { type: 'context.clear', time: 5_000 },
+      ...Array.from({ length: 3 }, (_, index) => {
+        const turnId = 10 + index;
+        return [
+          { type: 'turn.prompt', turnId, promptId: `c-${turnId}`, input: [{ type: 'text', text: `after clear ${turnId}` }], origin: { kind: 'user' }, time: 6_000 + index * 10 },
+          { type: 'context.append_message', message: { id: `c-${turnId}`, role: 'user', origin: { kind: 'user' }, content: [{ type: 'text', text: `after clear ${turnId}` }] }, time: 6_000 + index * 10 + 1 },
+          { type: 'turn.ended', turnId, reason: 'completed', time: 6_000 + index * 10 + 5 },
+        ];
+      }).flat(),
+    ];
+    await runSeedScenario('clear-early-stop', clearRecords, 'context_clear', (seeded, full) => {
+      const seededTurns = seeded.items.filter((item): item is TranscriptTurn => item.kind === 'turn');
+      const fullTurns = full.items.filter((item): item is TranscriptTurn => item.kind === 'turn');
+      expect(seededTurns.map((turn) => turn.turnId)).toEqual(['t10', 't11', 't12']);
+      expect(seededTurns.map((turn) => turn.prompt)).toEqual(fullTurns.map((turn) => turn.prompt));
+    });
+  }, 90_000);
+
+  it('handles mid-flight cancellation, view handoff without cross-delivery, and concurrent append through runTranscriptSeed', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'transcript-seed-cancel-append-'));
+    const path = join(home, 'sessions', 'ws', 's1', 'agents', 'main', 'wire.jsonl');
+    await mkdir(dirname(path), { recursive: true });
+    const records: object[] = [
+      { type: 'turn.prompt', turnId: 0, promptId: 'p-0', input: [{ type: 'text', text: 'oldest' }], origin: { kind: 'user' }, time: 1_000 },
+      { type: 'turn.ended', turnId: 0, reason: 'completed', time: 1_005 },
+      ...Array.from({ length: 10 }, () => ({ type: 'fixture.padding', padding: 'a'.repeat(200_000) })),
+      ...Array.from({ length: 22 }, (_, index) => {
+        const turnId = index + 1;
+        return [
+          { type: 'turn.prompt', turnId, promptId: `p-${turnId}`, input: [{ type: 'text', text: `turn ${turnId}` }], origin: { kind: 'user' }, time: 2_000 + turnId * 10 },
+          { type: 'context.append_message', message: { id: `p-${turnId}`, role: 'user', origin: { kind: 'user' }, content: [{ type: 'text', text: `turn ${turnId}` }] }, time: 2_000 + turnId * 10 + 1 },
+          { type: 'turn.ended', turnId, reason: 'completed', time: 2_000 + turnId * 10 + 5 },
+        ];
+      }).flat(),
+    ];
+    await writeFixtureFile(path, records.map((record) => `${JSON.stringify(record)}\n`).join(''));
+    const agents = new FakeAgents();
+    const main = agents.add('main', { wire: { ...stubAgentWire(), verifyTranscriptLiveEpoch: async () => false, isTranscriptLiveEpochVerified: () => false } });
+    const core = fakeCoreWithAgents(new SessionInteractionService(new TestSessionStateService()), agents, undefined, home);
+    const service = new TranscriptService({ homeDir: home, core });
+    let hitReadGate!: () => void;
+    const readReached = new Promise<void>((resolve) => { hitReadGate = resolve; });
+    let releaseRead!: () => void;
+    const readGate = new Promise<void>((resolve) => { releaseRead = resolve; });
+    let blockedOnce = false;
+    const open = logicalWire.openLogicalWire;
+    const positioned = vi.spyOn(logicalWire, 'openLogicalWire').mockImplementation(async (...args) => {
+      const source = await open(...args);
+      return source === undefined ? undefined : { ...source, readAt: async (position, length) => {
+        if (args[0] === path && !blockedOnce && length > (64 << 10)) {
+          blockedOnce = true;
+          hitReadGate();
+          await readGate;
+        }
+        return source.readAt(position, length);
+      } };
+    });
+    const eventsDir = join(home, 'events');
+    await mkdir(eventsDir, { recursive: true });
+    const broadcaster = new SessionEventBroadcaster({ eventsDir, core, transcriptService: service, logger: { warn: vi.fn() } });
+    const cancelledEnvelopes: Array<Record<string, any>> = [];
+    const activeEnvelopes: Array<Record<string, any>> = [];
+    const cancelledTarget: BroadcastTarget = { send: (envelope) => { cancelledEnvelopes.push(envelope as unknown as Record<string, any>); } };
+    const activeTarget: BroadcastTarget = { send: (envelope) => { activeEnvelopes.push(envelope as unknown as Record<string, any>); } };
+    const timingChannel = channel('kiki.session-view.timing');
+    const timingRecords: Array<Record<string, any>> = [];
+    const onTiming = (message: unknown) => {
+      const record = message as Record<string, any>;
+      if (record['sessionId'] === 's1') timingRecords.push(record);
+    };
+    timingChannel.subscribe(onTiming);
+    try {
+      const cancelController = new AbortController();
+      const cancelledSub = broadcaster.subscribe('s1', cancelledTarget, undefined, { main: 'delta' }, { timing: { generation: 1, viewId: 'view-cancelled', signal: cancelController.signal } });
+      await readReached;
+      const activeSub = broadcaster.subscribe('s1', activeTarget, undefined, { main: 'delta' }, { timing: { generation: 2, viewId: 'view-active' } });
+      await vi.waitFor(() => expect(timingRecords.some((record) => record['stage'] === 'subscription_state' && record['viewId'] === 'view-active')).toBe(true));
+      cancelController.abort(new DOMException('client switched view', 'AbortError'));
+      broadcaster.unsubscribe('s1', cancelledTarget);
+      const concurrentAppend = [
+        { type: 'turn.prompt', turnId: 23, promptId: 'p-23', input: [{ type: 'text', text: 'concurrent append' }], origin: { kind: 'user' }, time: 8_000 },
+        { type: 'context.append_message', message: { id: 'p-23', role: 'user', origin: { kind: 'user' }, content: [{ type: 'text', text: 'concurrent append' }] }, time: 8_001 },
+        { type: 'turn.ended', turnId: 23, reason: 'completed', time: 8_005 },
+      ];
+      await appendFixtureFile(path, concurrentAppend.map((record) => `${JSON.stringify(record)}\n`).join(''));
+      for (const record of concurrentAppend) main.bus.emit(ev(record));
+      releaseRead();
+      await Promise.allSettled([cancelledSub, activeSub]);
+      await vi.waitFor(() => expect(activeEnvelopes.some((envelope) => {
+        const payload = envelope['payload'] as Record<string, any> | undefined;
+        return payload?.['type'] === 'transcript.reset' && payload['agent_id'] === 'main';
+      })).toBe(true), { timeout: 15_000 });
+      await vi.waitFor(() => expect(service.forSessionLive('s1')?.getAgent('main')?.getTurn('t23')).toMatchObject({ prompt: 'concurrent append' }));
+      expect(cancelledEnvelopes.filter((envelope) => (envelope['payload'] as Record<string, any> | undefined)?.['type'] === 'transcript.reset')).toEqual([]);
+      const cancelledTiming = timingRecords.find((record) => record['stage'] === 'agent_backfill' && record['viewId'] === 'view-cancelled' && record['outcome'] === 'cancelled');
+      expect(cancelledTiming).toBeDefined();
+      const activeTiming = timingRecords.find((record) => record['stage'] === 'agent_backfill' && record['viewId'] === 'view-active' && record['outcome'] === 'succeeded');
+      expect(activeTiming).toMatchObject({
+        agentId: 'main', viewId: 'view-active', generation: 2, flightRole: 'waiter',
+        waitExistingMs: expect.any(Number), stopReason: 'tail_turns',
+      });
+      expect(activeTiming?.['tailBytes']).toBeUndefined();
+      const full = await service.ensureAgentHistory('s1', 'main', { fullHistory: true });
+      expect(full?.getTurn('t0')).toMatchObject({ prompt: 'oldest' });
+      expect(full?.getTurn('t23')).toMatchObject({ prompt: 'concurrent append' });
+    } finally {
+      releaseRead();
+      timingChannel.unsubscribe(onTiming);
+      await broadcaster.close().catch(() => undefined);
+      positioned.mockRestore();
+      await service.whenReady('s1').catch(() => undefined);
+      service.dispose();
+      await rm(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
+    }
+  }, 60_000);
 
   it('bounds string-identified open turns and attributeless tool-result tails', async () => {
     const home = await seedWireHome();

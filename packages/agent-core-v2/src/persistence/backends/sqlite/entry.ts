@@ -9,7 +9,7 @@ import type { ReadQuery, StoreOperation, StoreRequest, StoreResponse } from './p
 // oxlint-disable-next-line import/extensions
 import { getPath, matches, scalarKey, sortValue, totalSortKey } from './querySemantics.ts';
 // oxlint-disable-next-line import/extensions
-import { executeSidebarGroupMembers, executeSidebarPage, executeSidebarResolveUnits } from './sidebarQueries.ts';
+import { executeSidebarGroupMembers, executeSidebarPage, executeSidebarResolveUnits, type QueryPointReader } from './sidebarQueries.ts';
 
 import { RESOURCE_DEFAULTS } from '#/_base/node/resourceDefaults';
 import { warnIfWorkerHeapLimit } from '#/_base/node/workerHeapPolicy';
@@ -26,6 +26,8 @@ const APPLICATION_ID = 0x4b515331;
 interface QueryConnection {
   readonly connection: DatabaseSync;
   readonly get: ReturnType<DatabaseSync['prepare']>;
+  readonly getCheckpoint: ReturnType<DatabaseSync['prepare']>;
+  readonly reader: QueryPointReader;
   readonly put: ReturnType<DatabaseSync['prepare']>;
   readonly remove: ReturnType<DatabaseSync['prepare']>;
   readonly clearColumns: ReturnType<DatabaseSync['prepare']>;
@@ -114,9 +116,9 @@ function readSchemaIdentitySnapshot(connection: DatabaseSync): { readonly applic
 
 function hasCompleteSchema(connection: DatabaseSync): boolean {
   const rows = connection.prepare(
-    "SELECT name FROM sqlite_master WHERE (type='table' AND name IN ('rows','columns','definitions')) OR (type='index' AND name='columns_by_key')",
+    "SELECT name FROM sqlite_master WHERE (type='table' AND name IN ('rows','columns','definitions')) OR (type='index' AND name IN ('columns_by_key','rows_checkpoint_cover'))",
   ).all();
-  return rows.length === 4;
+  return rows.length === 5;
 }
 
 function openInternal(): DatabaseSync {
@@ -156,6 +158,7 @@ function openInternal(): DatabaseSync {
           CREATE TABLE IF NOT EXISTS columns(collection TEXT NOT NULL, name TEXT NOT NULL, value REAL NOT NULL, key BLOB NOT NULL, PRIMARY KEY(collection,name,value,key), FOREIGN KEY(collection,key) REFERENCES rows(collection,key) ON DELETE CASCADE) WITHOUT ROWID;
           CREATE INDEX IF NOT EXISTS columns_by_key ON columns(collection,key);
           CREATE TABLE IF NOT EXISTS definitions(id INTEGER PRIMARY KEY, collection TEXT NOT NULL, name TEXT NOT NULL, json TEXT NOT NULL, UNIQUE(collection,name));
+          CREATE INDEX IF NOT EXISTS rows_checkpoint_cover ON rows(collection, key, json) WHERE collection='__checkpoint__';
           PRAGMA application_id=${APPLICATION_ID}; PRAGMA user_version=1; COMMIT;`);
       } else {
         connection.exec('COMMIT');
@@ -166,11 +169,19 @@ function openInternal(): DatabaseSync {
       connection.exec('PRAGMA journal_mode=WAL');
     }
     connection.exec('PRAGMA synchronous=NORMAL; PRAGMA cache_size=-8192; PRAGMA temp_store=FILE; PRAGMA journal_size_limit=67108864');
+    const get = connection.prepare(
+      `SELECT CASE WHEN length(CAST(json AS BLOB)) <= ${QUERY_STORE_MAX_VALUE_BYTES} THEN json ELSE NULL END AS json, length(CAST(json AS BLOB)) AS bytes FROM rows WHERE collection=? AND key=?`,
+    );
+    const getCheckpoint = connection.prepare(
+      `SELECT CASE WHEN length(CAST(json AS BLOB)) <= ${QUERY_STORE_MAX_VALUE_BYTES} THEN json ELSE NULL END AS json, length(CAST(json AS BLOB)) AS bytes FROM rows INDEXED BY rows_checkpoint_cover WHERE collection='__checkpoint__' AND key=?`,
+    );
     db = {
       connection,
-      get: connection.prepare(
-        `SELECT CASE WHEN length(CAST(json AS BLOB)) <= ${QUERY_STORE_MAX_VALUE_BYTES} THEN json ELSE NULL END AS json, length(CAST(json AS BLOB)) AS bytes FROM rows WHERE collection=? AND key=?`,
-      ),
+      get,
+      getCheckpoint,
+      reader: {
+        get: (collection, key) => collection === '__checkpoint__' ? getCheckpoint.get(key) : get.get(collection, key),
+      },
       put: connection.prepare('INSERT INTO rows VALUES(?,?,?) ON CONFLICT(collection,key) DO UPDATE SET json=excluded.json'),
       remove: connection.prepare('DELETE FROM rows WHERE collection=? AND key=?'),
       clearColumns: connection.prepare('DELETE FROM columns WHERE collection=? AND key=?'),
@@ -199,9 +210,9 @@ function transaction<T>(work: (connection: DatabaseSync) => T): T {
 
 function batch(ops: readonly WriteOp[], conditions?: readonly WriteCondition[], staged?: StagedWrite): boolean {
   return transaction((connection) => {
-    const { get, put, remove, clearColumns, column } = db!;
+    const { reader, put, remove, clearColumns, column } = db!;
     for (const condition of conditions ?? []) {
-      const row = get.get(condition.collection, Buffer.from(condition.key));
+      const row = reader.get(condition.collection, Buffer.from(condition.key));
       if (row !== undefined && row['json'] === null) {
         throw new QueryStoreValueTooLargeError(condition.collection, Number(row['bytes']));
       }
@@ -413,19 +424,19 @@ async function execute(operation: StoreOperation): Promise<unknown> {
   if (operation.type === 'sidebarPage') {
     const connection = open();
     connection.exec('BEGIN');
-    try { const page = await executeSidebarPage(connection, db!.get, operation.query, check); connection.exec('COMMIT'); return page; }
+    try { const page = await executeSidebarPage(connection, db!.reader, operation.query, check); connection.exec('COMMIT'); return page; }
     catch (error) { rollbackQuietly(connection); throw error; }
   }
   if (operation.type === 'sidebarGroupMembers') {
     const connection = open();
     connection.exec('BEGIN');
-    try { const page = await executeSidebarGroupMembers(connection, db!.get, operation.query, check); connection.exec('COMMIT'); return page; }
+    try { const page = await executeSidebarGroupMembers(connection, db!.reader, operation.query, check); connection.exec('COMMIT'); return page; }
     catch (error) { rollbackQuietly(connection); throw error; }
   }
   if (operation.type === 'sidebarResolveUnits') {
     const connection = open();
     connection.exec('BEGIN');
-    try { const result = await executeSidebarResolveUnits(connection, db!.get, operation.query, check); connection.exec('COMMIT'); return result; }
+    try { const result = await executeSidebarResolveUnits(connection, db!.reader, operation.query, check); connection.exec('COMMIT'); return result; }
     catch (error) { rollbackQuietly(connection); throw error; }
   }
   if (operation.type === 'index') return ensureIndex(operation.collection, operation.definition);
@@ -438,18 +449,22 @@ async function execute(operation: StoreOperation): Promise<unknown> {
   });
   const connection = open();
   if (operation.type === 'get') {
-    const { get } = db!;
+    const { reader } = db!;
     const rows: Array<[string, unknown]> = [];
     connection.exec('BEGIN');
     try {
       for (const key of operation.keys) {
         check();
-        const row = get.get(operation.collection, Buffer.from(key));
+        const row = reader.get(operation.collection, Buffer.from(key));
         if (row !== undefined) {
-          if (row['json'] === null) {
+          const json = row['json'];
+          if (json === null) {
             throw new QueryStoreValueTooLargeError(operation.collection, Number(row['bytes']));
           }
-          rows.push([key, JSON.parse(String(row['json']))]);
+          if (typeof json !== 'string') {
+            throw new TypeError(`Invalid query-store JSON payload in ${operation.collection}`);
+          }
+          rows.push([key, JSON.parse(json)]);
         }
       }
       connection.exec('COMMIT');
@@ -482,22 +497,31 @@ async function executeWithBusyRetry(operation: StoreOperation): Promise<unknown>
 
 let lane = Promise.resolve();
 port.on('message', (request: StoreRequest) => {
+  const receivedAt = performance.now();
   lane = lane.then(async () => {
+    const startedAt = performance.now();
     cancellation = request.cancellation === undefined ? undefined : new Int32Array(request.cancellation);
-    let response: StoreResponse;
-    try { response = { id: request.id, result: await executeWithBusyRetry(request.operation) }; }
+    let failed = false;
+    let result: unknown;
+    let failure: (Error & { code?: string; errcode?: number }) | undefined;
+    try { result = await executeWithBusyRetry(request.operation); }
     catch (error) {
-      const value = error as Error & { code?: string; errcode?: number };
-      response = {
-        id: request.id,
-        error: {
-          message: value.message,
-          code: value.name === 'AbortError' ? 'ABORT_ERR' : value.code,
-          errcode: typeof value.errcode === 'number' ? value.errcode : undefined,
-          committed: request.operation.type === 'batch' ? false : undefined,
-        },
-      };
+      failed = true;
+      failure = error as Error & { code?: string; errcode?: number };
     }
+    const timing = { waitMs: Math.max(0, startedAt - receivedAt), execMs: Math.max(0, performance.now() - startedAt) };
+    const response: StoreResponse = !failed
+      ? { id: request.id, result, timing }
+      : {
+          id: request.id,
+          error: {
+            message: failure!.message,
+            code: failure!.name === 'AbortError' ? 'ABORT_ERR' : failure!.code,
+            errcode: typeof failure!.errcode === 'number' ? failure!.errcode : undefined,
+            committed: request.operation.type === 'batch' ? false : undefined,
+          },
+          timing,
+        };
     cancellation = undefined;
     port.postMessage(response);
     if (request.operation.type === 'close') port.close();

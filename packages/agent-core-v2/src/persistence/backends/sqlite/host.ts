@@ -3,7 +3,14 @@ import { RESOURCE_DEFAULTS, workerResourceLimits } from '#/_base/node/resourceDe
 import { closeWorkerWithTimeout, WORKER_CLOSE_TIMEOUT_MS } from '#/_base/node/workerClose';
 import { reportUnexpectedWorkerFailure, workerErrorFields } from '#/_base/node/workerDiagnostics';
 import { resolveWorkerEntry } from '#/_base/node/workerEntry';
-import { queryStoreWorkerEntry, type StoreOperation, type StoreRequest, type StoreResponse } from './protocol';
+import {
+  queryStoreOperationCollectionCategory,
+  queryStoreWorkerEntry,
+  type QueryStoreCollectionCategory,
+  type StoreOperation,
+  type StoreRequest,
+  type StoreResponse,
+} from './protocol';
 import { QueryStoreBusyError } from '#/persistence/interface/queryStore';
 
 interface Pending {
@@ -11,10 +18,35 @@ interface Pending {
   readonly reject: (error: Error) => void;
   readonly operation: StoreOperation;
   readonly priority: boolean;
+  readonly queuedAt: number;
   readonly signal?: AbortSignal;
   readonly cancellation?: Int32Array;
   readonly abort?: () => void;
   watchdog?: ReturnType<typeof setTimeout>;
+  dispatchedAt?: number;
+  statKey?: string;
+}
+
+interface OperationStatAccumulator {
+  readonly operation: StoreOperation['type'];
+  readonly collection: QueryStoreCollectionCategory;
+  count: number;
+  errors: number;
+  waitMs: number;
+  execMs: number;
+  maxWaitMs: number;
+  maxExecMs: number;
+}
+
+export interface QueryStoreWorkerStat {
+  readonly operation: StoreOperation['type'];
+  readonly collection: QueryStoreCollectionCategory;
+  readonly count: number;
+  readonly errors: number;
+  readonly waitMs: number;
+  readonly execMs: number;
+  readonly maxWaitMs: number;
+  readonly maxExecMs: number;
 }
 
 const MAX_PRIORITY_BURST = 4;
@@ -40,6 +72,7 @@ export class QueryStoreWorker {
   private closing?: Promise<void>;
   private readonly exited: Promise<void>;
   private readonly requestTimeoutMs: number;
+  private readonly operationStats = new Map<string, OperationStatAccumulator>();
 
   constructor(database: string, requestTimeoutMs = SQLITE_WORKER_REQUEST_TIMEOUT_MS) {
     this.requestTimeoutMs = requestTimeoutMs;
@@ -58,8 +91,10 @@ export class QueryStoreWorker {
     this.worker.on('message', (response: StoreResponse) => {
       const pending = this.active;
       if (pending === undefined || response.id !== this.serial) return;
+      const receivedAt = performance.now();
       this.active = undefined;
       this.release(pending);
+      this.recordStat(pending, response, receivedAt);
       if ('error' in response) pending.reject(Object.assign(new Error(response.error.message), { code: response.error.code, errcode: response.error.errcode, committed: response.error.committed }));
       else pending.resolve(response.result);
       this.pump();
@@ -92,6 +127,30 @@ export class QueryStoreWorker {
 
   get isStopped(): boolean { return this.stopped; }
 
+  stats(): readonly QueryStoreWorkerStat[] {
+    return [...this.operationStats.values()]
+      .map((stat) => ({ ...stat }))
+      .toSorted((left, right) => `${left.operation}:${left.collection}`.localeCompare(`${right.operation}:${right.collection}`));
+  }
+
+  private recordStat(pending: Pending, response: StoreResponse, receivedAt: number): void {
+    const key = pending.statKey;
+    if (key === undefined) return;
+    const stat = this.operationStats.get(key);
+    if (stat === undefined) return;
+    const timing = response.timing;
+    const dispatchedAt = pending.dispatchedAt ?? receivedAt;
+    const hostWaitMs = Math.max(0, dispatchedAt - pending.queuedAt);
+    const workerWaitMs = timing === undefined ? 0 : Math.max(0, timing.waitMs);
+    const waitMs = hostWaitMs + workerWaitMs;
+    const execMs = timing === undefined ? Math.max(0, receivedAt - dispatchedAt) : Math.max(0, timing.execMs);
+    stat.waitMs += waitMs;
+    stat.execMs += execMs;
+    if (waitMs > stat.maxWaitMs) stat.maxWaitMs = waitMs;
+    if (execMs > stat.maxExecMs) stat.maxExecMs = execMs;
+    if ('error' in response) stat.errors += 1;
+  }
+
   private enqueue<T>(operation: StoreOperation, signal?: AbortSignal): Promise<T> {
     return new Promise<T>((resolve, reject) => {
       const priority = isPriorityRead(operation);
@@ -102,7 +161,7 @@ export class QueryStoreWorker {
         if (index >= 0) { queue.splice(index, 1); this.release(pending); reject(signal.reason); }
         else if (this.active === pending) Atomics.store(cancellation!, 0, 1);
       };
-      const pending: Pending = { operation, priority, signal, cancellation, abort, resolve: (value) => resolve(value as T), reject };
+      const pending: Pending = { operation, priority, queuedAt: performance.now(), signal, cancellation, abort, resolve: (value) => resolve(value as T), reject };
       signal?.addEventListener('abort', abort!, { once: true });
       queue.push(pending);
       this.pump();
@@ -125,6 +184,27 @@ export class QueryStoreWorker {
     if (pending === undefined) { if (this.closing === undefined) this.worker.unref(); return; }
     this.priorityStreak = pending.priority ? this.priorityStreak + 1 : 0;
     this.active = pending;
+    if (pending.operation.type !== 'close') {
+      const collection = queryStoreOperationCollectionCategory(pending.operation);
+      const statKey = `${pending.operation.type}:${collection}`;
+      pending.statKey = statKey;
+      pending.dispatchedAt = performance.now();
+      const existing = this.operationStats.get(statKey);
+      if (existing === undefined) {
+        this.operationStats.set(statKey, {
+          operation: pending.operation.type,
+          collection,
+          count: 1,
+          errors: 0,
+          waitMs: 0,
+          execMs: 0,
+          maxWaitMs: 0,
+          maxExecMs: 0,
+        });
+      } else {
+        existing.count += 1;
+      }
+    }
     this.worker.ref();
     if (pending.operation.type !== 'close' && Number.isFinite(this.requestTimeoutMs) && this.requestTimeoutMs > 0) {
       pending.watchdog = setTimeout(() => {
@@ -152,6 +232,9 @@ export class QueryStoreWorker {
 
   private fail(error: Error): void {
     this.stopped = true;
+    if (this.active?.statKey !== undefined) {
+      this.recordStat(this.active, { id: this.serial, error: { message: error.message } }, performance.now());
+    }
     for (const pending of [this.active, ...this.priorityWaiting, ...this.waiting]) {
       if (pending === undefined) continue;
       this.release(pending);

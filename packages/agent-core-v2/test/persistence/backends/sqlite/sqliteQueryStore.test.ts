@@ -1,5 +1,6 @@
 import { mkdtemp, readdir, rm, readFile, writeFile, mkdir } from 'node:fs/promises';
-import { execFile, fork, type ChildProcess } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import { execFile, execFileSync, fork, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
 import { promisify } from 'node:util';
 import type { Worker } from 'node:worker_threads';
@@ -715,5 +716,386 @@ describe('SqliteQueryStore', () => {
       const files = await readdir(roundDir);
       expect(files.some((name) => name.includes('.corrupt-'))).toBe(false);
     }
+  }, 60_000);
+
+  interface ProcessIoCounters {
+    readonly reads: number;
+    readonly bytes: number;
+  }
+
+  function readProcessIoCounters(): ProcessIoCounters | undefined {
+    if (process.platform === 'win32') {
+      const script = `Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class KikiQueryStoreIo { [StructLayout(LayoutKind.Sequential)] public struct IO_COUNTERS { public ulong ReadOperationCount; public ulong WriteOperationCount; public ulong OtherOperationCount; public ulong ReadTransferCount; public ulong WriteTransferCount; public ulong OtherTransferCount; } [DllImport("kernel32.dll")] public static extern bool GetProcessIoCounters(IntPtr hProcess, out IO_COUNTERS c); [DllImport("kernel32.dll")] public static extern IntPtr OpenProcess(uint access, bool inherit, int pid); [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr h); }'; $h=[KikiQueryStoreIo]::OpenProcess(0x1000,$false,${process.pid}); $c=New-Object KikiQueryStoreIo+IO_COUNTERS; [void][KikiQueryStoreIo]::GetProcessIoCounters($h,[ref]$c); [void][KikiQueryStoreIo]::CloseHandle($h); Write-Output "$($c.ReadOperationCount) $($c.ReadTransferCount)"`;
+      const output = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { encoding: 'utf8', timeout: 20_000 }).trim();
+      const [reads, bytes] = output.split(/\s+/).map(Number);
+      return Number.isFinite(reads) && Number.isFinite(bytes) ? { reads: reads!, bytes: bytes! } : undefined;
+    }
+    if (process.platform === 'linux') {
+      const text = readFileSync('/proc/self/io', 'utf8');
+      const syscr = /syscr:\s*(\d+)/.exec(text);
+      const rchar = /rchar:\s*(\d+)/.exec(text);
+      return syscr === null || rchar === null ? undefined : { reads: Number(syscr[1]), bytes: Number(rchar[1]) };
+    }
+    return undefined;
+  }
+
+  function legacySchemaSql(): string {
+    return `CREATE TABLE rows(collection TEXT NOT NULL, key BLOB NOT NULL, json TEXT NOT NULL CHECK(json_valid(json)), PRIMARY KEY(collection,key)) WITHOUT ROWID;
+      CREATE TABLE columns(collection TEXT NOT NULL, name TEXT NOT NULL, value REAL NOT NULL, key BLOB NOT NULL, PRIMARY KEY(collection,name,value,key), FOREIGN KEY(collection,key) REFERENCES rows(collection,key) ON DELETE CASCADE) WITHOUT ROWID;
+      CREATE INDEX columns_by_key ON columns(collection,key);
+      CREATE TABLE definitions(id INTEGER PRIMARY KEY, collection TEXT NOT NULL, name TEXT NOT NULL, json TEXT NOT NULL, UNIQUE(collection,name));
+      PRAGMA application_id=1263620913; PRAGMA user_version=1; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;`;
+  }
+
+  it('auto-builds and serves __checkpoint__ reads from the partial covering index without touching adjacent spill pages', async () => {
+    const directory = join(home, 'cache', SQLITE_QUERY_STORE_SUBDIR);
+    await mkdir(directory, { recursive: true });
+    const dbPath = join(directory, 'index.sqlite');
+    const seed = new DatabaseSync(dbPath);
+    try {
+      seed.exec(legacySchemaSql());
+      const insert = seed.prepare('INSERT INTO rows(collection, key, json) VALUES (?, ?, ?)');
+      for (let version = 0; version <= 9; version += 1) {
+        insert.run('__checkpoint__', Buffer.from(`sessionIndex:v${version}`), JSON.stringify({ seq: version }));
+      }
+      insert.run('__checkpoint__', Buffer.from('sessionIndex:v9:revision'), JSON.stringify({ seq: 7 }));
+      insert.run('__checkpoint__', Buffer.from('sessionIndex:v9:manifest'), JSON.stringify({ seq: 8, padding: 'm'.repeat(20) }));
+      insert.run('__checkpoint__', Buffer.from('sidebar:revision'), JSON.stringify({ seq: 7 }));
+      insert.run('__message_history_spill__', Buffer.from('legacy-spill'), JSON.stringify({ padding: 's'.repeat(QUERY_STORE_MAX_VALUE_BYTES - 128) }));
+      for (let page = 0; page < 4; page += 1) {
+        insert.run('__transcript_projection_checkpoint__', Buffer.from(`legacy-checkpoint-${page}`), JSON.stringify({ padding: 't'.repeat((4 << 20) - 128) }));
+      }
+    } finally { seed.close(); }
+
+    const legacyReader = new DatabaseSync(dbPath);
+    let legacyPlan: string[] = [];
+    let legacyColdIo: ProcessIoCounters | undefined;
+    let legacyColdMs = 0;
+    let legacyIo: ProcessIoCounters | undefined;
+    let legacyMs = 0;
+    try {
+      legacyReader.exec('PRAGMA busy_timeout=50; PRAGMA cache_size=-8192; PRAGMA temp_store=FILE; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL');
+      const legacySql = `SELECT CASE WHEN length(CAST(json AS BLOB)) <= ${QUERY_STORE_MAX_VALUE_BYTES} THEN json ELSE NULL END AS json, length(CAST(json AS BLOB)) AS bytes FROM rows WHERE collection=? AND key=?`;
+      legacyPlan = legacyReader.prepare(`EXPLAIN QUERY PLAN ${legacySql}`).all('__checkpoint__', Buffer.from('sessionIndex:v9')).map((row) => String(row['detail']));
+      expect(legacyPlan.join('\n')).toContain('USING PRIMARY KEY');
+      const legacyRead = legacyReader.prepare(legacySql);
+      const coldBefore = readProcessIoCounters();
+      const coldStarted = performance.now();
+      legacyRead.get('__checkpoint__', Buffer.from('sessionIndex:v9:manifest'));
+      legacyColdMs = performance.now() - coldStarted;
+      const coldAfter = readProcessIoCounters();
+      if (coldBefore !== undefined && coldAfter !== undefined) legacyColdIo = { reads: coldAfter.reads - coldBefore.reads, bytes: coldAfter.bytes - coldBefore.bytes };
+      const lookupKeys = ['sessionIndex:v9', 'sessionIndex:v9:revision'];
+      const before = readProcessIoCounters();
+      const started = performance.now();
+      for (let index = 0; index < 100; index += 1) legacyRead.get('__checkpoint__', Buffer.from(lookupKeys[index % 2]!));
+      legacyMs = performance.now() - started;
+      const after = readProcessIoCounters();
+      if (before !== undefined && after !== undefined) legacyIo = { reads: after.reads - before.reads, bytes: after.bytes - before.bytes };
+    } finally { legacyReader.close(); }
+
+    const legacyPagesBefore = (() => {
+      const probe = new DatabaseSync(dbPath);
+      try {
+        return {
+          rows: Number(probe.prepare("SELECT count(*) AS n FROM dbstat WHERE name='rows'").get()!['n']),
+          index: probe.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name='rows_checkpoint_cover'").get(),
+        };
+      } finally { probe.close(); }
+    })();
+    expect(legacyPagesBefore.rows).toBeGreaterThan(1000);
+    expect(legacyPagesBefore.index).toBeUndefined();
+
+    const store = open();
+    const openStarted = performance.now();
+    expect(await store.getCheckpoint('sessionIndex:v9')).toEqual({ seq: 9 });
+    const firstOpenMs = performance.now() - openStarted;
+    expect(firstOpenMs).toBeLessThan(10_000);
+
+    const inspector = new DatabaseSync(dbPath);
+    let indexedPlan: string[] = [];
+    let openReadCount = 0;
+    let rowsPages = 0;
+    let indexPages = 0;
+    let indexedColdIo: ProcessIoCounters | undefined;
+    let indexedColdMs = 0;
+    try {
+      inspector.exec('PRAGMA busy_timeout=50; PRAGMA cache_size=-8192; PRAGMA temp_store=FILE; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL');
+      const indexRow = inspector.prepare("SELECT sql FROM sqlite_master WHERE type='index' AND name='rows_checkpoint_cover'").get() as { sql?: string } | undefined;
+      expect(indexRow?.sql).toContain('ON rows(collection, key, json) WHERE collection=\'__checkpoint__\'');
+      expect(Number(inspector.prepare('PRAGMA user_version').get()!['user_version'])).toBe(1);
+      expect(inspector.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('rows','columns','definitions')").all().map((row) => String(row['name'])).toSorted()).toEqual(['columns', 'definitions', 'rows']);
+      expect(inspector.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name IN ('columns_by_key','rows_checkpoint_cover')").all().map((row) => String(row['name'])).toSorted()).toEqual(['columns_by_key', 'rows_checkpoint_cover']);
+      const indexedSql = `SELECT CASE WHEN length(CAST(json AS BLOB)) <= ${QUERY_STORE_MAX_VALUE_BYTES} THEN json ELSE NULL END AS json, length(CAST(json AS BLOB)) AS bytes FROM rows INDEXED BY rows_checkpoint_cover WHERE collection='__checkpoint__' AND key=?`;
+      indexedPlan = inspector.prepare(`EXPLAIN QUERY PLAN ${indexedSql}`).all().map((row) => String(row['detail']));
+      expect(indexedPlan).toEqual([expect.stringContaining('USING COVERING INDEX rows_checkpoint_cover')]);
+      expect(indexedPlan.join('\n')).not.toContain('USING PRIMARY KEY');
+      expect(indexedPlan.join('\n')).not.toContain('SCAN');
+      const vdbe = inspector.prepare(`EXPLAIN ${indexedSql}`).all();
+      openReadCount = vdbe.filter((row) => String(row['opcode']) === 'OpenRead').length;
+      expect(openReadCount).toBe(1);
+      const coldStmt = inspector.prepare(indexedSql);
+      const coldBefore = readProcessIoCounters();
+      const coldStarted = performance.now();
+      const coldRow = coldStmt.get(Buffer.from('sessionIndex:v9:manifest'));
+      indexedColdMs = performance.now() - coldStarted;
+      const coldAfter = readProcessIoCounters();
+      expect(coldRow).toBeDefined();
+      if (coldBefore !== undefined && coldAfter !== undefined) indexedColdIo = { reads: coldAfter.reads - coldBefore.reads, bytes: coldAfter.bytes - coldBefore.bytes };
+      const pages = (name: string): number => Number(inspector.prepare('SELECT count(*) AS n FROM dbstat WHERE name=?').get(name)!['n']);
+      rowsPages = pages('rows');
+      indexPages = pages('rows_checkpoint_cover');
+      expect(rowsPages).toBeGreaterThan(1000);
+      expect(indexPages).toBeLessThanOrEqual(8);
+    } finally { inspector.close(); }
+
+    await store.getCheckpoint('sessionIndex:v9:manifest');
+    const lookupKeys = ['sessionIndex:v9', 'sessionIndex:v9:revision'];
+    const indexedBefore = readProcessIoCounters();
+    const indexedStarted = performance.now();
+    for (let index = 0; index < 100; index += 1) {
+      const key = lookupKeys[index % 2]!;
+      expect(await store.getCheckpoint(key)).toEqual(key === 'sessionIndex:v9' ? { seq: 9 } : { seq: 7 });
+    }
+    const indexedMs = performance.now() - indexedStarted;
+    const indexedAfter = readProcessIoCounters();
+    const indexedIo = indexedBefore !== undefined && indexedAfter !== undefined ? { reads: indexedAfter.reads - indexedBefore.reads, bytes: indexedAfter.bytes - indexedBefore.bytes } : undefined;
+    if (legacyIo !== undefined && indexedIo !== undefined) {
+      expect(legacyIo.reads).toBeGreaterThan(10_000);
+      expect(indexedIo.reads / Math.max(1, legacyIo.reads)).toBeLessThanOrEqual(0.05);
+      expect(legacyIo.bytes === 0 ? 0 : indexedIo.bytes / legacyIo.bytes).toBeLessThanOrEqual(0.05);
+      expect(indexedIo.reads / 100).toBeLessThan(10);
+      if (indexedColdIo !== undefined) expect(indexedColdIo.reads).toBeLessThan(10);
+    }
+
+    expect(await store.get('__checkpoint__', 'sessionIndex:v9')).toEqual({ seq: 9 });
+    expect(await store.getMany('__checkpoint__', ['sessionIndex:v9', 'sessionIndex:v9:revision', 'missing'])).toEqual(new Map([
+      ['sessionIndex:v9', { seq: 9 }],
+      ['sessionIndex:v9:revision', { seq: 7 }],
+    ]));
+    expect(await store.getCheckpoint('missing')).toBeUndefined();
+
+    expect(await store.batchIf!(
+      [{ collection: '__checkpoint__', key: 'sessionIndex:v9:revision', value: { seq: 7 } }],
+      [{ kind: 'put', collection: '__checkpoint__', key: 'sessionIndex:v9:revision', value: { seq: 8 } }],
+    )).toBe(true);
+    expect(await store.getCheckpoint('sessionIndex:v9:revision')).toEqual({ seq: 8 });
+    expect(await store.batchIf!(
+      [{ collection: '__checkpoint__', key: 'sessionIndex:v9:revision', value: { seq: 7 } }],
+      [{ kind: 'put', collection: '__checkpoint__', key: 'sessionIndex:v9:revision', value: { seq: 9 } }],
+    )).toBe(false);
+    expect(await store.getCheckpoint('sessionIndex:v9:revision')).toEqual({ seq: 8 });
+
+    await expect(store.batch([
+      { kind: 'put', collection: '__checkpoint__', key: 'rollback', value: { seq: 1 } },
+      { kind: 'put', collection: 'rollback', key: 'bad', value: {}, columns: { time: Number.POSITIVE_INFINITY } },
+    ])).rejects.toThrow('finite');
+    expect(await store.getCheckpoint('rollback')).toBeUndefined();
+    expect(await store.getCheckpoint('sessionIndex:v9:revision')).toEqual({ seq: 8 });
+
+    await store.put('session:v9:ws', 's-1', { id: 's-1', workspaceId: 'ws', createdAt: 1, updatedAt: 2, archived: false }, { columns: { updatedAt: 2 } });
+    await store.put('session:v9:ws', 's-2', { id: 's-2', workspaceId: 'ws', groupId: 'g1', createdAt: 1, updatedAt: 1, archived: false }, { columns: { updatedAt: 1 } });
+    await store.put('sidebar:units', 's:s-1', { id: 's-1' }, { columns: { sortAt: 20 } });
+    await store.ensureIndex('session:v9:ws', { kind: 'value', name: 'byGroup', field: 'groupId' });
+
+    const page = await store.sidebarPage!<{ id: string }>({
+      sessionCollection: 'session:v9:ws',
+      unitCollection: 'sidebar:units',
+      unitColumn: 'sortAt',
+      recencyField: 'updatedAt',
+      filter: { archived: 'include', privacy: 'include' },
+      sort: 'updated_desc',
+      limit: 10,
+      memberLimit: 10,
+      maxRows: 100,
+      revisionCheckpointKey: 'sidebar:revision',
+      explain: true,
+    });
+    expect(page.revision).toBe(7);
+    expect(page.units.map((unit) => unit.id)).toEqual(['s-1']);
+    expect(page.stats.indexPlan?.length).toBeGreaterThan(0);
+
+    const group = await store.sidebarGroupMembers!<{ id: string }>({
+      sessionCollection: 'session:v9:ws',
+      recencyField: 'updatedAt',
+      groupId: 'g1',
+      filter: { archived: 'include', privacy: 'include' },
+      limit: 10,
+      revisionCheckpointKey: 'sidebar:revision',
+    });
+    expect(group.revision).toBe(7);
+    expect(group.members.map((member) => member.id)).toEqual(['s-2']);
+
+    const resolved = await store.sidebarResolveUnits!<{ id: string }>({
+      sessionCollection: 'session:v9:ws',
+      recencyField: 'updatedAt',
+      sessionIds: ['s-1'],
+      groupIds: ['g1'],
+      filter: { archived: 'include', privacy: 'include' },
+      memberLimit: 10,
+      revisionCheckpointKey: 'sidebar:revision',
+    });
+    expect(resolved.revision).toBe(7);
+    expect(resolved.units.map((unit) => unit.id).toSorted()).toEqual(['g1', 's-1']);
+
+    const peer = open();
+    expect(await peer.getCheckpoint('sessionIndex:v9:revision')).toEqual({ seq: 8 });
+    const contested = await Promise.all([store, peer].map((candidate, index) => candidate.batchIf!(
+      [{ collection: '__checkpoint__', key: 'sessionIndex:v9:revision', value: { seq: 8 } }],
+      [{ kind: 'put', collection: '__checkpoint__', key: 'sessionIndex:v9:revision', value: { seq: 10 + index } }],
+    )));
+    expect(contested.filter(Boolean)).toHaveLength(1);
+    const settled = await store.getCheckpoint('sessionIndex:v9:revision');
+    expect(settled?.seq).toBeGreaterThanOrEqual(10);
+    expect(await peer.getCheckpoint('sessionIndex:v9:revision')).toEqual(settled);
+
+    await store.close();
+    await peer.close();
+    const reopened = open();
+    expect(await reopened.getCheckpoint('sessionIndex:v9:revision')).toEqual(settled);
+    const writeStarted = performance.now();
+    await reopened.setCheckpoint('sessionIndex:v9:revision', { seq: 42 });
+    const writeRevisionMs = performance.now() - writeStarted;
+    expect(writeRevisionMs).toBeLessThan(5_000);
+    expect(await reopened.getCheckpoint('sessionIndex:v9:revision')).toEqual({ seq: 42 });
+    expect(await reopened.get('__checkpoint__', 'sessionIndex:v9')).toEqual({ seq: 9 });
+    process.stdout.write(`${JSON.stringify({
+      queryStoreCheckpointIndex: {
+        legacyPlan,
+        indexedPlan,
+        openReadCount,
+        rowsPages,
+        indexPages,
+        legacyColdIo,
+        legacyColdMs,
+        legacyIo,
+        legacyMs,
+        indexedColdIo,
+        indexedColdMs,
+        indexedIo,
+        indexedMs,
+        firstOpenMs,
+        writeRevisionMs,
+      },
+    })}\n`);
+  }, 120_000);
+
+  it('routes __checkpoint__ reads through rows_checkpoint_cover while other collections keep the primary-key statement', async () => {
+    const store = open();
+    await store.setCheckpoint('manifest', { seq: 3 });
+    await store.put('other', 'k', { value: 1 });
+    const direct = new DatabaseSync(join(home, 'cache', SQLITE_QUERY_STORE_SUBDIR, 'index.sqlite'));
+    try {
+      direct.exec('DROP INDEX rows_checkpoint_cover');
+      await expect(store.getCheckpoint('manifest')).rejects.toThrow(/no such index: rows_checkpoint_cover/i);
+      await expect(store.get('__checkpoint__', 'manifest')).rejects.toThrow(/no such index: rows_checkpoint_cover/i);
+      expect(await store.get('other', 'k')).toEqual({ value: 1 });
+      await expect(store.sidebarResolveUnits!({
+        sessionCollection: 'other',
+        recencyField: 'updatedAt',
+        sessionIds: [],
+        groupIds: [],
+        filter: { archived: 'include', privacy: 'include' },
+        memberLimit: 10,
+        revisionCheckpointKey: 'manifest',
+      })).rejects.toThrow(/no such index: rows_checkpoint_cover/i);
+    } finally { direct.close(); }
+    await store.close();
+    const reopened = open();
+    expect(await reopened.getCheckpoint('manifest')).toEqual({ seq: 3 });
+  });
+
+  it('rejects pre-existing oversized __checkpoint__ rows through the covering index and keeps the worker usable', async () => {
+    const directory = join(home, 'cache', SQLITE_QUERY_STORE_SUBDIR);
+    await mkdir(directory, { recursive: true });
+    const dbPath = join(directory, 'index.sqlite');
+    const direct = new DatabaseSync(dbPath);
+    try {
+      direct.exec(legacySchemaSql());
+      direct.prepare('INSERT INTO rows(collection, key, json) VALUES (?, ?, ?)').run(
+        '__checkpoint__',
+        Buffer.from('oversized'),
+        JSON.stringify({ blob: 'x'.repeat(QUERY_STORE_MAX_VALUE_BYTES + 1024) }),
+      );
+    } finally { direct.close(); }
+    const store = open();
+    await expect(store.getCheckpoint('oversized')).rejects.toSatisfy(isQueryStoreValueTooLarge);
+    await expect(store.get('__checkpoint__', 'oversized')).rejects.toSatisfy(isQueryStoreValueTooLarge);
+    await expect(store.getMany('__checkpoint__', ['oversized'])).rejects.toSatisfy(isQueryStoreValueTooLarge);
+    await store.setCheckpoint('healthy', { seq: 2 });
+    expect(await store.getCheckpoint('healthy')).toEqual({ seq: 2 });
+    const inspector = new DatabaseSync(dbPath);
+    try {
+      expect(inspector.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name='rows_checkpoint_cover'").get()).toBeDefined();
+    } finally { inspector.close(); }
+  }, 60_000);
+
+  it('aggregates worker operations and timings by operation and collection category without recording raw names or payloads', async () => {
+    const store = open() as SqliteQueryStore;
+    const secretKey = 'session-secret-key-1234';
+    const secretValue = 'private-payload-value-5678';
+    await store.setCheckpoint('manifest', { seq: 1 });
+    await store.put('other', secretKey, { text: secretValue });
+    await store.put('session:v9:g1', secretKey, { id: secretKey, workspaceId: 'ws', createdAt: 1, updatedAt: 2, archived: false }, { columns: { updatedAt: 2 } });
+    await store.put('sidebarUnit:v9:g1', `s:${secretKey}`, { id: secretKey }, { columns: { sortAt: 2 } });
+    await store.put('__message_history_spill__', secretKey, { text: secretValue });
+    await store.put('__query_staging_v1__', 'owner', { id: 'owner', source: 'source-secret-9999' });
+    await store.batch([
+      { kind: 'put', collection: '__checkpoint__', key: 'manifest', value: { seq: 2 } },
+      { kind: 'put', collection: 'other', key: `${secretKey}-2`, value: { text: secretValue } },
+    ]);
+    await store.getCheckpoint('manifest');
+    await store.get('__checkpoint__', 'missing');
+    await store.get('other', secretKey);
+    await store.get('__message_history_spill__', secretKey);
+    await store.get('session:v9:g1', secretKey);
+    await store.getMany('session:v9:g1', [secretKey]);
+    await store.query('sidebarUnit:v9:g1').where({}).execute();
+    await store.sidebarPage!({
+      sessionCollection: 'session:v9:g1',
+      unitCollection: 'sidebarUnit:v9:g1',
+      unitColumn: 'sortAt',
+      recencyField: 'updatedAt',
+      filter: { archived: 'include', privacy: 'include' },
+      sort: 'updated_desc',
+      limit: 10,
+      memberLimit: 10,
+      maxRows: 100,
+      revisionCheckpointKey: 'manifest',
+    });
+    await expect(store.put('other', 'oversized', { text: 'x'.repeat(QUERY_STORE_MAX_VALUE_BYTES + 1) })).rejects.toSatisfy(isQueryStoreValueTooLarge);
+    const stats = store.workerStats();
+    const serialized = JSON.stringify(stats);
+    expect(serialized).not.toContain(secretKey);
+    expect(serialized).not.toContain(secretValue);
+    expect(serialized).not.toContain('manifest');
+    expect(serialized).not.toContain('source-secret-9999');
+    expect(stats.some((stat) => stat.operation === 'close')).toBe(false);
+    expect(stats).toContainEqual(expect.objectContaining({ operation: 'get', collection: 'checkpoint', count: 2, errors: 0 }));
+    expect(stats).toContainEqual(expect.objectContaining({ operation: 'get', collection: 'other', count: 1, errors: 0 }));
+    expect(stats).toContainEqual(expect.objectContaining({ operation: 'get', collection: 'message_spill', count: 1, errors: 0 }));
+    expect(stats).toContainEqual(expect.objectContaining({ operation: 'get', collection: 'session', count: 2, errors: 0 }));
+    expect(stats).toContainEqual(expect.objectContaining({ operation: 'batch', collection: 'checkpoint', count: 1, errors: 0 }));
+    expect(stats).toContainEqual(expect.objectContaining({ operation: 'batch', collection: 'message_spill', count: 1, errors: 0 }));
+    expect(stats).toContainEqual(expect.objectContaining({ operation: 'batch', collection: 'mixed', count: 1, errors: 0 }));
+    expect(stats).toContainEqual(expect.objectContaining({ operation: 'batch', collection: 'staging', count: 1, errors: 0 }));
+    expect(stats).toContainEqual(expect.objectContaining({ operation: 'batch', collection: 'session', count: 1, errors: 0 }));
+    expect(stats).toContainEqual(expect.objectContaining({ operation: 'batch', collection: 'sidebar', count: 1, errors: 0 }));
+    expect(stats).toContainEqual(expect.objectContaining({ operation: 'batch', collection: 'other', count: 2, errors: 1 }));
+    expect(stats).toContainEqual(expect.objectContaining({ operation: 'query', collection: 'sidebar', count: 1, errors: 0 }));
+    expect(stats).toContainEqual(expect.objectContaining({ operation: 'sidebarPage', collection: 'sidebar', count: 1, errors: 0 }));
+    for (const stat of stats) {
+      expect(stat.count).toBeGreaterThan(0);
+      expect(stat.errors).toBeGreaterThanOrEqual(0);
+      expect(Number.isFinite(stat.waitMs) && stat.waitMs >= 0).toBe(true);
+      expect(Number.isFinite(stat.execMs) && stat.execMs >= 0).toBe(true);
+      expect(stat.maxWaitMs).toBeGreaterThanOrEqual(0);
+      expect(stat.maxWaitMs).toBeLessThanOrEqual(stat.waitMs);
+      expect(stat.maxExecMs).toBeGreaterThanOrEqual(0);
+      expect(stat.maxExecMs).toBeLessThanOrEqual(stat.execMs);
+      expect(stat.waitMs).toBeLessThan(60_000);
+      expect(stat.execMs).toBeLessThan(60_000);
+    }
+    await store.close();
   }, 60_000);
 });

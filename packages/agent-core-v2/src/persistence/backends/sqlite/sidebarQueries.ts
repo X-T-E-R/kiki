@@ -15,6 +15,10 @@ import type {
 // oxlint-disable-next-line import/extensions
 import { scalarKey } from './querySemantics.ts';
 
+export interface QueryPointReader {
+  get(collection: string, key: Buffer): Record<string, unknown> | undefined;
+}
+
 interface StoredSessionDoc {
   readonly id: string;
   readonly workspaceId: string;
@@ -169,11 +173,11 @@ function unitMatchesPinFilter(
 }
 
 function readCheckpointRevision(
-  getStmt: ReturnType<DatabaseSync['prepare']>,
+  reader: QueryPointReader,
   checkpointKey: string | undefined,
 ): number | undefined {
   if (checkpointKey === undefined) return undefined;
-  const row = getStmt.get('__checkpoint__', Buffer.from(checkpointKey));
+  const row = reader.get('__checkpoint__', Buffer.from(checkpointKey));
   if (row === undefined) return 0;
   try {
     const parsed = JSON.parse(String(row['json'])) as { seq?: unknown };
@@ -269,7 +273,7 @@ function explainLines(connection: DatabaseSync, sql: string, params: readonly SQ
 }
 
 function fetchByKeys(
-  getStmt: ReturnType<DatabaseSync['prepare']>,
+  reader: QueryPointReader,
   collection: string,
   keys: readonly string[],
   check: () => void,
@@ -278,7 +282,7 @@ function fetchByKeys(
   let visited = 0;
   for (const key of keys) {
     check();
-    const row = getStmt.get(collection, Buffer.from(key));
+    const row = reader.get(collection, Buffer.from(key));
     visited += 1;
     if (row !== undefined) docs.set(key, JSON.parse(String(row['json'])) as StoredSessionDoc);
   }
@@ -319,7 +323,7 @@ function fetchByIndexedValues(
 }
 
 function resolvePendingOverlay(
-  getStmt: ReturnType<DatabaseSync['prepare']>,
+  reader: QueryPointReader,
   sessionCollection: string,
   pendingRaw: readonly unknown[] | undefined,
   check: () => void,
@@ -336,7 +340,7 @@ function resolvePendingOverlay(
     return { byId, affectedUnitIds, affectedGroupIds, visited: 0 };
   }
   const incoming = pendingRaw as readonly StoredSessionDoc[];
-  const stored = fetchByKeys(getStmt, sessionCollection, incoming.map((doc) => doc.id), check);
+  const stored = fetchByKeys(reader, sessionCollection, incoming.map((doc) => doc.id), check);
   for (const doc of incoming) {
     const old = stored.docs.get(doc.id);
     const effective: StoredSessionDoc = doc;
@@ -368,7 +372,7 @@ function canUseIndexedUnitWalk(query: SidebarCompoundPageQuery): boolean {
 
 export async function executeSidebarPage(
   connection: DatabaseSync,
-  getStmt: ReturnType<DatabaseSync['prepare']>,
+  reader: QueryPointReader,
   query: SidebarCompoundPageQuery,
   check: () => void,
 ): Promise<SidebarCompoundPageResult<StoredSessionDoc>> {
@@ -377,7 +381,7 @@ export async function executeSidebarPage(
   const needle = query.filter.query?.trim().toLocaleLowerCase() || undefined;
   const groupIndex = findValueIndexName(connection, query.sessionCollection, 'groupId');
   const workspaceIndex = findValueIndexName(connection, query.sessionCollection, 'workspaceId');
-  const pending = resolvePendingOverlay(getStmt, query.sessionCollection, query.pending, check);
+  const pending = resolvePendingOverlay(reader, query.sessionCollection, query.pending, check);
   const explainPlan: string[] | undefined = query.explain === true ? [] : undefined;
   let unitsVisited = 0;
   let rowsVisited = pending.visited;
@@ -429,7 +433,7 @@ export async function executeSidebarPage(
       }
     }
 
-    const revision = readCheckpointRevision(getStmt, query.revisionCheckpointKey);
+    const revision = readCheckpointRevision(reader, query.revisionCheckpointKey);
     const clauses = ['c.collection=?', 'c.name=?'];
     const params: SQLInputValue[] = [query.unitCollection, query.unitColumn];
     if (query.cursor !== undefined) {
@@ -465,7 +469,7 @@ export async function executeSidebarPage(
       else if (candidate.typedUnitId.startsWith('s:')) standaloneIds.push(candidate.typedUnitId.slice(2));
     }
 
-    const standaloneDocs = fetchByKeys(getStmt, query.sessionCollection, standaloneIds, check);
+    const standaloneDocs = fetchByKeys(reader, query.sessionCollection, standaloneIds, check);
     rowsVisited += standaloneDocs.visited;
     const groupDocs = fetchByIndexedValues(
       connection,
@@ -521,7 +525,7 @@ export async function executeSidebarPage(
     };
   }
 
-  const revision = readCheckpointRevision(getStmt, query.revisionCheckpointKey);
+  const revision = readCheckpointRevision(reader, query.revisionCheckpointKey);
   const membersByUnit = new Map<string, Map<string, StoredSessionDoc>>();
   const addMember = (doc: StoredSessionDoc): void => {
     if (!memberMatchesFilter(doc, query.filter, workspaceSet, busySet, needle)) return;
@@ -616,16 +620,16 @@ function applyPageBudgets(
 
 export async function executeSidebarGroupMembers(
   connection: DatabaseSync,
-  getStmt: ReturnType<DatabaseSync['prepare']>,
+  reader: QueryPointReader,
   query: SidebarGroupMembersQuery,
   check: () => void,
 ): Promise<SidebarGroupMembersResult<StoredSessionDoc>> {
-  const revision = readCheckpointRevision(getStmt, query.revisionCheckpointKey);
+  const revision = readCheckpointRevision(reader, query.revisionCheckpointKey);
   const workspaceSet = query.filter.workspaceIds === undefined ? undefined : new Set(query.filter.workspaceIds);
   const busySet = query.filter.busyIds === undefined ? undefined : new Set(query.filter.busyIds);
   const needle = query.filter.query?.trim().toLocaleLowerCase() || undefined;
   const groupIndex = findValueIndexName(connection, query.sessionCollection, 'groupId');
-  const pending = resolvePendingOverlay(getStmt, query.sessionCollection, query.pending, check);
+  const pending = resolvePendingOverlay(reader, query.sessionCollection, query.pending, check);
   const fetched = fetchByIndexedValues(
     connection,
     query.sessionCollection,
@@ -665,18 +669,18 @@ export async function executeSidebarGroupMembers(
 
 export async function executeSidebarResolveUnits(
   connection: DatabaseSync,
-  getStmt: ReturnType<DatabaseSync['prepare']>,
+  reader: QueryPointReader,
   query: SidebarResolveUnitsQuery,
   check: () => void,
 ): Promise<SidebarResolveUnitsResult<StoredSessionDoc>> {
-  const revision = readCheckpointRevision(getStmt, query.revisionCheckpointKey);
+  const revision = readCheckpointRevision(reader, query.revisionCheckpointKey);
   const workspaceSet = query.filter.workspaceIds === undefined ? undefined : new Set(query.filter.workspaceIds);
   const busySet = query.filter.busyIds === undefined ? undefined : new Set(query.filter.busyIds);
   const needle = query.filter.query?.trim().toLocaleLowerCase() || undefined;
   const groupIndex = findValueIndexName(connection, query.sessionCollection, 'groupId');
-  const pending = resolvePendingOverlay(getStmt, query.sessionCollection, query.pending, check);
+  const pending = resolvePendingOverlay(reader, query.sessionCollection, query.pending, check);
 
-  const requestedSessions = fetchByKeys(getStmt, query.sessionCollection, query.sessionIds, check);
+  const requestedSessions = fetchByKeys(reader, query.sessionCollection, query.sessionIds, check);
   const resolvedSessionDocs = new Map<string, StoredSessionDoc>();
   const targetGroupIds = new Set<string>(query.groupIds);
   for (const sessionId of query.sessionIds) {

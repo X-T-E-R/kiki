@@ -39,7 +39,14 @@ import {
 } from '@kiki/agent-core-v2';
 import { IAgentScopeContext } from '@kiki/agent-core-v2/agent/scopeContext/scopeContext';
 import { IAppendLogStore } from '@kiki/agent-core-v2/persistence/interface/appendLogStore';
-import { timeSessionViewPhase } from '../../transport/klient/sessionViewTiming';
+import {
+  captureSessionViewTimingDiagnostics,
+  recordSessionViewTimingDiagnostics,
+  snapshotSessionViewTimingDiagnostics,
+  timeSessionViewPhase,
+  type SessionViewTimingDiagnostics,
+  type TranscriptTailStopReason,
+} from '../../transport/klient/sessionViewTiming';
 import { StorageErrors } from '@kiki/agent-core-v2/persistence/interface/storage';
 import {
   WIRE_TRANSCRIPT_RECEIPT_KEY,
@@ -851,6 +858,7 @@ interface SharedEvictedTailFlight {
   readonly controller: AbortController;
   readonly promise: Promise<EvictedTailSnapshotResult | undefined>;
   waiters: number;
+  diagnostics?: SessionViewTimingDiagnostics;
 }
 
 interface EvictedTailSnapshotResult {
@@ -870,6 +878,7 @@ interface LiveEntry {
   mainReady: Promise<void>;
   readonly agentBackfills: Map<string, Promise<void>>;
   readonly agentHistory: Map<string, AgentHistoryState>;
+  readonly settledBackfills: WeakSet<Promise<unknown>>;
   readonly dirtyLiveAgents: Set<string>;
   readonly tailFirstAgents: Set<string>;
   readonly tailBackfills: Map<string, Promise<void>>;
@@ -892,6 +901,7 @@ interface AgentHistoryState {
   failureSignature?: string;
   retryable?: boolean;
   initOnlyProven?: boolean;
+  diagnostics?: SessionViewTimingDiagnostics;
 }
 
 interface ColdSnapshotStats {
@@ -973,6 +983,7 @@ interface ColdSnapshotFlight {
   readonly promise: Promise<AgentTranscriptSnapshot | undefined>;
   waiters: number;
   settled: boolean;
+  diagnostics?: SessionViewTimingDiagnostics;
 }
 
 interface WireReceiptVerificationFlight {
@@ -987,6 +998,7 @@ interface ColdWindowFlight {
   readonly promise: Promise<ColdWireWindow | undefined>;
   waiters: number;
   settled: boolean;
+  diagnostics?: SessionViewTimingDiagnostics;
 }
 
 interface ColdTodosResult {
@@ -1581,7 +1593,18 @@ export class TranscriptService {
   private readonly coldTodoReads = new HistoryReadLane(1);
 
   scheduleHistoryRead<T>(signal: AbortSignal | undefined, read: (signal: AbortSignal) => Promise<T>, priority = false): Promise<T> {
-    return this.historyReads.run(signal, read, priority);
+    const queuedAt = performance.now();
+    let entered = false;
+    return this.historyReads.run(signal, async (owned) => {
+      entered = true;
+      recordSessionViewTimingDiagnostics({ laneWaitMs: Math.max(0, performance.now() - queuedAt) });
+      return read(owned);
+    }, priority).catch((error: unknown) => {
+      if (!entered) {
+        recordSessionViewTimingDiagnostics({ laneWaitMs: Math.max(0, performance.now() - queuedAt) });
+      }
+      throw error;
+    });
   }
 
   private readWireRecordsYielding(wirePath: string, options: WireRecordsStreamOptions): Promise<WireRecordsStreamResult> {
@@ -1823,6 +1846,7 @@ export class TranscriptService {
       mainReady: Promise.resolve(),
       agentBackfills: new Map(),
       agentHistory: new Map(),
+      settledBackfills: new WeakSet(),
       dirtyLiveAgents: new Set(),
       tailFirstAgents: new Set(options.tailFirst === true ? [MAIN_AGENT_ID] : []),
       tailBackfills: new Map(),
@@ -1840,7 +1864,7 @@ export class TranscriptService {
       agentDisposal: agents.onDidDispose((agentId) => this.evictAgent(sessionId, store, agentId)),
     };
     this.live.set(sessionId, entry);
-    entry.mainReady = timeSessionViewPhase('main_history', { sessionId, agentId: MAIN_AGENT_ID }, async () => {
+    entry.mainReady = this.trackBackfillPromise(entry, timeSessionViewPhase('main_history', { sessionId, agentId: MAIN_AGENT_ID }, async () => {
       await this.backfillAgent(sessionId, store, MAIN_AGENT_ID, options.tailFirst);
       if (this.live.get(sessionId)?.store === store) {
         binding.seedRunningTasks(MAIN_AGENT_ID);
@@ -1848,9 +1872,9 @@ export class TranscriptService {
         binding.seedPrompts(MAIN_AGENT_ID);
         this.reconcileQueuedPrompts(sessionId, store, MAIN_AGENT_ID);
       }
-    });
-    entry.ready = entry.mainReady.then(() => timeSessionViewPhase('main_roster', { sessionId },
-      () => this.backfillRoster(sessionId, store, options.tailFirst)));
+    }, { detached: true }));
+    entry.ready = this.trackBackfillPromise(entry, entry.mainReady.then(() => timeSessionViewPhase('main_roster', { sessionId },
+      () => this.backfillRoster(sessionId, store, options.tailFirst), { detached: true })));
     return store;
   }
 
@@ -1990,31 +2014,48 @@ export class TranscriptService {
       const latest = this.live.get(sessionId) === entry ? entry.store.getAgent(agentId) : undefined;
       const mergedSource = latest ?? transcript;
       const full = new AgentTranscript(agentId);
+      const mergeStartedAt = performance.now();
       full.apply([{ op: 'reset', agentId, snapshot }]);
       if (!options.fullHistory) full.apply(snapshotToOps(mergedSource.snapshot()));
+      recordSessionViewTimingDiagnostics({ mergeMs: Math.max(0, performance.now() - mergeStartedAt) });
       return full;
     };
     const disposal = entry.pendingDisposals.get(agentId);
-    if (disposal !== undefined) await wait(disposal);
+    if (disposal !== undefined) {
+      const waitStartedAt = performance.now();
+      await wait(disposal);
+      recordSessionViewTimingDiagnostics({ waitExistingMs: Math.max(0, performance.now() - waitStartedAt) });
+    }
     this.assertReadableAgent(sessionId, agentId);
     if (tailFirst && entry.agentHistory.get(agentId)?.status === 'pending' && !entry.tailFirstAgents.has(agentId)) {
       let tail = entry.tailBackfills.get(agentId);
+      const waitedExisting = tail !== undefined && !entry.settledBackfills.has(tail);
+      const waitStartedAt = performance.now();
       if (tail === undefined) {
-        tail = this.establishPendingReplayTail(sessionId, agentId, entry);
+        tail = this.trackBackfillPromise(entry, this.establishPendingReplayTail(sessionId, agentId, entry));
         entry.tailBackfills.set(agentId, tail);
       }
       await wait(tail);
       signal?.throwIfAborted();
+      if (waitedExisting) this.recordWaiterDiagnostics(entry.agentHistory.get(agentId)?.diagnostics, performance.now() - waitStartedAt);
       if (this.live.get(sessionId) === entry) return entry.store.getAgent(agentId);
       return;
     }
     if (tailFirst && entry.tailBackfills.has(agentId)) {
-      await wait(entry.tailBackfills.get(agentId)!);
+      const tail = entry.tailBackfills.get(agentId)!;
+      const wasInFlight = !entry.settledBackfills.has(tail);
+      const waitStartedAt = performance.now();
+      await wait(tail);
+      if (wasInFlight) this.recordWaiterDiagnostics(entry.agentHistory.get(agentId)?.diagnostics, performance.now() - waitStartedAt);
       if (this.live.get(sessionId) === entry) return entry.store.getAgent(agentId);
       return;
     }
     if (agentId === MAIN_AGENT_ID) {
-      await wait(tailFirst ? entry.mainReady : entry.ready);
+      const readyPromise = tailFirst ? entry.mainReady : entry.ready;
+      const wasInFlight = !entry.settledBackfills.has(readyPromise);
+      const waitStartedAt = performance.now();
+      await wait(readyPromise);
+      if (wasInFlight) this.recordWaiterDiagnostics(entry.agentHistory.get(agentId)?.diagnostics, performance.now() - waitStartedAt);
       if (this.live.get(sessionId) !== entry) return;
     }
     signal?.throwIfAborted();
@@ -2023,7 +2064,9 @@ export class TranscriptService {
       const snapshot = await this.readScreenSnapshot(sessionId, agentId, undefined, signal, undefined, tailFirst);
       if (snapshot === undefined) return;
       const transcript = new AgentTranscript(agentId);
+      const mergeStartedAt = performance.now();
       transcript.apply([{ op: 'reset', agentId, snapshot: this.reconcileQuestionSnapshot(sessionId, snapshot) }]);
+      recordSessionViewTimingDiagnostics({ mergeMs: Math.max(0, performance.now() - mergeStartedAt) });
       const descriptor = entry.store.agents().find((agent) => agent.agentId === agentId);
       if (this.live.get(sessionId) === entry && (descriptor !== undefined || snapshot.items.length > 0 || snapshot.tasks.length > 0)) {
         entry.store.describeAgent({ agentId, type: 'sub', ...descriptor });
@@ -2043,10 +2086,15 @@ export class TranscriptService {
       if (agentId === MAIN_AGENT_ID && history?.status !== 'failed') return establish(entry.store.getAgent(agentId));
       entry.agentHistory.set(agentId, { status: 'pending' });
       if (tailFirst) entry.tailFirstAgents.add(agentId);
-      backfill = this.backfillAgent(sessionId, entry.store, agentId, tailFirst);
+      backfill = this.trackBackfillPromise(entry, this.backfillAgent(sessionId, entry.store, agentId, tailFirst));
       entry.agentBackfills.set(agentId, backfill);
+      await wait(backfill);
+    } else {
+      const wasInFlight = !entry.settledBackfills.has(backfill);
+      const waitStartedAt = performance.now();
+      await wait(backfill);
+      if (wasInFlight) this.recordWaiterDiagnostics(entry.agentHistory.get(agentId)?.diagnostics, performance.now() - waitStartedAt);
     }
-    await wait(backfill);
     signal?.throwIfAborted();
     this.assertReadableAgent(sessionId, agentId);
     if (this.live.get(sessionId)?.store === entry.store) {
@@ -2056,6 +2104,23 @@ export class TranscriptService {
       this.reconcileQueuedPrompts(sessionId, entry.store, agentId);
       return establish(entry.store.getAgent(agentId));
     }
+  }
+
+  private trackBackfillPromise<T>(entry: LiveEntry, promise: Promise<T>): Promise<T> {
+    void promise.then(
+      () => { entry.settledBackfills.add(promise); },
+      () => { entry.settledBackfills.add(promise); },
+    );
+    return promise;
+  }
+
+  private recordWaiterDiagnostics(observed: SessionViewTimingDiagnostics | undefined, waitMs: number): void {
+    recordSessionViewTimingDiagnostics({
+      waitExistingMs: Math.max(0, waitMs),
+      flightRole: 'waiter',
+      stopReason: observed?.stopReason,
+      fallbackReason: observed?.fallbackReason,
+    });
   }
 
   private clearEvictedTailStateForAgent(entry: LiveEntry, agentId: string, abortFlights: boolean): void {
@@ -2134,14 +2199,17 @@ export class TranscriptService {
         }
       }
       let flight = entry.evictedTailFlights.get(flightKey);
+      const joinedExisting = flight !== undefined;
+      const flightWaitStartedAt = performance.now();
       if (flight === undefined) {
+        recordSessionViewTimingDiagnostics({ flightRole: 'leader' });
         const controller = new AbortController();
         const created: SharedEvictedTailFlight = {
           controller,
           waiters: 0,
           promise: Promise.resolve(undefined),
         };
-        const promise = (async (): Promise<EvictedTailSnapshotResult | undefined> => {
+        const promise = captureSessionViewTimingDiagnostics(async (): Promise<EvictedTailSnapshotResult | undefined> => {
           const residencyRevision = entry.residencyRevision;
           const projectionRevision = entry.projectionRevisions.get(agentId) ?? 0;
           const cursorBefore = this.getTranscriptCursor(sessionId, agentId);
@@ -2254,7 +2322,7 @@ export class TranscriptService {
             entry.evictedTailBaselines.set(flightKey, result);
           }
           return result;
-        })();
+        }, (diagnostics) => { created.diagnostics = diagnostics; }).then((captured) => captured.result);
         (created as { promise: Promise<EvictedTailSnapshotResult | undefined> }).promise = promise;
         promise.finally(() => {
           if (entry.evictedTailFlights.get(flightKey) === created) {
@@ -2274,6 +2342,9 @@ export class TranscriptService {
           entry.evictedTailFlights.delete(flightKey);
           flight.controller.abort(signal.reason);
         }
+      }
+      if (joinedExisting) {
+        this.recordWaiterDiagnostics(flight.diagnostics, performance.now() - flightWaitStartedAt);
       }
       if (result === undefined) return undefined;
       const projectionAfter = entry.projectionRevisions.get(agentId) ?? 0;
@@ -2295,15 +2366,22 @@ export class TranscriptService {
   private async establishPendingReplayTail(sessionId: string, agentId: string, entry: LiveEntry): Promise<void> {
     const initialCompaction = this.liveCompactionPreservation(sessionId, agentId);
     let replayState: TranscriptReplayState | undefined;
-    const snapshot = await this.readScreenSnapshot(sessionId, agentId,
-      () => this.liveActiveTurnIds(sessionId, agentId, undefined), undefined,
-      (state) => { replayState = state; }, true, initialCompaction).catch(() => undefined);
+    let diagnostics: SessionViewTimingDiagnostics | undefined;
+    const captured = await captureSessionViewTimingDiagnostics(
+      () => this.readScreenSnapshot(sessionId, agentId,
+        () => this.liveActiveTurnIds(sessionId, agentId, undefined), undefined,
+        (state) => { replayState = state; }, true, initialCompaction),
+      (settled) => { diagnostics = settled; },
+    ).catch(() => undefined);
+    const snapshot = captured?.result;
     if (snapshot === undefined || replayState === undefined || this.live.get(sessionId) !== entry) {
       if (entry.tailBackfills.get(agentId) !== undefined) entry.tailBackfills.delete(agentId);
       return;
     }
     const transcript = entry.store.ensureAgent(agentId);
+    const mergeStartedAt = performance.now();
     const result = transcript.apply(snapshotToOps(this.reconcileLiveInteractionSnapshot(sessionId, transcript, snapshot)));
+    recordSessionViewTimingDiagnostics({ mergeMs: Math.max(0, performance.now() - mergeStartedAt) });
     const countKnown = snapshotToolCallCountKnown(snapshot) && snapshot.hasMoreOlder !== true;
     if (!countKnown) transcript.noteOlderHistory();
     if (result.accepted.length > 0) this.dispatchOps(sessionId, { agentId, ops: result.accepted });
@@ -2314,7 +2392,7 @@ export class TranscriptService {
       this.initOnlyProvenSnapshots.has(snapshot) &&
       !entry.dirtyLiveAgents.has(agentId) &&
       this.hasOnlyNonHistoryResidentFacts(materialized);
-    entry.agentHistory.set(agentId, { status: countKnown ? 'complete' : 'unverified', initOnlyProven });
+    entry.agentHistory.set(agentId, { status: countKnown ? 'complete' : 'unverified', initOnlyProven, diagnostics });
     entry.agentToolCallStates.set(agentId, toolCallStateFromSnapshot({ ...materialized, toolCallCountKnown: countKnown }));
     if (countKnown) this.dispatchToolCallCount(sessionId, transcript, countToolCallFrames(materialized.items), true);
     entry.binding.finishReplay(agentId, replayState);
@@ -2482,18 +2560,23 @@ export class TranscriptService {
     const initialCompaction = this.liveCompactionPreservation(sessionId, agentId);
     let snapshot: AgentTranscriptSnapshot | undefined;
     let replayState: TranscriptReplayState | undefined;
+    let diagnostics: SessionViewTimingDiagnostics | undefined;
     let failed = false;
     let retryable = false;
     try {
-      snapshot = await this.readScreenSnapshot(
-        sessionId,
-        agentId,
-        () => this.liveActiveTurnIds(sessionId, agentId, initialActiveTurnId),
-        undefined,
-        (state) => { replayState = state; },
-        tailFirst,
-        initialCompaction,
+      const captured = await captureSessionViewTimingDiagnostics(
+        () => this.readScreenSnapshot(
+          sessionId,
+          agentId,
+          () => this.liveActiveTurnIds(sessionId, agentId, initialActiveTurnId),
+          undefined,
+          (state) => { replayState = state; },
+          tailFirst,
+          initialCompaction,
+        ),
+        (settled) => { diagnostics = settled; },
       );
+      snapshot = captured.result;
       if (!tailFirst && entryAtStart.tailFirstAgents.has(agentId)) return;
       if (snapshot === undefined || replayState === undefined) failed = true;
       if (snapshot !== undefined) {
@@ -2521,7 +2604,9 @@ export class TranscriptService {
               agent: { ...snapshot.meta.agent, phase: livePhase },
             } }
           : snapshot;
+        const mergeStartedAt = performance.now();
         const result = transcript.apply(snapshotToOps(this.reconcileLiveInteractionSnapshot(sessionId, transcript, backfill)));
+        recordSessionViewTimingDiagnostics({ mergeMs: Math.max(0, performance.now() - mergeStartedAt) });
         if (result.gap !== undefined) {
           this.deps.logger?.warn({ sessionId, agentId, gap: result.gap }, 'transcript: backfill append gap');
         }
@@ -2555,7 +2640,7 @@ export class TranscriptService {
       ? await this.historyFailureSignature(sessionId, agentId)
       : undefined;
     if (failed) {
-      entry.agentHistory.set(agentId, { status: 'failed', failureSignature, retryable });
+      entry.agentHistory.set(agentId, { status: 'failed', failureSignature, retryable, diagnostics });
       this.dispatchToolCallCount(sessionId, transcript, undefined, true);
     } else {
       const initOnlyProven =
@@ -2564,7 +2649,7 @@ export class TranscriptService {
         this.initOnlyProvenSnapshots.has(snapshot) &&
         !entry.dirtyLiveAgents.has(agentId) &&
         this.hasOnlyNonHistoryResidentFacts(materialized);
-      entry.agentHistory.set(agentId, { status: countKnown ? 'complete' : 'unverified', initOnlyProven });
+      entry.agentHistory.set(agentId, { status: countKnown ? 'complete' : 'unverified', initOnlyProven, diagnostics });
       this.dispatchToolCallCount(sessionId, transcript, countKnown ? countToolCallFrames(materialized.items) : undefined, true);
     }
     entry.binding.finishReplay(agentId, failed ? undefined : replayState);
@@ -3366,13 +3451,19 @@ export class TranscriptService {
     }
     const key = `${sessionId}\0${agentId}\0${tailFirst}`;
     let flight = this.coldSnapshotFlights.get(key);
+    const joinedExisting = flight !== undefined && !flight.controller.signal.aborted;
+    const flightWaitStartedAt = performance.now();
     if (flight !== undefined && !flight.controller.signal.aborted) this.coldReadsShared += 1;
     if (flight === undefined || flight.controller.signal.aborted) {
       signal?.throwIfAborted();
+      recordSessionViewTimingDiagnostics({ flightRole: 'leader' });
       const controller = new AbortController();
       let created!: ColdSnapshotFlight;
       const promise = Promise.resolve()
-        .then(() => this.loadColdSnapshot(sessionId, agentId, undefined, controller.signal, undefined, undefined, undefined, tailFirst))
+        .then(() => captureSessionViewTimingDiagnostics(
+          () => this.loadColdSnapshot(sessionId, agentId, undefined, controller.signal, undefined, undefined, undefined, tailFirst),
+          (diagnostics) => { created.diagnostics = diagnostics; },
+        ).then((captured) => captured.result))
         .finally(() => {
           created.settled = true;
           if (this.coldSnapshotFlights.get(key) === created) this.coldSnapshotFlights.delete(key);
@@ -3383,6 +3474,9 @@ export class TranscriptService {
       this.coldSnapshotFlights.set(key, flight);
     }
     const snapshot = await this.awaitColdSnapshot(flight, signal);
+    if (joinedExisting) {
+      this.recordWaiterDiagnostics(flight.diagnostics, performance.now() - flightWaitStartedAt);
+    }
     this.assertReadableAgent(sessionId, agentId);
     return snapshot;
   }
@@ -3509,21 +3603,31 @@ export class TranscriptService {
       this.liveCompactionPreservation(sessionId, agentId),
     );
     const location = await this.historyWireLocation(sessionId, agentId);
-    if (location === undefined) return this.readColdSnapshot(sessionId, agentId, preserveOpenTurnIds, signal, captureReplayState, false, initialCompaction);
+    if (location === undefined) {
+      recordSessionViewTimingDiagnostics({ fallbackReason: 'no_location' });
+      return this.readColdSnapshot(sessionId, agentId, preserveOpenTurnIds, signal, captureReplayState, false, initialCompaction);
+    }
     const info = await stat(location.wirePath).catch((error: NodeJS.ErrnoException) => {
       if (error.code === 'ENOENT') return undefined;
       throw error;
     });
     signal?.throwIfAborted();
-    if (info === undefined) return this.readColdSnapshot(sessionId, agentId, preserveOpenTurnIds, signal, captureReplayState, false, initialCompaction);
+    if (info === undefined) {
+      recordSessionViewTimingDiagnostics({ fallbackReason: 'no_wire' });
+      return this.readColdSnapshot(sessionId, agentId, preserveOpenTurnIds, signal, captureReplayState, false, initialCompaction);
+    }
     const fingerprint = `${fileIdentity(info)}:${fileFingerprint(info)}`;
     if (info.size <= (tailFirst ? FIRST_SCREEN_WINDOW_BYTES : FIRST_SCREEN_WINDOW_MAX_BYTES)) {
+      recordSessionViewTimingDiagnostics({ stopReason: 'small_wire' });
       return this.readColdSnapshot(sessionId, agentId, preserveOpenTurnIds, signal, captureReplayState, tailFirst, initialCompaction);
     }
     const opened = signal ?? new AbortController().signal;
     const preserveCompaction = this.compactionPreservationProvider(sessionId, agentId, initialCompaction);
     const window = await this.ensureColdWireWindow(sessionId, agentId, location.wirePath, info, fingerprint, opened, preserveOpenTurnIds, captureReplayState, tailFirst ? 'first-screen' : 'headers', false, preserveCompaction);
     if (window === undefined) {
+      if (snapshotSessionViewTimingDiagnostics().fallbackReason === undefined) {
+        recordSessionViewTimingDiagnostics({ fallbackReason: 'window_unavailable' });
+      }
       return this.readColdSnapshot(sessionId, agentId, preserveOpenTurnIds, signal, captureReplayState, tailFirst, initialCompaction);
     }
     if (tailFirst) {
@@ -3826,6 +3930,7 @@ export class TranscriptService {
         : existing.fingerprint === fingerprint && existing.droppedTail !== true && existing.end >= info.size
     );
     if (existing !== undefined && existingMatches) {
+      recordSessionViewTimingDiagnostics({ stopReason: 'cache_hit' });
       if (allowDroppedTail && info.size > existing.end) existing.droppedTail = true;
       if (resolveHeaders && !existing.entire && existing.end >= info.size && existing.headers === undefined) {
         await this.resolveColdWindowHeaders(sessionId, agentId, wirePath, existing, signal, undefined, undefined);
@@ -3852,33 +3957,39 @@ export class TranscriptService {
     let flight = this.coldWindowFlights.get(flightKey);
     if (flight !== undefined && !flight.controller.signal.aborted) {
       this.coldReadsShared += 1;
+      const waitStartedAt = performance.now();
       const shared = await this.awaitColdWindowFlight(flight, signal);
+      this.recordWaiterDiagnostics(flight.diagnostics, performance.now() - waitStartedAt);
       if (shared !== undefined) {
         return this.reuseColdWindowForCaller(agentId, shared, preserveOpenTurnIds, captureReplayState, signal, preserveCompaction, onCompactionPreserved);
       }
       return shared;
     }
     signal.throwIfAborted();
+    recordSessionViewTimingDiagnostics({ flightRole: 'leader' });
     const controller = new AbortController();
     let created!: ColdWindowFlight;
     const promise = Promise.resolve()
-      .then(async () => {
-        if (tailExtendBase !== undefined) {
-          const extended = await this.tryExtendColdWireWindowTail(
-            sessionId,
-            agentId,
-            wirePath,
-            tailExtendBase,
-            info,
-            fingerprint,
-            controller.signal,
-            mode,
-          );
-          if (extended !== undefined) return extended;
-          if (this.coldWireWindows.get(wirePath) === tailExtendBase) this.forgetColdWindow(wirePath);
-        }
-        return this.buildColdWireWindow(sessionId, agentId, wirePath, info, fingerprint, controller.signal, undefined, undefined, mode);
-      })
+      .then(() => captureSessionViewTimingDiagnostics(
+        async () => {
+          if (tailExtendBase !== undefined) {
+            const extended = await this.tryExtendColdWireWindowTail(
+              sessionId,
+              agentId,
+              wirePath,
+              tailExtendBase,
+              info,
+              fingerprint,
+              controller.signal,
+              mode,
+            );
+            if (extended !== undefined) return extended;
+            if (this.coldWireWindows.get(wirePath) === tailExtendBase) this.forgetColdWindow(wirePath);
+          }
+          return this.buildColdWireWindow(sessionId, agentId, wirePath, info, fingerprint, controller.signal, undefined, undefined, mode);
+        },
+        (diagnostics) => { created.diagnostics = diagnostics; },
+      ).then((captured) => captured.result))
       .finally(() => {
         created.settled = true;
         if (this.coldWindowFlights.get(flightKey) === created) this.coldWindowFlights.delete(flightKey);
@@ -3932,6 +4043,17 @@ export class TranscriptService {
         const spanMarkers: ScannedSpanMarker[] = [];
         const toolTurnIds: Array<readonly [string, string]> = [];
         let deltaLoopBytes = 0;
+        let tailBytesRead = 0;
+        let scannedRecords = 0;
+        const extendStartedAt = performance.now();
+        let tailScanSyncMs = 0;
+        let activeSliceStart: number | undefined;
+        const pauseSyncSlice = (): void => {
+          if (activeSliceStart !== undefined) {
+            tailScanSyncMs += performance.now() - activeSliceStart;
+            activeSliceStart = undefined;
+          }
+        };
         let newTurns = 0;
         let allOpaque = true;
         let deltaComplete = true;
@@ -3944,6 +4066,7 @@ export class TranscriptService {
         const processLine = (rawLine: Buffer, endOffset: number): boolean => {
           const line = rawLine.length > 0 && rawLine.at(-1) === 0x0d ? rawLine.subarray(0, rawLine.length - 1) : rawLine;
           if (line.length === 0) return true;
+          scannedRecords += 1;
           let record: ContextRecord;
           try {
             record = transcriptWindowRecord(line) ?? JSON.parse(line.toString('utf8')) as ContextRecord;
@@ -4011,6 +4134,8 @@ export class TranscriptService {
           if (rawChunk.byteLength === 0) return undefined;
           const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk.buffer, rawChunk.byteOffset, rawChunk.byteLength);
           this.coldReadBytes += chunk.byteLength;
+          tailBytesRead += chunk.byteLength;
+          activeSliceStart = performance.now();
           let scanStart = 0;
           for (;;) {
             const newline = chunk.indexOf(0x0a, scanStart);
@@ -4030,9 +4155,14 @@ export class TranscriptService {
               pendingChunks = [];
               pendingBytes = 0;
             }
-            if (!processLine(line, endOffset)) return undefined;
+            if (!processLine(line, endOffset)) {
+              pauseSyncSlice();
+              return undefined;
+            }
             lineStartOffset = endOffset;
+            pauseSyncSlice();
             await yieldIfTimeBudgetExceeded(yieldBudget, owned);
+            activeSliceStart = performance.now();
           }
           if (scanStart < chunk.length) {
             const tail = chunk.subarray(scanStart);
@@ -4040,17 +4170,31 @@ export class TranscriptService {
             pendingBytes += tail.length;
           }
           position += chunk.byteLength;
+          pauseSyncSlice();
           await yieldIfTimeBudgetExceeded(yieldBudget, owned);
         }
         if (pendingBytes > 0) {
+          activeSliceStart = performance.now();
           const finalLine = pendingChunks.length === 1 ? pendingChunks[0]! : Buffer.concat(pendingChunks, pendingBytes);
           pendingChunks = [];
           pendingBytes = 0;
-          if (!processLine(finalLine, deltaEnd)) return undefined;
+          if (!processLine(finalLine, deltaEnd)) {
+            pauseSyncSlice();
+            return undefined;
+          }
+          pauseSyncSlice();
         }
         const navigationProof = mode === 'first-screen'
           ? await historyNavigationProof(wirePath, deltaEnd, owned, opened)
           : existing.navigationProof;
+        recordSessionViewTimingDiagnostics({
+          tailBytes: tailBytesRead,
+          scannedRecords,
+          tailScanMs: tailScanSyncMs,
+          tailScanWallMs: performance.now() - extendStartedAt,
+          stopReason: 'tail_extend',
+          flightRole: 'leader',
+        });
         return {
           deltaRecords,
           spanMarkers,
@@ -4245,6 +4389,7 @@ export class TranscriptService {
       this.recordColdToolTurnIdsFromRecords(wirePath, spanFingerprint, read.records, spanWitness, spanWitness?.completeTailOffset);
     }
     if (start > 0 && read.records[0]?.record.type !== 'branch.base' && hasImplicitTurnRecords(read.records)) {
+      recordSessionViewTimingDiagnostics({ fallbackReason: 'implicit_history' });
       return undefined;
     }
     const entire = start === 0 && read.complete && !(discovered?.skippedTurnIds.length);
@@ -4337,6 +4482,7 @@ export class TranscriptService {
     this.recordColdToolTurnIdsFromRecords(wirePath, spanFingerprint, read.records, spanWitness, window.visibilityCheckedTo);
     const merged = [...read.records, ...window.records];
     if (next > 0 && merged[0]?.record.type !== 'branch.base' && hasImplicitTurnRecords(merged)) {
+      recordSessionViewTimingDiagnostics({ fallbackReason: 'implicit_history' });
       this.forgetColdWindow(wirePath);
       this.deleteRetainedColdTurns(wirePath);
       this.deleteColdSnapshotCache(wirePath);
@@ -4376,6 +4522,7 @@ export class TranscriptService {
       const startAt = read.recordStarts[fitted.keepFrom];
       if (startAt === undefined || startAt >= window.start) return window;
       if (startAt > 0 && fitted.records[0]?.record.type !== 'branch.base' && hasImplicitTurnRecords(fitted.records)) {
+        recordSessionViewTimingDiagnostics({ fallbackReason: 'implicit_history' });
         this.forgetColdWindow(wirePath);
         this.deleteRetainedColdTurns(wirePath);
         this.deleteColdSnapshotCache(wirePath);
@@ -4688,15 +4835,20 @@ export class TranscriptService {
         turnHeaders: recovered.headers.map(({ steps: _steps, ...header }) => [header.turnId, { ...header, state: 'running', endedAt: undefined }]),
         canonicalTurns: recovered.headers.map((turn) => turn.turnId) });
     }
-    let yieldedAt = performance.now();
+    const projectionStartedAt = performance.now();
+    let projectionSyncMs = 0;
+    let sliceStartedAt = projectionStartedAt;
+    let yieldedAt = projectionStartedAt;
     const startOrdinal = records[0]?.position.ordinal;
     for (let index = 0; index < records.length; index += 1) {
       if ((index & 7) === 0) {
         signal?.throwIfAborted();
         if (index > 0 && performance.now() - yieldedAt >= WIRE_YIELD_BUDGET_MS) {
+          projectionSyncMs += performance.now() - sliceStartedAt;
           await new Promise<void>((resolve) => { setImmediate(resolve); });
+          sliceStartedAt = performance.now();
+          yieldedAt = sliceStartedAt;
           signal?.throwIfAborted();
-          yieldedAt = performance.now();
         }
       }
       const { record, position } = records[index]!;
@@ -4750,6 +4902,10 @@ export class TranscriptService {
       !settled.items.some((item) => item.kind === 'marker' && item.marker === 'branch.base')
         ? { ...settled, meta: { ...settled.meta, branchStartOrdinal: recovered.branchStartOrdinal } }
         : settled;
+    const projectionEndedAt = performance.now();
+    const projectionWallMs = projectionEndedAt - projectionStartedAt;
+    projectionSyncMs += projectionEndedAt - sliceStartedAt;
+    recordSessionViewTimingDiagnostics({ projectionMs: projectionSyncMs, projectionWallMs });
     if (!sawEntireFile) return { ...snapshot, toolCallCount: undefined, toolCallCountKnown: false, hasMoreOlder: true };
     return { ...snapshot, toolCallCount: undefined, toolCallCountKnown: false, hasMoreOlder: false };
   }
@@ -4889,25 +5045,48 @@ export class TranscriptService {
     let compactLoopBytes = 0;
     let currentTurnLoopBytes = 0;
     let scannedRecords = 0;
+    let tailBytesRead = 0;
     let reverseTurn: string | undefined;
     let skippedUnknownTurn = false;
     let complete = true;
     let boundary = end;
     const startedAt = performance.now();
+    let tailScanSyncMs = 0;
+    let activeSliceStart: number | undefined;
+    const pauseSyncSlice = (now = performance.now()): void => {
+      if (activeSliceStart !== undefined) {
+        tailScanSyncMs += now - activeSliceStart;
+        activeSliceStart = undefined;
+      }
+    };
     let navigationProof: import('../history/historyNavigationProof').HistoryNavigationProof | undefined;
     let witness: WirePrefixWitness | undefined;
-    const finish = () => {
+    const finish = (stopReason: TranscriptTailStopReason) => {
+      const finishedAt = performance.now();
+      pauseSyncSlice(finishedAt);
       if (skippedUnknownTurn) skippedTurnIds.add('*');
       records.reverse();
       spanMarkers.reverse();
       toolTurnIds.reverse();
+      const tailScanWallMs = finishedAt - startedAt;
       this.coldReadRecords += scannedRecords;
       this.coldReadsCompleted++;
-      this.coldReadDurationMs += performance.now() - startedAt;
+      this.coldReadDurationMs += tailScanWallMs;
+      recordSessionViewTimingDiagnostics({
+        tailBytes: tailBytesRead,
+        scannedRecords,
+        tailScanMs: tailScanSyncMs,
+        tailScanWallMs,
+        stopReason,
+        flightRole: 'leader',
+      });
       return { start: boundary, records, complete, skippedTurnIds: [...skippedTurnIds], spanMarkers, toolTurnIds, navigationProof, witness, loopBytes: timelineBytes };
     };
     const opened = await openLogicalWire(wirePath, signal);
-    if (opened === undefined) return { start: end, records, complete: false, skippedTurnIds: [], spanMarkers: [], toolTurnIds: [], loopBytes: 0 };
+    if (opened === undefined) {
+      recordSessionViewTimingDiagnostics({ tailBytes: 0, scannedRecords: 0, tailScanMs: 0, tailScanWallMs: performance.now() - startedAt, stopReason: 'open_unavailable', flightRole: 'leader' });
+      return { start: end, records, complete: false, skippedTurnIds: [], spanMarkers: [], toolTurnIds: [], loopBytes: 0 };
+    }
     try {
       const proofWithPrefix = await historyNavigationProofWithPrefix(wirePath, end, signal, opened);
       navigationProof = proofWithPrefix.proof;
@@ -4943,6 +5122,7 @@ export class TranscriptService {
     let wantedTurns = DEFAULT_TRANSCRIPT_MEMORY_CONFIG.tailTurns;
     let hasUndo = false;
     let hasImplicitTurn = false;
+    let suspectUserAppend = false;
     let yieldedAt = performance.now();
     const floor = Math.max(0, end - COLD_WIRE_WINDOWS_MAX_TOTAL_BYTES);
     const startChunkRead = (pos: number): { start: number; promise: Promise<Uint8Array> } | undefined => {
@@ -4963,6 +5143,8 @@ export class TranscriptService {
         const rawChunk = await promise;
         const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk.buffer, rawChunk.byteOffset, rawChunk.byteLength);
         this.coldReadBytes += chunk.byteLength;
+        tailBytesRead += chunk.byteLength;
+        activeSliceStart = performance.now();
         let lineEnd = chunk.length;
         if (position === end && chunk.at(-1) === 0x0a) lineEnd--;
         while (lineEnd > 0) {
@@ -4994,16 +5176,18 @@ export class TranscriptService {
               complete = false;
               if (reverseTurn !== undefined) skippedTurnIds.add(reverseTurn);
               else skippedUnknownTurn = true;
-              return finish();
+              return finish('incomplete_oversized');
             }
             scannedRecords++;
             records.push({ record: opaque, position: { startByteOffset: boundary, endByteOffset: recordEnd } });
             recordEnd = boundary;
             lineEnd = previous;
             if (performance.now() - yieldedAt >= WIRE_YIELD_BUDGET_MS) {
+              pauseSyncSlice();
               await new Promise<void>(resolve => { setImmediate(resolve); });
               signal.throwIfAborted();
-              yieldedAt = performance.now();
+              activeSliceStart = performance.now();
+              yieldedAt = activeSliceStart;
             }
             continue;
           }
@@ -5041,13 +5225,15 @@ export class TranscriptService {
                 } else {
                   skippedUnknownTurn = true;
                 }
-                if (scannedRecords >= WIRE_COLD_READ_MAX_RECORDS) return finish();
+                if (scannedRecords >= WIRE_COLD_READ_MAX_RECORDS) return finish('max_records');
                 recordEnd = boundary;
                 lineEnd = previous;
                 if ((line.byteLength >= 16_384 || (scannedRecords & 15) === 0) && performance.now() - yieldedAt >= WIRE_YIELD_BUDGET_MS) {
+                  pauseSyncSlice();
                   await new Promise<void>(resolve => { setImmediate(resolve); });
                   signal.throwIfAborted();
-                  yieldedAt = performance.now();
+                  activeSliceStart = performance.now();
+                  yieldedAt = activeSliceStart;
                 }
                 continue;
               }
@@ -5066,13 +5252,15 @@ export class TranscriptService {
                 !line.includes(TOOL_CALL_ID_SNAKE_NEEDLE) &&
                 !line.includes(TOOL_CALLS_NEEDLE)
               ) {
-                if (scannedRecords >= WIRE_COLD_READ_MAX_RECORDS) return finish();
+                if (scannedRecords >= WIRE_COLD_READ_MAX_RECORDS) return finish('max_records');
                 recordEnd = boundary;
                 lineEnd = previous;
                 if ((line.byteLength >= 16_384 || (scannedRecords & 15) === 0) && performance.now() - yieldedAt >= WIRE_YIELD_BUDGET_MS) {
+                  pauseSyncSlice();
                   await new Promise<void>(resolve => { setImmediate(resolve); });
                   signal.throwIfAborted();
-                  yieldedAt = performance.now();
+                  activeSliceStart = performance.now();
+                  yieldedAt = activeSliceStart;
                 }
                 continue;
               }
@@ -5130,14 +5318,20 @@ export class TranscriptService {
             } else {
               records.push({ record, position: { startByteOffset: boundary, endByteOffset: recordEnd } });
             }
-            if (record.type === 'context.undo') hasUndo = true;
+            if (record.type === 'context.undo') {
+              hasUndo = true;
+              if ((record as { replacementPrompt?: unknown }).replacementPrompt !== undefined) hasImplicitTurn = true;
+            }
+            if (record.type === 'turn_begin' || (record.type === 'turn.started' && owningTurn === undefined)) {
+              hasImplicitTurn = true;
+            }
             if (record.type === 'context.append_message') {
               const delivery = (record as { delivery?: unknown }).delivery;
               const message = (record as { message?: { role?: unknown; origin?: { kind?: unknown } } }).message;
               const kind = message?.origin?.kind;
               if (delivery === undefined && message?.role === 'user' &&
                   kind !== 'injection' && kind !== 'agent_message' && kind !== 'task' && kind !== 'branch_fold' && kind !== 'external_record') {
-                hasImplicitTurn = true;
+                suspectUserAppend = true;
               }
             }
             if (record.type === 'turn.prompt' || record.type === 'turn_begin') {
@@ -5148,29 +5342,58 @@ export class TranscriptService {
               currentTurnLoopBytes = 0;
               turns++;
             }
-            if (!hasImplicitTurn && turns >= wantedTurns) {
-              const visible = hasUndo ? (await this.projectColdRecords(agentId, records.toReversed(), false, undefined, undefined, undefined, signal)).items.filter(item => item.kind === 'turn').length : turns;
-              if (visible >= DEFAULT_TRANSCRIPT_MEMORY_CONFIG.tailTurns) return finish();
-              wantedTurns += DEFAULT_TRANSCRIPT_MEMORY_CONFIG.tailTurns - visible;
+            if (!hasImplicitTurn && record.type === 'turn.prompt' && owningTurn !== undefined && turns >= wantedTurns) {
+              const forward = suspectUserAppend ? records.toReversed() : undefined;
+              if (forward !== undefined && hasImplicitTurnRecords(forward)) hasImplicitTurn = true;
+              if (!hasImplicitTurn) {
+                suspectUserAppend = false;
+                let visible = turns;
+                if (hasUndo) {
+                  pauseSyncSlice();
+                  visible = (await this.projectColdRecords(agentId, forward ?? records.toReversed(), false, undefined, undefined, undefined, signal)).items.filter(item => item.kind === 'turn').length;
+                  activeSliceStart = performance.now();
+                  yieldedAt = activeSliceStart;
+                }
+                if (visible >= DEFAULT_TRANSCRIPT_MEMORY_CONFIG.tailTurns) return finish('tail_turns');
+                wantedTurns += DEFAULT_TRANSCRIPT_MEMORY_CONFIG.tailTurns - visible;
+              }
             }
-            if (scannedRecords >= WIRE_COLD_READ_MAX_RECORDS || record.type === 'branch.base' || (!hasImplicitTurn && record.type === 'context.clear')) return finish();
+            if (scannedRecords >= WIRE_COLD_READ_MAX_RECORDS || record.type === 'branch.base') {
+              return finish(scannedRecords >= WIRE_COLD_READ_MAX_RECORDS ? 'max_records' : 'branch_base');
+            }
+            if (!hasImplicitTurn && record.type === 'context.clear') {
+              if (suspectUserAppend && hasImplicitTurnRecords(records.toReversed())) {
+                hasImplicitTurn = true;
+              } else {
+                suspectUserAppend = false;
+                return finish('context_clear');
+              }
+            }
           }
           recordEnd = boundary;
           lineEnd = previous;
           if (performance.now() - yieldedAt >= WIRE_YIELD_BUDGET_MS) {
+            pauseSyncSlice();
             await new Promise<void>(resolve => { setImmediate(resolve); });
             signal.throwIfAborted();
-            yieldedAt = performance.now();
+            activeSliceStart = performance.now();
+            yieldedAt = activeSliceStart;
           }
         }
+        pauseSyncSlice();
         position = start;
         if (pendingRead === undefined) pendingRead = startChunkRead(position);
       }
+      const hitOversizedAtStart = oversizedLine;
       if (suffix.length > 0 || oversizedLine) {
         boundary = recordEnd;
         complete = false;
       }
-      return finish();
+      return finish(scannedRecords >= WIRE_COLD_READ_MAX_RECORDS
+        ? 'max_records'
+        : hitOversizedAtStart
+          ? 'incomplete_oversized'
+          : floor === 0 && boundary === 0 ? 'eof' : 'window_floor');
     } finally {
       if (pendingRead !== undefined) await pendingRead.promise.catch(() => undefined);
       opened.close();
@@ -6881,7 +7104,12 @@ export class TranscriptService {
     if (verified && preserveOpenTurnIds === undefined && startCompaction === undefined) {
       const cached = this.coldSnapshotCache.get(wirePath);
       if (cached !== undefined && !cached.pageOnly) {
-        if (cached.fingerprint === cacheFingerprint && cached.expiresAt > Date.now()) return cached.snapshot;
+        if (cached.fingerprint === cacheFingerprint && cached.expiresAt > Date.now()) {
+          if (snapshotSessionViewTimingDiagnostics().stopReason === undefined) {
+            recordSessionViewTimingDiagnostics({ stopReason: 'cache_hit' });
+          }
+          return cached.snapshot;
+        }
         this.deleteColdSnapshotCache(wirePath);
       }
     }
@@ -6911,21 +7139,42 @@ export class TranscriptService {
     let complete: boolean;
     let readResult!: WireRecordsStreamResult;
     const initState = { onlyInit: checkpoint === undefined && !bounded, sawMetadata: false };
+    let projectionSyncMs = 0;
+    const projectionWallStartedAt = performance.now();
+    let replayBytesTotal = 0;
+    let replayRecordsTotal = 0;
+    let replayDiagnosticsRecorded = false;
+    const flushReplayDiagnostics = (): void => {
+      if (replayDiagnosticsRecorded) return;
+      replayDiagnosticsRecorded = true;
+      recordSessionViewTimingDiagnostics({
+        replayBytes: replayBytesTotal,
+        scannedRecords: replayRecordsTotal,
+        projectionMs: projectionSyncMs,
+        projectionWallMs: performance.now() - projectionWallStartedAt,
+      });
+    };
     const onColdRecord: NonNullable<WireRecordsStreamOptions['onRecord']> = (record, span) => {
-      if (record === null || typeof record !== 'object' || typeof record.type !== 'string') throw new Error('wire.jsonl: invalid record');
-      if (initState.onlyInit) {
-        if (isWireInitOnlyRecord(record, span.ordinal)) {
-          if (span.ordinal === 0) initState.sawMetadata = true;
-        } else {
-          initState.onlyInit = false;
+      const started = performance.now();
+      try {
+        if (record === null || typeof record !== 'object' || typeof record.type !== 'string') throw new Error('wire.jsonl: invalid record');
+        if (initState.onlyInit) {
+          if (isWireInitOnlyRecord(record, span.ordinal)) {
+            if (span.ordinal === 0) initState.sawMetadata = true;
+          } else {
+            initState.onlyInit = false;
+          }
         }
+        return reducer.apply(adapter.add(record));
+      } finally {
+        projectionSyncMs += performance.now() - started;
       }
-      return reducer.apply(adapter.add(record));
     };
     const readLimits = limits ?? this.coldReadLimits;
     const startedAt = Date.now();
     try {
       let nextByteOffset = checkpoint?.nextByteOffset ?? 0;
+      recordSessionViewTimingDiagnostics({ replayStartOffset: nextByteOffset });
       let recordCount = 0;
       let bytesRead = 0;
       let oversizedRecord = false;
@@ -6947,6 +7196,8 @@ export class TranscriptService {
         });
         bytesRead += read.bytesRead;
         recordCount += read.recordCount;
+        replayBytesTotal = bytesRead;
+        replayRecordsTotal = recordCount;
         readResult = { ...read, bytesRead, recordCount };
         if (bounded || read.complete || read.incompleteReason === 'partial_tail') break;
         const progressed = read.nextByteOffset > nextByteOffset;
@@ -6972,6 +7223,7 @@ export class TranscriptService {
       if (!read.complete && read.incompleteReason !== 'partial_tail') this.coldReadsFenced += 1;
       complete = read.complete;
     } catch (error) {
+      flushReplayDiagnostics();
       if (signal.aborted) {
         throw signal.reason ?? new DOMException('The cold transcript read was aborted', 'AbortError');
       }
@@ -7058,9 +7310,12 @@ export class TranscriptService {
         startCompaction,
         this.liveCompactionPreservation(sessionId, agentId),
       );
+      const finishStartedAt = performance.now();
       reducer.apply(adapter.finish(preservedTurnIds.size > 0 ? preservedTurnIds : undefined, activeCompaction));
       for (const turn of preservedTurns) transcript.apply(snapshotTurnOps(turn));
       const snapshot = settleClosedColdPrompts(transcript.snapshot(), preserveOpenTurnIds !== undefined);
+      projectionSyncMs += performance.now() - finishStartedAt;
+      flushReplayDiagnostics();
       const stillVerified = verified && (sealed
         ? await this.hasVerifiedWireReceipt(wirePath, info!, signal)
         : await this.hasVerifiedLiveEpoch(sessionId, agentId));
@@ -7084,6 +7339,7 @@ export class TranscriptService {
       }
       return result;
     } catch (error) {
+      flushReplayDiagnostics();
       if (signal.aborted) throw signal.reason ?? new DOMException('The cold transcript read was aborted', 'AbortError');
       this.logTranscriptFailure(sessionId, agentId, error);
       throw error;
