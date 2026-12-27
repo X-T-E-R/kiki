@@ -326,6 +326,7 @@ function createService(
     readonly realTokenCounting?: boolean;
     readonly realToolSelect?: boolean;
     readonly toolSelect?: Partial<IAgentToolSelectService>;
+    readonly enabledFlags?: ReadonlySet<string>;
   } = {},
 ) {
   const ix = disposables.add(new TestInstantiationService());
@@ -596,6 +597,10 @@ function createService(
     });
     ix.set(IAgentToolSelectService, new SyncDescriptor(AgentToolSelectService));
   } else {
+    if (options.enabledFlags !== undefined) {
+      const enabledFlags = options.enabledFlags;
+      ix.stub(IFlagService, { enabled: (id: string) => enabledFlags.has(id) });
+    }
     ix.stub(IAgentToolExecutorService, { registerToolCallGuard: () => toDisposable(() => {}) });
   }
   ix.set(IAgentToolPolicyService, new SyncDescriptor(AgentToolPolicyService));
@@ -4488,10 +4493,10 @@ describe('AgentLLMRequesterService combined recovery projections', () => {
 
     expect(calls.value).toBe(4);
     expect(policies).toEqual([
-      { audio: 'omit_unsupported' },
-      { audio: 'omit_unsupported', structure: 'strict' },
-      { audio: 'omit_unsupported', structure: 'strict', media: expect.objectContaining({ degrade: true }) },
-      { audio: 'omit_unsupported', structure: 'strict', media: { strip: expect.anything() } },
+      { audio: 'omit_unsupported', video: 'unsupported' },
+      { audio: 'omit_unsupported', video: 'unsupported', structure: 'strict' },
+      { audio: 'omit_unsupported', video: 'unsupported', structure: 'strict', media: expect.objectContaining({ degrade: true }) },
+      { audio: 'omit_unsupported', video: 'unsupported', structure: 'strict', media: { strip: expect.anything() } },
     ]);
     await dispatcher.flush();
     expect(
@@ -4528,10 +4533,126 @@ describe('AgentLLMRequesterService combined recovery projections', () => {
 
     expect(calls.value).toBe(3);
     expect(policies).toEqual([
-      { audio: 'omit_unsupported' },
-      { audio: 'omit_unsupported', media: expect.objectContaining({ degrade: true }) },
-      { audio: 'omit_unsupported', structure: 'strict', media: expect.objectContaining({ degrade: true }) },
+      { audio: 'omit_unsupported', video: 'unsupported' },
+      { audio: 'omit_unsupported', video: 'unsupported', media: expect.objectContaining({ degrade: true }) },
+      { audio: 'omit_unsupported', video: 'unsupported', structure: 'strict', media: expect.objectContaining({ degrade: true }) },
     ]);
+  });
+
+  it('passes video: unsupported to projector when video_in is false and keeps supported audio from being evicted', async () => {
+    const nineMiB = 9 * 1024 * 1024;
+    const contextMessages: ContextMessage[] = [
+      {
+        role: 'user',
+        origin: { kind: 'user' },
+        source: { turnId: 1 },
+        toolCalls: [],
+        content: [{ type: 'text', text: 'check audio then mcp video' }],
+      },
+      {
+        role: 'assistant',
+        source: { turnId: 1 },
+        content: [],
+        toolCalls: [{ id: 'c1', type: 'function', name: 'ReadMediaFile', arguments: '{}' }],
+      },
+      {
+        role: 'tool',
+        toolCallId: 'c1',
+        toolCalls: [],
+        source: { turnId: 1 },
+        content: [
+          { type: 'text', text: '<audio path="/tmp/a.wav">' },
+          { type: 'audio_url', audioUrl: { url: 'blobref:wav-9m', size: nineMiB } },
+          { type: 'text', text: '</audio>' },
+        ],
+      },
+      {
+        role: 'assistant',
+        source: { turnId: 1 },
+        content: [],
+        toolCalls: [{ id: 'c2', type: 'function', name: 'mcp_video', arguments: '{}' }],
+      },
+      {
+        role: 'tool',
+        toolCallId: 'c2',
+        toolCalls: [],
+        source: { turnId: 1 },
+        content: [
+          { type: 'text', text: '<video path="/tmp/v.mp4">' },
+          { type: 'video_url', videoUrl: { url: 'kimi-file://v-9m', size: nineMiB } },
+          { type: 'text', text: '</video>' },
+        ],
+      },
+      {
+        role: 'assistant',
+        source: { turnId: 1 },
+        content: [],
+        toolCalls: [],
+        partial: true,
+      },
+    ];
+
+    const recordedNoVideo: (ProjectionPolicy | undefined)[] = [];
+    const callsNoVideo = { value: 0 };
+    const { service: policyServiceNoVideo } = createService(
+      createRequester(callsNoVideo, null, [], undefined, {
+        capabilities: { ...capabilities, audio_in: true, video_in: false },
+      }),
+      createPolicyRecordingProjector({ policies: recordedNoVideo }),
+      { contextMessages },
+    );
+    await policyServiceNoVideo.request({ source: { type: 'turn', turnId: 1, step: 3 } });
+    expect(recordedNoVideo).toEqual([{ video: 'unsupported' }]);
+
+    const recordedWithVideo: (ProjectionPolicy | undefined)[] = [];
+    const callsWithVideo = { value: 0 };
+    const { service: policyServiceWithVideo } = createService(
+      createRequester(callsWithVideo, null, [], undefined, {
+        capabilities: { ...capabilities, audio_in: true, video_in: true },
+      }),
+      createPolicyRecordingProjector({ policies: recordedWithVideo }),
+      { contextMessages },
+    );
+    await policyServiceWithVideo.request({ source: { type: 'turn', turnId: 1, step: 3 } });
+    expect(recordedWithVideo).toEqual([undefined]);
+
+    const capturedNoVideo: ModelRequestInput[] = [];
+    const realCallsNoVideo = { value: 0 };
+    const { service: realNoVideo } = createService(
+      createRequester(realCallsNoVideo, null, [], capturedNoVideo, {
+        capabilities: { ...capabilities, audio_in: true, video_in: false },
+      }),
+      undefined,
+      {
+        contextMessages,
+        enabledFlags: new Set(['degrade_stale_heavy_media']),
+      },
+    );
+    await realNoVideo.request({ source: { type: 'turn', turnId: 1, step: 3 } });
+    const firstNoVideoTool = capturedNoVideo[0]!.messages.find((message) => message.role === 'tool');
+    expect(firstNoVideoTool?.content[1]).toEqual({
+      type: 'audio_url',
+      audioUrl: { url: 'blobref:wav-9m', size: nineMiB },
+    });
+
+    const capturedBoth: ModelRequestInput[] = [];
+    const realCallsBoth = { value: 0 };
+    const { service: realBoth } = createService(
+      createRequester(realCallsBoth, null, [], capturedBoth, {
+        capabilities: { ...capabilities, audio_in: true, video_in: true },
+      }),
+      undefined,
+      {
+        contextMessages,
+        enabledFlags: new Set(['degrade_stale_heavy_media']),
+      },
+    );
+    await realBoth.request({ source: { type: 'turn', turnId: 1, step: 3 } });
+    const firstBothTool = capturedBoth[0]!.messages.find((message) => message.role === 'tool');
+    expect(firstBothTool?.content[1]).toEqual({
+      type: 'text',
+      text: '[audio omitted from an earlier step in this turn to stay within the request media size budget (path: /tmp/a.wav); avoid repeatedly re-reading multiple large files in a loop]',
+    });
   });
 });
 

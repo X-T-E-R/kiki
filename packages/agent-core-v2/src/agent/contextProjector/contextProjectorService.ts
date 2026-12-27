@@ -20,10 +20,12 @@ import {
   MEDIA_DEGRADE_KEEP_RECENT,
   captureMediaStripSnapshot,
   collectCurrentTurnMediaParts,
+  collectCurrentTurnMediaSets,
   degradeOlderAudioVideoParts,
   degradeOlderMediaParts,
   omitUnsupportedAudio,
   stripMediaPartsBySnapshot,
+  type HeavyMediaKind,
 } from './mediaProjection';
 import {
   project,
@@ -64,8 +66,17 @@ export class AgentContextProjectorService implements IAgentContextProjectorServi
     currentTurnId?: number,
   ): readonly Message[] {
     const media = policy.media;
+    const degradeStaleHeavyMedia =
+      media === undefined &&
+      (policy.staleHeavyMedia === 'degrade' ||
+        this.flags?.current?.enabled('degrade_stale_heavy_media') === true);
     let protectedParts: ReadonlySet<ContentPart> | undefined;
-    if (media !== undefined || policy.staleHeavyMedia === 'degrade' || this.flags?.current?.enabled('degrade_stale_heavy_media') === true) {
+    let currentTurnHeavyParts: ReadonlySet<ContentPart> | undefined;
+    if (degradeStaleHeavyMedia) {
+      const sets = collectCurrentTurnMediaSets(messages, currentTurnId);
+      protectedParts = sets.protectedParts;
+      currentTurnHeavyParts = sets.earlierHeavyParts;
+    } else if (media !== undefined) {
       protectedParts = collectCurrentTurnMediaParts(messages, currentTurnId);
     }
     let projected = this.projectWithTrace(messages, policy, currentTurnId);
@@ -73,11 +84,11 @@ export class AgentContextProjectorService implements IAgentContextProjectorServi
       projected = degradeOlderMediaParts(projected, MEDIA_DEGRADE_KEEP_RECENT, undefined, protectedParts);
     } else if (media !== undefined) {
       projected = stripMediaPartsBySnapshot(projected, media.strip, protectedParts);
-    } else if (
-      policy.staleHeavyMedia === 'degrade' ||
-      this.flags?.current?.enabled('degrade_stale_heavy_media') === true
-    ) {
-      projected = degradeOlderAudioVideoParts(projected, MEDIA_DEGRADE_KEEP_RECENT, protectedParts);
+    } else if (degradeStaleHeavyMedia) {
+      projected = degradeOlderAudioVideoParts(projected, MEDIA_DEGRADE_KEEP_RECENT, protectedParts, {
+        currentTurnParts: currentTurnHeavyParts,
+        excludedMediaTypes: unsupportedHeavyMediaTypes(policy),
+      });
     }
     if (policy.audio === 'omit_unsupported') projected = omitUnsupportedAudio(projected);
     return projected;
@@ -168,6 +179,13 @@ export class AgentContextProjectorService implements IAgentContextProjectorServi
       vacuous_dropped: vacuousDropped,
     });
   }
+}
+
+function unsupportedHeavyMediaTypes(policy: ProjectionPolicy): ReadonlySet<HeavyMediaKind> | undefined {
+  const excluded: HeavyMediaKind[] = [];
+  if (policy.audio === 'omit_unsupported') excluded.push('audio_url');
+  if (policy.video === 'unsupported') excluded.push('video_url');
+  return excluded.length > 0 ? new Set(excluded) : undefined;
 }
 
 registerScopedService(

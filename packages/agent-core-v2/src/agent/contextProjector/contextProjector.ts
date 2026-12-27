@@ -16,6 +16,7 @@ export interface ProjectionPolicy {
     | { readonly strip: MediaStripSnapshot };
   readonly staleHeavyMedia?: 'degrade';
   readonly audio?: 'omit_unsupported';
+  readonly video?: 'unsupported';
   readonly toolResultAppendix?: 'host_auto_injections' | 'trailing_user_text';
   readonly toolResultAppendixHistory?: {
     readonly canonical: readonly ContextMessage[];

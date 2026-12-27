@@ -91,7 +91,7 @@ const AUDIO_TOKENS_PER_KIB = 8;
 const VIDEO_TOKENS_PER_KIB = 2;
 const DATA_URL_PREFIX = /^data:([^;,]*)(;base64)?,/;
 
-function mediaByteLength(part: { readonly url: string; readonly size?: number; readonly attachment?: { readonly size: number } }): number | undefined {
+export function mediaByteLength(part: { readonly url: string; readonly size?: number; readonly attachment?: { readonly size: number } }): number | undefined {
   if (typeof part.size === 'number' && Number.isFinite(part.size) && part.size > 0) return part.size;
   if (part.attachment !== undefined && Number.isFinite(part.attachment.size) && part.attachment.size > 0) return part.attachment.size;
   const match = DATA_URL_PREFIX.exec(part.url);

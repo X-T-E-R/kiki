@@ -894,6 +894,7 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
             ? { media: { degrade: true } }
             : undefined;
     if (request.model.capabilities.audio_in !== true) policy = { ...policy, audio: 'omit_unsupported' };
+    if (!request.model.capabilities.video_in) policy = { ...policy, video: 'unsupported' };
     const currentTurnId = source?.type === 'turn' ? source.turnId : undefined;
     const captureMediaStripPolicy = () => captureMediaStripSnapshot(shaped, currentTurnId);
     let attemptObservedOutput = false;

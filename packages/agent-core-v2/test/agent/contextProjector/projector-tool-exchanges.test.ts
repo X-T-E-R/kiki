@@ -5,10 +5,17 @@ import { DisposableStore } from '#/_base/di/lifecycle';
 import { TestInstantiationService } from '#/_base/di/test';
 import { ILogService, type ILogger } from '#/_base/log/log';
 import { buildContextCompactionShape } from '#/agent/contextMemory/compactionHandoff';
+import { foldAppendMessage, foldLoopEvent } from '#/agent/contextMemory/loopEventFold';
 import type { ContextMessage } from '#/agent/contextMemory/types';
 import { IAgentContextProjectorService } from '#/agent/contextProjector/contextProjector';
 import { AgentContextProjectorService } from '#/agent/contextProjector/contextProjectorService';
-import { degradeOlderAudioVideoParts } from '#/agent/contextProjector/mediaProjection';
+import {
+  CURRENT_TURN_HEAVY_MEDIA_BYTE_BUDGET,
+  MEDIA_STRIPPED_PLACEHOLDERS,
+  captureMediaStripSnapshot,
+  collectCurrentTurnMediaParts,
+  degradeOlderAudioVideoParts,
+} from '#/agent/contextProjector/mediaProjection';
 import { IFlagService } from '#/app/flag/flag';
 import { IAgentScopeContext, makeAgentScopeContext } from '#/agent/scopeContext/scopeContext';
 import { IAgentStateService } from '#/agent/state/agentState';
@@ -1890,6 +1897,513 @@ describe('projector tool-exchange normalization', () => {
         type: 'text',
         text: '[audio omitted from older turn to save bandwidth (path: /tmp/voice-2.wav); call ReadMediaFile again if you need to re-inspect it]',
       });
+    });
+
+    function createHeavyMediaProjectorService(): IAgentContextProjectorService {
+      const ix = disposables.add(new TestInstantiationService());
+      ix.stub(ILogService, createCapturingLog([]));
+      ix.stub(ITelemetryService, recordingTelemetry([]));
+      ix.set(IAgentStateService, new AgentStateService());
+      ix.stub(IFlagService, { enabled: (id: string) => id === 'degrade_stale_heavy_media' } as never);
+      ix.set(IAgentContextProjectorService, new SyncDescriptor(AgentContextProjectorService));
+      return ix.get(IAgentContextProjectorService);
+    }
+
+    function audioReadResult(
+      path: string,
+      url: string,
+      size?: number,
+    ): readonly Message['content'][number][] {
+      return [
+        { type: 'text', text: `<audio path="${path}">` },
+        { type: 'audio_url', audioUrl: size === undefined ? { url } : { url, size } },
+        { type: 'text', text: '</audio>' },
+      ];
+    }
+
+    function videoReadResult(
+      path: string,
+      url: string,
+      size?: number,
+    ): readonly Message['content'][number][] {
+      return [
+        { type: 'text', text: `<video path="${path}">` },
+        { type: 'video_url', videoUrl: size === undefined ? { url } : { url, size } },
+        { type: 'text', text: '</video>' },
+      ];
+    }
+
+    function foldToolMediaStep(
+      state: readonly ContextMessage[],
+      turnId: number,
+      step: number,
+      toolCallId: string,
+      output: readonly Message['content'][number][],
+    ): readonly ContextMessage[] {
+      const stepUuid = `t${turnId}-s${step}`;
+      let next = foldLoopEvent(state, {
+        type: 'step.begin',
+        uuid: stepUuid,
+        turnId: String(turnId),
+        step,
+      });
+      next = foldLoopEvent(next, {
+        type: 'tool.call',
+        stepUuid,
+        turnId: String(turnId),
+        step,
+        toolCallId,
+        name: 'ReadMediaFile',
+        args: {},
+      });
+      next = foldLoopEvent(next, {
+        type: 'tool.result',
+        toolCallId,
+        result: { output },
+      });
+      return foldLoopEvent(next, {
+        type: 'step.end',
+        uuid: stepUuid,
+        turnId: String(turnId),
+        step,
+        finishReason: 'tool_calls',
+      });
+    }
+
+    it('protects the latest tool batch when step.begin appends a trailing partial assistant', () => {
+      const service = createHeavyMediaProjectorService();
+      let history: readonly ContextMessage[] = [];
+      history = foldAppendMessage(history, {
+        role: 'user',
+        origin: { kind: 'user' },
+        source: { turnId: 1 },
+        toolCalls: [],
+        content: [{ type: 'text', text: 'compare the wav files' }],
+      });
+      history = foldToolMediaStep(history, 1, 1, 'c1', audioReadResult('/tmp/a.wav', 'blobref:wav-a', 119_708));
+      history = foldToolMediaStep(history, 1, 2, 'c2', audioReadResult('/tmp/b.wav', 'blobref:wav-b', 3_648_078));
+      history = foldLoopEvent(history, { type: 'step.begin', uuid: 't1-s3', turnId: '1', step: 3 });
+
+      expect(history.at(-1)?.partial).toBe(true);
+
+      const protectedParts = collectCurrentTurnMediaParts(history, 1);
+      const protectedUrls = [...protectedParts]
+        .filter((part) => part.type === 'audio_url')
+        .map((part) => part.audioUrl.url);
+      expect(protectedUrls).toEqual(['blobref:wav-b']);
+
+      const snapshot = captureMediaStripSnapshot(history, 1);
+      expect(snapshot.partCount).toBe(1);
+
+      const stripped = service.project(history, { media: { strip: snapshot } }, 1);
+      const survivingUrls = stripped
+        .flatMap((message) => message.content)
+        .filter((part) => part.type === 'audio_url')
+        .map((part) => part.audioUrl.url);
+      expect(survivingUrls).toEqual(['blobref:wav-b']);
+
+      const historyWithUntaggedPartial: readonly ContextMessage[] = [
+        ...history.slice(0, -1),
+        { role: 'assistant', content: [], toolCalls: [], partial: true },
+      ];
+      expect(captureMediaStripSnapshot(historyWithUntaggedPartial).partCount).toBe(1);
+      const protectedWithoutTurnId = collectCurrentTurnMediaParts(historyWithUntaggedPartial);
+      expect(
+        [...protectedWithoutTurnId]
+          .filter((part) => part.type === 'audio_url')
+          .map((part) => part.audioUrl.url),
+      ).toEqual(['blobref:wav-b']);
+    });
+
+    it('keeps 3 to 4 same-turn WAV reads intact within the 16 MiB budget despite trailing partial assistant', () => {
+      const service = createHeavyMediaProjectorService();
+      let history: readonly ContextMessage[] = [];
+      history = foldAppendMessage(history, {
+        role: 'user',
+        origin: { kind: 'user' },
+        source: { turnId: 1 },
+        toolCalls: [],
+        content: [{ type: 'text', text: 'compare these wav files' }],
+      });
+      history = foldToolMediaStep(history, 1, 1, 'c1', audioReadResult('/tmp/take1.wav', 'blobref:wav-1', 119_708));
+      history = foldToolMediaStep(history, 1, 2, 'c2', audioReadResult('/tmp/take2.wav', 'blobref:wav-2', 3_648_078));
+      history = foldToolMediaStep(history, 1, 3, 'c3', audioReadResult('/tmp/take3.wav', 'blobref:wav-3', 1_408_078));
+
+      const afterThree = foldLoopEvent(history, { type: 'step.begin', uuid: 't1-s4', turnId: '1', step: 4 });
+      const projectedThree = service.project(afterThree, {}, 1);
+      const survivingThree = projectedThree
+        .flatMap((message) => message.content)
+        .filter((part) => part.type === 'audio_url')
+        .map((part) => part.audioUrl.url);
+      expect(survivingThree).toEqual(['blobref:wav-1', 'blobref:wav-2', 'blobref:wav-3']);
+
+      history = foldToolMediaStep(history, 1, 4, 'c4', audioReadResult('/tmp/take4.wav', 'blobref:wav-4', 2_000_000));
+      const afterFour = foldLoopEvent(history, { type: 'step.begin', uuid: 't1-s5', turnId: '1', step: 5 });
+      const projectedFour = service.project(afterFour);
+      const survivingFour = projectedFour
+        .flatMap((message) => message.content)
+        .filter((part) => part.type === 'audio_url')
+        .map((part) => part.audioUrl.url);
+      expect(survivingFour).toEqual(['blobref:wav-1', 'blobref:wav-2', 'blobref:wav-3', 'blobref:wav-4']);
+      expect(CURRENT_TURN_HEAVY_MEDIA_BYTE_BUDGET).toBe(16 * 1024 * 1024);
+    });
+
+    it('degrades over-budget earlier same-turn large media with current_turn_budget while retaining within-budget small audio', () => {
+      const service = createHeavyMediaProjectorService();
+      const tenMiB = 10 * 1024 * 1024;
+      let history: readonly ContextMessage[] = [];
+      history = foldAppendMessage(history, {
+        role: 'user',
+        origin: { kind: 'user' },
+        source: { turnId: 1 },
+        toolCalls: [],
+        content: [{ type: 'text', text: 'inspect audio and large videos' }],
+      });
+      history = foldToolMediaStep(history, 1, 1, 'c1', audioReadResult('/tmp/small.wav', 'blobref:small-wav', 119_708));
+      history = foldToolMediaStep(history, 1, 2, 'c2', videoReadResult('/tmp/large-1.mp4', 'blobref:large-1', tenMiB));
+      history = foldToolMediaStep(history, 1, 3, 'c3', videoReadResult('/tmp/large-2.mp4', 'blobref:large-2', tenMiB));
+      history = foldLoopEvent(history, { type: 'step.begin', uuid: 't1-s4', turnId: '1', step: 4 });
+
+      const projected = service.project(history, {}, 1);
+      const toolMessages = projected.filter((message) => message.role === 'tool');
+      expect(toolMessages).toHaveLength(3);
+
+      expect(toolMessages[0]!.content[1]).toEqual({
+        type: 'audio_url',
+        audioUrl: { url: 'blobref:small-wav', size: 119_708 },
+      });
+      expect(toolMessages[1]!.content[1]).toEqual({
+        type: 'text',
+        text: '[video omitted from an earlier step in this turn to stay within the request media size budget (path: /tmp/large-1.mp4); avoid repeatedly re-reading multiple large files in a loop]',
+      });
+      expect((toolMessages[1]!.content[1] as { text: string }).text).not.toContain('older turn');
+      expect(toolMessages[2]!.content[1]).toEqual({
+        type: 'video_url',
+        videoUrl: { url: 'blobref:large-2', size: tenMiB },
+      });
+
+      let unknownSizeHistory: readonly ContextMessage[] = [];
+      unknownSizeHistory = foldAppendMessage(unknownSizeHistory, {
+        role: 'user',
+        origin: { kind: 'user' },
+        source: { turnId: 1 },
+        toolCalls: [],
+        content: [{ type: 'text', text: 'compare remote audio' }],
+      });
+      unknownSizeHistory = foldToolMediaStep(unknownSizeHistory, 1, 1, 'u1', audioReadResult('/tmp/u1.wav', 'https://cdn.example.test/u1.wav'));
+      unknownSizeHistory = foldToolMediaStep(unknownSizeHistory, 1, 2, 'u2', audioReadResult('/tmp/u2.wav', 'https://cdn.example.test/u2.wav'));
+      unknownSizeHistory = foldToolMediaStep(unknownSizeHistory, 1, 3, 'u3', audioReadResult('/tmp/u3.wav', 'https://cdn.example.test/u3.wav'));
+      unknownSizeHistory = foldToolMediaStep(unknownSizeHistory, 1, 4, 'u4', audioReadResult('/tmp/u4.wav', 'https://cdn.example.test/u4.wav'));
+      unknownSizeHistory = foldLoopEvent(unknownSizeHistory, { type: 'step.begin', uuid: 't1-s5', turnId: '1', step: 5 });
+
+      const projectedUnknown = service.project(unknownSizeHistory, {}, 1);
+      const unknownTools = projectedUnknown.filter((message) => message.role === 'tool');
+      expect(unknownTools[0]!.content[1]).toEqual({
+        type: 'text',
+        text: '[audio omitted from an earlier step in this turn to stay within the request media size budget (path: /tmp/u1.wav); avoid repeatedly re-reading multiple large files in a loop]',
+      });
+      expect(unknownTools[1]!.content[1]?.type).toBe('audio_url');
+      expect(unknownTools[2]!.content[1]?.type).toBe('audio_url');
+      expect(unknownTools[3]!.content[1]?.type).toBe('audio_url');
+    });
+
+    it('deduplicates older copies of the same URL with duplicate placeholder without evicting distinct files', () => {
+      const msgB: Message = {
+        role: 'tool',
+        toolCallId: 'c1',
+        toolCalls: [],
+        content: [...audioReadResult('/tmp/b.wav', 'blobref:wav-b', 1_000)],
+      };
+      const msgA1: Message = {
+        role: 'tool',
+        toolCallId: 'c2',
+        toolCalls: [],
+        content: [...audioReadResult('/tmp/a.wav', 'blobref:wav-a', 1_000)],
+      };
+      const msgA2: Message = {
+        role: 'tool',
+        toolCallId: 'c3',
+        toolCalls: [],
+        content: [...audioReadResult('/tmp/a.wav', 'blobref:wav-a', 1_000)],
+      };
+
+      const dedupedBAA = degradeOlderAudioVideoParts([msgB, msgA1, msgA2], 2);
+      expect(dedupedBAA[0]).toBe(msgB);
+      expect(dedupedBAA[1]).not.toBe(msgA1);
+      expect(dedupedBAA[1]!.content[1]).toEqual({
+        type: 'text',
+        text: '[audio omitted: duplicate of another copy already in context (path: /tmp/a.wav); refer to the retained copy instead of calling ReadMediaFile again]',
+      });
+      expect((dedupedBAA[1]!.content[1] as { text: string }).text).not.toContain('older turn');
+      expect((dedupedBAA[1]!.content[1] as { text: string }).text).not.toContain('newer copy');
+      expect(dedupedBAA[2]).toBe(msgA2);
+
+      const service = createHeavyMediaProjectorService();
+      let history: readonly ContextMessage[] = [];
+      history = foldAppendMessage(history, {
+        role: 'user',
+        origin: { kind: 'user' },
+        source: { turnId: 1 },
+        toolCalls: [],
+        content: [{ type: 'text', text: 'check a, b, then a again' }],
+      });
+      history = foldToolMediaStep(history, 1, 1, 'c1', audioReadResult('/tmp/a.wav', 'blobref:wav-a', 119_708));
+      history = foldToolMediaStep(history, 1, 2, 'c2', audioReadResult('/tmp/b.wav', 'blobref:wav-b', 3_648_078));
+      history = foldToolMediaStep(history, 1, 3, 'c3', audioReadResult('/tmp/a.wav', 'blobref:wav-a', 119_708));
+      history = foldLoopEvent(history, { type: 'step.begin', uuid: 't1-s4', turnId: '1', step: 4 });
+
+      const projected = service.project(history, {}, 1);
+      const tools = projected.filter((message) => message.role === 'tool');
+      expect(tools[0]!.content[1]).toEqual({
+        type: 'text',
+        text: '[audio omitted: duplicate of another copy already in context (path: /tmp/a.wav); refer to the retained copy instead of calling ReadMediaFile again]',
+      });
+      expect(tools[1]!.content[1]).toEqual({
+        type: 'audio_url',
+        audioUrl: { url: 'blobref:wav-b', size: 3_648_078 },
+      });
+      expect(tools[2]!.content[1]).toEqual({
+        type: 'audio_url',
+        audioUrl: { url: 'blobref:wav-a', size: 119_708 },
+      });
+    });
+
+    it('accounts for earlier protected user media in the 16 MiB budget and exact boundary', () => {
+      const service = createHeavyMediaProjectorService();
+      const mib = 1024 * 1024;
+      let overBudgetHistory: readonly ContextMessage[] = [];
+      overBudgetHistory = foldAppendMessage(overBudgetHistory, {
+        role: 'user',
+        origin: { kind: 'user' },
+        source: { turnId: 1 },
+        toolCalls: [],
+        content: [
+          { type: 'text', text: 'compare attached audio with tool reads' },
+          { type: 'audio_url', audioUrl: { url: 'blobref:user-u', size: 8 * mib } },
+        ],
+      });
+      overBudgetHistory = foldToolMediaStep(overBudgetHistory, 1, 1, 'c1', audioReadResult('/tmp/a.wav', 'blobref:tool-a', 8 * mib));
+      overBudgetHistory = foldToolMediaStep(overBudgetHistory, 1, 2, 'c2', audioReadResult('/tmp/b.wav', 'blobref:tool-b', 1 * mib));
+      overBudgetHistory = foldLoopEvent(overBudgetHistory, { type: 'step.begin', uuid: 't1-s3', turnId: '1', step: 3 });
+
+      const projected = service.project(overBudgetHistory, {}, 1);
+      const survivingUrls = projected
+        .flatMap((message) => message.content)
+        .filter((part) => part.type === 'audio_url')
+        .map((part) => part.audioUrl.url);
+      expect(survivingUrls).toEqual(['blobref:user-u', 'blobref:tool-b']);
+
+      const firstTool = projected.find((message) => message.role === 'tool');
+      expect(firstTool?.content[1]).toEqual({
+        type: 'text',
+        text: '[audio omitted from an earlier step in this turn to stay within the request media size budget (path: /tmp/a.wav); avoid repeatedly re-reading multiple large files in a loop]',
+      });
+
+      const snapshot = captureMediaStripSnapshot(overBudgetHistory, 1);
+      expect(snapshot.partCount).toBe(1);
+      const stripped = service.project(overBudgetHistory, { media: { strip: snapshot } }, 1);
+      expect(
+        stripped
+          .flatMap((message) => message.content)
+          .filter((part) => part.type === 'audio_url')
+          .map((part) => part.audioUrl.url),
+      ).toEqual(['blobref:user-u', 'blobref:tool-b']);
+
+      let exactBudgetHistory: readonly ContextMessage[] = [];
+      exactBudgetHistory = foldAppendMessage(exactBudgetHistory, {
+        role: 'user',
+        origin: { kind: 'user' },
+        source: { turnId: 1 },
+        toolCalls: [],
+        content: [
+          { type: 'text', text: 'exact 16 MiB boundary' },
+          { type: 'audio_url', audioUrl: { url: 'blobref:user-u', size: 8 * mib } },
+        ],
+      });
+      exactBudgetHistory = foldToolMediaStep(exactBudgetHistory, 1, 1, 'c1', audioReadResult('/tmp/a.wav', 'blobref:tool-a', 7 * mib));
+      exactBudgetHistory = foldToolMediaStep(exactBudgetHistory, 1, 2, 'c2', audioReadResult('/tmp/b.wav', 'blobref:tool-b', 1 * mib));
+      exactBudgetHistory = foldLoopEvent(exactBudgetHistory, { type: 'step.begin', uuid: 't1-s3', turnId: '1', step: 3 });
+
+      const projectedExact = service.project(exactBudgetHistory, {}, 1);
+      expect(
+        projectedExact
+          .flatMap((message) => message.content)
+          .filter((part) => part.type === 'audio_url')
+          .map((part) => part.audioUrl.url),
+      ).toEqual(['blobref:user-u', 'blobref:tool-a', 'blobref:tool-b']);
+    });
+
+    it('deduplicates earlier-step tool copies of an earlier protected user attachment without claiming a newer copy', () => {
+      const service = createHeavyMediaProjectorService();
+      const mib = 1024 * 1024;
+      let history: readonly ContextMessage[] = [];
+      history = foldAppendMessage(history, {
+        role: 'user',
+        origin: { kind: 'user' },
+        source: { turnId: 1 },
+        toolCalls: [],
+        content: [
+          { type: 'text', text: 'compare attached audio' },
+          { type: 'audio_url', audioUrl: { url: 'blobref:user-u', size: 6 * mib } },
+        ],
+      });
+      history = foldToolMediaStep(history, 1, 1, 'c1', [
+        ...audioReadResult('/tmp/x.wav', 'blobref:tool-x', 1 * mib),
+        ...audioReadResult('/tmp/u-copy.wav', 'blobref:user-u', 6 * mib),
+      ]);
+      history = foldToolMediaStep(history, 1, 2, 'c2', audioReadResult('/tmp/b.wav', 'blobref:tool-b', 5 * mib));
+      history = foldLoopEvent(history, { type: 'step.begin', uuid: 't1-s3', turnId: '1', step: 3 });
+
+      const projected = service.project(history, {}, 1);
+      const survivingUrls = projected
+        .flatMap((message) => message.content)
+        .filter((part) => part.type === 'audio_url')
+        .map((part) => part.audioUrl.url);
+      expect(survivingUrls).toEqual(['blobref:user-u', 'blobref:tool-x', 'blobref:tool-b']);
+
+      const firstTool = projected.find((message) => message.role === 'tool');
+      expect(firstTool?.content[1]).toEqual({
+        type: 'audio_url',
+        audioUrl: { url: 'blobref:tool-x', size: 1 * mib },
+      });
+      expect(firstTool?.content[4]).toEqual({
+        type: 'text',
+        text: '[audio omitted: duplicate of another copy already in context (path: /tmp/u-copy.wav); refer to the retained copy instead of calling ReadMediaFile again]',
+      });
+      expect((firstTool?.content[4] as { text: string }).text).not.toContain('newer copy');
+    });
+
+    it('excludes unsupported modalities from heavy-media budget while still enforcing 16 MiB when both are supported', () => {
+      const service = createHeavyMediaProjectorService();
+      const nineMiB = 9 * 1024 * 1024;
+
+      let audioThenVideo: readonly ContextMessage[] = [];
+      audioThenVideo = foldAppendMessage(audioThenVideo, {
+        role: 'user',
+        origin: { kind: 'user' },
+        source: { turnId: 1 },
+        toolCalls: [],
+        content: [{ type: 'text', text: 'inspect audio and mcp video' }],
+      });
+      audioThenVideo = foldToolMediaStep(audioThenVideo, 1, 1, 'c1', audioReadResult('/tmp/a.wav', 'blobref:wav-9m', nineMiB));
+      audioThenVideo = foldToolMediaStep(audioThenVideo, 1, 2, 'c2', videoReadResult('/tmp/v.mp4', 'kimi-file://v-9m', nineMiB));
+      audioThenVideo = foldLoopEvent(audioThenVideo, { type: 'step.begin', uuid: 't1-s3', turnId: '1', step: 3 });
+
+      const audioSupportedOnly = service.project(audioThenVideo, { video: 'unsupported' }, 1);
+      const audioOnlyTools = audioSupportedOnly.filter((message) => message.role === 'tool');
+      expect(audioOnlyTools[0]!.content[1]).toEqual({
+        type: 'audio_url',
+        audioUrl: { url: 'blobref:wav-9m', size: nineMiB },
+      });
+      expect(audioOnlyTools[1]!.content[1]).toEqual({
+        type: 'video_url',
+        videoUrl: { url: 'kimi-file://v-9m', size: nineMiB },
+      });
+
+      const bothSupported = service.project(audioThenVideo, {}, 1);
+      const bothSupportedTools = bothSupported.filter((message) => message.role === 'tool');
+      expect(bothSupportedTools[0]!.content[1]).toEqual({
+        type: 'text',
+        text: '[audio omitted from an earlier step in this turn to stay within the request media size budget (path: /tmp/a.wav); avoid repeatedly re-reading multiple large files in a loop]',
+      });
+      expect(bothSupportedTools[1]!.content[1]).toEqual({
+        type: 'video_url',
+        videoUrl: { url: 'kimi-file://v-9m', size: nineMiB },
+      });
+
+      let videoThenAudio: readonly ContextMessage[] = [];
+      videoThenAudio = foldAppendMessage(videoThenAudio, {
+        role: 'user',
+        origin: { kind: 'user' },
+        source: { turnId: 1 },
+        toolCalls: [],
+        content: [{ type: 'text', text: 'inspect video and unsupported audio' }],
+      });
+      videoThenAudio = foldToolMediaStep(videoThenAudio, 1, 1, 'c1', videoReadResult('/tmp/v.mp4', 'kimi-file://v-9m', nineMiB));
+      videoThenAudio = foldToolMediaStep(videoThenAudio, 1, 2, 'c2', audioReadResult('/tmp/a.wav', 'blobref:wav-9m', nineMiB));
+      videoThenAudio = foldLoopEvent(videoThenAudio, { type: 'step.begin', uuid: 't1-s3', turnId: '1', step: 3 });
+
+      const videoSupportedOnly = service.project(videoThenAudio, { audio: 'omit_unsupported' }, 1);
+      const videoOnlyTools = videoSupportedOnly.filter((message) => message.role === 'tool');
+      expect(videoOnlyTools[0]!.content[1]).toEqual({
+        type: 'video_url',
+        videoUrl: { url: 'kimi-file://v-9m', size: nineMiB },
+      });
+      expect(videoOnlyTools[1]!.content[1]).toEqual({
+        type: 'text',
+        text: MEDIA_STRIPPED_PLACEHOLDERS.audio_url,
+      });
+    });
+
+    it('lets Turn 2 re-read audio coexist with 2 retained Turn 1 clips when step.begin appends a trailing partial assistant', () => {
+      const service = createHeavyMediaProjectorService();
+      let history: readonly ContextMessage[] = [];
+      history = foldAppendMessage(history, {
+        role: 'user',
+        origin: { kind: 'user' },
+        source: { turnId: 1 },
+        toolCalls: [],
+        content: [{ type: 'text', text: 'compare three wav files' }],
+      });
+      history = foldToolMediaStep(history, 1, 1, 't1-c1', audioReadResult('/tmp/a.wav', 'blobref:wav-a', 119_708));
+      history = foldToolMediaStep(history, 1, 2, 't1-c2', audioReadResult('/tmp/b.wav', 'blobref:wav-b', 3_648_078));
+      history = foldToolMediaStep(history, 1, 3, 't1-c3', audioReadResult('/tmp/c.wav', 'blobref:wav-c', 1_408_078));
+      history = foldLoopEvent(history, { type: 'step.begin', uuid: 't1-s4', turnId: '1', step: 4 });
+      history = foldLoopEvent(history, {
+        type: 'content.part',
+        stepUuid: 't1-s4',
+        turnId: '1',
+        step: 4,
+        part: { type: 'text', text: 'Done comparing turn 1.' },
+      });
+      history = foldLoopEvent(history, {
+        type: 'step.end',
+        uuid: 't1-s4',
+        turnId: '1',
+        step: 4,
+        finishReason: 'stop',
+      });
+
+      history = foldAppendMessage(history, {
+        role: 'user',
+        origin: { kind: 'user' },
+        source: { turnId: 2 },
+        toolCalls: [],
+        content: [{ type: 'text', text: 're-inspect a.wav alongside b and c' }],
+      });
+
+      const turn2BeforeRead = foldLoopEvent(history, { type: 'step.begin', uuid: 't2-s1', turnId: '2', step: 1 });
+      const projectedBeforeRead = service.project(turn2BeforeRead, {}, 2);
+      const beforeReadTools = projectedBeforeRead.filter((message) => message.role === 'tool');
+      expect(beforeReadTools[0]!.content[1]).toEqual({
+        type: 'text',
+        text: '[audio omitted from older turn to save bandwidth (path: /tmp/a.wav); call ReadMediaFile again if you need to re-inspect it]',
+      });
+      expect(beforeReadTools[1]!.content[1]?.type).toBe('audio_url');
+      expect(beforeReadTools[2]!.content[1]?.type).toBe('audio_url');
+
+      history = foldToolMediaStep(history, 2, 1, 't2-c1', audioReadResult('/tmp/a.wav', 'blobref:wav-a', 119_708));
+      history = foldLoopEvent(history, { type: 'step.begin', uuid: 't2-s2', turnId: '2', step: 2 });
+
+      const projectedAfterRead = service.project(history, {}, 2);
+      const survivingUrls = projectedAfterRead
+        .flatMap((message) => message.content)
+        .filter((part) => part.type === 'audio_url')
+        .map((part) => part.audioUrl.url);
+      expect(survivingUrls).toEqual(['blobref:wav-b', 'blobref:wav-c', 'blobref:wav-a']);
+
+      const firstAfterReadTool = projectedAfterRead.find((message) => message.role === 'tool');
+      expect(firstAfterReadTool?.content[1]).toEqual({
+        type: 'text',
+        text: '[audio omitted: duplicate of another copy already in context (path: /tmp/a.wav); refer to the retained copy instead of calling ReadMediaFile again]',
+      });
+
+      const projectedWithoutTurnId = service.project(history);
+      const survivingWithoutTurnId = projectedWithoutTurnId
+        .flatMap((message) => message.content)
+        .filter((part) => part.type === 'audio_url')
+        .map((part) => part.audioUrl.url);
+      expect(survivingWithoutTurnId).toEqual(['blobref:wav-b', 'blobref:wav-c', 'blobref:wav-a']);
     });
   });
 });

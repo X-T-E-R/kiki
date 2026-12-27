@@ -2,11 +2,26 @@ import { createHash } from 'node:crypto';
 
 import type { ContextMessage } from '#/agent/contextMemory/types';
 import { TRUNCATED_AUDIO_OMITTED_TEXT, type ContentPart, type Message } from '#/kosong/contract/message';
+import { mediaByteLength } from '#/kosong/contract/tokens';
 
 import type { MediaStripSnapshot } from './contextProjector';
 import { isHostAutoInjectedMessage } from './projection';
 
 export const MEDIA_DEGRADE_KEEP_RECENT = 2;
+export const CURRENT_TURN_HEAVY_MEDIA_BYTE_BUDGET = 16 * 1024 * 1024;
+
+export type HeavyMediaKind = 'audio_url' | 'video_url';
+
+export interface DegradeOlderAudioVideoOptions {
+  readonly currentTurnParts?: ReadonlySet<ContentPart>;
+  readonly currentTurnByteBudget?: number;
+  readonly excludedMediaTypes?: ReadonlySet<HeavyMediaKind>;
+}
+
+export interface CurrentTurnMediaSets {
+  readonly protectedParts: ReadonlySet<ContentPart>;
+  readonly earlierHeavyParts: ReadonlySet<ContentPart>;
+}
 
 const MEDIA_DEGRADED_PLACEHOLDERS = {
   image_url:
@@ -45,18 +60,30 @@ const NON_TURN_USER_ORIGINS: ReadonlySet<string> = new Set([
   'compaction_summary',
 ]);
 
+function resolveDefaultCurrentTurnId(messages: readonly ContextMessage[]): number | undefined {
+  const tailTurnId = messages.at(-1)?.source?.turnId;
+  if (tailTurnId !== undefined) return tailTurnId;
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index]!;
+    if (message.partial === true) continue;
+    return message.source?.turnId;
+  }
+  return undefined;
+}
+
 export function findCurrentTurnStartIndex(
   messages: readonly ContextMessage[],
-  currentTurnId = messages.at(-1)?.source?.turnId,
+  currentTurnId = resolveDefaultCurrentTurnId(messages),
 ): number {
   if (currentTurnId !== undefined) {
     const start = messages.findIndex((message) =>
-      message.inheritedSeed !== true && message.source?.turnId === currentTurnId);
+      message.partial !== true && message.inheritedSeed !== true && message.source?.turnId === currentTurnId);
     if (start >= 0) return start;
   }
   let lastAssistantBoundary: number | undefined;
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const message = messages[index]!;
+    if (message.partial === true) continue;
     if (currentTurnId !== undefined && message.source?.turnId !== undefined) return index + 1;
     if (message.role === 'user' && !isHostAutoInjectedMessage(message) &&
         (message.origin === undefined || !NON_TURN_USER_ORIGINS.has(message.origin.kind))) {
@@ -106,7 +133,8 @@ function mediaStripKey(part: DegradableMediaPart): string {
 
 function findLastAssistantIndexFrom(messages: readonly ContextMessage[], startIndex: number): number {
   for (let index = messages.length - 1; index >= startIndex; index -= 1) {
-    if (messages[index]?.role === 'assistant') return index;
+    const message = messages[index];
+    if (message?.role === 'assistant' && message.partial !== true) return index;
   }
   return -1;
 }
@@ -122,15 +150,23 @@ function isProtectedCurrentTurnMessage(
   return lastAssistant < 0 || index > lastAssistant;
 }
 
+function currentTurnMediaBoundary(
+  messages: readonly ContextMessage[],
+  currentTurnId?: number,
+): { readonly boundary: number; readonly lastAssistant: number } {
+  const boundary = findCurrentTurnStartIndex(messages, currentTurnId);
+  return { boundary, lastAssistant: findLastAssistantIndexFrom(messages, boundary) };
+}
+
 export function captureMediaStripSnapshot(
   messages: readonly ContextMessage[],
   currentTurnId?: number,
 ): MediaStripSnapshot {
-  const boundary = findCurrentTurnStartIndex(messages, currentTurnId);
-  const lastAssistant = findLastAssistantIndexFrom(messages, boundary);
+  const { boundary, lastAssistant } = currentTurnMediaBoundary(messages, currentTurnId);
   const keys = new Set<string>();
   let partCount = 0;
   for (const [index, message] of messages.entries()) {
+    if (message.partial === true) continue;
     if (isProtectedCurrentTurnMessage(messages, index, boundary, lastAssistant)) continue;
     for (const part of message.content) {
       if (!isDegradableMediaPart(part)) continue;
@@ -139,6 +175,33 @@ export function captureMediaStripSnapshot(
     }
   }
   return Object.freeze({ keys, partCount });
+}
+
+/**
+ * Classifies current-turn media parts in a single pass over the origin-carrying
+ * input messages into protected parts (user/assistant plus latest tool batch)
+ * and earlier-step tool heavy media parts (audio/video).
+ */
+export function collectCurrentTurnMediaSets(
+  messages: readonly ContextMessage[],
+  currentTurnId?: number,
+): CurrentTurnMediaSets {
+  const { boundary, lastAssistant } = currentTurnMediaBoundary(messages, currentTurnId);
+  const protectedParts = new Set<ContentPart>();
+  const earlierHeavyParts = new Set<ContentPart>();
+  for (const [index, message] of messages.entries()) {
+    if (message.partial === true || index < boundary) continue;
+    if (isProtectedCurrentTurnMessage(messages, index, boundary, lastAssistant)) {
+      for (const part of message.content) {
+        if (isDegradableMediaPart(part)) protectedParts.add(part);
+      }
+    } else if (message.role === 'tool' && index <= lastAssistant) {
+      for (const part of message.content) {
+        if (isHeavyMediaPart(part)) earlierHeavyParts.add(part);
+      }
+    }
+  }
+  return { protectedParts, earlierHeavyParts };
 }
 
 /**
@@ -151,16 +214,19 @@ export function collectCurrentTurnMediaParts(
   messages: readonly ContextMessage[],
   currentTurnId?: number,
 ): ReadonlySet<ContentPart> {
-  const boundary = findCurrentTurnStartIndex(messages, currentTurnId);
-  const lastAssistant = findLastAssistantIndexFrom(messages, boundary);
-  const parts = new Set<ContentPart>();
-  for (const [index, message] of messages.entries()) {
-    if (!isProtectedCurrentTurnMessage(messages, index, boundary, lastAssistant)) continue;
-    for (const part of message.content) {
-      if (isDegradableMediaPart(part)) parts.add(part);
-    }
-  }
-  return parts;
+  return collectCurrentTurnMediaSets(messages, currentTurnId).protectedParts;
+}
+
+/**
+ * Reference set of heavy media parts (audio/video) from earlier tool steps in
+ * the current turn, excluding the latest protected tool batch and partial
+ * assistant placeholders.
+ */
+export function collectCurrentTurnEarlierHeavyMediaParts(
+  messages: readonly ContextMessage[],
+  currentTurnId?: number,
+): ReadonlySet<ContentPart> {
+  return collectCurrentTurnMediaSets(messages, currentTurnId).earlierHeavyParts;
 }
 
 function mediaPlaceholder(part: DegradableMediaPart, fallback: string): ContentPart {
@@ -234,11 +300,16 @@ export function degradeOlderMediaParts(
 }
 
 type HeavyMediaPart = Extract<ContentPart, { readonly type: 'video_url' | 'audio_url' }>;
+type StaleHeavyMediaReason = 'older_turn' | 'duplicate' | 'current_turn_budget';
 
 const HEAVY_MEDIA_OPEN_TAG_RE = /^<(video|audio)\s+path="([^"]+)">$/u;
 
 function isHeavyMediaPart(part: ContentPart): part is HeavyMediaPart {
   return part.type === 'video_url' || part.type === 'audio_url';
+}
+
+function heavyMediaContainer(part: HeavyMediaPart) {
+  return part.type === 'video_url' ? part.videoUrl : part.audioUrl;
 }
 
 function heavyMediaHintPath(
@@ -256,8 +327,9 @@ function heavyMediaHintPath(
       }
     }
   }
-  if (part.type === 'audio_url' && part.audioUrl.name !== undefined && part.audioUrl.name.length > 0) {
-    return part.audioUrl.name;
+  const name = heavyMediaContainer(part).name;
+  if (name !== undefined && name.length > 0) {
+    return name;
   }
   return undefined;
 }
@@ -266,36 +338,104 @@ function staleHeavyMediaPlaceholder(
   content: readonly ContentPart[],
   index: number,
   part: HeavyMediaPart,
+  reason: StaleHeavyMediaReason,
 ): string {
   const kind = part.type === 'video_url' ? 'video' : 'audio';
   const path = heavyMediaHintPath(content, index, part);
-  if (path !== undefined) {
-    return `[${kind} omitted from older turn to save bandwidth (path: ${path}); call ReadMediaFile again if you need to re-inspect it]`;
+  const pathSuffix = path !== undefined ? ` (path: ${path})` : '';
+  if (reason === 'duplicate') {
+    return `[${kind} omitted: duplicate of another copy already in context${pathSuffix}; refer to the retained copy instead of calling ReadMediaFile again]`;
   }
-  return `[${kind} omitted from older turn to save bandwidth; call ReadMediaFile again if you need to re-inspect it]`;
+  if (reason === 'current_turn_budget') {
+    return `[${kind} omitted from an earlier step in this turn to stay within the request media size budget${pathSuffix}; avoid repeatedly re-reading multiple large files in a loop]`;
+  }
+  return `[${kind} omitted from older turn to save bandwidth${pathSuffix}; call ReadMediaFile again if you need to re-inspect it]`;
 }
 
 export function degradeOlderAudioVideoParts(
   messages: readonly Message[],
   keepRecent: number = MEDIA_DEGRADE_KEEP_RECENT,
   protectedParts?: ReadonlySet<ContentPart>,
+  options?: DegradeOlderAudioVideoOptions,
 ): readonly Message[] {
-  const isUnprotectedHeavy = (part: ContentPart): boolean =>
-    isHeavyMediaPart(part) && protectedParts?.has(part) !== true;
-  const heavyCount = messages.reduce(
-    (count, message) => count + message.content.filter(isUnprotectedHeavy).length,
-    0,
-  );
-  let toDegrade = Math.max(0, heavyCount - keepRecent);
-  if (toDegrade === 0) return messages;
+  const excludedMediaTypes = options?.excludedMediaTypes;
+  if (excludedMediaTypes?.has('audio_url') === true && excludedMediaTypes.has('video_url')) {
+    return messages;
+  }
+  const isEligibleHeavy = (part: ContentPart): part is HeavyMediaPart =>
+    isHeavyMediaPart(part) && excludedMediaTypes?.has(part.type) !== true;
 
-  return messages.map((message) => {
-    if (toDegrade === 0 || !message.content.some(isUnprotectedHeavy)) return message;
-    const content = message.content.map((part, index): ContentPart => {
-      if (toDegrade === 0 || !isHeavyMediaPart(part) || protectedParts?.has(part) === true) return part;
-      toDegrade -= 1;
-      return mediaPlaceholder(part, staleHeavyMediaPlaceholder(message.content, index, part));
-    });
-    return { ...message, content, responsesNativeOutput: undefined, native: withoutNativeReplay(message.native) };
-  });
+  const currentTurnParts = options?.currentTurnParts;
+  const currentTurnByteBudget = options?.currentTurnByteBudget ?? CURRENT_TURN_HEAVY_MEDIA_BYTE_BUDGET;
+  const retainedUrls = new Set<string>();
+  let retainedCurrentTurnBytes = 0;
+
+  if (protectedParts !== undefined && protectedParts.size > 0) {
+    for (const message of messages) {
+      for (const part of message.content) {
+        if (!isEligibleHeavy(part) || !protectedParts.has(part)) continue;
+        const container = heavyMediaContainer(part);
+        if (container.url.length > 0) retainedUrls.add(container.url);
+        const bytes = mediaByteLength(container);
+        if (bytes !== undefined) retainedCurrentTurnBytes += bytes;
+      }
+    }
+  }
+
+  let olderKept = 0;
+  let result: Message[] | undefined;
+
+  for (let msgIdx = messages.length - 1; msgIdx >= 0; msgIdx -= 1) {
+    const message = messages[msgIdx]!;
+    let nextContent: ContentPart[] | undefined;
+    for (let partIdx = message.content.length - 1; partIdx >= 0; partIdx -= 1) {
+      const part = message.content[partIdx]!;
+      if (!isEligibleHeavy(part) || protectedParts?.has(part) === true) continue;
+      const container = heavyMediaContainer(part);
+      const url = container.url;
+      const bytes = mediaByteLength(container);
+
+      let reason: StaleHeavyMediaReason | undefined;
+      if (url.length > 0 && retainedUrls.has(url)) {
+        reason = 'duplicate';
+      } else if (currentTurnParts?.has(part) === true) {
+        if (bytes !== undefined) {
+          if (retainedCurrentTurnBytes + bytes <= currentTurnByteBudget) {
+            retainedCurrentTurnBytes += bytes;
+            if (url.length > 0) retainedUrls.add(url);
+          } else {
+            reason = 'current_turn_budget';
+          }
+        } else if (olderKept < keepRecent) {
+          olderKept += 1;
+          if (url.length > 0) retainedUrls.add(url);
+        } else {
+          reason = 'current_turn_budget';
+        }
+      } else if (olderKept < keepRecent) {
+        olderKept += 1;
+        if (url.length > 0) retainedUrls.add(url);
+      } else {
+        reason = 'older_turn';
+      }
+
+      if (reason !== undefined) {
+        nextContent ??= message.content.slice();
+        nextContent[partIdx] = mediaPlaceholder(
+          part,
+          staleHeavyMediaPlaceholder(message.content, partIdx, part, reason),
+        );
+      }
+    }
+    if (nextContent !== undefined) {
+      result ??= messages.slice();
+      result[msgIdx] = {
+        ...message,
+        content: nextContent,
+        responsesNativeOutput: undefined,
+        native: withoutNativeReplay(message.native),
+      };
+    }
+  }
+  return result ?? messages;
 }
