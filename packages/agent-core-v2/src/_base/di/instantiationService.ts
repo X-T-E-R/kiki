@@ -7,7 +7,11 @@ import {
   type CollectionViewImpl,
 } from './collection';
 import { DependencyGraph } from './dependencyGraph';
-import { CascadeConflictError, CyclicDependencyError } from './errors';
+import {
+  CascadeConflictError,
+  CyclicDependencyError,
+  INSTANTIATION_SERVICE_DISPOSED_MESSAGE,
+} from './errors';
 import {
   bindServiceUnit,
   isServiceRecipe,
@@ -663,7 +667,7 @@ export class InstantiationService implements IInstantiationService {
     this._disposed = true;
     this._onWillDispose.fire();
     this._onWillDispose.dispose();
-    const children = Array.from(this._children).reverse();
+    const children = Array.from(this._children).toReversed();
     const teardown = (): void | Promise<void> => {
       while (children.length > 0) {
         const child = children.pop()!;
@@ -1008,7 +1012,7 @@ export class InstantiationService implements IInstantiationService {
 
   private _assertNotDisposed(): void {
     if (this._disposed) {
-      throw new Error('InstantiationService has been disposed');
+      throw new Error(INSTANTIATION_SERVICE_DISPOSED_MESSAGE);
     }
   }
 }

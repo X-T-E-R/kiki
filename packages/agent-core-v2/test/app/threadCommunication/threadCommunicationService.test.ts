@@ -61,6 +61,8 @@ import {
   type SessionActivityState,
 } from '#/session/sessionActivity/sessionActivity';
 import { isUndoAnchorOrigin } from '#/agent/contextMemory/conversationTime';
+import { isThreadWatchNotificationOrigin } from '#/agent/contextMemory/types';
+import { LedgerDisposedError } from '#/_base/lifecycle/errors';
 import { isDisplayablePromptOrigin } from '#/agent/loop/turnEvents';
 import { steeringInputSource } from '#/features/modelSteering/modelSteeringSources';
 import { ISessionMetadata } from '#/session/sessionMetadata/sessionMetadata';
@@ -2448,6 +2450,313 @@ describe('ThreadCommunicationService', () => {
     expect(steeringInputSource(watchByLegacyName)).toBe('task');
     expect(steeringInputSource(normalPeer)).toBe('thread');
   });
+
+  it.each([
+    { stage: 'session-accessor' as const, error: () => new Error('InstantiationService has been disposed') },
+    { stage: 'agent-accessor' as const, error: () => new Error("Scope 'target' has been disposed") },
+    { stage: 'enqueue' as const, error: () => new LedgerDisposedError('InstantiationService', 'register', 'disposed') },
+  ])('retries transient disposed container errors during delivery ($stage) and succeeds on a fresh handle', async ({ stage, error }) => {
+    ix.stub(IBootstrapService, { homeDir, storeDir: join(homeDir, 'store'), platform: process.platform,
+      getEnv: () => undefined, scope: (name: string) => name });
+    ix.set(IHomeRuntimeService, new SyncDescriptor(HomeRuntimeHostService));
+    ix.set(IHostFileSystem, new HostFileSystem());
+    ix.set(IThreadMailboxStore, new SyncDescriptor(RuntimeThreadMailboxStore));
+    const mailbox = ix.get(IThreadMailboxStore);
+    const runtime = ix.get(IHomeRuntimeService);
+    const service = ix.get(IThreadCommunicationService);
+    const source = ref(service.hostId, 'workspace-a', 'source');
+    const target = ref(service.hostId, 'workspace-b', 'target');
+    const markUndeliverable = vi.spyOn(mailbox, 'markUndeliverable');
+
+    const freshEnqueued: string[] = [];
+    const freshPrompt = {
+      lookup: () => undefined,
+      enqueue: vi.fn(async (input: { readonly id: string; readonly message: { readonly content: readonly { readonly text?: string }[] } }) => {
+        freshEnqueued.push(input.message.content.map((part) => part.text ?? '').join(''));
+        return {
+          id: input.id,
+          userMessageId: input.id,
+          createdAt: new Date().toISOString(),
+          state: 'running',
+          message: input.message,
+          launched: Promise.resolve(undefined),
+          completion: new Promise(() => {}),
+        } as unknown as PromptHandle;
+      }),
+      inject: vi.fn(),
+      steer: vi.fn(),
+      abort: vi.fn(),
+    } as unknown as IAgentPromptService;
+    const freshAgent: IAgentScopeHandle = {
+      id: MAIN_AGENT_ID,
+      kind: LifecycleScope.Agent,
+      accessor: accessor([[IAgentPromptService, freshPrompt]]),
+      dispose: () => {},
+    };
+    const freshSession: ISessionScopeHandle = {
+      id: 'target',
+      kind: LifecycleScope.Session,
+      accessor: accessor([[IAgentLifecycleService, {
+        create: async () => freshAgent,
+        get: () => freshAgent,
+        list: () => [freshAgent],
+      } as unknown as IAgentLifecycleService]]),
+      dispose: () => {},
+    };
+
+    const stalePrompt = {
+      lookup: () => undefined,
+      enqueue: vi.fn(async () => { throw error(); }),
+      inject: vi.fn(),
+      steer: vi.fn(),
+      abort: vi.fn(),
+    } as unknown as IAgentPromptService;
+    const staleAgent: IAgentScopeHandle = {
+      id: MAIN_AGENT_ID,
+      kind: LifecycleScope.Agent,
+      accessor: stage === 'agent-accessor'
+        ? { get: () => { throw error(); } }
+        : accessor([[IAgentPromptService, stalePrompt]]),
+      dispose: () => {},
+    };
+    const staleSession: ISessionScopeHandle = {
+      id: 'target',
+      kind: LifecycleScope.Session,
+      accessor: stage === 'session-accessor'
+        ? { get: () => { throw error(); } }
+        : accessor([[IAgentLifecycleService, {
+            create: async () => staleAgent,
+            get: () => staleAgent,
+            list: () => [staleAgent],
+          } as unknown as IAgentLifecycleService]]),
+      dispose: () => {},
+    };
+
+    let resumeCalls = 0;
+    resume.mockImplementation(async (sessionId: string) => {
+      if (sessionId !== 'target') return undefined;
+      resumeCalls += 1;
+      return resumeCalls === 1 ? staleSession : freshSession;
+    });
+
+    try {
+      const result = await peerSendCapability(service)[SEND_PEER_THREAD_MESSAGE]({
+        source,
+        target,
+        content: `retry after ${stage}`,
+        idempotencyKey: `disposed-retry-${stage}`,
+      });
+      expect(result.delivery).toBe('delivered');
+      expect(resumeCalls).toBe(2);
+      expect(freshEnqueued).toHaveLength(1);
+      expect(freshEnqueued[0]).toContain(`retry after ${stage}`);
+      expect(markUndeliverable).not.toHaveBeenCalled();
+      const listed = await service.listMessages({ sessionId: 'source' });
+      expect(listed.items).toMatchObject([{ messageId: result.messageId, delivery: 'delivered' }]);
+    } finally {
+      await service.shutdown();
+      await mailbox.close();
+      await runtime.close();
+    }
+  }, 30_000);
+
+  it('delivers an undeliverable bounce notification to the peer_thread sender without bounce loops', async () => {
+    ix.stub(IBootstrapService, { homeDir, storeDir: join(homeDir, 'store'), platform: process.platform,
+      getEnv: () => undefined, scope: (name: string) => name });
+    ix.set(IHomeRuntimeService, new SyncDescriptor(HomeRuntimeHostService));
+    ix.set(IHostFileSystem, new HostFileSystem());
+    ix.set(IThreadMailboxStore, new SyncDescriptor(RuntimeThreadMailboxStore));
+    const mailbox = ix.get(IThreadMailboxStore);
+    const runtime = ix.get(IHomeRuntimeService);
+    const service = ix.get(IThreadCommunicationService);
+    const source = ref(service.hostId, 'workspace-a', 'source');
+    const target = ref(service.hostId, 'workspace-b', 'target');
+    const markUndeliverable = vi.spyOn(mailbox, 'markUndeliverable');
+
+    const sourceEnqueued: Array<{ text: string; origin: unknown }> = [];
+    const sourcePrompt = {
+      lookup: () => undefined,
+      enqueue: vi.fn(async (input: { readonly id: string; readonly message: { readonly content: readonly { readonly text?: string }[]; readonly origin?: unknown } }) => {
+        sourceEnqueued.push({
+          text: input.message.content.map((part) => part.text ?? '').join(''),
+          origin: input.message.origin,
+        });
+        return {
+          id: input.id,
+          userMessageId: input.id,
+          createdAt: new Date().toISOString(),
+          state: 'running',
+          message: input.message,
+          launched: Promise.resolve(undefined),
+          completion: new Promise(() => {}),
+        } as unknown as PromptHandle;
+      }),
+      inject: vi.fn(),
+      steer: vi.fn(),
+      abort: vi.fn(),
+    } as unknown as IAgentPromptService;
+    const sourceAgent: IAgentScopeHandle = {
+      id: MAIN_AGENT_ID,
+      kind: LifecycleScope.Agent,
+      accessor: accessor([[IAgentPromptService, sourcePrompt]]),
+      dispose: () => {},
+    };
+    const sourceSession: ISessionScopeHandle = {
+      id: 'source',
+      kind: LifecycleScope.Session,
+      accessor: accessor([[IAgentLifecycleService, {
+        create: async () => sourceAgent,
+        get: () => sourceAgent,
+        list: () => [sourceAgent],
+      } as unknown as IAgentLifecycleService]]),
+      dispose: () => {},
+    };
+
+    const disposedSession: ISessionScopeHandle = {
+      id: 'target',
+      kind: LifecycleScope.Session,
+      accessor: { get: () => { throw new Error('InstantiationService has been disposed'); } },
+      dispose: () => {},
+    };
+
+    let targetResumeCalls = 0;
+    let sourceResumeCalls = 0;
+    let failSource = false;
+    resume.mockImplementation(async (sessionId: string) => {
+      if (sessionId === 'target') {
+        targetResumeCalls += 1;
+        await new Promise((resolve) => setTimeout(resolve, 35));
+        return disposedSession;
+      }
+      if (sessionId === 'source') {
+        sourceResumeCalls += 1;
+        if (failSource) throw new Error('sender session unavailable');
+        return sourceSession;
+      }
+      return undefined;
+    });
+
+    try {
+      const first = await peerSendCapability(service)[SEND_PEER_THREAD_MESSAGE]({
+        source,
+        target,
+        content: 'important handoff',
+        idempotencyKey: 'async-bounce-1',
+        deliveryTimeoutMs: 15,
+      });
+      expect(first.delivery).toBe('pending');
+
+      await vi.waitFor(() => {
+        expect(sourceEnqueued).toHaveLength(1);
+      }, { timeout: 10_000, interval: 25 });
+
+      expect(targetResumeCalls).toBe(4);
+      expect(sourceEnqueued[0]!.text).toContain('<notification ');
+      expect(sourceEnqueued[0]!.text).toContain('type="thread.delivery_failed"');
+      expect(sourceEnqueued[0]!.text).toContain(first.messageId);
+      expect(sourceEnqueued[0]!.text).toContain('target');
+      expect(sourceEnqueued[0]!.text).toContain('InstantiationService has been disposed');
+      expect(sourceEnqueued[0]!.text).not.toContain('Message from thread');
+      expect(isThreadWatchNotificationOrigin(sourceEnqueued[0]!.origin as never)).toBe(true);
+
+      const listed = await service.listMessages({ sessionId: 'source' });
+      expect(listed.items).toHaveLength(1);
+      expect(listed.items[0]).toMatchObject({
+        messageId: first.messageId,
+        delivery: 'undeliverable',
+        reasonCode: 'delivery_failed',
+        reason: 'InstantiationService has been disposed',
+      });
+
+      targetResumeCalls = 0;
+      sourceResumeCalls = 0;
+      markUndeliverable.mockClear();
+      failSource = true;
+
+      const second = await peerSendCapability(service)[SEND_PEER_THREAD_MESSAGE]({
+        source,
+        target,
+        content: 'both sides failing',
+        idempotencyKey: 'async-bounce-no-loop',
+        deliveryTimeoutMs: 15,
+      });
+      expect(second.delivery).toBe('pending');
+
+      await vi.waitFor(() => {
+        expect(markUndeliverable).toHaveBeenCalledTimes(2);
+      }, { timeout: 10_000, interval: 25 });
+      await new Promise((resolve) => setTimeout(resolve, 150));
+
+      expect(targetResumeCalls).toBe(4);
+      expect(sourceResumeCalls).toBe(1);
+      expect(markUndeliverable).toHaveBeenCalledTimes(2);
+    } finally {
+      await service.shutdown();
+      await mailbox.close();
+      await runtime.close();
+    }
+  }, 30_000);
+
+  it('aborts disposed delivery retries cleanly on shutdown without marking messages undeliverable', async () => {
+    ix.stub(IBootstrapService, { homeDir, storeDir: join(homeDir, 'store'), platform: process.platform,
+      getEnv: () => undefined, scope: (name: string) => name });
+    ix.set(IHomeRuntimeService, new SyncDescriptor(HomeRuntimeHostService));
+    ix.set(IHostFileSystem, new HostFileSystem());
+    ix.set(IThreadMailboxStore, new SyncDescriptor(RuntimeThreadMailboxStore));
+    const mailbox = ix.get(IThreadMailboxStore);
+    const runtime = ix.get(IHomeRuntimeService);
+    const service = ix.get(IThreadCommunicationService);
+    const source = ref(service.hostId, 'workspace-a', 'source');
+    const target = ref(service.hostId, 'workspace-b', 'target');
+    const markUndeliverable = vi.spyOn(mailbox, 'markUndeliverable');
+
+    let firstAttemptHit!: () => void;
+    const attemptSeen = new Promise<void>((resolve) => { firstAttemptHit = resolve; });
+    const disposedSession: ISessionScopeHandle = {
+      id: 'target',
+      kind: LifecycleScope.Session,
+      accessor: {
+        get: () => {
+          firstAttemptHit();
+          throw new Error('InstantiationService has been disposed');
+        },
+      },
+      dispose: () => {},
+    };
+    let resumeCalls = 0;
+    resume.mockImplementation(async (sessionId: string) => {
+      if (sessionId !== 'target') return undefined;
+      resumeCalls += 1;
+      return disposedSession;
+    });
+
+    try {
+      const pending = await peerSendCapability(service)[SEND_PEER_THREAD_MESSAGE]({
+        source,
+        target,
+        content: 'shutdown mid-retry',
+        idempotencyKey: 'shutdown-disposed-retry',
+        deliveryTimeoutMs: 15,
+      });
+      expect(pending.delivery).toBe('pending');
+      await attemptSeen;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+
+      const shutdownStart = performance.now();
+      await service.shutdown();
+      expect(performance.now() - shutdownStart).toBeLessThan(1_000);
+      await new Promise((resolve) => setTimeout(resolve, 150));
+
+      expect(resumeCalls).toBe(1);
+      expect(markUndeliverable).not.toHaveBeenCalled();
+      const persisted = await mailbox.readMessages({ group: 'session:source', limit: 10 });
+      expect(persisted.items).toMatchObject([{ message: { messageId: pending.messageId }, delivery: 'pending' }]);
+    } finally {
+      await service.shutdown();
+      await mailbox.close();
+      await runtime.close();
+    }
+  }, 30_000);
 });
 
 describe('agent harness mailbox teardown', () => {

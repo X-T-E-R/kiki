@@ -3,6 +3,7 @@ import { setImmediate as yieldToEventLoop, setTimeout as delay } from 'node:time
 
 import { createKimiDeviceId } from '@kiki/oauth';
 
+import { isDisposedContainerError } from '#/_base/di/errors';
 import { Disposable, DisposableStore, toDisposable } from '#/_base/di/lifecycle';
 import { Emitter, type Event } from '#/_base/event';
 import { isPromiseLike } from '#/_base/lifecycle/disposer';
@@ -59,6 +60,7 @@ import {
   type ThreadActivity,
   type ThreadActivityKind,
   type ThreadCaller,
+  type ThreadDeliveryReasonCode,
   type ThreadRef,
   type ThreadSummary,
   type WaitThreadResult,
@@ -84,7 +86,7 @@ import {
   type ThreadMessageProducer,
 } from './threadMailboxStore';
 import { ThreadActivityCursorExpiredError, ThreadMailboxBacklogError } from './mailboxErrors';
-import { threadDeliveryReasonCode } from './deliveryFailure';
+import { formatUndeliverableNotification, threadDeliveryReasonCode } from './deliveryFailure';
 import {
   SEND_PEER_THREAD_MESSAGE,
   SPACE_THREAD_ROUTER,
@@ -105,6 +107,7 @@ const MAX_WAIT_TIMEOUT_MS = 60_000;
 const WAIT_POLL_MS = 200;
 const WAIT_ACTIVITY_LIMIT = 64;
 const DELIVERY_LEASE_MS = 30_000;
+const DISPOSED_DELIVERY_RETRY_DELAYS_MS = [100, 250, 500] as const;
 const FAST_DELIVERY_TIMEOUT_MS = 5_000;
 const READ_HISTORY_PREP_BUDGET_MS = 4_500;
 const MAX_BACKGROUND_TARGET_DRAINS = 4;
@@ -228,6 +231,14 @@ export class ThreadCommunicationService extends Disposable implements IThreadCom
   private readonly backgroundTargets = new Map<string, ThreadRef>();
   private backgroundDrains = 0;
   private readonly claimRequestIds = new Map<string, string>();
+  private readonly pendingSyncDelivery = new Map<string, {
+    resolved: boolean;
+    undeliverable?: {
+      readonly claim: ThreadDeliveryClaim;
+      readonly reasonCode: ThreadDeliveryReasonCode;
+      readonly reason: string;
+    };
+  }>();
   private readonly roomDeliveryTargets = new Map<string, RoomDeliveryTarget>();
   private readonly roomDeliveryReceipts = new Map<string, RoomDeliveryReceipt>();
   private readonly terminalWatches = new Map<string, {
@@ -357,7 +368,11 @@ export class ThreadCommunicationService extends Disposable implements IThreadCom
         bytes += Buffer.byteLength(record.message.content);
         before = record.order;
         const message = record.message;
-        if (message.target.hostId !== this.hostId || message.producer.kind === 'external_client') continue;
+        if (
+          message.target.hostId !== this.hostId ||
+          message.producer.kind === 'external_client' ||
+          (message.producer.kind === 'peer_thread' && message.producer.rawNotification === true)
+        ) continue;
         if (message.producer.kind === 'room') {
           if (input.peerSessionId !== undefined) continue;
           const targetResult = await endpoint(message.target);
@@ -805,11 +820,37 @@ export class ThreadCommunicationService extends Disposable implements IThreadCom
       if (delivery === 'undeliverable') this.roomDeliveryTargets.delete(accepted.message.messageId);
     }
     if (delivery === 'pending') {
-      delivery = await waitBoundedDelivery(
-        this.deliverMessage(accepted.message),
-        input.signal,
-        Math.max(0, deadline - Date.now()),
-      );
+      const trackSyncBounce =
+        input.producer.kind === 'peer_thread' &&
+        input.producer.rawNotification !== true &&
+        !this.pendingSyncDelivery.has(accepted.message.messageId);
+      const syncWait: {
+        resolved: boolean;
+        undeliverable?: {
+          readonly claim: ThreadDeliveryClaim;
+          readonly reasonCode: ThreadDeliveryReasonCode;
+          readonly reason: string;
+        };
+      } | undefined = trackSyncBounce ? { resolved: false } : undefined;
+      if (syncWait !== undefined) {
+        this.pendingSyncDelivery.set(accepted.message.messageId, syncWait);
+      }
+      try {
+        delivery = await waitBoundedDelivery(
+          this.deliverMessage(accepted.message),
+          input.signal,
+          Math.max(0, deadline - Date.now()),
+        );
+      } finally {
+        if (syncWait !== undefined) {
+          syncWait.resolved = true;
+          this.pendingSyncDelivery.delete(accepted.message.messageId);
+        }
+      }
+      if (delivery === 'pending' && syncWait?.undeliverable !== undefined) {
+        const failed = syncWait.undeliverable;
+        this.detach(this.deliverUndeliverableNotification(failed.claim, failed.reasonCode, failed.reason));
+      }
     }
     return {
       messageId: accepted.message.messageId,
@@ -1055,6 +1096,19 @@ export class ThreadCommunicationService extends Disposable implements IThreadCom
       record.controller.abort();
       this.terminalWatches.delete(key);
     }
+  }
+
+  private cancelSendWatchForMessage(messageId: string): void {
+    const watchId = `send:${createHash('sha256').update(messageId).digest('hex').slice(0, 32)}`;
+    for (const [key, record] of this.terminalWatches) {
+      if (record.kind !== 'send' || record.watchId !== watchId) continue;
+      record.controller.abort();
+      this.terminalWatches.delete(key);
+    }
+  }
+
+  private isStopping(): boolean {
+    return this.closing || this.mailboxController.signal.aborted || this._store.isDisposed;
   }
 
   private localTargetActivityState(target: ThreadRef): SessionActivityState | undefined {
@@ -1625,44 +1679,12 @@ export class ThreadCommunicationService extends Disposable implements IThreadCom
     return lifecycle.create({ agentId, delegator: delegatorRef(agents[agentId]), requireExisting: true });
   }
 
-  private async deliverClaim(
-    claim: ThreadDeliveryClaim,
-  ): Promise<SendThreadMessageResult['delivery']> {
-    const message = claim.message;
-    const roomReceipt = message.producer.kind === 'room'
-      ? this.ensureRoomDeliveryReceipt(message.messageId, {
-          target: message.target,
-          roomId: message.producer.roomId,
-          generation: message.producer.generation,
-        })
-      : undefined;
-    let prompt: IAgentPromptService;
-    let handle: PromptHandle | undefined;
-    try {
-      if (message.producer.kind === 'bridged_peer') {
-        if (await this.requireConnector().beforeDelivery(message) === 'pending') {
-          this.pendingBridgeClaims.set(message.messageId, claim);
-          return 'pending';
-        }
-        this.pendingBridgeClaims.delete(message.messageId);
-        await this.requireThread(message.target, message.target);
-      }
-      const allowWhenDisabled = message.producer.kind === 'peer_thread' && message.producer.allowWhenDisabled === true;
-      const requireCommunication = message.producer.kind === 'room' ? message.producer.requireCommunication === true : !allowWhenDisabled;
-      if (requireCommunication && !(await this.globalEnabled(message.target))) return 'pending';
-      await this.requireThread(message.target, message.target, requireCommunication);
-      const session = await this.resumeTargetSession(message.target.sessionId);
-      if (session === undefined) {
-        throw new Error2(ErrorCodes.THREAD_NOT_FOUND, `Thread "${message.target.sessionId}" does not exist.`);
-      }
-      this.mailboxController.signal.throwIfAborted();
-      const requestedAgentId = message.producer.kind === 'peer_thread' ? message.producer.targetAgentId : undefined;
-      const targetAgent = await waitWithSignal(this.deliveryAgent(session, requestedAgentId), this.mailboxController.signal);
-      this.mailboxController.signal.throwIfAborted();
-      prompt = targetAgent.accessor.get(IAgentPromptService);
-      const origin: PromptOrigin = message.producer.kind === 'bridged_peer'
-        ? { ...message.producer, messageId: message.messageId, acceptedAt: message.acceptedAt }
-        : message.producer.kind === 'peer_thread'
+  private async buildDeliveryPromptInput(
+    message: AcceptedThreadMessage,
+  ): Promise<Parameters<IAgentPromptService['enqueue']>[0]> {
+    const origin: PromptOrigin = message.producer.kind === 'bridged_peer'
+      ? { ...message.producer, messageId: message.messageId, acceptedAt: message.acceptedAt }
+      : message.producer.kind === 'peer_thread'
         ? {
             kind: 'peer_thread',
             source: {
@@ -1683,20 +1705,88 @@ export class ThreadCommunicationService extends Disposable implements IThreadCom
               generation: message.producer.generation,
             }
           : { kind: 'external_thread', messageId: message.messageId, acceptedAt: message.acceptedAt };
-      const text = message.producer.kind === 'bridged_peer'
-        ? `Verified message from space ${message.producer.sourceHomeId} · thread ${message.producer.source.sessionId} (${message.producer.location}):\n\n${message.content}`
-        : message.producer.kind === 'peer_thread' && message.producer.rawNotification !== true
-          ? `Message from thread ${await this.threadLabel(message.producer.source)}:\n\n${message.content}`
-          : message.content;
-      const input = { id: message.messageId, message: { id: message.messageId, role: 'user' as const,
-        content: [{ type: 'text' as const, text, presentation: text === message.content ? undefined : {
-          spans: [{ start: 0, end: text.length - message.content.length, kind: 'source' as const }],
-        } }], toolCalls: [], origin } };
-      const prior = prompt.lookup(message.messageId, input);
-      if (prior === undefined || prior.phase === 'pending') handle = await prompt.enqueue(input);
+    const text = message.producer.kind === 'bridged_peer'
+      ? `Verified message from space ${message.producer.sourceHomeId} · thread ${message.producer.source.sessionId} (${message.producer.location}):\n\n${message.content}`
+      : message.producer.kind === 'peer_thread' && message.producer.rawNotification !== true
+        ? `Message from thread ${await this.threadLabel(message.producer.source)}:\n\n${message.content}`
+        : message.content;
+    return {
+      id: message.messageId,
+      message: {
+        id: message.messageId,
+        role: 'user' as const,
+        content: [{
+          type: 'text' as const,
+          text,
+          presentation: text === message.content ? undefined : {
+            spans: [{ start: 0, end: text.length - message.content.length, kind: 'source' as const }],
+          },
+        }],
+        toolCalls: [],
+        origin,
+      },
+    };
+  }
+
+  private async deliverClaim(
+    claim: ThreadDeliveryClaim,
+  ): Promise<SendThreadMessageResult['delivery']> {
+    const message = claim.message;
+    const roomReceipt = message.producer.kind === 'room'
+      ? this.ensureRoomDeliveryReceipt(message.messageId, {
+          target: message.target,
+          roomId: message.producer.roomId,
+          generation: message.producer.generation,
+        })
+      : undefined;
+    let prompt!: IAgentPromptService;
+    let handle: PromptHandle | undefined;
+    try {
+      if (message.producer.kind === 'bridged_peer') {
+        if (await this.requireConnector().beforeDelivery(message) === 'pending') {
+          this.pendingBridgeClaims.set(message.messageId, claim);
+          return 'pending';
+        }
+        this.pendingBridgeClaims.delete(message.messageId);
+        await this.requireThread(message.target, message.target);
+      }
+      const allowWhenDisabled = message.producer.kind === 'peer_thread' && message.producer.allowWhenDisabled === true;
+      const requireCommunication = message.producer.kind === 'room' ? message.producer.requireCommunication === true : !allowWhenDisabled;
+      let input: Parameters<IAgentPromptService['enqueue']>[0] | undefined;
+      for (let attempt = 0;; attempt++) {
+        try {
+          if (requireCommunication && !(await this.globalEnabled(message.target))) return 'pending';
+          await this.requireThread(message.target, message.target, requireCommunication);
+          const session = await this.resumeTargetSession(message.target.sessionId);
+          if (session === undefined) {
+            throw new Error2(ErrorCodes.THREAD_NOT_FOUND, `Thread "${message.target.sessionId}" does not exist.`);
+          }
+          this.mailboxController.signal.throwIfAborted();
+          const requestedAgentId = message.producer.kind === 'peer_thread' ? message.producer.targetAgentId : undefined;
+          const targetAgent = await waitWithSignal(this.deliveryAgent(session, requestedAgentId), this.mailboxController.signal);
+          this.mailboxController.signal.throwIfAborted();
+          prompt = targetAgent.accessor.get(IAgentPromptService);
+          input ??= await this.buildDeliveryPromptInput(message);
+          const prior = prompt.lookup(message.messageId, input);
+          if (prior === undefined || prior.phase === 'pending') handle = await prompt.enqueue(input);
+          break;
+        } catch (error) {
+          const waitMs = DISPOSED_DELIVERY_RETRY_DELAYS_MS[attempt];
+          if (!isDisposedContainerError(error) || waitMs === undefined || this.isStopping()) {
+            throw error;
+          }
+          this.log.warn('Target session disposed during thread message delivery; retrying with fresh session handle', {
+            messageId: message.messageId,
+            targetSessionId: message.target.sessionId,
+            attempt: attempt + 1,
+            waitMs,
+          });
+          await delay(waitMs, undefined, { signal: this.mailboxController.signal, ref: false });
+        }
+      }
     } catch (error) {
+      if (this.isStopping()) return 'pending';
       if (roomReceipt !== undefined) this.rejectRoomDelivery(message.messageId, error);
-      if (this.closing) return 'pending';
       return this.recordUndeliverable(claim, error);
     }
     if (handle === undefined) return this.acknowledgeClaim(claim);
@@ -1719,13 +1809,13 @@ export class ThreadCommunicationService extends Disposable implements IThreadCom
         await prompt.steer([message.messageId]);
       } catch (error) {
         if (!(isError2(error) && error.code === ErrorCodes.PROMPT_NOT_FOUND)) {
-          if (this.closing) return 'pending';
+          if (this.isStopping() || isDisposedContainerError(error)) return 'pending';
           return this.recordUndeliverable(claim, error);
         }
         this.detach(this.observePromptOutcome(claim, handle));
         return 'pending';
       }
-      if (this.closing) return 'pending';
+      if (this.isStopping()) return 'pending';
       return this.acknowledgeClaim(claim);
     }
     this.detach(this.observePromptOutcome(claim, handle));
@@ -1741,10 +1831,10 @@ export class ThreadCommunicationService extends Disposable implements IThreadCom
         Promise.race([handle.launched, handle.completion]).then(() => 'launched' as const),
         this.shutdownSignal.then(() => 'shutdown' as const),
       ]);
-      if (outcome === 'shutdown' || this.closing) return;
+      if (outcome === 'shutdown' || this.isStopping()) return;
       await this.acknowledgeClaim(claim);
     } catch (error) {
-      if (this.closing) return;
+      if (this.isStopping()) return;
       await this.recordUndeliverable(claim, error);
     }
     await this.requestTargetDrain(claim.message.target);
@@ -1772,8 +1862,10 @@ export class ThreadCommunicationService extends Disposable implements IThreadCom
     claim: ThreadDeliveryClaim,
     error: unknown,
   ): Promise<SendThreadMessageResult['delivery']> {
+    if (this.isStopping()) return 'pending';
+    const reasonCode = threadDeliveryReasonCode(error);
     const reason = error instanceof Error ? error.message : String(error);
-    const changed = await this.mailbox.markUndeliverable(claim, { code: threadDeliveryReasonCode(error), detail: reason }, {
+    const changed = await this.mailbox.markUndeliverable(claim, { code: reasonCode, detail: reason }, {
       requestId: threadMailboxClaimRequestId('thread-undeliverable', claim),
       signal: this.mailboxController.signal,
     });
@@ -1791,7 +1883,70 @@ export class ThreadCommunicationService extends Disposable implements IThreadCom
       signal: this.mailboxController.signal,
     });
     this.emitMessageDelivery(claim, 'undeliverable', reason);
+    if (claim.message.producer.kind === 'peer_thread' && claim.message.producer.rawNotification !== true) {
+      this.cancelSendWatchForMessage(claim.message.messageId);
+      const syncWait = this.pendingSyncDelivery.get(claim.message.messageId);
+      if (syncWait !== undefined && !syncWait.resolved) {
+        syncWait.undeliverable = { claim, reasonCode, reason };
+      } else {
+        this.detach(this.deliverUndeliverableNotification(claim, reasonCode, reason));
+      }
+    }
     return 'undeliverable';
+  }
+
+  private async deliverUndeliverableNotification(
+    claim: ThreadDeliveryClaim,
+    reasonCode: ThreadDeliveryReasonCode,
+    reason: string,
+  ): Promise<void> {
+    if (this.isStopping()) return;
+    const producer = claim.message.producer;
+    if (producer.kind !== 'peer_thread' || producer.rawNotification === true) return;
+    const senderRef = producer.source;
+    if (senderRef.hostId !== this.hostId || sameThread(senderRef, claim.message.target)) return;
+    const senderSummary = await this.sessions.get(senderRef.sessionId, senderRef.workspaceId).catch(() => undefined);
+    if (senderSummary === undefined || senderSummary.workspaceId !== senderRef.workspaceId || senderSummary.archived === true) {
+      return;
+    }
+    const notificationId = `notify-undeliverable:${claim.message.messageId}`;
+    const targetLabel = await this.threadLabel(claim.message.target);
+    const content = formatUndeliverableNotification({
+      target: claim.message.target,
+      targetLabel,
+      messageId: claim.message.messageId,
+      reasonCode,
+      reason,
+      notificationId,
+    });
+    try {
+      await this.sendProducedMessage({
+        producer: {
+          kind: 'peer_thread',
+          source: claim.message.target,
+          sender: { sessionId: claim.message.target.sessionId, name: `thread-delivery:${claim.message.target.sessionId}` },
+          allowWhenDisabled: true,
+          rawNotification: true,
+        },
+        caller: {
+          sessionId: senderRef.sessionId,
+          workspaceId: senderRef.workspaceId,
+        },
+        target: senderRef,
+        content,
+        idempotencyKey: notificationId,
+        signal: this.mailboxController.signal,
+      }, false);
+    } catch (error) {
+      if (!this.isStopping()) {
+        this.log.warn('Failed to deliver undeliverable notification to sender thread', {
+          senderSessionId: senderRef.sessionId,
+          targetSessionId: claim.message.target.sessionId,
+          messageId: claim.message.messageId,
+          error,
+        });
+      }
+    }
   }
 
   private emitMessageDelivery(
