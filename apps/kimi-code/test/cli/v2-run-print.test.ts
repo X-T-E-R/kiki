@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 
 import {
+  IAgentCollaborationMailboxCleanup,
   IAgentGoalService,
   IAgentLifecycleService,
   IAgentPermissionModeService,
@@ -29,6 +30,7 @@ import {
   type BootstrapInput,
   type Event2,
 } from '@kiki/agent-core-v2';
+import { IWorkAdmissionService } from '@kiki/agent-core-v2/app/workAdmission/workAdmission';
 
 import { runV2Print } from '../../src/cli/v2/run-v2-print';
 
@@ -173,6 +175,7 @@ function makeFakeHarness() {
     }],
     [IAuthSummaryService, { ensureReady: vi.fn(async () => {}) }],
     [IThreadCommunicationService, { shutdown: vi.fn(async () => {}) }],
+    [IAgentCollaborationMailboxCleanup, { shutdown: vi.fn(async () => ({ timedOut: false, pendingSessionIds: [] })) }],
     [IThreadMailboxStore, { close: vi.fn(async () => {}) }],
     [IHomeRuntimeService, { close: vi.fn(async () => {}) }],
     [ISessionManager, {
@@ -181,6 +184,7 @@ function makeFakeHarness() {
       get: vi.fn(() => session), list: vi.fn(() => [session]), close: vi.fn(async () => {}), delete: vi.fn(async () => {}),
     }],
     [ISessionIndex, { prepare: vi.fn(async () => {}), get: vi.fn(async () => undefined), listRecent: vi.fn(async () => ({ items: [] })) }],
+    [IWorkAdmissionService, { run: <T>(_kind: string, operation: () => Promise<T>) => operation() }],
     [IBootstrapService, { osHomeDir: '/home/test' }],
   ]);
   const app = fakeScope('app', appServices);
@@ -565,6 +569,7 @@ describe('runV2Print', () => {
   });
 
   it('deletes a print-mode temporary session without writing a resume hint', async () => {
+    const order: string[] = [];
     const { app, agent, appServices } = makeFakeHarness();
     mocks.bootstrap.mockReturnValue({ app });
     mocks.ensureMainAgent.mockResolvedValue(agent);
@@ -573,12 +578,43 @@ describe('runV2Print', () => {
       close: Mock<ISessionManager['close']>;
       delete: Mock<ISessionManager['delete']>;
     };
+    const threadComm = appServices.get(IThreadCommunicationService) as {
+      shutdown: Mock<IThreadCommunicationService['shutdown']>;
+    };
+    const mailboxCleanup = appServices.get(IAgentCollaborationMailboxCleanup) as {
+      shutdown: Mock<IAgentCollaborationMailboxCleanup['shutdown']>;
+    };
+    const mailboxStore = appServices.get(IThreadMailboxStore) as {
+      close: Mock<IThreadMailboxStore['close']>;
+    };
+    const homeRuntime = appServices.get(IHomeRuntimeService) as {
+      close: Mock<IHomeRuntimeService['close']>;
+    };
+    sessions.delete.mockImplementation(async () => { order.push('session.delete'); });
+    threadComm.shutdown.mockImplementation(async () => { order.push('threadCommunication.shutdown'); });
+    mailboxCleanup.shutdown.mockImplementation(async () => {
+      order.push('mailboxCleanup.shutdown');
+      return { timedOut: false, pendingSessionIds: [] };
+    });
+    mailboxStore.close.mockImplementation(async () => { order.push('mailbox.close'); });
+    homeRuntime.close.mockImplementation(async () => { order.push('homeRuntime.close'); });
+    app.dispose.mockImplementation(() => { order.push('app.dispose'); });
+
     const stderr = writer();
     await runV2Print(opts({ ephemeral: true }) as never, 'test', { stdout: writer(), stderr });
     expect(sessions.create).toHaveBeenCalledWith(expect.objectContaining({ ephemeral: true }));
     expect(sessions.delete).toHaveBeenCalledWith('ses_v2');
     expect(sessions.close).not.toHaveBeenCalled();
     expect(stderr.text()).not.toContain('To resume');
+    expect(mailboxCleanup.shutdown).toHaveBeenCalledWith(expect.objectContaining({ timeoutMs: expect.any(Number) }));
+    expect(order).toEqual([
+      'session.delete',
+      'threadCommunication.shutdown',
+      'mailboxCleanup.shutdown',
+      'mailbox.close',
+      'homeRuntime.close',
+      'app.dispose',
+    ]);
   });
 
   it('passes explicit skill dirs from --skillsDir into bootstrap args', async () => {

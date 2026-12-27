@@ -1,5 +1,6 @@
 import {
   bootstrap,
+  IAgentCollaborationMailboxCleanup,
   IBootstrapService,
   IConfigService,
   IEventDispatcher,
@@ -25,6 +26,8 @@ import { assertMailboxStartupReady } from './storage-migration';
 
 export { PRINT_MAX_TURNS_DEFAULT, PRINT_WAIT_CEILING_S_DEFAULT, setClampedTimeout } from '@kiki/agent-core-v2';
 export type { AgentTaskConfig, PrintBackgroundMode } from '@kiki/agent-core-v2';
+
+const MAILBOX_CLEANUP_SHUTDOWN_TIMEOUT_MS = 2_000;
 
 /** In-process print host. Sessions, prompts and resource policy remain on the returned facade. */
 export interface PrintClientHost {
@@ -104,12 +107,18 @@ export async function createPrintClient(
             await app.accessor.get(IThreadCommunicationService).shutdown();
           } finally {
             try {
-              await app.accessor.get(IThreadMailboxStore).close();
+              await app.accessor.get(IAgentCollaborationMailboxCleanup).shutdown({
+                timeoutMs: MAILBOX_CLEANUP_SHUTDOWN_TIMEOUT_MS,
+              });
             } finally {
               try {
-                await app.accessor.get(IHomeRuntimeService).close();
+                await app.accessor.get(IThreadMailboxStore).close();
               } finally {
-                await app.dispose();
+                try {
+                  await app.accessor.get(IHomeRuntimeService).close();
+                } finally {
+                  await app.dispose();
+                }
               }
             }
           }

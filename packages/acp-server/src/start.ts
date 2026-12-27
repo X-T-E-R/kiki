@@ -22,11 +22,13 @@ import {
   drainSessionMetadataWrites,
   ensureMainAgent,
   getLiveSessionById,
+  IAgentCollaborationMailboxCleanup,
   IAgentRuntimeBindingService,
   IAppendLogStore,
   IHostEnvironment,
   IHostProcessService,
   IHomeRuntimeService,
+  IThreadCommunicationService,
   IThreadMailboxStore,
   ISessionContext,
   ISessionIndex,
@@ -52,6 +54,8 @@ import { IAcpConnection } from './acp-fs';
 import { AcpRuntimeProviderFactory } from './acp-terminal';
 import { log } from './log';
 import { AcpServer, type AcpServerOptions, createAcpAgentApp } from './server';
+
+const MAILBOX_CLEANUP_SHUTDOWN_TIMEOUT_MS = 2_000;
 
 export interface RunAcpServerOptions extends AcpServerOptions {
   readonly homeDir?: string;
@@ -224,6 +228,12 @@ export async function runAcpServerWithStream(
     // Detach the klient's event subscriptions first so disposal below cannot
     // deliver into a torn-down scope.
     await step('klient.close', () => klient.close());
+    await step('threadCommunication.shutdown', () => core.accessor.get(IThreadCommunicationService).shutdown());
+    await step('agentCollaborationMailboxCleanup.shutdown', () =>
+      core.accessor.get(IAgentCollaborationMailboxCleanup).shutdown({
+        timeoutMs: MAILBOX_CLEANUP_SHUTDOWN_TIMEOUT_MS,
+      }),
+    );
     await step('threadMailboxStore.close', () => core.accessor.get(IThreadMailboxStore).close());
     await step('homeRuntime.close', () => core.accessor.get(IHomeRuntimeService).close());
     // Flush the append-log write-behind before disposing, so a clean shutdown

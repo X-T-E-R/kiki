@@ -43,16 +43,25 @@ import {
   Error2,
   getLiveSessionById,
   HostProcessError,
+  IAgentCollaborationMailboxCleanup,
   IAgentLifecycleService,
   IAgentProfileService,
+  IHomeRuntimeService,
   IHostRequestHeaders,
   IMcpManagementService,
   IMcpOAuthService,
   ISessionManager,
   ISessionMetadata,
   ISessionTodoService,
+  IThreadCommunicationService,
+  IThreadMailboxStore,
   OsProcessErrors,
 } from '@kiki/agent-core-v2';
+import { addUnexpectedErrorListener } from '@kiki/agent-core-v2/_base/errors/unexpectedError';
+import { HomeRuntimeHostService } from '@kiki/agent-core-v2/app/runtimeHost/runtimeHostService';
+import { RuntimeThreadMailboxStore } from '@kiki/agent-core-v2/app/threadCommunication/runtimeThreadMailboxStore';
+import { ThreadCommunicationService } from '@kiki/agent-core-v2/app/threadCommunication/threadCommunicationService';
+import { AgentCollaborationMailboxCleanup } from '@kiki/agent-core-v2/session/agentCollaboration/threadMailboxAdapter';
 
 import { createFileMcpOAuthService } from './mcp-oauth-store';
 import { McpOAuthService as McpOAuthServiceV2 } from '@kiki/agent-core-v2/mcpCore/oauth/service';
@@ -1566,6 +1575,328 @@ describe('removeProviderFromConfig', () => {
     expect(Object.keys(next.models ?? {})).toEqual(['a/m1']);
     expect(next.defaultModel).toBe('a/m1');
     expect(next.defaultProvider).toBe('a');
+  });
+});
+
+describe('mailbox cleanup shutdown ordering', () => {
+  it('createPrintClient drains in-flight session-deletion mailbox discard before closing mailbox store', async () => {
+    const homeDir = await makePrivateHome('kimi-print-mailbox-drain-');
+    const workDir = await mkdtemp(join(tmpdir(), 'kimi-print-mailbox-work-'));
+    tempDirs.push(homeDir, workDir);
+
+    const unexpected: unknown[] = [];
+    const removeUnexpected = addUnexpectedErrorListener((error) => unexpected.push(error));
+    const order: string[] = [];
+    const cleanupShutdownArgs: unknown[] = [];
+
+    const origThreadShutdown = ThreadCommunicationService.prototype.shutdown;
+    const origCleanupShutdown = AgentCollaborationMailboxCleanup.prototype.shutdown;
+    const origListPendingTargets = RuntimeThreadMailboxStore.prototype.listPendingTargets;
+    const origMailboxClose = RuntimeThreadMailboxStore.prototype.close;
+    const origRuntimeClose = HomeRuntimeHostService.prototype.close;
+
+    const threadShutdownSpy = vi
+      .spyOn(ThreadCommunicationService.prototype, 'shutdown')
+      .mockImplementation(function (this: ThreadCommunicationService) {
+        order.push('threadCommunication.shutdown');
+        return origThreadShutdown.call(this);
+      });
+    const cleanupShutdownSpy = vi
+      .spyOn(AgentCollaborationMailboxCleanup.prototype, 'shutdown')
+      .mockImplementation(function (this: AgentCollaborationMailboxCleanup, options) {
+        if (!order.includes('mailboxCleanup.shutdown')) {
+          order.push('mailboxCleanup.shutdown');
+          cleanupShutdownArgs.push(options);
+        }
+        return origCleanupShutdown.call(this, options);
+      });
+    const listPendingTargetsSpy = vi
+      .spyOn(RuntimeThreadMailboxStore.prototype, 'listPendingTargets')
+      .mockImplementation(async function (this: RuntimeThreadMailboxStore, options) {
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        const targets = await origListPendingTargets.call(this, options);
+        order.push('listPendingTargets:done');
+        return targets;
+      });
+    const mailboxCloseSpy = vi
+      .spyOn(RuntimeThreadMailboxStore.prototype, 'close')
+      .mockImplementation(function (this: RuntimeThreadMailboxStore) {
+        order.push('mailbox.close');
+        return origMailboxClose.call(this);
+      });
+    const runtimeCloseSpy = vi
+      .spyOn(HomeRuntimeHostService.prototype, 'close')
+      .mockImplementation(function (this: HomeRuntimeHostService) {
+        order.push('homeRuntime.close');
+        return origRuntimeClose.call(this);
+      });
+
+    let host: Awaited<ReturnType<typeof createPrintClient>> | undefined;
+    try {
+      host = await createPrintClient({ homeDir, clientIdentity: TEST_IDENTITY });
+      const created = await host.klient.global.sessions.create({ workDir, ephemeral: true });
+      await host.klient.session(created.id).delete();
+      await host.dispose();
+      host = undefined;
+      await new Promise((resolve) => setTimeout(resolve, 60));
+
+      expect(unexpected).toEqual([]);
+      expect(cleanupShutdownArgs).toEqual([expect.objectContaining({ timeoutMs: expect.any(Number) })]);
+      expect(order).toEqual([
+        'threadCommunication.shutdown',
+        'mailboxCleanup.shutdown',
+        'listPendingTargets:done',
+        'mailbox.close',
+        'homeRuntime.close',
+      ]);
+    } finally {
+      await host?.dispose();
+      removeUnexpected();
+      threadShutdownSpy.mockRestore();
+      cleanupShutdownSpy.mockRestore();
+      listPendingTargetsSpy.mockRestore();
+      mailboxCloseSpy.mockRestore();
+      runtimeCloseSpy.mockRestore();
+    }
+  });
+
+  it('createPrintClient cancels stalled mailbox discard on timeout and still closes mailbox and runtime without unexpected errors', async () => {
+    const homeDir = await makePrivateHome('kimi-print-mailbox-timeout-');
+    const workDir = await mkdtemp(join(tmpdir(), 'kimi-print-mailbox-timeout-work-'));
+    tempDirs.push(homeDir, workDir);
+
+    const unexpected: unknown[] = [];
+    const removeUnexpected = addUnexpectedErrorListener((error) => unexpected.push(error));
+    const order: string[] = [];
+    let seenSignal: AbortSignal | undefined;
+    let rejectOnMailboxClose: ((error: Error) => void) | undefined;
+
+    const origThreadShutdown = ThreadCommunicationService.prototype.shutdown;
+    const origCleanupShutdown = AgentCollaborationMailboxCleanup.prototype.shutdown;
+    const origMailboxClose = RuntimeThreadMailboxStore.prototype.close;
+    const origRuntimeClose = HomeRuntimeHostService.prototype.close;
+
+    const threadShutdownSpy = vi
+      .spyOn(ThreadCommunicationService.prototype, 'shutdown')
+      .mockImplementation(function (this: ThreadCommunicationService) {
+        order.push('threadCommunication.shutdown');
+        return origThreadShutdown.call(this);
+      });
+    const cleanupShutdownSpy = vi
+      .spyOn(AgentCollaborationMailboxCleanup.prototype, 'shutdown')
+      .mockImplementation(function (this: AgentCollaborationMailboxCleanup, options) {
+        if (!order.includes('mailboxCleanup.shutdown')) {
+          order.push('mailboxCleanup.shutdown');
+        }
+        return origCleanupShutdown.call(this, options);
+      });
+    const listPendingTargetsSpy = vi
+      .spyOn(RuntimeThreadMailboxStore.prototype, 'listPendingTargets')
+      .mockImplementation(function (this: RuntimeThreadMailboxStore, options) {
+        seenSignal = options?.signal;
+        return new Promise((_resolve, reject) => {
+          rejectOnMailboxClose = reject;
+          const onAbort = () => {
+            order.push('discard:aborted');
+            reject(seenSignal?.reason instanceof Error ? seenSignal.reason : new Error('aborted'));
+          };
+          if (seenSignal?.aborted) {
+            onAbort();
+            return;
+          }
+          seenSignal?.addEventListener('abort', onAbort, { once: true });
+        });
+      });
+    const mailboxCloseSpy = vi
+      .spyOn(RuntimeThreadMailboxStore.prototype, 'close')
+      .mockImplementation(function (this: RuntimeThreadMailboxStore) {
+        order.push('mailbox.close');
+        rejectOnMailboxClose?.(new Error('Thread mailbox store is closed.'));
+        return origMailboxClose.call(this);
+      });
+    const runtimeCloseSpy = vi
+      .spyOn(HomeRuntimeHostService.prototype, 'close')
+      .mockImplementation(function (this: HomeRuntimeHostService) {
+        order.push('homeRuntime.close');
+        return origRuntimeClose.call(this);
+      });
+
+    let host: Awaited<ReturnType<typeof createPrintClient>> | undefined;
+    try {
+      host = await createPrintClient({ homeDir, clientIdentity: TEST_IDENTITY });
+      const created = await host.klient.global.sessions.create({ workDir, ephemeral: true });
+      await host.klient.session(created.id).delete();
+      await host.dispose();
+      host = undefined;
+      await new Promise((resolve) => setTimeout(resolve, 40));
+
+      expect(seenSignal?.aborted).toBe(true);
+      expect(unexpected).toEqual([]);
+      expect(order).toEqual([
+        'threadCommunication.shutdown',
+        'mailboxCleanup.shutdown',
+        'discard:aborted',
+        'mailbox.close',
+        'homeRuntime.close',
+      ]);
+    } finally {
+      await host?.dispose();
+      removeUnexpected();
+      threadShutdownSpy.mockRestore();
+      cleanupShutdownSpy.mockRestore();
+      listPendingTargetsSpy.mockRestore();
+      mailboxCloseSpy.mockRestore();
+      runtimeCloseSpy.mockRestore();
+    }
+  });
+
+  it('SDKRpcClient.close() shuts down thread communication and drains mailbox cleanup before closing mailbox store', async () => {
+    const homeDir = await makePrivateHome('kimi-sdk-mailbox-drain-');
+    const workDir = await mkdtemp(join(tmpdir(), 'kimi-sdk-mailbox-work-'));
+    tempDirs.push(homeDir, workDir);
+
+    const unexpected: unknown[] = [];
+    const removeUnexpected = addUnexpectedErrorListener((error) => unexpected.push(error));
+    const client = new SDKRpcClient({ homeDir, identity: TEST_IDENTITY });
+    const order: string[] = [];
+
+    const threadService = client.engineAccessor.get(IThreadCommunicationService);
+    const cleanup = client.engineAccessor.get(IAgentCollaborationMailboxCleanup);
+    const mailbox = client.engineAccessor.get(IThreadMailboxStore);
+    const runtime = client.engineAccessor.get(IHomeRuntimeService);
+
+    const origThreadShutdown = threadService.shutdown.bind(threadService);
+    const origCleanupShutdown = cleanup.shutdown.bind(cleanup);
+    const origListPendingTargets = mailbox.listPendingTargets.bind(mailbox);
+    const origMailboxClose = mailbox.close.bind(mailbox);
+    const origRuntimeClose = runtime.close.bind(runtime);
+
+    vi.spyOn(threadService, 'shutdown').mockImplementation(() => {
+      order.push('threadCommunication.shutdown');
+      return origThreadShutdown();
+    });
+    const cleanupShutdownSpy = vi.spyOn(cleanup, 'shutdown').mockImplementation((options) => {
+      if (!order.includes('mailboxCleanup.shutdown')) {
+        order.push('mailboxCleanup.shutdown');
+      }
+      return origCleanupShutdown(options);
+    });
+    vi.spyOn(mailbox, 'listPendingTargets').mockImplementation(async (options) => {
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      const targets = await origListPendingTargets(options);
+      order.push('listPendingTargets:done');
+      return targets;
+    });
+    vi.spyOn(mailbox, 'close').mockImplementation(() => {
+      order.push('mailbox.close');
+      return origMailboxClose();
+    });
+    vi.spyOn(runtime, 'close').mockImplementation(() => {
+      order.push('homeRuntime.close');
+      return origRuntimeClose();
+    });
+
+    let closed = false;
+    try {
+      const session = await client.createSession({ workDir });
+      await client.deleteSession({ sessionId: session.id });
+      await client.close();
+      closed = true;
+      await new Promise((resolve) => setTimeout(resolve, 60));
+
+      expect(unexpected).toEqual([]);
+      expect(cleanupShutdownSpy).toHaveBeenCalledWith(expect.objectContaining({ timeoutMs: expect.any(Number) }));
+      expect(order).toEqual([
+        'threadCommunication.shutdown',
+        'mailboxCleanup.shutdown',
+        'listPendingTargets:done',
+        'mailbox.close',
+        'homeRuntime.close',
+      ]);
+    } finally {
+      if (!closed) await client.close();
+      removeUnexpected();
+    }
+  });
+
+  it('SDKRpcClient.close() cancels stalled mailbox discard on timeout and still closes mailbox and runtime without unexpected errors', async () => {
+    const homeDir = await makePrivateHome('kimi-sdk-mailbox-timeout-');
+    const workDir = await mkdtemp(join(tmpdir(), 'kimi-sdk-mailbox-timeout-work-'));
+    tempDirs.push(homeDir, workDir);
+
+    const unexpected: unknown[] = [];
+    const removeUnexpected = addUnexpectedErrorListener((error) => unexpected.push(error));
+    const client = new SDKRpcClient({ homeDir, identity: TEST_IDENTITY });
+    const order: string[] = [];
+    let seenSignal: AbortSignal | undefined;
+    let rejectOnMailboxClose: ((error: Error) => void) | undefined;
+
+    const threadService = client.engineAccessor.get(IThreadCommunicationService);
+    const cleanup = client.engineAccessor.get(IAgentCollaborationMailboxCleanup);
+    const mailbox = client.engineAccessor.get(IThreadMailboxStore);
+    const runtime = client.engineAccessor.get(IHomeRuntimeService);
+
+    const origThreadShutdown = threadService.shutdown.bind(threadService);
+    const origCleanupShutdown = cleanup.shutdown.bind(cleanup);
+    const origMailboxClose = mailbox.close.bind(mailbox);
+    const origRuntimeClose = runtime.close.bind(runtime);
+
+    vi.spyOn(threadService, 'shutdown').mockImplementation(() => {
+      order.push('threadCommunication.shutdown');
+      return origThreadShutdown();
+    });
+    vi.spyOn(cleanup, 'shutdown').mockImplementation((options) => {
+      if (!order.includes('mailboxCleanup.shutdown')) {
+        order.push('mailboxCleanup.shutdown');
+      }
+      return origCleanupShutdown(options);
+    });
+    vi.spyOn(mailbox, 'listPendingTargets').mockImplementation((options) => {
+      seenSignal = options?.signal;
+      return new Promise((_resolve, reject) => {
+        rejectOnMailboxClose = reject;
+        const onAbort = () => {
+          order.push('discard:aborted');
+          reject(seenSignal?.reason instanceof Error ? seenSignal.reason : new Error('aborted'));
+        };
+        if (seenSignal?.aborted) {
+          onAbort();
+          return;
+        }
+        seenSignal?.addEventListener('abort', onAbort, { once: true });
+      });
+    });
+    vi.spyOn(mailbox, 'close').mockImplementation(() => {
+      order.push('mailbox.close');
+      rejectOnMailboxClose?.(new Error('Thread mailbox store is closed.'));
+      return origMailboxClose();
+    });
+    vi.spyOn(runtime, 'close').mockImplementation(() => {
+      order.push('homeRuntime.close');
+      return origRuntimeClose();
+    });
+
+    let closed = false;
+    try {
+      const session = await client.createSession({ workDir });
+      await client.deleteSession({ sessionId: session.id });
+      await client.close();
+      closed = true;
+      await new Promise((resolve) => setTimeout(resolve, 40));
+
+      expect(seenSignal?.aborted).toBe(true);
+      expect(unexpected).toEqual([]);
+      expect(order).toEqual([
+        'threadCommunication.shutdown',
+        'mailboxCleanup.shutdown',
+        'discard:aborted',
+        'mailbox.close',
+        'homeRuntime.close',
+      ]);
+    } finally {
+      if (!closed) await client.close();
+      removeUnexpected();
+    }
   });
 });
 

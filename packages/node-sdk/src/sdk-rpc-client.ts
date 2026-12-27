@@ -150,6 +150,7 @@ import {
   ensureKikiHome,
   ensureMainAgent,
   IAgentActivityView,
+  IAgentCollaborationMailboxCleanup,
   IAgentFullCompactionService,
   IAgentLifecycleService,
   IAgentPermissionModeService,
@@ -164,6 +165,7 @@ import {
   IHostEnvironment,
   IHostFileSystem,
   IHomeRuntimeService,
+  IThreadCommunicationService,
   IThreadMailboxStore,
   ILogService,
   IMcpOAuthService,
@@ -334,6 +336,8 @@ const ANONYMOUS_SDK_HOST_IDENTITY: KimiHostIdentity = {
   version: '0',
   platform: 'kimi_code_sdk',
 };
+
+const MAILBOX_CLEANUP_SHUTDOWN_TIMEOUT_MS = 2_000;
 
 export class SDKRpcClient extends SDKRpcClientBase {
   readonly homeDir: string;
@@ -533,6 +537,10 @@ export class SDKRpcClient extends SDKRpcClientBase {
     }
     await this.klient.close();
     await this.configReady.catch(() => undefined);
+    await this.app.accessor.get(IThreadCommunicationService).shutdown();
+    await this.app.accessor.get(IAgentCollaborationMailboxCleanup).shutdown({
+      timeoutMs: MAILBOX_CLEANUP_SHUTDOWN_TIMEOUT_MS,
+    });
     await this.app.accessor.get(IThreadMailboxStore).close();
     await this.app.accessor.get(IHomeRuntimeService).close();
     // Same shutdown order as kap-server: drain the session-index mirror while
