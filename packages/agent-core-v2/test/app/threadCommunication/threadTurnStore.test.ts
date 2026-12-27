@@ -542,4 +542,42 @@ describe('ThreadTurnStore', () => {
     expect(page.turns).toHaveLength(40);
     expect(page.turns.at(-1)?.turnId).toBe(39);
   }, 30_000);
+
+  it('excludes peer_thread notification turns from tail reads and pagination while preserving real peer and mixed turns', async () => {
+    const peerSource = { hostId: 'local', workspaceId: 'ws-a', sessionId: 'source' };
+    await seed([
+      { type: 'turn.prompt', turnId: 0, input: [{ type: 'text', text: 'normal peer 0' }], origin: { kind: 'peer_thread', source: peerSource, messageId: 'm-0', acceptedAt: 1 }, time: 10 },
+      part(0, 'reply 0'),
+      ended(0),
+      { type: 'turn.prompt', turnId: 1, input: [{ type: 'text', text: '<notification type="thread.delivery_failed">msg m-fail</notification>' }], origin: { kind: 'peer_thread', source: peerSource, messageId: 'm-bounce', acceptedAt: 2, notification: true }, time: 20 },
+      part(1, 'handled bounce'),
+      ended(1),
+      { type: 'turn.prompt', turnId: 2, input: [{ type: 'text', text: 'legacy watch notification' }], origin: { kind: 'peer_thread', source: { ...peerSource, name: 'thread-watch:source' }, messageId: 'm-watch', acceptedAt: 3 }, time: 30 },
+      part(2, 'handled watch'),
+      ended(2),
+      { type: 'turn.prompt', turnId: 3, input: [{ type: 'text', text: 'merged notification only' }], origin: { kind: 'merged', origins: [{ kind: 'peer_thread', source: peerSource, messageId: 'm-n2', acceptedAt: 4, notification: true }] }, time: 40 },
+      part(3, 'handled merged notification'),
+      ended(3),
+      { type: 'turn.prompt', turnId: 4, input: [{ type: 'text', text: 'mixed user plus notification' }], origin: { kind: 'merged', origins: [{ kind: 'user' }, { kind: 'peer_thread', source: peerSource, messageId: 'm-n3', acceptedAt: 5, notification: true }] }, time: 50 },
+      part(4, 'reply mixed'),
+      ended(4),
+      { type: 'turn.prompt', turnId: 5, input: [{ type: 'text', text: 'normal peer 5' }], origin: { kind: 'peer_thread', source: peerSource, messageId: 'm-5', acceptedAt: 6 }, time: 60 },
+      part(5, 'reply 5'),
+      ended(5),
+    ]);
+
+    const first = await ready(Number.MAX_SAFE_INTEGER, 2);
+    expect(first.turns.map((turn) => [turn.turnId, turn.origin])).toEqual([
+      [4, 'mixed'],
+      [5, 'peer'],
+    ]);
+    expect(first.hasMore).toBe(true);
+
+    const second = await turns.read(SCOPE, first.turns[0]!.turnId, 2, first.source);
+    expect(second.preparing).toBe(false);
+    expect(second.turns.map((turn) => [turn.turnId, turn.origin, turn.input])).toEqual([
+      [0, 'peer', 'normal peer 0'],
+    ]);
+    expect(second.hasMore).toBe(false);
+  });
 });

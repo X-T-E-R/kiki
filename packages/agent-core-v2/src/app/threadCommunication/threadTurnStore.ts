@@ -8,7 +8,7 @@ import { ILogService } from '#/_base/log/log';
 import { abortable } from '#/_base/utils/abort';
 import { IConfigService } from '#/app/config/config';
 import { LifecycleScope } from '#/app/scopes';
-import type { PromptOrigin } from '#/agent/contextMemory/types';
+import { isThreadWatchNotificationOrigin, type PromptOrigin } from '#/agent/contextMemory/types';
 import type { LoopRecordedEvent } from '#/agent/contextMemory/loopEventFold';
 import { Error2, ErrorCodes } from '#/errors';
 import { IAppendLogStore, AppendLogCorruptedError } from '#/persistence/interface/appendLogStore';
@@ -728,11 +728,14 @@ function textOps(collection: string, turnId: number, field: string, offset: numb
 }
 
 function publicOrigin(origin: PromptOrigin): Pick<ThreadTurn, 'origin' | 'peer' | 'bridgedPeer'> | undefined {
+  if (isThreadWatchNotificationOrigin(origin)) return undefined;
   if (origin.kind === 'bridged_peer') return { origin: 'bridged_peer', bridgedPeer: origin };
   if (origin.kind === 'peer_thread') return { origin: 'peer', peer: { source: origin.source, messageId: origin.messageId } };
   if (origin.kind === 'user') return { origin: 'user' };
   if (origin.kind === 'external_thread') return { origin: 'external' };
-  if (origin.kind === 'merged') return { origin: 'mixed' };
+  if (origin.kind === 'merged') {
+    return origin.origins.some((item) => publicOrigin(item) !== undefined) ? { origin: 'mixed' } : undefined;
+  }
   if (origin.kind === 'unknown') return { origin: 'unknown' };
   if (origin.kind === 'system_trigger' && origin.name === 'thread_create') return { origin: 'thread_created' };
   if ((origin.kind === 'skill_activation' || origin.kind === 'plugin_command') && origin.trigger === 'user-slash') return { origin: 'user' };
