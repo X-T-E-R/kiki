@@ -1688,6 +1688,32 @@ export class ThreadCommunicationService extends Disposable implements IThreadCom
     });
   }
 
+  private async requireThreadForDelivery(
+    target: ThreadRef,
+    requireCommunication: boolean,
+    retryTransientRead: boolean,
+  ): Promise<SessionSummary> {
+    if (!retryTransientRead) {
+      return this.requireThread(target, target, requireCommunication);
+    }
+    for (let attempt = 0;; attempt++) {
+      try {
+        return await this.requireThread(target, target, requireCommunication);
+      } catch (error) {
+        const waitMs = DELIVERY_RETRY_DELAYS_MS[attempt];
+        if (
+          isTerminalBounceError(error) ||
+          isStorageError(error, StorageErrors.codes.STORAGE_CORRUPTED) ||
+          waitMs === undefined ||
+          this.isStopping()
+        ) {
+          throw error;
+        }
+        await delay(waitMs, undefined, { signal: this.mailboxController.signal, ref: false });
+      }
+    }
+  }
+
   private async resumeTargetSession(sessionId: string): Promise<ISessionScopeHandle | undefined> {
     for (let attempt = 0;; attempt++) {
       try {
@@ -1791,11 +1817,12 @@ export class ThreadCommunicationService extends Disposable implements IThreadCom
         await this.requireThread(message.target, message.target);
       }
       const allowWhenDisabled = message.producer.kind === 'peer_thread' && message.producer.allowWhenDisabled === true;
+      const isRawNotification = message.producer.kind === 'peer_thread' && message.producer.rawNotification === true;
       const requireCommunication = message.producer.kind === 'room' ? message.producer.requireCommunication === true : !allowWhenDisabled;
       for (let attempt = 0;; attempt++) {
         try {
           if (requireCommunication && !(await this.globalEnabled(message.target))) return 'pending';
-          await this.requireThread(message.target, message.target, requireCommunication);
+          await this.requireThreadForDelivery(message.target, requireCommunication, isRawNotification);
           const session = await this.resumeTargetSession(message.target.sessionId);
           if (session === undefined) {
             throw new Error2(ErrorCodes.THREAD_NOT_FOUND, `Thread "${message.target.sessionId}" does not exist.`);
@@ -1994,6 +2021,15 @@ export class ThreadCommunicationService extends Disposable implements IThreadCom
       signal: this.mailboxController.signal,
     });
     if (!changed) return 'pending';
+    const isPeerBounceSource =
+      claim.message.producer.kind === 'peer_thread' &&
+      claim.message.producer.rawNotification !== true;
+    if (isPeerBounceSource) {
+      if (this.pendingSendWatches.has(claim.message.messageId)) {
+        this.pendingSendWatches.set(claim.message.messageId, true);
+      }
+      this.cancelSendWatchForMessage(claim.message.messageId);
+    }
     if (claim.message.producer.kind === 'room') {
       this.rejectRoomDelivery(claim.message.messageId, new Error(reason));
     }
@@ -2017,17 +2053,26 @@ export class ThreadCommunicationService extends Disposable implements IThreadCom
       }
     }
     this.emitMessageDelivery(claim, 'undeliverable', reason);
-    if (claim.message.producer.kind === 'peer_thread' && claim.message.producer.rawNotification !== true) {
-      if (this.pendingSendWatches.has(claim.message.messageId)) {
-        this.pendingSendWatches.set(claim.message.messageId, true);
-      }
-      this.cancelSendWatchForMessage(claim.message.messageId);
+    if (isPeerBounceSource) {
       const syncWait = this.pendingSyncDelivery.get(claim.message.messageId);
       if (syncWait !== undefined && !syncWait.resolved) {
         syncWait.undeliverable = { claim, reasonCode, reason };
       } else {
         this.detach(this.deliverUndeliverableNotification(claim, reasonCode, reason));
       }
+    } else if (
+      claim.message.producer.kind === 'peer_thread' &&
+      claim.message.producer.rawNotification === true &&
+      claim.message.idempotencyKey.startsWith('notify-undeliverable:') &&
+      !isSkippedBounceTargetError(error) &&
+      !this.isStopping()
+    ) {
+      this.log.warn('Failed to deliver undeliverable notification to sender thread', {
+        senderSessionId: claim.message.target.sessionId,
+        targetSessionId: claim.message.producer.source.sessionId,
+        messageId: claim.message.messageId,
+        error,
+      });
     }
     return 'undeliverable';
   }
@@ -2076,7 +2121,11 @@ export class ThreadCommunicationService extends Disposable implements IThreadCom
       } catch (error) {
         if (this.isStopping() || isSkippedBounceTargetError(error)) return;
         const waitMs = DELIVERY_RETRY_DELAYS_MS[attempt];
-        if (isTerminalBounceError(error) || waitMs === undefined) {
+        if (
+          isTerminalBounceError(error) ||
+          isStorageError(error, StorageErrors.codes.STORAGE_CORRUPTED) ||
+          waitMs === undefined
+        ) {
           this.log.warn('Failed to deliver undeliverable notification to sender thread', {
             senderSessionId: senderRef.sessionId,
             targetSessionId: claim.message.target.sessionId,
@@ -2486,11 +2535,9 @@ function isSkippedBounceTargetError(error: unknown): boolean {
 }
 
 function isTerminalBounceError(error: unknown): boolean {
+  if (isSkippedBounceTargetError(error)) return true;
   if (!isError2(error)) return false;
   return (
-    error.code === ErrorCodes.THREAD_NOT_FOUND ||
-    error.code === ErrorCodes.THREAD_ARCHIVED ||
-    error.code === ErrorCodes.THREAD_CROSS_HOST ||
     error.code === ErrorCodes.THREAD_DISABLED ||
     error.code === ErrorCodes.THREAD_IDEMPOTENCY_CONFLICT ||
     error.code === ErrorCodes.THREAD_LIMIT_EXCEEDED ||

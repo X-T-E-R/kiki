@@ -74,7 +74,7 @@ import type {
 } from '#/workspace/sessionLifecycle/sessionLifecycle';
 import { IAppendLogStore } from '#/persistence/interface/appendLogStore';
 import { IAtomicDocumentStore } from '#/persistence/interface/atomicDocumentStore';
-import { IFileSystemStorageService } from '#/persistence/interface/storage';
+import { IFileSystemStorageService, StorageError, StorageErrors } from '#/persistence/interface/storage';
 import { IQueryStore } from '#/persistence/interface/queryStore';
 import { InMemoryStorageService } from '#/persistence/backends/memory/inMemoryStorageService';
 import { SqliteQueryStore } from '#/persistence/backends/sqlite/sqliteQueryStore';
@@ -3374,6 +3374,309 @@ describe('ThreadCommunicationService', () => {
         'Failed to deliver undeliverable notification to sender thread',
         expect.anything(),
       );
+    } finally {
+      await service.shutdown();
+      await mailbox.close();
+      await runtime.close();
+    }
+  }, 30_000);
+
+  it('cancels send watch immediately on markUndeliverable before delayed appendActivity finishes', async () => {
+    const sourceCtx = createTestAgent();
+    const sourceLoop = sourceCtx.get(IAgentLoopService);
+    const sourceAgent: IAgentScopeHandle = {
+      id: MAIN_AGENT_ID,
+      kind: LifecycleScope.Agent,
+      accessor: { get: (id) => sourceCtx.get(id) },
+      dispose: () => {},
+    };
+    const sourceSession: ISessionScopeHandle = {
+      id: 'source',
+      kind: LifecycleScope.Session,
+      accessor: accessor([[IAgentLifecycleService, { create: async () => sourceAgent, get: () => sourceAgent, list: () => [sourceAgent] }]]),
+      dispose: () => {},
+    };
+    const targetActivity = new Emitter<SessionActivityChangedEvent>();
+    const targetHandle = observedSessionHandle('target', 'workspace-b', targetActivity);
+    const targetAgent: IAgentScopeHandle = {
+      id: MAIN_AGENT_ID,
+      kind: LifecycleScope.Agent,
+      accessor: accessor([[IAgentPromptService, {
+        lookup: () => undefined, enqueue: promptEnqueue, inject: promptInject, steer: promptSteer, abort: promptAbort,
+      }]]),
+      dispose: () => {},
+    };
+    const targetSession: ISessionScopeHandle = {
+      id: 'target',
+      kind: LifecycleScope.Session,
+      accessor: accessor([
+        [ISessionContext, targetHandle.accessor.get(ISessionContext)],
+        [ISessionActivityView, targetHandle.accessor.get(ISessionActivityView)],
+        [IAgentLifecycleService, { create: async () => targetAgent, get: () => targetAgent, list: () => [targetAgent] }],
+      ]),
+      dispose: () => {},
+    };
+    ix.stub(ISessionManager, {
+      _serviceBrand: undefined,
+      resume,
+      list: () => [targetSession],
+      get: (sessionId: string) => sessionId === 'target' ? targetSession : undefined,
+      onDidCreateSession: Event.None,
+      onDidForkSession: Event.None,
+      onDidArchiveSession: Event.None,
+      onDidCloseSession: Event.None,
+    } as unknown as ISessionManager);
+    ix.stub(IBootstrapService, { homeDir, storeDir: join(homeDir, 'store'), cacheDir: join(homeDir, 'cache'), platform: process.platform,
+      getEnv: () => undefined, scope: (name: string) => name });
+    ix.set(IHomeRuntimeService, new SyncDescriptor(HomeRuntimeHostService));
+    ix.set(IHostFileSystem, new HostFileSystem());
+    ix.set(IThreadMailboxStore, new SyncDescriptor(RuntimeThreadMailboxStore));
+    const runtime = ix.get(IHomeRuntimeService);
+    const mailbox = ix.get(IThreadMailboxStore);
+
+    let failTargetOnce = true;
+    let releaseTargetFail!: () => void;
+    const targetFailGate = new Promise<void>((resolve) => { releaseTargetFail = resolve; });
+    resume.mockImplementation(async (sessionId: string) => {
+      if (sessionId === 'source') return sourceSession;
+      if (sessionId === 'target') {
+        if (failTargetOnce) {
+          failTargetOnce = false;
+          await targetFailGate;
+          throw new Error('target failed while watch active');
+        }
+        return targetSession;
+      }
+      return undefined;
+    });
+
+    const originalAppendActivity = mailbox.appendActivity.bind(mailbox);
+    let injectedDelay = false;
+    vi.spyOn(mailbox, 'appendActivity').mockImplementation(async (input, options) => {
+      if (!injectedDelay && input.kind === 'message_undeliverable') {
+        injectedDelay = true;
+        targetActivity.fire({
+          cause: 'turn_ended',
+          state: { busy: false, mainTurnActive: false, pendingInteraction: 'none', lastTurnReason: 'completed' },
+        });
+        await new Promise((resolve) => setTimeout(resolve, 400));
+      }
+      return originalAppendActivity(input, options);
+    });
+
+    const service = ix.get(IThreadCommunicationService);
+    const source = ref(service.hostId, 'workspace-a', 'source');
+    const target = ref(service.hostId, 'workspace-b', 'target');
+    try {
+      sourceCtx.mockNextResponse({ type: 'text', text: 'Handled bounce' });
+      sourceCtx.mockNextResponse({ type: 'text', text: 'Handled positive terminal' });
+
+      const failed = await peerSendCapability(service)[SEND_PEER_THREAD_MESSAGE]({
+        source,
+        target,
+        content: 'watched message that fails before delayed activity',
+        idempotencyKey: 'm3-activity-window-fail',
+        notifyOnTerminal: true,
+        deliveryTimeoutMs: 0,
+      });
+      expect(failed.delivery).toBe('pending');
+      releaseTargetFail();
+
+      await vi.waitFor(() => {
+        expect(sourceCtx.llmCalls).toHaveLength(1);
+      }, { timeout: 10_000, interval: 50 });
+      await sourceLoop.settled();
+      await new Promise((resolve) => setTimeout(resolve, 350));
+      await sourceLoop.settled();
+      await sourceCtx.wire.flush();
+
+      const promptsAfterFail: string[] = [];
+      for await (const record of sourceCtx.wire.readJournal()) {
+        if (record.type === 'turn.prompt') {
+          promptsAfterFail.push(JSON.stringify(record['input']));
+        }
+      }
+      expect(promptsAfterFail).toHaveLength(1);
+      expect(promptsAfterFail[0]).toContain('thread.delivery_failed');
+      expect(promptsAfterFail[0]).toContain(failed.messageId);
+      expect(promptsAfterFail.some((text) => text.includes('thread.terminal'))).toBe(false);
+
+      const ok = await peerSendCapability(service)[SEND_PEER_THREAD_MESSAGE]({
+        source,
+        target,
+        content: 'positive control with watch',
+        idempotencyKey: 'm3-activity-window-ok',
+        notifyOnTerminal: true,
+      });
+      expect(ok.delivery).toBe('delivered');
+      targetActivity.fire({
+        cause: 'turn_ended',
+        state: { busy: false, mainTurnActive: false, pendingInteraction: 'none', lastTurnReason: 'completed' },
+      });
+      await vi.waitFor(() => {
+        expect(sourceCtx.llmCalls).toHaveLength(2);
+      }, { timeout: 10_000, interval: 50 });
+      await sourceLoop.settled();
+      await sourceCtx.wire.flush();
+
+      const promptsAfterPositive: string[] = [];
+      for await (const record of sourceCtx.wire.readJournal()) {
+        if (record.type === 'turn.prompt') {
+          promptsAfterPositive.push(JSON.stringify(record['input']));
+        }
+      }
+      expect(promptsAfterPositive).toHaveLength(2);
+      expect(promptsAfterPositive[1]).toContain('thread.terminal');
+    } finally {
+      releaseTargetFail();
+      await service.shutdown();
+      await mailbox.close();
+      await runtime.close();
+      await sourceCtx.dispose();
+    }
+  }, 60_000);
+
+  it.each([1, 2] as const)('recovers undeliverable bounce when sender session index throws storage.io_failed on lookup #%d', async (failOnLookup) => {
+    const sourceCtx = createTestAgent();
+    const sourceLoop = sourceCtx.get(IAgentLoopService);
+    const sourceAgent: IAgentScopeHandle = {
+      id: MAIN_AGENT_ID,
+      kind: LifecycleScope.Agent,
+      accessor: { get: (id) => sourceCtx.get(id) },
+      dispose: () => {},
+    };
+    const sourceSession: ISessionScopeHandle = {
+      id: 'source',
+      kind: LifecycleScope.Session,
+      accessor: accessor([[IAgentLifecycleService, { create: async () => sourceAgent, get: () => sourceAgent, list: () => [sourceAgent] }]]),
+      dispose: () => {},
+    };
+    ix.stub(IBootstrapService, { homeDir, storeDir: join(homeDir, 'store'), cacheDir: join(homeDir, 'cache'), platform: process.platform,
+      getEnv: () => undefined, scope: (name: string) => name });
+    ix.set(IHomeRuntimeService, new SyncDescriptor(HomeRuntimeHostService));
+    ix.set(IHostFileSystem, new HostFileSystem());
+    ix.set(IThreadMailboxStore, new SyncDescriptor(RuntimeThreadMailboxStore));
+    const runtime = ix.get(IHomeRuntimeService);
+    const mailbox = ix.get(IThreadMailboxStore);
+
+    let targetFailed = false;
+    let sourceLookupsAfterFail = 0;
+    ix.stub(ISessionIndex, {
+      get: async (id: string) => {
+        if (id === 'source' && targetFailed) {
+          sourceLookupsAfterFail += 1;
+          if (sourceLookupsAfterFail === failOnLookup) {
+            throw new StorageError(StorageErrors.codes.STORAGE_IO_FAILED, `transient sender index read #${failOnLookup}`);
+          }
+        }
+        return summaries[id];
+      },
+      listRecent: async () => ({ items: Object.values(summaries) }),
+    });
+    resume.mockImplementation(async (sessionId: string) => {
+      if (sessionId === 'target') {
+        targetFailed = true;
+        throw new Error('target unreachable for m4 lookup fault');
+      }
+      if (sessionId === 'source') return sourceSession;
+      return undefined;
+    });
+
+    const service = ix.get(IThreadCommunicationService);
+    const source = ref(service.hostId, 'workspace-a', 'source');
+    const target = ref(service.hostId, 'workspace-b', 'target');
+    try {
+      sourceCtx.mockNextResponse({ type: 'text', text: 'Received bounce after transient index read error' });
+
+      const receipt = await peerSendCapability(service)[SEND_PEER_THREAD_MESSAGE]({
+        source,
+        target,
+        content: `bounce lookup fault #${failOnLookup}`,
+        idempotencyKey: `m4-lookup-io-failed-${failOnLookup}`,
+        deliveryTimeoutMs: 0,
+      });
+      expect(receipt.delivery).toBe('pending');
+
+      await vi.waitFor(() => {
+        expect(sourceCtx.llmCalls).toHaveLength(1);
+      }, { timeout: 10_000, interval: 50 });
+      await sourceLoop.settled();
+      await sourceCtx.wire.flush();
+
+      const bouncePrompts: string[] = [];
+      for await (const record of sourceCtx.wire.readJournal()) {
+        if (record.type === 'turn.prompt') {
+          bouncePrompts.push(JSON.stringify(record['input']));
+        }
+      }
+      expect(bouncePrompts).toHaveLength(1);
+      expect(bouncePrompts[0]).toContain('thread.delivery_failed');
+      expect(bouncePrompts[0]).toContain(receipt.messageId);
+      expect(sourceLookupsAfterFail).toBeGreaterThanOrEqual(failOnLookup + 1);
+    } finally {
+      await service.shutdown();
+      await mailbox.close();
+      await runtime.close();
+      await sourceCtx.dispose();
+    }
+  }, 60_000);
+
+  it('warns and terminates without recursion when post-claim sender index read persistently fails', async () => {
+    ix.stub(IBootstrapService, { homeDir, storeDir: join(homeDir, 'store'), cacheDir: join(homeDir, 'cache'), platform: process.platform,
+      getEnv: () => undefined, scope: (name: string) => name });
+    ix.set(IHomeRuntimeService, new SyncDescriptor(HomeRuntimeHostService));
+    ix.set(IHostFileSystem, new HostFileSystem());
+    ix.set(IThreadMailboxStore, new SyncDescriptor(RuntimeThreadMailboxStore));
+    const runtime = ix.get(IHomeRuntimeService);
+    const mailbox = ix.get(IThreadMailboxStore);
+    const warnSpy = vi.spyOn(ix.get(ILogService), 'warn');
+
+    let targetFailed = false;
+    let sourceLookupsAfterFail = 0;
+    ix.stub(ISessionIndex, {
+      get: async (id: string) => {
+        if (id === 'source' && targetFailed) {
+          sourceLookupsAfterFail += 1;
+          if (sourceLookupsAfterFail >= 2) {
+            throw new StorageError(StorageErrors.codes.STORAGE_IO_FAILED, 'persistent post-claim sender index failure');
+          }
+        }
+        return summaries[id];
+      },
+      listRecent: async () => ({ items: Object.values(summaries) }),
+    });
+    resume.mockImplementation(async (sessionId: string) => {
+      if (sessionId === 'target') {
+        targetFailed = true;
+        throw new Error('target failed before persistent bounce read error');
+      }
+      return undefined;
+    });
+
+    const service = ix.get(IThreadCommunicationService);
+    const source = ref(service.hostId, 'workspace-a', 'source');
+    const target = ref(service.hostId, 'workspace-b', 'target');
+    try {
+      const receipt = await peerSendCapability(service)[SEND_PEER_THREAD_MESSAGE]({
+        source,
+        target,
+        content: 'persistent post-claim failure',
+        idempotencyKey: 'm4-post-claim-persistent',
+        deliveryTimeoutMs: 0,
+      });
+      expect(receipt.delivery).toBe('pending');
+
+      await vi.waitFor(() => {
+        expect(warnSpy).toHaveBeenCalledWith(
+          'Failed to deliver undeliverable notification to sender thread',
+          expect.objectContaining({
+            senderSessionId: 'source',
+            targetSessionId: 'target',
+          }),
+        );
+      }, { timeout: 10_000, interval: 50 });
+
+      expect(sourceLookupsAfterFail).toBe(5);
     } finally {
       await service.shutdown();
       await mailbox.close();
