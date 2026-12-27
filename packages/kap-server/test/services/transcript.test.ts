@@ -85,6 +85,7 @@ import { CanonicalEntityPreparingError } from '../../src/services/history/histor
 import { registerTranscriptRoutes } from '../../src/routes/transcript';
 import { readColdSessionViewBaseline, readSessionViewCanonicalEntity, readSessionViewTranscriptContent, readSessionViewTranscriptDetail, readSessionViewTranscriptDetails, readSessionViewTranscriptPage, resolveFreshTailResetBaseline } from '../../src/transport/klient/sessionViewReads';
 import { SessionEventBroadcaster, type BroadcastTarget } from '../../src/transport/ws/v1/sessionEventBroadcaster';
+import { timeSessionViewPhase } from '../../src/transport/klient/sessionViewTiming';
 import { FullCompactionBegin, FullCompactionComplete } from '@kiki/agent-core-v2/agent/fullCompaction/compactionOps';
 import { ContextApplyCompaction } from '@kiki/agent-core-v2/agent/contextMemory/contextEvents';
 import { TestInstantiationService } from '../../../agent-core-v2/src/_base/di/test';
@@ -2743,6 +2744,120 @@ describe('TranscriptService live integration', () => {
       service.dispose();
       await rm(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
     }
+  }, 60_000);
+
+  it('logs both leader main_history breakdown and waiter through runTranscriptSeed without timing channel subscribers', async () => {
+    const runProbe = async (passServiceLogger: boolean, delayMs: number) => {
+      const home = await mkdtemp(join(tmpdir(), `transcript-seed-slow-log-${passServiceLogger ? 'svc' : 'ctx'}-${delayMs}-`));
+      const path = join(home, 'sessions', 'ws', 's1', 'agents', 'main', 'wire.jsonl');
+      await mkdir(dirname(path), { recursive: true });
+      const records: object[] = [];
+      for (let turnId = 0; turnId < 25; turnId += 1) {
+        const promptId = `p-${turnId}`;
+        records.push(
+          { type: 'turn.prompt', turnId, promptId, input: [{ type: 'text', text: `secret prompt ${turnId}` }], origin: { kind: 'user' }, time: 10_000 + turnId * 10 },
+          { type: 'context.append_message', message: { id: promptId, role: 'user', origin: { kind: 'user' }, content: [{ type: 'text', text: `secret prompt ${turnId}` }] }, time: 10_000 + turnId * 10 + 1 },
+          { type: 'fixture.padding', padding: 'p'.repeat(93_000) },
+          { type: 'turn.ended', turnId, reason: 'completed', time: 10_000 + turnId * 10 + 5 },
+        );
+      }
+      await writeFixtureFile(path, `${records.map((record) => JSON.stringify(record)).join('\n')}\n`);
+      const agents = new FakeAgents();
+      agents.add('main', { wire: { ...stubAgentWire(), verifyTranscriptLiveEpoch: async () => false, isTranscriptLiveEpochVerified: () => false } });
+      const core = fakeCoreWithAgents(new SessionInteractionService(new TestSessionStateService()), agents, undefined, home);
+      const warnRecords: Array<{ readonly fields: Record<string, any>; readonly message: string }> = [];
+      const logger = {
+        warn: (fields: unknown, message: string) => {
+          warnRecords.push({ fields: (fields ?? {}) as Record<string, any>, message });
+        },
+      };
+      const service = new TranscriptService(passServiceLogger ? { homeDir: home, core, logger } : { homeDir: home, core });
+      let delayedOnce = false;
+      const open = logicalWire.openLogicalWire;
+      const positioned = vi.spyOn(logicalWire, 'openLogicalWire').mockImplementation(async (...args) => {
+        const source = await open(...args);
+        return source === undefined ? undefined : { ...source, readAt: async (position, length) => {
+          if (delayMs > 0 && args[0] === path && !delayedOnce && length > (64 << 10)) {
+            delayedOnce = true;
+            await new Promise<void>((resolve) => { setTimeout(resolve, delayMs); });
+          }
+          return source.readAt(position, length);
+        } };
+      });
+      const eventsDir = join(home, 'events');
+      await mkdir(eventsDir, { recursive: true });
+      const broadcaster = new SessionEventBroadcaster({ eventsDir, core, transcriptService: service, logger });
+      const envelopes: Array<Record<string, any>> = [];
+      const target: BroadcastTarget = { send: (envelope) => { envelopes.push(envelope as unknown as Record<string, any>); } };
+      try {
+        expect(channel('kiki.session-view.timing').hasSubscribers).toBe(false);
+        await timeSessionViewPhase(
+          'attach_subscribe',
+          { sessionId: 's1', viewId: 'r1-view', generation: 33 },
+          () => broadcaster.subscribe('s1', target, undefined, { main: 'delta' }, {
+            timing: { generation: 33, viewId: 'r1-view', logger },
+          }),
+          { logger },
+        );
+        await vi.waitFor(() => expect(envelopes.some((envelope) => {
+          const payload = envelope['payload'] as Record<string, any> | undefined;
+          return payload?.['type'] === 'transcript.reset' && payload['agent_id'] === 'main';
+        })).toBe(true), { timeout: 15_000 });
+        await service.whenReady('s1');
+        const reset = envelopes.find((envelope) => (envelope['payload'] as Record<string, any> | undefined)?.['type'] === 'transcript.reset');
+        const snapshot = (reset?.['payload'] as Record<string, any>)['snapshot'] as AgentTranscriptSnapshot;
+        return { snapshot, warnRecords };
+      } finally {
+        await broadcaster.close().catch(() => undefined);
+        positioned.mockRestore();
+        await service.whenReady('s1').catch(() => undefined);
+        service.dispose();
+        await rm(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
+      }
+    };
+
+    for (const passServiceLogger of [true, false]) {
+      const { snapshot, warnRecords } = await runProbe(passServiceLogger, 1_100);
+      const turns = snapshot.items.filter((item): item is TranscriptTurn => item.kind === 'turn');
+      expect(turns.map((turn) => turn.turnId)).toEqual(Array.from({ length: 20 }, (_, index) => `t${index + 5}`));
+      expect(snapshot.hasMoreOlder).toBe(true);
+      const phaseLogs = warnRecords.filter((entry) => entry.message === 'session view phase').map((entry) => entry.fields);
+      const leader = phaseLogs.find((record) => record['stage'] === 'main_history' && record['outcome'] === 'succeeded');
+      const waiter = phaseLogs.find((record) => record['stage'] === 'agent_backfill' && record['agentId'] === 'main' && record['outcome'] === 'succeeded');
+      const attach = phaseLogs.find((record) => record['stage'] === 'attach_subscribe' && record['outcome'] === 'succeeded');
+      expect(leader).toMatchObject({
+        sessionId: 's1', agentId: 'main', viewId: 'r1-view', generation: 33,
+        flightRole: 'leader', stopReason: 'tail_turns',
+        laneWaitMs: expect.any(Number), tailBytes: expect.any(Number), scannedRecords: expect.any(Number),
+        tailScanMs: expect.any(Number), tailScanWallMs: expect.any(Number),
+        projectionMs: expect.any(Number), projectionWallMs: expect.any(Number), mergeMs: expect.any(Number),
+      });
+      expect((leader?.['tailBytes'] as number) ?? 0).toBeGreaterThan(0);
+      expect((leader?.['scannedRecords'] as number) ?? 0).toBeGreaterThan(0);
+      expect((leader?.['tailScanWallMs'] as number) ?? -1).toBeGreaterThanOrEqual((leader?.['tailScanMs'] as number) ?? 0);
+      expect((leader?.['projectionWallMs'] as number) ?? -1).toBeGreaterThanOrEqual((leader?.['projectionMs'] as number) ?? 0);
+      expect(waiter).toMatchObject({
+        sessionId: 's1', agentId: 'main', viewId: 'r1-view', generation: 33,
+        flightRole: 'waiter', waitExistingMs: expect.any(Number), stopReason: 'tail_turns',
+      });
+      expect((waiter?.['waitExistingMs'] as number) ?? 0).toBeGreaterThanOrEqual(1_000);
+      expect(waiter?.['tailBytes']).toBeUndefined();
+      expect(waiter?.['laneWaitMs']).toBeUndefined();
+      expect(waiter?.['projectionMs']).toBeUndefined();
+      expect(waiter?.['mergeMs']).toBeUndefined();
+      expect(attach?.['flightRole']).toBe('waiter');
+      expect(attach?.['tailBytes']).toBeUndefined();
+      expect(attach?.['scannedRecords']).toBeUndefined();
+      expect(attach?.['laneWaitMs']).toBeUndefined();
+      expect(attach?.['projectionMs']).toBeUndefined();
+      expect(attach?.['mergeMs']).toBeUndefined();
+      const serialized = JSON.stringify(phaseLogs);
+      expect(serialized).not.toContain('secret prompt');
+      expect(serialized).not.toContain('wire.jsonl');
+    }
+
+    const fast = await runProbe(true, 0);
+    expect(fast.warnRecords.filter((entry) => entry.message === 'session view phase')).toEqual([]);
   }, 60_000);
 
   it('bounds string-identified open turns and attributeless tool-result tails', async () => {

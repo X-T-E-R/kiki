@@ -1872,9 +1872,9 @@ export class TranscriptService {
         binding.seedPrompts(MAIN_AGENT_ID);
         this.reconcileQueuedPrompts(sessionId, store, MAIN_AGENT_ID);
       }
-    }, { detached: true }));
+    }, { detached: true, logger: this.deps.logger }));
     entry.ready = this.trackBackfillPromise(entry, entry.mainReady.then(() => timeSessionViewPhase('main_roster', { sessionId },
-      () => this.backfillRoster(sessionId, store, options.tailFirst), { detached: true })));
+      () => this.backfillRoster(sessionId, store, options.tailFirst), { detached: true, logger: this.deps.logger })));
     return store;
   }
 

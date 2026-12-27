@@ -63,6 +63,7 @@ export interface SessionViewTimingContext {
 interface SessionViewTimingStore {
   readonly fields: SessionViewTimingFields;
   readonly diagnostics: SessionViewTimingDiagnostics;
+  readonly logger?: SessionViewTimingContext['logger'];
 }
 
 const timingStorage = new AsyncLocalStorage<SessionViewTimingStore>();
@@ -99,6 +100,7 @@ export async function captureSessionViewTimingDiagnostics<T>(
   const child: SessionViewTimingStore = {
     fields: parent?.fields ?? { sessionId: '' },
     diagnostics: {},
+    logger: parent?.logger,
   };
   try {
     const result = await timingStorage.run(child, call);
@@ -117,10 +119,12 @@ export function recordSessionViewTiming(
   fields: SessionViewTimingFields,
   context: SessionViewTimingContext = {},
 ): void {
-  const diagnostics = timingStorage.getStore()?.diagnostics;
+  const store = timingStorage.getStore();
+  const diagnostics = store?.diagnostics;
+  const effectiveLogger = context.logger ?? (store !== undefined && store.fields.sessionId === fields.sessionId ? store.logger : undefined);
   const record = { stage, durationMs: performance.now() - startedAt, ...fields, ...diagnostics };
   if (timing.hasSubscribers) timing.publish(record);
-  if (record.durationMs >= SLOW_PHASE_MS) context.logger?.warn(record, 'session view phase');
+  if (record.durationMs >= SLOW_PHASE_MS) effectiveLogger?.warn(record, 'session view phase');
 }
 
 function inheritTimingFields(
@@ -150,17 +154,18 @@ export async function timeSessionViewPhase<T>(
   const startedAt = performance.now();
   const parentStore = timingStorage.getStore();
   const effectiveFields = inheritTimingFields(fields, parentStore?.fields);
-  const store: SessionViewTimingStore = { fields: effectiveFields, diagnostics: {} };
+  const effectiveLogger = context.logger ?? (parentStore !== undefined && parentStore.fields.sessionId === fields.sessionId ? parentStore.logger : undefined);
+  const store: SessionViewTimingStore = { fields: effectiveFields, diagnostics: {}, logger: effectiveLogger };
   let finished = false;
   const publish = (outcome: 'pending' | 'abort_requested' | 'succeeded' | 'failed' | 'cancelled'): void => {
     const record = { stage, outcome, durationMs: performance.now() - startedAt,
       signalAborted: context.signal?.aborted === true, ...effectiveFields, ...store.diagnostics };
     if (timing.hasSubscribers) timing.publish(record);
     if (outcome !== 'succeeded' || record.signalAborted || record.durationMs >= SLOW_PHASE_MS) {
-      context.logger?.warn(record, 'session view phase');
+      effectiveLogger?.warn(record, 'session view phase');
     }
   };
-  const slow = context.logger !== undefined || timing.hasSubscribers
+  const slow = effectiveLogger !== undefined || timing.hasSubscribers
     ? setTimeout(() => { if (!finished) publish('pending'); }, SLOW_PHASE_MS).unref()
     : undefined;
   const finish = (outcome: 'succeeded' | 'failed' | 'cancelled'): void => {
