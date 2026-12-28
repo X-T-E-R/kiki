@@ -776,6 +776,9 @@ importers:
         specifier: 'catalog:'
         version: 4.3.6
     devDependencies:
+      '@kiki/tree-sitter-bash':
+        specifier: workspace:^
+        version: link:../tree-sitter-bash
       '@types/ssh2':
         specifier: ^1.15.5
         version: 1.15.5
