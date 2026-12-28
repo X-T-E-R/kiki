@@ -3136,4 +3136,230 @@ describe('SQLite Usage history source lifecycle', () => {
     expect(finalRes.summary.tokens.output).toBe(3);
     expect(finalRes.summary.request_count).toBe(3);
   });
+
+  it('does not mark unindexedChecked complete or retire unindexed owners when preparation is cancelled mid-lookup', async () => {
+    const indexed = summary('s-indexed', 'w');
+    const indexedScope = 'sessions/w/s-indexed/agents/main';
+    const unindexedScope = 'sessions/w/s-unindexed/agents/main';
+    const baseRec: WireRecord = { ...usageRecord(10, 1), usage: { inputOther: 1, output: 160, inputCacheRead: 1, inputCacheCreation: 1 } };
+    const extraRec: WireRecord = { ...usageRecord(20, 1), usage: { inputOther: 1, output: 43, inputCacheRead: 1, inputCacheCreation: 1 } };
+    const f = fixture([indexed], { [indexedScope]: [baseRec], [unindexedScope]: [extraRec] }, Date.now);
+    const documents = f.core.accessor.get(IAtomicDocumentStore);
+    const storage = f.core.accessor.get(IFileSystemStorageService);
+    const logs = f.core.accessor.get(IAppendLogStore);
+    await documents.set('sessions/w/s-unindexed', 'state.json', { id: 's-unindexed', createdAt: 1, updatedAt: 20, archived: false, private: false });
+
+    const generation = await logs.generation(unindexedScope, 'wire.jsonl');
+    const size = await storage.size(unindexedScope, 'wire.jsonl') ?? 0;
+    const mtimeMs = await storage.mtime(unindexedScope, 'wire.jsonl') ?? 1;
+    const rawLine = `${JSON.stringify(extraRec)}\n`;
+    const boundaryHash = createHash('sha256').update(Buffer.from(rawLine).subarray(-4096)).digest('base64url');
+    await f.facts.commit(unindexedScope, 0, { generation, offset: size, size, mtimeMs, boundaryHash, valid: true }, [normalizeUsageFact(extraRec, 'main')!]);
+
+    const warm = await query(f.service);
+    expect(warm.summary.tokens.output).toBe(203);
+    expect(warm.reliability).toMatchObject({ complete: true, incomplete_sessions: 0 });
+
+    const restarted = f.restart();
+    const index = f.core.accessor.get(ISessionIndex);
+    const originalGet = index.get.bind(index);
+    let enteredBarrier!: () => void;
+    const barrierEntered = new Promise<void>((resolve) => { enteredBarrier = resolve; });
+    let releaseBarrier!: () => void;
+    const barrierGate = new Promise<void>((resolve) => { releaseBarrier = resolve; });
+    let blockedOnce = false;
+    vi.spyOn(index, 'get').mockImplementation(async (id, workspaceId, signal) => {
+      if (id === 's-unindexed' && !blockedOnce) {
+        blockedOnce = true;
+        enteredBarrier();
+        await barrierGate;
+      }
+      return originalGet(id, workspaceId, signal);
+    });
+
+    const controller = new AbortController();
+    const firstReq = restarted.query({}, controller.signal);
+    await barrierEntered;
+    controller.abort(new Error('client_cancelled'));
+    await expect(firstReq).rejects.toThrow('client_cancelled');
+    await (Reflect.get(restarted, 'modelPreparing') as Promise<void> | undefined)?.catch(() => undefined);
+    releaseBarrier();
+
+    const retainedInv = Reflect.get(restarted, 'inventory') as { unindexedChecked?: boolean } | undefined;
+    expect(retainedInv?.unindexedChecked).not.toBe(true);
+
+    const recovered = await query(restarted);
+    expect(recovered.reliability).toMatchObject({ complete: true, incomplete_sessions: 0 });
+    expect(recovered.summary.tokens.output).toBe(203);
+    expect((await f.model.source(unindexedScope))?.present).toBe(true);
+
+    const afterRestart1 = await query(f.restart());
+    expect(afterRestart1.reliability).toMatchObject({ complete: true, incomplete_sessions: 0 });
+    expect(afterRestart1.summary.tokens.output).toBe(203);
+
+    const afterRestart2 = await query(f.restart());
+    expect(afterRestart2.reliability).toMatchObject({ complete: true, incomplete_sessions: 0 });
+    expect(afterRestart2.summary.tokens.output).toBe(203);
+  });
+
+  it('does not persist wire-synthesized privacy when state.json is damaged alongside a readable main wire, and recovers once public state.json returns', async () => {
+    const indexed = summary('s-base', 'w');
+    const baseScope = 'sessions/w/s-base/agents/main';
+    const damagedScope = 'sessions/w/s-damaged-wire/agents/main';
+    const privateScope = 'sessions/w/s-real-priv/agents/main';
+    const baseRec: WireRecord = { ...usageRecord(10, 1), usage: { inputOther: 1, output: 160, inputCacheRead: 1, inputCacheCreation: 1 } };
+    const damagedRec: WireRecord = { ...usageRecord(20, 1), usage: { inputOther: 1, output: 43, inputCacheRead: 1, inputCacheCreation: 1 } };
+    const privRec: WireRecord = { ...usageRecord(30, 1), usage: { inputOther: 1, output: 97, inputCacheRead: 1, inputCacheCreation: 1 } };
+    const f = fixture([indexed], {
+      [baseScope]: [baseRec],
+      [damagedScope]: [damagedRec],
+      [privateScope]: [privRec],
+    }, Date.now);
+    const documents = f.core.accessor.get(IAtomicDocumentStore);
+    const storage = f.core.accessor.get(IFileSystemStorageService);
+    const logs = f.core.accessor.get(IAppendLogStore);
+    const publicState = { id: 's-damaged-wire', createdAt: 1, updatedAt: 20, archived: false, private: false };
+    await documents.set('sessions/w/s-damaged-wire', 'state.json', publicState);
+    await documents.set('sessions/w/s-real-priv', 'state.json', { id: 's-real-priv', createdAt: 1, updatedAt: 30, archived: false, private: true });
+
+    const seedCommitted = async (wireScope: string, rec: WireRecord): Promise<void> => {
+      const generation = await logs.generation(wireScope, 'wire.jsonl');
+      const size = await storage.size(wireScope, 'wire.jsonl') ?? 0;
+      const mtimeMs = await storage.mtime(wireScope, 'wire.jsonl') ?? 1;
+      const rawLine = `${JSON.stringify(rec)}\n`;
+      const boundaryHash = createHash('sha256').update(Buffer.from(rawLine).subarray(-4096)).digest('base64url');
+      await f.facts.commit(wireScope, 0, { generation, offset: size, size, mtimeMs, boundaryHash, valid: true }, [normalizeUsageFact(rec, 'main')!]);
+    };
+    await seedCommitted(damagedScope, damagedRec);
+    await f.model.apply({
+      source: privateScope,
+      progress: { batchStart: 0, offset: 60, ordinal: 1 },
+      records: [normalizeUsageFact(privRec, 'main')!],
+      publish: {
+        start: 0,
+        checkpoint: { generation: 'gp', offset: 60, size: 60, mtimeMs: 1, boundaryHash: '', valid: true },
+        journalSize: 60,
+      },
+    });
+
+    const initial = await query(f.service);
+    expect(initial.reliability).toMatchObject({ complete: true, incomplete_sessions: 0 });
+    expect(initial.summary.tokens.output).toBe(203);
+    expect(await f.model.isPrivateSession('w', 's-real-priv')).toBe(true);
+
+    await storage.write('sessions/w/s-damaged-wire', 'state.json', Buffer.from('{bad-json'));
+    const whileDamaged = await query(f.restart());
+    expect(whileDamaged.reliability.complete).toBe(false);
+    expect(whileDamaged.reliability.incomplete_reason).toBe('deadline');
+    expect(await f.model.isPrivateSession('w', 's-damaged-wire')).toBe(false);
+    expect(await f.model.isPrivateSession('w', 's-real-priv')).toBe(true);
+    expect((await f.model.source(damagedScope))?.present).toBe(true);
+
+    const index = f.core.accessor.get(ISessionIndex);
+    const originalGet = index.get.bind(index);
+    const synthSpy = vi.spyOn(index, 'get').mockImplementation(async (id, workspaceId, signal) => {
+      if (id === 's-damaged-wire') {
+        return { id, workspaceId: workspaceId ?? 'w', createdAt: 1, updatedAt: 20, archived: true, private: true };
+      }
+      return originalGet(id, workspaceId, signal);
+    });
+    const whileIndexedPlaceholder = await query(f.restart());
+    expect(whileIndexedPlaceholder.reliability.complete).toBe(false);
+    expect(whileIndexedPlaceholder.reliability.incomplete_reason).toBe('deadline');
+    expect(await f.model.isPrivateSession('w', 's-damaged-wire')).toBe(false);
+    synthSpy.mockRestore();
+
+    await documents.set('sessions/w/s-damaged-wire', 'state.json', publicState);
+    const afterRestore1 = await query(f.restart());
+    expect(afterRestore1.reliability).toMatchObject({ complete: true, incomplete_sessions: 0 });
+    expect(afterRestore1.summary.tokens.output).toBe(203);
+    expect(await f.model.isPrivateSession('w', 's-damaged-wire')).toBe(false);
+    expect(await f.model.isPrivateSession('w', 's-real-priv')).toBe(true);
+
+    const afterRestore2 = await query(f.restart());
+    expect(afterRestore2.reliability).toMatchObject({ complete: true, incomplete_sessions: 0 });
+    expect(afterRestore2.summary.tokens.output).toBe(203);
+  });
+
+  it('clears retired deleted-session gapped wires from dirtySessions under degraded watcher while keeping unknown orphan wires dirty', async () => {
+    const live = summary('s-live', 'w');
+    const liveScope = 'sessions/w/s-live/agents/main';
+    const deletedWire = 'sessions/w/s-del-gap/agents/main';
+    const liveRec: WireRecord = { ...usageRecord(10, 1), usage: { inputOther: 1, output: 160, inputCacheRead: 1, inputCacheCreation: 1 } };
+    const d1: WireRecord = { ...usageRecord(20, 1), usage: { inputOther: 1, output: 5, inputCacheRead: 1, inputCacheCreation: 1 } };
+    const d2: WireRecord = { ...usageRecord(30, 1), usage: { inputOther: 1, output: 7, inputCacheRead: 1, inputCacheCreation: 1 } };
+    const d3: WireRecord = { ...usageRecord(40, 1), usage: { inputOther: 1, output: 13, inputCacheRead: 1, inputCacheCreation: 1 } };
+    const degradedWatcher: UsageSourceChanges = { ready: false, onDidChange: () => ({ dispose: () => {} }) };
+    const f = fixture(
+      [live],
+      { [liveScope]: [liveRec] },
+      Date.now,
+      {},
+      {
+        items: [{
+          version: 1,
+          id: 's-del-gap',
+          workspaceId: 'w',
+          createdAt: 1,
+          updatedAt: 40,
+          archived: false,
+          deleted: true,
+          deletedAt: 50,
+          complete: true,
+          records: [d1, d2, d3].map((rec) => normalizeUsageFact(rec, 'main')!),
+        }],
+        complete: true,
+        scannedRecords: 3,
+      },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      degradedWatcher,
+    );
+
+    const l1 = `${JSON.stringify(d1)}\n`;
+    const l2 = `${JSON.stringify(d2)}\n`;
+    const l3 = `${JSON.stringify(d3)}\n`;
+    const off1 = Buffer.byteLength(l1);
+    const off2 = off1 + Buffer.byteLength(l2);
+    const off3 = off2 + Buffer.byteLength(l3);
+    const boundary = (raw: string): string => createHash('sha256').update(Buffer.from(raw).subarray(-4096)).digest('base64url');
+    await f.facts.commit(deletedWire, 0, { generation: 'gd', offset: off1, size: off1, mtimeMs: 1, boundaryHash: boundary(l1), valid: true }, [normalizeUsageFact(d1, 'main')!]);
+    await f.facts.commit(deletedWire, off2, { generation: 'gd', offset: off3, size: off3, mtimeMs: 1, boundaryHash: boundary(l1 + l2 + l3), valid: true }, [normalizeUsageFact(d3, 'main')!]);
+
+    const gappedBefore = await f.model.source(deletedWire);
+    expect(gappedBefore?.present).toBe(true);
+    expect(gappedBefore!.journalOffset).toBeLessThan(gappedBefore!.journalSize);
+
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const res = await query(f.service);
+      expect(res.summary.tokens.output).toBe(185);
+      expect(res.reliability).toMatchObject({
+        complete: true,
+        incomplete_sessions: 0,
+        incomplete_reason: null,
+        includes_deleted_sessions: true,
+      });
+      expect((await f.model.source(deletedWire))?.present).toBe(false);
+      expect((Reflect.get(f.service, 'dirtySessions') as Map<string, number>).size).toBe(0);
+    }
+
+    const restartedRes = await query(f.restart());
+    expect(restartedRes.summary.tokens.output).toBe(185);
+    expect(restartedRes.reliability).toMatchObject({
+      complete: true,
+      incomplete_sessions: 0,
+      incomplete_reason: null,
+      includes_deleted_sessions: true,
+    });
+
+    const unknownOrphan = 'sessions/w/s-unknown-orphan/agents/main';
+    await f.facts.commit(unknownOrphan, 0, { generation: 'go', offset: off1, size: off1, mtimeMs: 1, boundaryHash: boundary(l1), valid: true }, [normalizeUsageFact(d1, 'main')!]);
+    await f.facts.commit(unknownOrphan, off2, { generation: 'go', offset: off3, size: off3, mtimeMs: 1, boundaryHash: boundary(l1 + l2 + l3), valid: true }, [normalizeUsageFact(d3, 'main')!]);
+    const withOrphan = await query(f.service);
+    expect(withOrphan.reliability.complete).toBe(false);
+    expect(withOrphan.reliability.incomplete_sessions).toBe(1);
+    expect((Reflect.get(f.service, 'dirtySessions') as Map<string, number>).has('w\0s-unknown-orphan')).toBe(true);
+  });
 });
