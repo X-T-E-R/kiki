@@ -7,6 +7,7 @@ import {
   IInstantiationService,
   IRetainedUsageService,
   ISessionIndex,
+  IUsageReadModel,
   LifecycleScope,
   MAIN_AGENT_ID,
   SessionTitleService,
@@ -750,5 +751,162 @@ describe('server /api/usage', () => {
     expect(exportedOptInOutputs).not.toContain(500);
     expect(exportedOptInOutputs).toContain(777);
     expect(exportedOptInOutputs).toContain(11);
+  });
+
+  it('isolates damaged state.json placeholders over real ISessionIndex listRecent without persisting privacy or retiring sources across read-model modes', { timeout: 60_000 }, async () => {
+    const READ_MODEL_ENV = 'KIKI_EXPERIMENTAL_PERSISTENCE_MINIDB_READMODEL';
+    const prevEnv = process.env[READ_MODEL_ENV];
+    const writeState = async (root: string, sessionId: string, body: string): Promise<void> => {
+      const dir = join(root, 'sessions', WS_A, sessionId);
+      await mkdir(dir, { recursive: true });
+      await writeFile(join(dir, 'state.json'), body, 'utf8');
+    };
+    const publicTargetState = JSON.stringify({
+      id: 'session-r3target',
+      title: 'title-session-r3target',
+      createdAt: BASE_TIME,
+      updatedAt: BASE_TIME + 2 * DAY,
+      archived: false,
+      private: false,
+    });
+    const baseState = JSON.stringify({
+      id: 'session-base',
+      title: 'title-session-base',
+      createdAt: BASE_TIME,
+      updatedAt: BASE_TIME + DAY,
+      archived: false,
+      private: false,
+    });
+    const privState = JSON.stringify({
+      id: 'session-priv',
+      title: 'title-session-priv',
+      createdAt: BASE_TIME,
+      updatedAt: BASE_TIME + 3 * DAY,
+      archived: false,
+      private: true,
+    });
+
+    try {
+      for (const readModelFlag of ['false', 'true']) {
+        process.env[READ_MODEL_ENV] = readModelFlag;
+        const caseHome = await mkdtemp(join(tmpdir(), `kimi-server-v2-usage-r102b-${readModelFlag}-`));
+        let localServer: RunningServer | undefined;
+        try {
+          await writeState(caseHome, 'session-base', baseState);
+          await writeWire(caseHome, WS_A, 'session-base', 'main', [
+            usageRecord(BASE_TIME + DAY, 'billing-a', 160, { turnId: 1, agentId: 'main' }),
+          ]);
+          await writeState(caseHome, 'session-r3target', publicTargetState);
+          await writeWire(caseHome, WS_A, 'session-r3target', 'main', [
+            usageRecord(BASE_TIME + 2 * DAY, 'billing-a', 43, { turnId: 2, agentId: 'main' }),
+          ]);
+          await writeState(caseHome, 'session-priv', privState);
+          await writeWire(caseHome, WS_A, 'session-priv', 'main', [
+            usageRecord(BASE_TIME + 3 * DAY, 'billing-a', 97, { turnId: 3, agentId: 'main' }),
+          ]);
+
+          const startReal = async (): Promise<{ srv: RunningServer; url: string }> => {
+            const srv = await startServer({
+              hostIdentity: TEST_HOST_IDENTITY,
+              host: '127.0.0.1',
+              port: 0,
+              homeDir: caseHome,
+              logLevel: 'silent',
+              seeds: [[IModelPricingService, pricingStub]],
+            });
+            localServer = srv;
+            const index = srv.core.accessor.get(ISessionIndex);
+            await index.prepare();
+            return { srv, url: `http://127.0.0.1:${srv.port}` };
+          };
+          const fetchUsage = async (srv: RunningServer, url: string): Promise<UsageResponse> => {
+            const resp = await authedFetch(srv, url, '/api/usage');
+            expect(resp.status).toBe(200);
+            const env = (await resp.json()) as EnvelopeWire;
+            expect(env.code).toBe(0);
+            return usageResponseSchema.parse(env.data);
+          };
+          const fetchComplete = async (srv: RunningServer, url: string): Promise<UsageResponse> => {
+            const svc = usageRuntime(srv.core).service;
+            let data = await fetchUsage(srv, url);
+            for (let i = 0; !data.reliability.complete && i < 6; i += 1) {
+              await Reflect.get(svc, 'modelPreparing');
+              data = await fetchUsage(srv, url);
+            }
+            return data;
+          };
+
+          const first = await startReal();
+          const warmed = await fetchComplete(first.srv, first.url);
+          expect(warmed.reliability).toMatchObject({ complete: true, incomplete_sessions: 0, incomplete_reason: null });
+          expect(warmed.summary.tokens.output).toBe(203);
+          expect(warmed.sessions.items.map((item) => item.id).toSorted()).toEqual(['session-base', 'session-r3target']);
+          const firstModel = first.srv.core.accessor.get(IUsageReadModel);
+          expect(await firstModel.isPrivateSession(WS_A, 'session-priv')).toBe(true);
+          expect(await firstModel.isPrivateSession(WS_A, 'session-r3target')).toBe(false);
+          await first.srv.close();
+          localServer = undefined;
+
+          await writeState(caseHome, 'session-r3target', '{damaged-json');
+          const damaged = await startReal();
+          const damagedIndex = damaged.srv.core.accessor.get(ISessionIndex);
+          if (readModelFlag === 'true') {
+            await damagedIndex.reconcileNow?.({ reuseFingerprints: false });
+          }
+          const listed = await damagedIndex.listRecent({ includeArchived: true, limit: 20 });
+          expect(listed.items.find((item) => item.id === 'session-r3target')).toMatchObject({
+            id: 'session-r3target',
+            private: true,
+            archived: true,
+          });
+
+          const damagedSvc = usageRuntime(damaged.srv.core).service;
+          for (let attempt = 0; attempt < 2; attempt += 1) {
+            const resp = await fetchUsage(damaged.srv, damaged.url);
+            await Reflect.get(damagedSvc, 'modelPreparing');
+            expect(resp.reliability.complete).toBe(false);
+            expect(resp.reliability.incomplete_reason).toBe('deadline');
+            expect(resp.summary.tokens.output).toBe(160);
+            expect(resp.sessions.items.map((item) => item.id)).toEqual(['session-base']);
+            const serialized = JSON.stringify(resp);
+            expect(serialized).not.toContain('title-session-r3target');
+            expect(serialized).not.toContain('session-r3target');
+            expect(serialized).not.toContain('title-session-priv');
+            expect(serialized).not.toContain('session-priv');
+          }
+          const damagedModel = damaged.srv.core.accessor.get(IUsageReadModel);
+          expect(await damagedModel.isPrivateSession(WS_A, 'session-r3target')).toBe(false);
+          expect(await damagedModel.isPrivateSession(WS_A, 'session-priv')).toBe(true);
+          expect((await damagedModel.source(`sessions/${WS_A}/session-r3target/agents/main`))?.present).toBe(true);
+
+          await writeState(caseHome, 'session-r3target', publicTargetState);
+          const recoveredSameInstance = await fetchComplete(damaged.srv, damaged.url);
+          expect(recoveredSameInstance.reliability).toMatchObject({ complete: true, incomplete_sessions: 0, incomplete_reason: null });
+          expect(recoveredSameInstance.summary.tokens.output).toBe(203);
+          expect(recoveredSameInstance.sessions.items.map((item) => item.id).toSorted()).toEqual(['session-base', 'session-r3target']);
+          await damaged.srv.close();
+          localServer = undefined;
+
+          for (let cold = 0; cold < 2; cold += 1) {
+            const restarted = await startReal();
+            const res = await fetchComplete(restarted.srv, restarted.url);
+            expect(res.reliability).toMatchObject({ complete: true, incomplete_sessions: 0, incomplete_reason: null });
+            expect(res.summary.tokens.output).toBe(203);
+            expect(res.sessions.items.map((item) => item.id).toSorted()).toEqual(['session-base', 'session-r3target']);
+            const model = restarted.srv.core.accessor.get(IUsageReadModel);
+            expect(await model.isPrivateSession(WS_A, 'session-r3target')).toBe(false);
+            expect(await model.isPrivateSession(WS_A, 'session-priv')).toBe(true);
+            await restarted.srv.close();
+            localServer = undefined;
+          }
+        } finally {
+          if (localServer !== undefined) await localServer.close();
+          await rm(caseHome, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 } as never);
+        }
+      }
+    } finally {
+      if (prevEnv === undefined) delete process.env[READ_MODEL_ENV];
+      else process.env[READ_MODEL_ENV] = prevEnv;
+    }
   });
 });

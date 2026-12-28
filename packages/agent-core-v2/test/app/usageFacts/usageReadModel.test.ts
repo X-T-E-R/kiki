@@ -1318,4 +1318,93 @@ describe('Usage source read model', () => {
     expect((await model.source(staleWire))?.present).toBe(false);
     expect((await model.query({ ...query, excludedSources: [mainScope, subScope] })).incompleteSessions).toBe(0);
   });
+
+  it('temporarily isolates excludedSessions from query totals, trend, drilldown, and sessions without persisting privacy or retiring sources', async () => {
+    const keepScope = 'sessions/example/pub-keep/agents/main';
+    const unresolvedScope = 'sessions/example/pub-unresolved/agents/main';
+    const privScope = 'sessions/example/real-priv/agents/main';
+    const keepSession = { id: 'pub-keep', workspaceId: 'example', title: 'Keep Title', createdAt: 1, updatedAt: 100, archived: false, deleted: false };
+    const unresolvedSession = { id: 'pub-unresolved', workspaceId: 'example', title: 'Unresolved Secret Title', createdAt: 1, updatedAt: 200, archived: false, deleted: false };
+    const privSession = { id: 'real-priv', workspaceId: 'example', title: 'Private Title', createdAt: 1, updatedAt: 300, archived: false, deleted: false };
+
+    await model.setSessionPrivacy('example', 'real-priv', true);
+    await model.apply({
+      source: keepScope,
+      progress: { batchStart: 0, offset: 50, ordinal: 1 },
+      records: [{ time: 1000, model: 'example', turnId: 1, usageKnown: true, usage: usage(10, 160) }],
+      publish: {
+        start: 0,
+        checkpoint: { generation: 'gk', offset: 50, size: 50, mtimeMs: 1, boundaryHash: 'bk', valid: true },
+        journalSize: 50,
+        kind: 'wire',
+        workspaceId: 'example',
+        sessionId: 'pub-keep',
+        session: keepSession,
+      },
+    });
+    await model.apply({
+      source: unresolvedScope,
+      progress: { batchStart: 0, offset: 50, ordinal: 1 },
+      records: [{ time: 2000, model: 'unknown-unresolved-model', turnId: 2, usageKnown: true, usage: usage(10, 43) }],
+      publish: {
+        start: 0,
+        checkpoint: { generation: 'gu', offset: 50, size: 50, mtimeMs: 1, boundaryHash: 'bu', valid: true },
+        journalSize: 50,
+        kind: 'wire',
+        workspaceId: 'example',
+        sessionId: 'pub-unresolved',
+        session: unresolvedSession,
+      },
+    });
+    await model.apply({
+      source: privScope,
+      progress: { batchStart: 0, offset: 50, ordinal: 1 },
+      records: [{ time: 3000, model: 'example', turnId: 3, usageKnown: true, usage: usage(10, 97) }],
+      publish: {
+        start: 0,
+        checkpoint: { generation: 'gp', offset: 50, size: 50, mtimeMs: 1, boundaryHash: 'bp', valid: true },
+        journalSize: 50,
+        kind: 'wire',
+        workspaceId: 'example',
+        sessionId: 'real-priv',
+        session: privSession,
+      },
+    });
+
+    const baseline = await model.query(query);
+    expect(baseline.total.usage.output).toBe(203);
+    expect(baseline.sessionCount).toBe(2);
+    expect(baseline.scannedSessions).toBe(2);
+    expect(baseline.sessions.map((item) => item.session.id).toSorted()).toEqual(['pub-keep', 'pub-unresolved']);
+    expect(baseline.unknownPriceModels).toContain('unknown-unresolved-model');
+
+    const isolated = await model.query({
+      ...query,
+      excludedSessions: [{ workspaceId: 'example', sessionId: 'pub-unresolved' }],
+    });
+    expect(isolated.total.usage.output).toBe(160);
+    expect(isolated.sessionCount).toBe(1);
+    expect(isolated.scannedSessions).toBe(1);
+    expect(isolated.sessions.map((item) => item.session.id)).toEqual(['pub-keep']);
+    expect(isolated.sessions.some((item) => item.session.title === 'Unresolved Secret Title')).toBe(false);
+    expect(isolated.trend.flatMap((bucket) => bucket.sessions.map((item) => item.id))).toEqual(['pub-keep']);
+    expect(isolated.unknownPriceModels).not.toContain('unknown-unresolved-model');
+    expect(await model.isPrivateSession('example', 'pub-unresolved')).toBe(false);
+    expect(await model.isPrivateSession('example', 'real-priv')).toBe(true);
+    expect((await model.source(unresolvedScope))?.present).toBe(true);
+
+    const restored = await model.query(query);
+    expect(restored.total.usage.output).toBe(203);
+    expect(restored.sessionCount).toBe(2);
+    expect(restored.sessions.map((item) => item.session.id).toSorted()).toEqual(['pub-keep', 'pub-unresolved']);
+
+    await model.close();
+    await ix.dispose();
+    open();
+    const afterRestart = await model.query(query);
+    expect(afterRestart.total.usage.output).toBe(203);
+    expect(afterRestart.sessions.map((item) => item.session.id).toSorted()).toEqual(['pub-keep', 'pub-unresolved']);
+    expect(await model.isPrivateSession('example', 'pub-unresolved')).toBe(false);
+    expect(await model.isPrivateSession('example', 'real-priv')).toBe(true);
+  });
 });
