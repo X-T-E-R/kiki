@@ -15,14 +15,14 @@ import { buildPromptContent } from '../composer/attachments';
 import { resolveSelectedEffort } from '../settings/agentSettings';
 import { resolveEffectiveModel } from '../settings/settings';
 import type { SessionEventFrame } from '../wire';
-import type { TranscriptEvent, TranscriptTurn } from '@kiki/transcript';
+import type { AgentTranscriptSnapshot, TranscriptEvent, TranscriptTurn } from '@kiki/transcript';
 
 import { assertSessionWritable, markInteractiveInputActive, resetInteractiveInputActive, RESYNC_PAUSED_ERROR, SessionController } from './sessionController';
 import { effectiveSubagentStatus } from './grouping';
 import { mergeSessionQueueRows, resolveModelSwitchQueueIndex } from './modelSwitchQueue';
 import { turnContentOps } from './transcript/content';
-import { buildFloorEntries, queuedPromptPreviews, type SubagentBlock, type ToolBlock, type UserBlock } from './transcript';
-import { ASSISTANT_FRAME_ID, CHILD_AGENT_ID, emptySnapshot, FIXED_AT, opsEvent, resetEvent, spawnChildOps, userTurnSnapshot } from './__fixtures__/canonicalTranscript';
+import { buildFloorEntries, queuedPromptPreviews, type Block, type SubagentBlock, type ToolBlock, type UserBlock } from './transcript';
+import { appendOps, ASSISTANT_FRAME_ID, CHILD_AGENT_ID, emptySnapshot, FIXED_AT, opsEvent, resetEvent, spawnChildOps, userTurnSnapshot } from './__fixtures__/canonicalTranscript';
 import {
   TEST_SESSION as session,
   asTranscriptEvent,
@@ -2038,15 +2038,10 @@ describe('SessionController pipeline', () => {
         if (text?.kind === 'assistant') notifications.push(text.text);
       });
 
-      // User starts typing/IME composition; a transcript.reset followed by ops arrives.
+      // User starts typing/IME composition; a transcript.reset followed by offset-dependent append ops arrives.
       markInteractiveInputActive(180);
       controller.handleTranscript(resetEvent('main', userTurnSnapshot({ assistantText: 'reset-body', streaming: true }), 2));
-      controller.handleTranscript(opsEvent('main', [{
-        op: 'frame.upsert',
-        turnId: 't-canonical-1',
-        stepId: 's-canonical-1',
-        frame: { kind: 'text', frameId: ASSISTANT_FRAME_ID, role: 'assistant', text: 'reset-body + delta' },
-      }], 3));
+      controller.handleTranscript(opsEvent('main', appendOps(10, ' + delta'), 3));
 
       // Must NOT synchronously commit inside handleTranscript while typing is active.
       expect(notifications).toHaveLength(0);
@@ -7678,6 +7673,121 @@ it('fast-seeds a focused subagent or branch via high-priority HTTP page before d
     expect(fixture.controls.updateTranscriptCursor).toHaveBeenCalledWith('branch-1', { seq: 6, epoch: 'epoch-canonical' });
   } finally {
     controller.close();
+  }
+});
+
+it('cancels and ignores stale in-flight HTTP first-screen pages once a deferred WS reset arrives (16-item slice and active typing)', async () => {
+  for (const scenario of ['large-reset-16-items', 'active-typing-after-ready'] as const) {
+    const fixture = bootstrapViewFixture();
+    const olderTurn = userTurnSnapshot({ prompt: 'branch prompt', assistantText: 'older-http' }).items[0]!;
+    let resolvePage!: (value: Awaited<ReturnType<SessionViewChannel['transcriptPage']>>) => void;
+    let capturedSignal: AbortSignal | undefined;
+    let pageRequested = false;
+
+    vi.mocked(fixture.channel.transcriptPage).mockImplementation((_sessionId, _input, options) => {
+      pageRequested = true;
+      capturedSignal = options?.signal;
+      return new Promise((resolve) => {
+        resolvePage = resolve;
+      });
+    });
+
+    resetInteractiveInputActive();
+    const controller = new SessionController({} as KikiClient, fixture.view, 'session_test');
+    const opening = controller.open();
+    fixture.send({
+      type: 'transcript',
+      generation: 1,
+      event: resetEvent('main', userTurnSnapshot({ prompt: 'main', assistantText: 'main reply' }), 2, true),
+    });
+    fixture.send({ type: 'snapshot', generation: 1, snapshot: snapshot() });
+    await opening;
+
+    try {
+      controller.retainAgentView('branch-view', 'branch-1', 'delta');
+      controller.setFocusedAgent('branch-1');
+      await vi.waitFor(() => expect(pageRequested).toBe(true));
+
+      const baseSnap = userTurnSnapshot({ prompt: 'branch prompt', assistantText: 'ws-6', streaming: true });
+      const olderBaseTurn = userTurnSnapshot({ prompt: 'older prompt', assistantText: 'older body' }).items[0]!;
+      const wsSnapshot: AgentTranscriptSnapshot = scenario === 'large-reset-16-items'
+        ? {
+            ...baseSnap,
+            items: [
+              ...Array.from({ length: 15 }, (_, index) => ({
+                ...olderBaseTurn,
+                turnId: `t-older-${index}`,
+              })),
+              ...baseSnap.items,
+            ],
+          }
+        : baseSnap;
+
+      if (scenario === 'active-typing-after-ready') {
+        markInteractiveInputActive(160);
+      }
+
+      fixture.send({
+        type: 'transcript',
+        generation: 1,
+        event: resetEvent('branch-1', wsSnapshot, 6, true),
+      });
+      fixture.send({
+        type: 'transcript',
+        generation: 1,
+        event: opsEvent('branch-1', appendOps(4, '+delta-7'), 7),
+      });
+
+      // Authoritative WS reset must abort the in-flight HTTP first-screen seed immediately.
+      expect(capturedSignal?.aborted).toBe(true);
+
+      if (scenario === 'active-typing-after-ready') {
+        fixture.send({
+          type: 'ready',
+          generation: 1,
+          currentSessionCursor: { seq: 10, epoch: 'epoch-1' },
+          reconnected: false,
+        });
+        await new Promise((resolve) => setTimeout(resolve, 35));
+      }
+
+      // Stale HTTP page resolves late anyway (simulating transport ignoring abort).
+      resolvePage({
+        session_id: 'session_test',
+        agent_id: 'branch-1',
+        items: [olderTurn],
+        has_more: false,
+        tasks: [],
+        interactions: [],
+        attachments: [],
+        todos: [],
+        prompts: [],
+        meta: {},
+        agents: [],
+        pending_interactions: [],
+        cursor: { seq: 5, epoch: 'epoch-canonical' },
+        coverage: { kind: 'full', hasMoreOlder: false },
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+
+      resetInteractiveInputActive();
+      controller.flushFrames();
+
+      const branchState = controller.getAgentState('branch-1');
+      const assistantTexts = branchState.blocks
+        .filter((block): block is Extract<Block, { kind: 'assistant' }> => block.kind === 'assistant')
+        .map((block) => block.text);
+      expect(assistantTexts.at(-1)).toBe('ws-6+delta-7');
+      expect(assistantTexts).not.toContain('older-http');
+      const branchCursors = vi.mocked(fixture.controls.updateTranscriptCursor).mock.calls
+        .filter(([agentId]) => agentId === 'branch-1')
+        .map(([, cursor]) => cursor?.seq);
+      expect(branchCursors).toEqual([6, 7]);
+    } finally {
+      resetInteractiveInputActive();
+      controller.close();
+    }
   }
 });
 

@@ -681,7 +681,6 @@ const StreamingMarkdownBlock = memo(function StreamingMarkdownBlock({
   endOffset,
   table,
   refDefinitions,
-  enableUserTokens,
   isMutableStreaming,
   isLiveTail,
   isOpenFence,
@@ -698,7 +697,6 @@ const StreamingMarkdownBlock = memo(function StreamingMarkdownBlock({
   readonly endOffset: number;
   readonly table: StreamingTableState | undefined;
   readonly refDefinitions: string;
-  readonly enableUserTokens: boolean;
   readonly isMutableStreaming: boolean;
   readonly isLiveTail: boolean;
   readonly isOpenFence: boolean;
@@ -733,14 +731,23 @@ const StreamingMarkdownBlock = memo(function StreamingMarkdownBlock({
       : remarkPlugins),
     [useVirtualizedTable, runtime.cjk, remarkPlugins, mathPlugin],
   );
-  const cellRehypePlugins = useMemo(
+  const cellRehypePluginsRaw = useMemo(
     () => (useVirtualizedTable
       ? [
           ...(pluginLists.imageRehypePlugins as unknown[]),
           ...(mathPlugin === undefined ? [] : [mathPlugin.rehypePlugin]),
         ]
+      : pluginLists.imageRehypePlugins),
+    [useVirtualizedTable, pluginLists.imageRehypePlugins, mathPlugin],
+  );
+  const cellRehypePluginsNoRaw = useMemo(
+    () => (useVirtualizedTable
+      ? [
+          ...(pluginLists.imageRehypePluginsNoRaw as unknown[]),
+          ...(mathPlugin === undefined ? [] : [mathPlugin.rehypePlugin]),
+        ]
       : pluginLists.imageRehypePluginsNoRaw),
-    [useVirtualizedTable, pluginLists.imageRehypePlugins, pluginLists.imageRehypePluginsNoRaw, mathPlugin],
+    [useVirtualizedTable, pluginLists.imageRehypePluginsNoRaw, mathPlugin],
   );
 
   if (useVirtualizedTable) {
@@ -756,10 +763,10 @@ const StreamingMarkdownBlock = memo(function StreamingMarkdownBlock({
               table={table}
               isLiveTail={isLiveTail}
               refDefinitions={refDefinitions}
-              enableUserTokens={enableUserTokens}
               runtime={runtime}
               remarkPlugins={cellRemarkPlugins}
-              rehypePlugins={cellRehypePlugins}
+              rehypePluginsRaw={cellRehypePluginsRaw}
+              rehypePluginsNoRaw={cellRehypePluginsNoRaw}
               renderers={renderers}
             />
           </div>
@@ -1275,7 +1282,6 @@ export const Markdown = memo(function Markdown({
               endOffset={block.endOffset}
               table={block.table}
               refDefinitions={resolveBlockRefDefinitions(block, streamDoc.refDefMap)}
-              enableUserTokens={enableUserTokens}
               isMutableStreaming={isMutableStreaming}
               isLiveTail={isLiveTail}
               isOpenFence={isOpenFence}
@@ -1296,7 +1302,8 @@ export const Markdown = memo(function Markdown({
       <StaticDocument
         key={staticDocumentKey}
         initialRevealedChars={initialStaticRevealedChars}
-        enableUserTokens={enableUserTokens}
+        rehypePluginsRaw={pluginLists.imageRehypePlugins}
+        rehypePluginsNoRaw={pluginLists.imageRehypePluginsNoRaw}
         mode="static"
         parseIncompleteMarkdown={false}
         parseMarkdownIntoBlocksFn={staticDocumentBlock}

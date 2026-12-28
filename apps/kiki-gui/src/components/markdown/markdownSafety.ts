@@ -12,8 +12,6 @@
  */
 
 const MAX_NON_FENCED_BLOCK_CHARS = 128 * 1024;
-const MAX_VALID_GFM_TABLE_BLOCK_CHARS = 4 * 1024 * 1024;
-const MAX_TABLE_LINE_CHARS = 16 * 1024;
 const DELIMITER_DENSITY_MIN_BLOCK_CHARS = 32 * 1024;
 const PIPE_DENSITY_MIN_BLOCK_CHARS = 64 * 1024;
 const MAX_BLOCK_MATH_OPEN = 2_000;
@@ -85,8 +83,7 @@ export function isPathologicalMarkdown(text: string): boolean {
   let totalMathOpen = 0;
 
   const isCurrentBlockPathological = (): boolean => {
-    const maxBlockChars = blockIsValidGfmTable ? MAX_VALID_GFM_TABLE_BLOCK_CHARS : MAX_NON_FENCED_BLOCK_CHARS;
-    if (blockChars > maxBlockChars) return true;
+    if (!blockIsValidGfmTable && blockChars > MAX_NON_FENCED_BLOCK_CHARS) return true;
     if (blockNul > MAX_BLOCK_NUL) return true;
     if (blockChars >= DELIMITER_DENSITY_MIN_BLOCK_CHARS) {
       if (blockEmphasis * 4 > blockChars) return true;
@@ -227,6 +224,21 @@ export function isPathologicalMarkdown(text: string): boolean {
     }
 
     const lineSpan = (contentEnd - lineStart) + (hasNewline ? 1 : 0);
+
+    // If a validated GFM table ends immediately before a non-table block (e.g. `# heading`
+    // with no blank line between), settle the table block on its own boundary rather than
+    // retroactively demoting the whole table as a non-table block.
+    if (blockIsValidGfmTable && hasNewline && text.indexOf('|', lineStart) === -1) {
+      if (isCurrentBlockPathological()) return true;
+      resetBlock();
+    } else if (blockIsValidGfmTable && hasNewline) {
+      const firstPipe = text.indexOf('|', lineStart);
+      if (firstPipe === -1 || firstPipe >= contentEnd) {
+        if (isCurrentBlockPathological()) return true;
+        resetBlock();
+      }
+    }
+
     blockLines += 1;
     blockChars += lineSpan;
     totalNonFencedChars += lineSpan;
@@ -263,18 +275,12 @@ export function isPathologicalMarkdown(text: string): boolean {
     }
 
     if (blockLines === 1) {
-      blockHasTableHeader = lineHasPipe && lineSpan <= MAX_TABLE_LINE_CHARS;
+      blockHasTableHeader = lineHasPipe;
     } else if (blockLines === 2) {
-      blockIsValidGfmTable =
-        blockHasTableHeader &&
-        lineSpan <= MAX_TABLE_LINE_CHARS &&
-        isGfmDelimiterRow(text, lineStart, contentEnd);
-    } else if (blockIsValidGfmTable && ((hasNewline && !lineHasPipe) || lineSpan > MAX_TABLE_LINE_CHARS)) {
-      blockIsValidGfmTable = false;
+      blockIsValidGfmTable = blockHasTableHeader && isGfmDelimiterRow(text, lineStart, contentEnd);
     }
 
-    const maxBlockChars = blockIsValidGfmTable ? MAX_VALID_GFM_TABLE_BLOCK_CHARS : MAX_NON_FENCED_BLOCK_CHARS;
-    if (blockChars > maxBlockChars) return true;
+    if (!blockIsValidGfmTable && blockChars > MAX_NON_FENCED_BLOCK_CHARS) return true;
 
     lineStart = hasNewline ? lineEnd + 1 : len;
   }

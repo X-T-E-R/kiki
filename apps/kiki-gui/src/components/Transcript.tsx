@@ -349,8 +349,8 @@ let nextTimelinePreloadBatch = 0;
 
 /**
  * Warm lazy timeline row chunks strictly off the critical first-paint path:
- * wait until after first paint, yield while the user is actively typing/IME,
- * and dispatch one small chunk batch per idle slice.
+ * schedule immediately on real browser idle after first paint, yielding only
+ * while the user is actively typing/IME.
  */
 function scheduleCoreTimelineRowPreload(): () => void {
   if (nextTimelinePreloadBatch >= CORE_TIMELINE_PRELOAD_BATCHES.length) return () => {};
@@ -359,27 +359,23 @@ function scheduleCoreTimelineRowPreload(): () => void {
   let idleId: number | null = null;
   let timerId: ReturnType<typeof setTimeout> | null = null;
 
-  const scheduleNext = (delayMs: number): void => {
+  const scheduleIdle = (): void => {
     if (cancelled || nextTimelinePreloadBatch >= CORE_TIMELINE_PRELOAD_BATCHES.length) return;
-    if (delayMs > 0) {
-      timerId = setTimeout(() => {
-        timerId = null;
-        scheduleNext(0);
-      }, delayMs);
-      return;
-    }
     const runBatch = (): void => {
       if (cancelled || nextTimelinePreloadBatch >= CORE_TIMELINE_PRELOAD_BATCHES.length) return;
       const typingMs = interactiveInputRemainingMs();
       if (typingMs > 0) {
-        scheduleNext(Math.min(typingMs + 40, 260));
+        timerId = setTimeout(() => {
+          timerId = null;
+          scheduleIdle();
+        }, typingMs);
         return;
       }
       const batch = CORE_TIMELINE_PRELOAD_BATCHES[nextTimelinePreloadBatch]!;
       nextTimelinePreloadBatch += 1;
       for (const component of batch) void component.preload();
       if (nextTimelinePreloadBatch < CORE_TIMELINE_PRELOAD_BATCHES.length) {
-        scheduleNext(80);
+        scheduleIdle();
       }
     };
     const ric = (globalThis as {
@@ -394,17 +390,17 @@ function scheduleCoreTimelineRowPreload(): () => void {
       timerId = setTimeout(() => {
         timerId = null;
         runBatch();
-      }, 120);
+      }, 0);
     }
   };
 
   if (typeof requestAnimationFrame === 'function') {
     rafId = requestAnimationFrame(() => {
       rafId = null;
-      scheduleNext(200);
+      scheduleIdle();
     });
   } else {
-    scheduleNext(200);
+    scheduleIdle();
   }
 
   return () => {
@@ -5902,7 +5898,13 @@ const TranscriptBody = memo(function TranscriptBody({
       box?.removeEventListener('focusin', touch);
     };
   }, [loaded, loadError]);
-  const clearFindPaint = useCallback(() => { paintFindHighlights(findOwner, [], undefined); }, [findOwner]);
+  const clearFindPaint = useCallback(() => {
+    paintFindHighlights(findOwner, [], undefined);
+    scrollRef.current?.querySelectorAll<HTMLElement>('[data-virtual-table-scroll]').forEach((el) => {
+      delete el.dataset['findTargetRow'];
+      delete el.dataset['findTargetOcc'];
+    });
+  }, [findOwner]);
   const closeFind = useCallback(() => {
     setFindRequest(null);
     setFindHighlightActive(false);
@@ -5951,7 +5953,21 @@ const TranscriptBody = memo(function TranscriptBody({
     // markup), so the occurrence is clamped to what the row really shows.
     const inBody = all.filter((candidate) => candidate.startContainer.parentElement?.closest('[data-activity-toggle]') === null);
     const own = inBody.length > 0 ? inBody : all;
-    const range = own.length === 0 ? undefined : own[Math.min(current.match.occurrence, own.length - 1)];
+    let range: Range | undefined;
+    const targetedTable = scope?.querySelector<HTMLElement>('[data-virtual-table-scroll][data-find-target-row]') ?? null;
+    if (targetedTable !== null) {
+      const targetRowIndex = targetedTable.dataset['findTargetRow'];
+      const targetOcc = Number(targetedTable.dataset['findTargetOcc'] ?? '0');
+      const targetRow = targetRowIndex !== undefined
+        ? targetedTable.querySelector<HTMLElement>(`tbody tr[data-index="${targetRowIndex}"]`)
+        : null;
+      if (targetRow !== null) {
+        const rowRanges = findRanges(targetRow, current.pattern);
+        range = rowRanges.length === 0 ? undefined : rowRanges[Math.min(Math.max(0, targetOcc), rowRanges.length - 1)];
+      }
+    } else {
+      range = own.length === 0 ? undefined : own[Math.min(current.match.occurrence, own.length - 1)];
+    }
     const others = findItems.filter((item) => !item.toolOutput || findIncludeToolOutput).flatMap((item) => rangesForItem(findScope({ item, occurrence: 0, start: 0 }), item)).filter((candidate) =>
       range === undefined ||
       candidate.compareBoundaryPoints(Range.START_TO_START, range) !== 0 ||
@@ -5974,8 +5990,13 @@ const TranscriptBody = memo(function TranscriptBody({
     // The row's own disclosure opens on the next commit; wait for its text.
     let range: Range | undefined;
     for (let frame = 0; frame < (contentRange === undefined ? 12 : 60); frame += 1) {
-      if (contentRange === undefined) findScope(match)?.querySelectorAll('[data-virtual-tool-text]').forEach((element) => { element.dispatchEvent(new CustomEvent('kiki:reveal-tool-match', { detail: { pattern, occurrence: match.occurrence } })); });
-      else findScope(match)?.querySelectorAll('[data-content-range-text] > div').forEach((element) => { element.dispatchEvent(new CustomEvent('kiki:reveal-content-match', { detail: { key: JSON.stringify([contentRange.ref.source, contentRange.ref.path, contentRange.ref.revision]), offset: contentRange.offset } })); });
+      const matchScope = findScope(match);
+      if (contentRange === undefined) {
+        matchScope?.querySelectorAll('[data-virtual-tool-text]').forEach((element) => { element.dispatchEvent(new CustomEvent('kiki:reveal-tool-match', { detail: { pattern, occurrence: match.occurrence } })); });
+        matchScope?.querySelectorAll('[data-virtual-table-scroll]').forEach((element) => { element.dispatchEvent(new CustomEvent('kiki:reveal-table-match', { detail: { pattern, occurrence: match.occurrence, blockRoot: matchScope } })); });
+      } else {
+        matchScope?.querySelectorAll('[data-content-range-text] > div').forEach((element) => { element.dispatchEvent(new CustomEvent('kiki:reveal-content-match', { detail: { key: JSON.stringify([contentRange.ref.source, contentRange.ref.path, contentRange.ref.revision]), offset: contentRange.offset } })); });
+      }
       range = paintFind();
       if (range !== undefined) break;
       await nextFrame();

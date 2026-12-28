@@ -1,21 +1,17 @@
 import {
-  Children,
-  cloneElement,
-  isValidElement,
   useCallback,
   useContext,
   useEffect,
+  useId,
   useLayoutEffect,
   useMemo,
   useRef,
   useState,
   type ComponentProps,
   type CSSProperties,
-  type ReactElement,
   type ReactNode,
 } from 'react';
 import { Menu } from '@base-ui/react/menu';
-import { useVirtualizer } from '@tanstack/react-virtual';
 
 import { useI18n } from '../../i18n';
 import { pushToast } from '../../lib/toasts';
@@ -24,6 +20,7 @@ import { MarkdownFullscreenModal } from './MarkdownFullscreenHost';
 import {
   hasMarkdownFullscreenHost,
   openMarkdownFullscreen,
+  updateMarkdownFullscreenTable,
   type MarkdownFullscreenPayload,
 } from './markdownFullscreenStore';
 import {
@@ -32,7 +29,6 @@ import {
   extractCleanCellText,
   resolveCellAlign,
   type CleanTableData,
-  type TableColumnAlign,
   type TableCopyFormat,
 } from './tableExport';
 import {
@@ -102,191 +98,6 @@ const BREAKOUT_EXIT_HYSTERESIS_PX = 8;
 const STICKY_COL1_MAX_PX = 180;
 const STICKY_COL1_MAX_RATIO = 0.38;
 const STREAMING_MEASURE_THROTTLE_MS = 150;
-const FALLBACK_VIRTUAL_ROW_THRESHOLD = 60;
-const ESTIMATED_TABLE_ROW_HEIGHT_PX = 36;
-const ESTIMATED_CARD_ROW_HEIGHT_PX = 132;
-const FALLBACK_VIRTUAL_OVERSCAN = 8;
-
-function extractTextFromReactNode(node: ReactNode): string {
-  if (node === null || node === undefined || typeof node === 'boolean') return '';
-  if (typeof node === 'string' || typeof node === 'number') return String(node);
-  if (Array.isArray(node)) return node.map(extractTextFromReactNode).join('');
-  if (isValidElement<{ children?: ReactNode; 'data-source-ignore'?: unknown }>(node)) {
-    if (node.props['data-source-ignore'] !== undefined) return '';
-    if (node.type === 'br') return '\n';
-    return extractTextFromReactNode(node.props.children);
-  }
-  return '';
-}
-
-function readReactCellAlign(props: Record<string, unknown>): TableColumnAlign {
-  const style = props['style'] as CSSProperties | undefined;
-  const align = typeof props['align'] === 'string' ? props['align'] : undefined;
-  const dataAlign = typeof props['data-align'] === 'string' ? props['data-align'] : undefined;
-  return resolveCellAlign(
-    dataAlign ?? (typeof style?.textAlign === 'string' ? style.textAlign : undefined),
-    align,
-  );
-}
-
-interface ParsedChildrenTable {
-  readonly thead: ReactElement | null;
-  readonly tbody: ReactElement<{ children?: ReactNode }> | null;
-  readonly bodyRows: readonly ReactElement[];
-  readonly otherChildren: readonly ReactNode[];
-}
-
-function inspectChildrenTable(children: ReactNode): ParsedChildrenTable | null {
-  let thead: ReactElement | null = null;
-  let tbody: ReactElement<{ children?: ReactNode }> | null = null;
-  const otherChildren: ReactNode[] = [];
-  for (const child of Children.toArray(children)) {
-    if (isValidElement<{ children?: ReactNode }>(child)) {
-      if (child.type === 'thead' && thead === null) {
-        thead = child;
-        continue;
-      }
-      if (child.type === 'tbody' && tbody === null) {
-        tbody = child;
-        continue;
-      }
-    }
-    otherChildren.push(child);
-  }
-  if (tbody === null) return null;
-  const bodyRows: ReactElement[] = [];
-  for (const row of Children.toArray(tbody.props.children)) {
-    if (isValidElement(row)) bodyRows.push(row);
-  }
-  if (bodyRows.length < FALLBACK_VIRTUAL_ROW_THRESHOLD) return null;
-  return { thead, tbody, bodyRows, otherChildren };
-}
-
-function extractCleanTableDataFromReactTable(parsed: ParsedChildrenTable): CleanTableData {
-  const headers: string[] = [];
-  const alignments: TableColumnAlign[] = [];
-  const rows: string[][] = [];
-
-  if (parsed.thead !== null) {
-    const theadChildren = Children.toArray((parsed.thead.props as { children?: ReactNode }).children);
-    const headerRow = theadChildren.find((child): child is ReactElement<{ children?: ReactNode }> => isValidElement(child));
-    if (headerRow !== undefined) {
-      for (const cell of Children.toArray(headerRow.props.children)) {
-        if (!isValidElement<Record<string, unknown>>(cell)) continue;
-        headers.push(extractTextFromReactNode(cell.props['children'] as ReactNode).trim());
-        alignments.push(readReactCellAlign(cell.props));
-      }
-    }
-  }
-
-  for (const row of parsed.bodyRows) {
-    const values: string[] = [];
-    const rowChildren = Children.toArray((row.props as { children?: ReactNode }).children);
-    for (let index = 0; index < rowChildren.length; index += 1) {
-      const cell = rowChildren[index];
-      if (!isValidElement<Record<string, unknown>>(cell)) continue;
-      values.push(extractTextFromReactNode(cell.props['children'] as ReactNode).trim());
-      if (alignments[index] === undefined) {
-        const align = readReactCellAlign(cell.props);
-        if (align !== undefined) alignments[index] = align;
-      }
-    }
-    if (values.length > 0) rows.push(values);
-  }
-
-  return { headers, rows, alignments };
-}
-
-const DEFAULT_VIRTUAL_RECT = { width: 720, height: 520 } as const;
-
-function observeFallbackTableRect(
-  instance: { scrollElement: HTMLDivElement | null },
-  cb: (rect: { width: number; height: number }) => void,
-): (() => void) | void {
-  const el = instance.scrollElement;
-  if (el === null) {
-    cb(DEFAULT_VIRTUAL_RECT);
-    return;
-  }
-  const emit = () => {
-    const rect = el.getBoundingClientRect();
-    cb({
-      width: rect.width > 0 ? rect.width : DEFAULT_VIRTUAL_RECT.width,
-      height: rect.height > 0 ? rect.height : DEFAULT_VIRTUAL_RECT.height,
-    });
-  };
-  emit();
-  if (typeof ResizeObserver === 'undefined') return;
-  const observer = new ResizeObserver(emit);
-  observer.observe(el);
-  return () => { observer.disconnect(); };
-}
-
-function VirtualizedChildrenTableContent({
-  parsed,
-  scrollContainer,
-  mode,
-}: {
-  readonly parsed: ParsedChildrenTable;
-  readonly scrollContainer: HTMLDivElement | null;
-  readonly mode: TableViewMode;
-}) {
-  const rowCount = parsed.bodyRows.length;
-  const colCount = useMemo(() => {
-    const firstRow = parsed.bodyRows[0];
-    if (firstRow === undefined) return 1;
-    return Math.max(1, Children.count((firstRow.props as { children?: ReactNode }).children));
-  }, [parsed.bodyRows]);
-
-  const virtualizer = useVirtualizer<HTMLDivElement, HTMLTableRowElement>({
-    count: rowCount,
-    getScrollElement: () => scrollContainer,
-    observeElementRect: observeFallbackTableRect,
-    estimateSize: () => (mode === 'cards' ? ESTIMATED_CARD_ROW_HEIGHT_PX : ESTIMATED_TABLE_ROW_HEIGHT_PX),
-    overscan: FALLBACK_VIRTUAL_OVERSCAN,
-    initialRect: DEFAULT_VIRTUAL_RECT,
-  });
-
-  const virtualItems = virtualizer.getVirtualItems();
-  const totalSize = virtualizer.getTotalSize();
-  const topPad = virtualItems.length > 0 ? virtualItems[0]!.start : 0;
-  const bottomPad = virtualItems.length > 0 ? Math.max(0, totalSize - virtualItems.at(-1)!.end) : 0;
-
-  const windowedRows: ReactNode[] = [];
-  if (topPad > 0) {
-    windowedRows.push(
-      <tr key="__kiki-vtop" data-table-spacer="top" data-source-ignore="true" aria-hidden="true">
-        <td colSpan={colCount} style={{ height: `${topPad}px` }} />
-      </tr>,
-    );
-  }
-  for (const item of virtualItems) {
-    const rowEl = parsed.bodyRows[item.index];
-    if (rowEl === undefined) continue;
-    windowedRows.push(
-      cloneElement(rowEl as ReactElement<Record<string, unknown>>, {
-        key: rowEl.key ?? `vrow-${item.index}`,
-        'data-index': item.index,
-        'aria-rowindex': item.index + 2,
-      }),
-    );
-  }
-  if (bottomPad > 0) {
-    windowedRows.push(
-      <tr key="__kiki-vbot" data-table-spacer="bottom" data-source-ignore="true" aria-hidden="true">
-        <td colSpan={colCount} style={{ height: `${bottomPad}px` }} />
-      </tr>,
-    );
-  }
-
-  return (
-    <>
-      {parsed.thead}
-      {parsed.tbody !== null ? cloneElement(parsed.tbody, undefined, windowedRows) : null}
-      {parsed.otherChildren}
-    </>
-  );
-}
 
 const MENU_POPUP_CLASS =
   'z-[120] min-w-[148px] rounded-lg border border-hairline bg-panel p-1 shadow-[0_10px_28px_-12px_rgb(var(--kiki-shadow-ink)/0.28)] outline-none';
@@ -402,6 +213,7 @@ export function KikiMarkdownTable({
   ...props
 }: KikiMarkdownTableProps) {
   const { t } = useI18n();
+  const sourceId = useId();
   const isLiveTail = useContext(StreamingTailContext);
   const wrapRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -425,21 +237,16 @@ export function KikiMarkdownTable({
   const measureTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const prevLiveTailRef = useRef(isLiveTail);
 
-  const fallbackParsed = useMemo(
-    () => (renderTableContent !== undefined || explicitVirtualized ? null : inspectChildrenTable(children)),
-    [children, explicitVirtualized, renderTableContent],
-  );
-  const isVirtualized = explicitVirtualized || fallbackParsed !== null;
-  const authoritativeRowCount = totalRowCount ?? fallbackParsed?.bodyRows.length;
+  const isVirtualized = explicitVirtualized;
+  const authoritativeRowCount = totalRowCount;
   const authoritativeColCount = totalColCount ?? tableHeaders?.length;
   const authoritativeCountsRef = useRef({ rows: authoritativeRowCount, cols: authoritativeColCount });
   authoritativeCountsRef.current = { rows: authoritativeRowCount, cols: authoritativeColCount };
 
   const resolveFullTableData = useCallback((): CleanTableData | undefined => {
     if (getFullTableData !== undefined) return getFullTableData();
-    if (fallbackParsed !== null) return extractCleanTableDataFromReactTable(fallbackParsed);
     return undefined;
-  }, [fallbackParsed, getFullTableData]);
+  }, [getFullTableData]);
 
   const setScrollNode = useCallback((el: HTMLDivElement | null) => {
     scrollRef.current = el;
@@ -655,7 +462,7 @@ export function KikiMarkdownTable({
     }
   };
 
-  const handleExpand = () => {
+  const buildModalSnapshot = useCallback(() => {
     const tableEl = tableRef.current;
     const structure = tableEl !== null ? readTableStructure(tableEl) : null;
     const headers =
@@ -664,27 +471,38 @@ export function KikiMarkdownTable({
         : structure !== null
           ? structure.headerCells.map((cell) => extractCleanCellText(cell))
           : [];
-    const payload: MarkdownFullscreenPayload = {
-      kind: 'table',
+    return {
       children,
       rows: authoritativeRowCount ?? structure?.rowCount ?? 0,
       cols: authoritativeColCount ?? structure?.colCount ?? 0,
       headers,
+      ...(getFullTableData !== undefined ? { getFullTableData } : {}),
+      ...(renderFullscreenContent !== undefined ? { renderTableContent: renderFullscreenContent } : {}),
+    };
+  }, [authoritativeColCount, authoritativeRowCount, children, getFullTableData, renderFullscreenContent, tableHeaders]);
+
+  // Keep an already-open fullscreen modal synchronized with a live streaming table
+  // so title row count, aria-rowcount, body rows, and Copy/CSV export always match.
+  useEffect(() => {
+    if (!isVirtualized) return;
+    const next = buildModalSnapshot();
+    if (hasMarkdownFullscreenHost()) {
+      updateMarkdownFullscreenTable(sourceId, next);
+    } else {
+      setFallbackModal((prev) =>
+        prev !== null && prev.kind === 'table' && prev.sourceId === sourceId
+          ? { ...prev, ...next }
+          : prev,
+      );
+    }
+  }, [buildModalSnapshot, isVirtualized, sourceId]);
+
+  const handleExpand = () => {
+    const payload: MarkdownFullscreenPayload = {
+      kind: 'table',
+      sourceId,
       initialMode: mode,
-      ...(isVirtualized ? { getFullTableData: () => resolveFullTableData() ?? (tableEl !== null ? { headers, rows: [], alignments: [] } : { headers: [], rows: [], alignments: [] }) } : {}),
-      ...(renderFullscreenContent !== undefined
-        ? { renderTableContent: renderFullscreenContent }
-        : fallbackParsed !== null
-          ? {
-              renderTableContent: (modalScroll: HTMLDivElement | null, modalMode: TableViewMode) => (
-                <VirtualizedChildrenTableContent
-                  parsed={fallbackParsed}
-                  scrollContainer={modalScroll}
-                  mode={modalMode}
-                />
-              ),
-            }
-          : {}),
+      ...buildModalSnapshot(),
     };
     if (hasMarkdownFullscreenHost()) {
       openMarkdownFullscreen(payload);
@@ -714,15 +532,7 @@ export function KikiMarkdownTable({
   const renderedTableBody =
     renderTableContent !== undefined
       ? renderTableContent(scrollContainerEl, mode)
-      : fallbackParsed !== null
-        ? (
-            <VirtualizedChildrenTableContent
-              parsed={fallbackParsed}
-              scrollContainer={scrollContainerEl}
-              mode={mode}
-            />
-          )
-        : children;
+      : children;
 
   return (
     <div
@@ -743,6 +553,7 @@ export function KikiMarkdownTable({
     >
       <div
         ref={setScrollNode}
+        data-virtual-table-scroll={isVirtualized ? 'true' : undefined}
         data-base-ui-swipe-ignore="x"
         tabIndex={overflow.hasOverflow || isVirtualized ? 0 : undefined}
         onScroll={measureScroll}

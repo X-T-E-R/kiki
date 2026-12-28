@@ -376,7 +376,7 @@ describe('Incremental streaming large GFM tables, virtualization & lossless expo
     expect(state.blocks.at(-1)?.raw).toContain('Trailing summary paragraph.');
 
     // Lossless full-table extraction preserves all 240 rows, inline text, and alignments.
-    const clean = extractCleanTableDataFromMarkdownTable(tableBlock.table!, runtime.lexInlineTokens);
+    const clean = extractCleanTableDataFromMarkdownTable(tableBlock.table!, runtime.parseInlineHtml);
     expect(clean.headers).toEqual(['Column', 'Result', 'Status']);
     expect(clean.alignments).toEqual(['left', 'center', 'right']);
     expect(clean.rows).toHaveLength(240);
@@ -495,5 +495,180 @@ describe('Incremental streaming large GFM tables, virtualization & lossless expo
 
     const unclosedPipeStorm = '| x | y \n'.repeat(25_000);
     expect(isPathologicalMarkdown(unclosedPipeStorm)).toBe(true);
+
+    const largeTableWithHeading = `${validLargeTable}\n\n# Post-Table Summary Heading\n\nTrailing prose paragraph.`;
+    expect(isPathologicalMarkdown(largeTableWithHeading)).toBe(false);
+  });
+
+  it('never misclassifies 4-space indented pipe code as a virtualized table and keeps autolink/HTML cells inside a streaming table', async () => {
+    const indentedCode = [
+      '    | ColA | ColB |',
+      '    | --- | --- |',
+      ...Array.from({ length: 85 }, (_, i) => `    | code-${i + 1} | val-${i + 1} |`),
+    ].join('\n');
+
+    const staticCodeContainer = await renderMd(<Markdown text={indentedCode} mode="static" />);
+    expect(staticCodeContainer.querySelector('pre code')).not.toBeNull();
+    expect(staticCodeContainer.querySelector('[data-virtualized="true"]')).toBeNull();
+
+    const streamingCodeContainer = await renderMd(<Markdown text={indentedCode} streaming />);
+    expect(streamingCodeContainer.querySelector('pre code')).not.toBeNull();
+    expect(streamingCodeContainer.querySelector('[data-virtualized="true"]')).toBeNull();
+
+    const htmlLinkTable = [
+      '| Case | Content |',
+      '| :--- | :--- |',
+      ...Array.from(
+        { length: 45 },
+        (_, i) => `| r-${i + 1} | <https://example.com/${i + 1}> <b>tag-${i + 1}</b><br>line2 |`,
+      ),
+    ].join('\n');
+    let state = null;
+    for (let cursor = 128; cursor < htmlLinkTable.length; cursor += 128) {
+      state = projectStreamingDocument(state, htmlLinkTable.slice(0, cursor), true);
+    }
+    state = projectStreamingDocument(state, htmlLinkTable, false);
+    const tableBlocks = state.blocks.filter((b) => b.table !== undefined);
+    expect(tableBlocks).toHaveLength(1);
+    expect(tableBlocks[0]!.table!.rows).toHaveLength(45);
+  });
+
+  it('virtualizes large tables embedded between prose paragraphs in static mode and matches small-table inline rendering (KaTeX, links, entities)', async () => {
+    const richCells = [
+      '| Key | Math | Docs | Url | Entities |',
+      '| :--- | :---: | :--- | :--- | :--- |',
+      '| special | $x^2 + y^2$ | `docs/guide.md` | https://example.com/guide.md | `&lt;` &amp;lt; &#65; |',
+    ];
+    const smallMd = [
+      ...richCells,
+      ...Array.from({ length: 7 }, (_, i) => `| s-${i + 1} | $a_${i + 1}$ | plain | ok | text |`),
+    ].join('\n');
+    const largeEmbeddedMd = [
+      'Leading prose paragraph before the table.',
+      '',
+      ...richCells,
+      ...Array.from({ length: 89 }, (_, i) => `| b-${i + 1} | $a_${i + 1}$ | plain | ok | text |`),
+      '',
+      'Trailing prose paragraph after the table.',
+    ].join('\n');
+
+    const smallContainer = await renderMd(<Markdown text={smallMd} mode="static" />);
+    const largeContainer = await renderMd(<Markdown text={largeEmbeddedMd} mode="static" />);
+
+    expect(largeContainer.textContent).toContain('Leading prose paragraph before the table.');
+    expect(largeContainer.textContent).toContain('Trailing prose paragraph after the table.');
+    const wrapper = largeContainer.querySelector<HTMLElement>('[data-streamdown="table-wrapper"]');
+    expect(wrapper?.getAttribute('data-virtualized')).toBe('true');
+    expect(wrapper?.getAttribute('data-table-total-rows')).toBe('90');
+    const mountedRows = largeContainer.querySelectorAll('tbody tr:not([data-table-spacer])');
+    expect(mountedRows.length).toBeGreaterThan(0);
+    expect(mountedRows.length).toBeLessThan(40);
+
+    // First row parity between small (non-virtualized) and large (virtualized) tables.
+    const smallFirstRow = smallContainer.querySelector('tbody tr')!;
+    const largeFirstRow = largeContainer.querySelector('tbody tr:not([data-table-spacer])')!;
+    expect(smallFirstRow.querySelector('.katex')).not.toBeNull();
+    expect(largeFirstRow.querySelector('.katex')).not.toBeNull();
+    const smallLink = smallFirstRow.querySelector('a[href="https://example.com/guide.md"]');
+    const largeLink = largeFirstRow.querySelector('a[href="https://example.com/guide.md"]');
+    expect(smallLink?.textContent).toBe(largeLink?.textContent);
+    const smallEntityCell = smallFirstRow.querySelectorAll('td')[4]!;
+    const largeEntityCell = largeFirstRow.querySelectorAll('td')[4]!;
+    expect(largeEntityCell.textContent).toBe(smallEntityCell.textContent);
+    expect(largeEntityCell.textContent).toContain('&lt;');
+    expect(largeEntityCell.textContent).toContain('A');
+
+    // Bottom spacer carries canonical omitted char count without data-source-ignore.
+    const spacers = largeContainer.querySelectorAll('tbody tr[data-table-spacer]');
+    expect(spacers.length).toBeGreaterThanOrEqual(1);
+    for (const spacer of spacers) {
+      expect(spacer.hasAttribute('data-source-ignore')).toBe(false);
+      expect(Number(spacer.getAttribute('data-source-omitted-canonical-chars'))).toBeGreaterThan(0);
+    }
+  });
+
+  it('live-syncs an open fullscreen modal as a streaming table grows and exports RFC 4180 CSV with newlines + formula protection', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    const originalClipboard = navigator.clipboard;
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    });
+
+    try {
+      const makeTable = (count: number) => [
+        '| ID | Complex | Formula |',
+        '| :--- | :--- | :--- |',
+        '| 1 | 甲,乙"丙"<br>丁 | =1+1 |',
+        ...Array.from({ length: count - 1 }, (_, i) => `| ${i + 2} | row-${i + 2} | +SUM(A${i + 2}) |`),
+      ].join('\n');
+
+      const { root, container } = makeRoot();
+      await act(async () => {
+        flushSync(() => {
+          root.render(
+            <MemoryRouter>
+              <I18nProvider>
+                <Markdown text={makeTable(60)} streaming />
+                <MarkdownFullscreenHost />
+              </I18nProvider>
+            </MemoryRouter>,
+          );
+        });
+      });
+
+      const expandBtn = container.querySelector<HTMLButtonElement>('[data-table-expand]')!;
+      await act(async () => { expandBtn.click(); });
+      const modal = document.body.querySelector('.kiki-md-table-modal')!;
+      expect(modal.textContent).toContain('60 rows × 3 cols');
+      expect(modal.querySelector('table')?.getAttribute('aria-rowcount')).toBe('61');
+
+      // Stream 60 more rows while modal remains open: header, ARIA, body, and Copy must sync.
+      await act(async () => {
+        flushSync(() => {
+          root.render(
+            <MemoryRouter>
+              <I18nProvider>
+                <Markdown text={makeTable(120)} streaming />
+                <MarkdownFullscreenHost />
+              </I18nProvider>
+            </MemoryRouter>,
+          );
+        });
+      });
+
+      expect(modal.textContent).toContain('120 rows × 3 cols');
+      expect(modal.querySelector('table')?.getAttribute('aria-rowcount')).toBe('121');
+
+      // Verify CSV preserves in-cell newline & prefixes formula triggers, while Markdown stays raw.
+      const csv = formatTableCsv({
+        headers: ['ID', 'Complex', 'Formula'],
+        alignments: ['left', 'left', 'left'],
+        rows: [
+          ['1', '甲,乙"丙"\n丁', '=1+1'],
+          ['2', 'normal', '+SUM(A1)'],
+          ['3', 'minus', '-2+3'],
+          ['4', 'at', '@cmd'],
+        ],
+      });
+      expect(csv.startsWith('\uFEFF')).toBe(true);
+      expect(csv).toContain('"甲,乙""丙""\n丁"');
+      expect(csv).toContain("'=1+1");
+      expect(csv).toContain("'+SUM(A1)");
+      expect(csv).toContain("'-2+3");
+      expect(csv).toContain("'@cmd");
+
+      const md = formatTableMarkdown({
+        headers: ['ID', 'Complex', 'Formula'],
+        alignments: ['left', 'left', 'left'],
+        rows: [['1', '甲,乙"丙"\n丁', '=1+1']],
+      });
+      expect(md).toContain('| 1 | 甲,乙"丙"<br>丁 | =1+1 |');
+    } finally {
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: originalClipboard,
+      });
+    }
   });
 });

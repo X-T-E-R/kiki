@@ -6,6 +6,8 @@ import type { TableViewMode } from './tableViewContext';
 export type MarkdownFullscreenPayload =
   | {
       readonly kind: 'table';
+      /** Stable owner identifier allowing live streaming tables to keep an open modal synchronized. */
+      readonly sourceId?: string;
       readonly children: ReactNode;
       readonly rows: number;
       readonly cols: number;
@@ -44,6 +46,18 @@ function getSnapshot(): MarkdownFullscreenPayload | null {
 
 export function openMarkdownFullscreen(payload: MarkdownFullscreenPayload): void {
   activePayload = payload;
+  emit();
+}
+
+export function updateMarkdownFullscreenTable(
+  sourceId: string,
+  next: Omit<Extract<MarkdownFullscreenPayload, { kind: 'table' }>, 'kind' | 'sourceId' | 'initialMode'>,
+): void {
+  if (activePayload === null || activePayload.kind !== 'table' || activePayload.sourceId !== sourceId) return;
+  activePayload = {
+    ...activePayload,
+    ...next,
+  };
   emit();
 }
 

@@ -1,4 +1,4 @@
-import type { Token, Tokens } from 'marked';
+import { LRUCache } from 'lru-cache';
 import type { TableData } from 'streamdown';
 
 import { copyTextToClipboard } from '../../lib/clipboard';
@@ -122,6 +122,7 @@ export function extractCleanTableData(tableEl: HTMLTableElement): CleanTableData
   }
 
   for (const row of fallbackBodyRows) {
+    if (row.hasAttribute('data-table-spacer')) continue;
     const cells = [...row.querySelectorAll<HTMLTableCellElement>('td, th')];
     const values: string[] = [];
     for (let index = 0; index < cells.length; index += 1) {
@@ -138,8 +139,23 @@ export function extractCleanTableData(tableEl: HTMLTableElement): CleanTableData
   return { headers, rows, alignments };
 }
 
-function flattenForDelimited(data: CleanTableData): TableData {
-  const normalize = (value: string) => value.replaceAll(/\n+/g, ' ').trim();
+const CSV_FORMULA_TRIGGER_RE = /^[\t\r]*[=+\-@]|^[\t\r]/;
+
+function sanitizeCsvCell(value: string): string {
+  return CSV_FORMULA_TRIGGER_RE.test(value) ? `'${value}` : value;
+}
+
+function prepareForCsv(data: CleanTableData): TableData {
+  const normalize = (value: string) =>
+    sanitizeCsvCell(value.replaceAll(/\r\n?/g, '\n').trim());
+  return {
+    headers: data.headers.map(normalize),
+    rows: data.rows.map((row) => row.map(normalize)),
+  };
+}
+
+function flattenForTsv(data: CleanTableData): TableData {
+  const normalize = (value: string) => value.replaceAll(/\r?\n+/g, ' ').trim();
   return {
     headers: data.headers.map(normalize),
     rows: data.rows.map((row) => row.map(normalize)),
@@ -147,11 +163,11 @@ function flattenForDelimited(data: CleanTableData): TableData {
 }
 
 export function formatTableCsv(data: CleanTableData): string {
-  return `${UTF8_BOM}${getStreamdownRuntime()!.tableDataToCSV(flattenForDelimited(data))}`;
+  return `${UTF8_BOM}${getStreamdownRuntime()!.tableDataToCSV(prepareForCsv(data))}`;
 }
 
 export function formatTableTsv(data: CleanTableData): string {
-  return getStreamdownRuntime()!.tableDataToTSV(flattenForDelimited(data));
+  return getStreamdownRuntime()!.tableDataToTSV(flattenForTsv(data));
 }
 
 function escapeMarkdownCell(value: string): string {
@@ -195,6 +211,7 @@ export function extractSanitizedTableHtml(tableEl: HTMLTableElement): string {
     if (section === null) return;
     const targetSection = doc.createElement(tagName);
     for (const row of section.querySelectorAll('tr')) {
+      if (row.hasAttribute('data-table-spacer')) continue;
       const tr = doc.createElement('tr');
       for (const cell of row.querySelectorAll<HTMLTableCellElement>('th, td')) {
         const cleanCell = doc.createElement(cell.tagName.toLowerCase());
@@ -219,63 +236,8 @@ export function extractSanitizedTableHtml(tableEl: HTMLTableElement): string {
   return cleanTable.outerHTML;
 }
 
-const SIMPLE_MARKDOWN_CELL_RE = /[*_~`[\]\\<&]/;
-
-function decodeBasicHtmlEntities(value: string): string {
-  if (!value.includes('&')) return value;
-  return value
-    .replaceAll('&amp;', '&')
-    .replaceAll('&lt;', '<')
-    .replaceAll('&gt;', '>')
-    .replaceAll('&quot;', '"')
-    .replaceAll('&#39;', "'")
-    .replaceAll('&#x27;', "'")
-    .replaceAll('&nbsp;', ' ');
-}
-
-function inlineTokensToPlainText(tokens: readonly Token[]): string {
-  let out = '';
-  for (const token of tokens) {
-    switch (token.type) {
-      case 'br':
-        out += '\n';
-        break;
-      case 'html': {
-        const raw = token.raw.trim();
-        if (/^<br\s*\/?>$/i.test(raw)) out += '\n';
-        break;
-      }
-      case 'codespan':
-        out += decodeBasicHtmlEntities((token as Tokens.Codespan).text);
-        break;
-      case 'escape':
-        out += (token as Tokens.Escape).text;
-        break;
-      case 'image':
-        out += (token as Tokens.Image).text ?? '';
-        break;
-      case 'text': {
-        const textTok = token as Tokens.Text;
-        if (Array.isArray(textTok.tokens) && textTok.tokens.length > 0) {
-          out += inlineTokensToPlainText(textTok.tokens);
-        } else {
-          out += decodeBasicHtmlEntities(textTok.text);
-        }
-        break;
-      }
-      default: {
-        const withChildren = token as { readonly tokens?: readonly Token[]; readonly text?: string };
-        if (Array.isArray(withChildren.tokens) && withChildren.tokens.length > 0) {
-          out += inlineTokensToPlainText(withChildren.tokens);
-        } else if (typeof withChildren.text === 'string') {
-          out += decodeBasicHtmlEntities(withChildren.text);
-        }
-        break;
-      }
-    }
-  }
-  return out;
-}
+const CELL_MARKDOWN_OR_HTML_RE = /[*_~`[\]\\<&]/;
+const extractedCellTextCache = new LRUCache<string, string>({ max: 1024 });
 
 function normalizeExtractedCellText(raw: string): string {
   return raw
@@ -287,23 +249,54 @@ function normalizeExtractedCellText(raw: string): string {
 }
 
 /**
- * Extract clean plain text from a single raw Markdown table cell without
- * mounting DOM nodes (matches `extractCleanCellText` formatting rules).
+ * Decode an HTML fragment parsed by `marked.parseInline` using an inert
+ * `<template>` (zero script execution, zero network fetches, full HTML5
+ * named/numeric/hex entity decoding, preserving `<br>` as `\n` and `<img>` alt).
+ */
+function htmlFragmentToPlainText(html: string): string {
+  if (typeof document === 'undefined') {
+    return html.replaceAll(/<br\s*\/?>/gi, '\n').replaceAll(/<[^>]+>/g, '');
+  }
+  const template = document.createElement('template');
+  template.innerHTML = html;
+  const fragment = template.content;
+  for (const br of fragment.querySelectorAll('br')) {
+    br.replaceWith(document.createTextNode('\n'));
+  }
+  for (const img of fragment.querySelectorAll('img')) {
+    img.replaceWith(document.createTextNode(img.getAttribute('alt') ?? ''));
+  }
+  return fragment.textContent ?? '';
+}
+
+/**
+ * Extract clean plain text from a single raw Markdown table cell using
+ * `marked.parseInline` + inert `<template>` HTML decoding (matches DOM
+ * `extractCleanCellText` semantics for entities, codespans, `<br>`, and links).
  */
 export function extractCleanMarkdownCellText(
   cellMarkdown: string,
-  lexInline?: (markdown: string) => Token[],
+  parseInlineHtml?: (markdown: string) => string,
 ): string {
   const trimmed = cellMarkdown.trim();
   if (trimmed === '') return '';
-  if (!SIMPLE_MARKDOWN_CELL_RE.test(trimmed)) {
+  if (!CELL_MARKDOWN_OR_HTML_RE.test(trimmed)) {
     return normalizeExtractedCellText(trimmed);
   }
-  const lexer = lexInline ?? getStreamdownRuntime()?.lexInlineTokens;
-  if (lexer === undefined) {
+  const useDefaultParser = parseInlineHtml === undefined;
+  if (useDefaultParser) {
+    const cached = extractedCellTextCache.get(trimmed);
+    if (cached !== undefined) return cached;
+  }
+  const parser = parseInlineHtml ?? getStreamdownRuntime()?.parseInlineHtml;
+  if (parser === undefined) {
     return normalizeExtractedCellText(trimmed.replaceAll(/<br\s*\/?>/gi, '\n'));
   }
-  return normalizeExtractedCellText(inlineTokensToPlainText(lexer(trimmed)));
+  const extracted = normalizeExtractedCellText(htmlFragmentToPlainText(parser(trimmed)));
+  if (useDefaultParser) {
+    extractedCellTextCache.set(trimmed, extracted);
+  }
+  return extracted;
 }
 
 /**
@@ -312,13 +305,13 @@ export function extractCleanMarkdownCellText(
  */
 export function extractCleanTableDataFromMarkdownTable(
   table: StreamingTableState,
-  lexInline?: (markdown: string) => Token[],
+  parseInlineHtml?: (markdown: string) => string,
 ): CleanTableData {
-  const lexer = lexInline ?? getStreamdownRuntime()?.lexInlineTokens;
-  const headers = table.headers.map((cell) => extractCleanMarkdownCellText(cell, lexer));
+  const parser = parseInlineHtml ?? getStreamdownRuntime()?.parseInlineHtml;
+  const headers = table.headers.map((cell) => extractCleanMarkdownCellText(cell, parser));
   const alignments = [...table.alignments];
   const rows = table.rows.map((row) =>
-    row.cells.map((cell) => extractCleanMarkdownCellText(cell, lexer)),
+    row.cells.map((cell) => extractCleanMarkdownCellText(cell, parser)),
   );
   return { headers, rows, alignments };
 }

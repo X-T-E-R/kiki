@@ -1260,7 +1260,7 @@ export class SessionController {
       this.transcriptGrades = this.requestedTranscriptGrades();
       for (const [id, grade] of Object.entries(this.transcriptGrades)) {
         if (id === '*' || id === MAIN_AGENT_ID || grade === undefined) continue;
-        if (GRADE_RANK[grade] >= GRADE_RANK.block && !this.transcriptPresentable(id)) {
+        if (GRADE_RANK[grade] >= GRADE_RANK.block && !this.transcriptPresentable(id) && !this.hasPendingTranscriptBaseline(id)) {
           void this.seedAgentFirstScreen(id);
         }
       }
@@ -1703,6 +1703,7 @@ export class SessionController {
           (event.agent_id !== MAIN_AGENT_ID && event.snapshot.items.length >= RESET_SLICE_ITEM_THRESHOLD)
         );
       if (shouldDeferReset) {
+        this.cancelFirstScreenSeed(event.agent_id);
         this.pendingTranscriptBatches.delete(event.agent_id);
         this.pendingTranscriptResets.set(event.agent_id, {
           snapshot: event.snapshot,
@@ -1906,7 +1907,7 @@ export class SessionController {
       if (this.view.bootstrap !== undefined) {
         for (const [id, grade] of Object.entries(this.transcriptGrades)) {
           if (id === '*' || id === MAIN_AGENT_ID || grade === undefined) continue;
-          if (GRADE_RANK[grade] >= GRADE_RANK.block && !this.transcriptPresentable(id)) {
+          if (GRADE_RANK[grade] >= GRADE_RANK.block && !this.transcriptPresentable(id) && !this.hasPendingTranscriptBaseline(id)) {
             void this.seedAgentFirstScreen(id);
           }
         }
@@ -1927,7 +1928,7 @@ export class SessionController {
   }
 
   private async seedAgentFirstScreen(agentId: string): Promise<void> {
-    if (this.closed || this.isSuspended || this.firstScreenSeedControllers.has(agentId)) return;
+    if (this.closed || this.isSuspended || this.firstScreenSeedControllers.has(agentId) || this.hasPendingTranscriptBaseline(agentId)) return;
     if (typeof this.view.transcript?.page !== 'function') return;
     const controller = new AbortController();
     this.firstScreenSeedControllers.set(agentId, controller);
@@ -1936,7 +1937,7 @@ export class SessionController {
     let beforeItem: string | undefined;
     try {
       for (;;) {
-        if (this.closed || this.isSuspended || signal.aborted || this.hasTranscriptBaseline(agentId)) return;
+        if (this.closed || this.isSuspended || signal.aborted || this.hasTranscriptBaseline(agentId) || this.hasPendingTranscriptBaseline(agentId)) return;
         const requested = gradeFor(this.transcriptGrades, agentId);
         if (GRADE_RANK[requested] < GRADE_RANK.block) return;
         const page = await this.readPreparedContent(
@@ -1944,7 +1945,7 @@ export class SessionController {
           signal,
           'high',
         );
-        if (this.closed || this.isSuspended || signal.aborted || this.hasTranscriptBaseline(agentId)) return;
+        if (this.closed || this.isSuspended || signal.aborted || this.hasTranscriptBaseline(agentId) || this.hasPendingTranscriptBaseline(agentId)) return;
         const currentRequested = gradeFor(this.transcriptGrades, agentId);
         if (GRADE_RANK[currentRequested] < GRADE_RANK.block || page.agent_id !== agentId) return;
         const emptyPreparing = page.has_more && page.items.length === 0 &&
@@ -1958,8 +1959,7 @@ export class SessionController {
           continue;
         }
         const timeline = this.timeline(agentId);
-        if (timeline.paging > 0) return;
-        this.pendingTranscriptResets.delete(agentId);
+        if (timeline.paging > 0 || this.pendingTranscriptResets.has(agentId)) return;
         this.pendingTranscriptBatches.delete(agentId);
         this.pendingTranscriptAgents.delete(agentId);
         this.catchupReplay.delete(agentId);
@@ -2024,7 +2024,7 @@ export class SessionController {
       if (!this.closed && !this.isSuspended && !signal.aborted) {
         if (isSessionLockedError(error)) {
           this.enterSessionLocked(error, 'Could not load session', !this.shell.loaded);
-        } else if (agentId !== MAIN_AGENT_ID && !this.hasTranscriptBaseline(agentId)) {
+        } else if (agentId !== MAIN_AGENT_ID && !this.hasTranscriptBaseline(agentId) && !this.hasPendingTranscriptBaseline(agentId)) {
           const currentView = this.viewOf(agentId);
           this.publishView(agentId, {
             ...currentView,
@@ -2054,6 +2054,11 @@ export class SessionController {
   private hasTranscriptBaseline(agentId: string): boolean {
     const applied = this.timelines.get(agentId)?.appliedGrade;
     return applied !== undefined && GRADE_RANK[applied] >= GRADE_RANK[gradeFor(this.transcriptGrades, agentId)];
+  }
+
+  private hasPendingTranscriptBaseline(agentId: string): boolean {
+    const pending = this.pendingTranscriptResets.get(agentId);
+    return pending !== undefined && GRADE_RANK[pending.grade] >= GRADE_RANK[gradeFor(this.transcriptGrades, agentId)];
   }
 
   /**
@@ -5297,7 +5302,7 @@ export class SessionController {
       this.viewHandle.updateTranscriptCursor(agentId, undefined);
       this.viewHandle.setTranscriptGrades(this.transcriptGrades);
     }
-    if (this.view.bootstrap !== undefined && !this.transcriptPresentable(agentId)) {
+    if (this.view.bootstrap !== undefined && !this.transcriptPresentable(agentId) && !this.hasPendingTranscriptBaseline(agentId)) {
       void this.seedAgentFirstScreen(agentId);
     }
   }
