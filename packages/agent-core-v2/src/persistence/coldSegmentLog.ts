@@ -2581,6 +2581,8 @@ export type PinnedLogicalScanPlan =
 export interface PinnedLogicalRead {
   readonly size: number | undefined;
   readonly sealed: boolean;
+  readonly lockWaitMs?: number;
+  readonly openMs?: number;
   readonly scanPlan?: PinnedLogicalScanPlan;
   read(range?: StorageReadRange, options?: ColdLogicalReadOptions): AsyncIterable<Uint8Array>;
   close(): void;
@@ -2593,6 +2595,8 @@ export async function openPinnedLogicalRead(
   key: string,
   signal?: AbortSignal,
 ): Promise<PinnedLogicalRead> {
+  const openStartedAt = performance.now();
+  let lockWaitMs = 0;
   let manifest: ColdManifest | undefined;
   let size: number | undefined;
   let denseHandle: FileHandle | undefined;
@@ -2603,6 +2607,7 @@ export async function openPinnedLogicalRead(
   let release = (): void => {};
   try {
     await withColdExclusive(storage, scope, key, async () => {
+      lockWaitMs += Math.max(0, performance.now() - openStartedAt);
       const located = locatedJournal(storage, scope, key);
       const openPinned = async (): Promise<void> => {
         signal?.throwIfAborted();
@@ -2648,7 +2653,13 @@ export async function openPinnedLogicalRead(
         signal?.throwIfAborted();
       };
       if (located === undefined) await openPinned();
-      else await withColdReaderGate(located, openPinned, signal);
+      else {
+        const gateStartedAt = performance.now();
+        await withColdReaderGate(located, async () => {
+          lockWaitMs += Math.max(0, performance.now() - gateStartedAt);
+          await openPinned();
+        }, signal);
+      }
     }, signal);
   } catch (error) {
     release();
@@ -2681,9 +2692,12 @@ export async function openPinnedLogicalRead(
       }
     },
   };
+  const openMs = Math.max(0, performance.now() - openStartedAt);
   return {
     size,
     sealed: manifest !== undefined,
+    lockWaitMs,
+    openMs,
     get scanPlan(): PinnedLogicalScanPlan | undefined {
       if (size === undefined || storage.readStream !== FileStorageService.prototype.readStream) return undefined;
       const wirePath = locatedJournal(storage, scope, key);

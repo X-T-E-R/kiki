@@ -7,6 +7,7 @@ import {
   sessionScopeOf, workspacePersistenceScope, type IStorageLock, type Scope,
 } from '@kiki/agent-core-v2';
 import { ScopedMediaStore } from '@kiki/agent-core-v2/agent/media/sessionMediaStoreService';
+import { AGENT_META_OVERLAY_INDEX_KEY, mergeOverlayAgentIds } from '@kiki/agent-core-v2/session/sessionMetadata/agentMetaOverlay';
 import { fileNotFoundError } from '@kiki/agent-core-v2/app/file/fileService';
 import type { PromptItem, PromptSubmission, PromptSubmitResult, PromptSubmitReceipt } from '@kiki/protocol';
 import { assertPromptFileRefs, sessionPromptFiles } from '../lib/promptMedia';
@@ -417,14 +418,23 @@ export class PromptIngress {
   private async stateFingerprint(scope: string): Promise<string | undefined> {
     const storage = this.core.accessor.get(IFileSystemStorageService);
     if (storage.stat !== undefined) {
-      const info = await storage.stat(scope, 'state.json');
-      return info === undefined ? undefined : `${info.size}:${info.revision}:${info.identity ?? ''}`;
+      const [info, overlayInfo] = await Promise.all([
+        storage.stat(scope, 'state.json'),
+        storage.stat(scope, AGENT_META_OVERLAY_INDEX_KEY),
+      ]);
+      if (info === undefined) return undefined;
+      const overlayPart = overlayInfo === undefined ? '' : `|${overlayInfo.size}:${overlayInfo.revision}:${overlayInfo.identity ?? ''}`;
+      return `${info.size}:${info.revision}:${info.identity ?? ''}${overlayPart}`;
     }
-    const [size, mtime] = await Promise.all([
+    const [size, mtime, overlaySize, overlayMtime] = await Promise.all([
       storage.size(scope, 'state.json'),
       storage.mtime(scope, 'state.json'),
+      storage.size(scope, AGENT_META_OVERLAY_INDEX_KEY),
+      storage.mtime(scope, AGENT_META_OVERLAY_INDEX_KEY),
     ]);
-    return size === undefined && mtime === undefined ? undefined : `${size ?? -1}:${mtime ?? -1}`;
+    if (size === undefined && mtime === undefined) return undefined;
+    const overlayPart = overlaySize === undefined && overlayMtime === undefined ? '' : `|${overlaySize ?? -1}:${overlayMtime ?? -1}`;
+    return `${size ?? -1}:${mtime ?? -1}${overlayPart}`;
   }
 
   private async readColdStateMeta(scope: string): Promise<CachedSessionStateMeta | undefined> {
@@ -443,12 +453,13 @@ export class PromptIngress {
     let flight = this.stateMetaFlights.get(flightKey);
     if (flight === undefined) {
       flight = (async (): Promise<CachedSessionStateMeta | undefined> => {
-        const metadata = await this.documents().get<{ private?: boolean; agents?: Record<string, unknown> }>(scope, 'state.json');
+        const metadata = await this.documents().get<{ private?: boolean; agents?: Record<string, unknown>; agentOverlayCompactedRevision?: unknown }>(scope, 'state.json');
         if (metadata === undefined) return undefined;
+        const agentIds = await mergeOverlayAgentIds(this.documents(), scope, metadata);
         const entry: CachedSessionStateMeta = {
           fingerprint,
           private: metadata.private === true,
-          agentIds: new Set(Object.keys(metadata.agents ?? {})),
+          agentIds,
         };
         const after = await this.stateFingerprint(scope);
         if (after === fingerprint) {

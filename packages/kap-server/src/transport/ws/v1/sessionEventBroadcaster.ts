@@ -1098,7 +1098,7 @@ export class SessionEventBroadcaster {
     target: BroadcastTarget,
     filter?: AgentFilter,
     transcriptGrades?: TranscriptGradeSpec,
-    opts?: { deferTranscriptReset?: boolean; transcriptSince?: TranscriptSince; timing?: SessionViewTimingContext; transcriptOnly?: boolean },
+    opts?: { deferTranscriptReset?: boolean; expectedEpoch?: string; transcriptSince?: TranscriptSince; timing?: SessionViewTimingContext; transcriptOnly?: boolean },
   ): Promise<boolean> {
     if (this.closed) return false;
     const pending = this.pendingSubscriptions.get(sessionId) ?? new Map<BroadcastTarget, AbortController>();
@@ -1111,7 +1111,7 @@ export class SessionEventBroadcaster {
     const fields = { sessionId, generation: timing.generation, viewId: timing.viewId };
     let acquiredLease: SessionLease | undefined;
     let attached: { state: SessionState; generation: number; prev: TargetSubscription | undefined; prevSeeded: boolean } | undefined;
-    const coldPreEmitAbort = new AbortController();
+    let preEmitSuperseded = false;
     try {
       const pinnedState = this.sessions.get(sessionId);
       const existingLease = pinnedState?.targets.get(target)?.residencyLease;
@@ -1120,20 +1120,30 @@ export class SessionEventBroadcaster {
       if (
         pinnedState === undefined &&
         existingLease === undefined &&
+        manager.get(sessionId) === undefined &&
         transcriptGrades !== undefined &&
-        opts?.deferTranscriptReset !== true &&
         opts?.transcriptSince === undefined &&
         service !== undefined &&
         typeof service.readColdPageSnapshot === 'function'
       ) {
-        const preEmitSignal = AbortSignal.any([timing.signal, coldPreEmitAbort.signal]);
+        const preEmitSignal = timing.signal;
+        const expectedEpoch = opts?.expectedEpoch;
+        const epochMatchPromise = expectedEpoch === undefined
+          ? Promise.resolve(true)
+          : this.readColdWatermark(sessionId, preEmitSignal)
+            .then((cold) => cold === undefined || cold.epoch === '' || cold.epoch === expectedEpoch)
+            .catch(() => false);
         for (const [agentId, grade] of Object.entries(transcriptGrades)) {
           if (agentId === '*' || (grade !== 'delta' && grade !== 'block')) continue;
-          void service
-            .readColdPageSnapshot(sessionId, agentId, (snapshot) => snapshot, preEmitSignal, false, undefined, false, true)
-            .then((rawSnapshot) => {
+          void Promise.all([
+            epochMatchPromise,
+            service.readColdPageSnapshot(sessionId, agentId, (snapshot) => snapshot, preEmitSignal, false, undefined, false, true),
+          ])
+            .then(([epochMatches, rawSnapshot]) => {
               if (
+                !epochMatches ||
                 rawSnapshot === undefined ||
+                preEmitSuperseded ||
                 preEmitSignal.aborted ||
                 this.closed ||
                 pending.get(target) !== token
@@ -1162,7 +1172,7 @@ export class SessionEventBroadcaster {
                     cursor,
                     read: transcriptReadForCoverage('cold', coverage, { transcript: cursor }),
                   },
-                });
+                }, 'immediate');
               } catch {
               }
             })
@@ -1174,7 +1184,7 @@ export class SessionEventBroadcaster {
           async () => manager.acquire?.(sessionId, 'ws-subscription', undefined, token.signal), timing);
         if (manager.acquire !== undefined && acquiredLease === undefined) return false;
       }
-      coldPreEmitAbort.abort();
+      preEmitSuperseded = true;
       if (this.closed || pending.get(target) !== token) return false;
       const state = await timeSessionViewPhase('subscription_state', fields, () => this.ensureState(sessionId), timing);
       if (state === undefined || this.closed || pending.get(target) !== token ||
@@ -1297,7 +1307,7 @@ export class SessionEventBroadcaster {
       }
       throw error;
     } finally {
-      coldPreEmitAbort.abort();
+      preEmitSuperseded = true;
       await acquiredLease?.dispose();
       if (pending.get(target) === token) pending.delete(target);
       if (pending.size === 0 && this.pendingSubscriptions.get(sessionId) === pending) {
@@ -2333,7 +2343,7 @@ export class SessionEventBroadcaster {
 
   getMaterializedTranscriptToolCallCounts(
     sessionId: string,
-    agentIds: readonly string[],
+    agentIds?: readonly string[],
   ): ReadonlyMap<string, number> {
     return (
       this.opts.transcriptService?.getMaterializedAgentToolCallCounts(sessionId, agentIds) ??

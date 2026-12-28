@@ -2,7 +2,7 @@ import { getHeapStatistics } from 'node:v8';
 import { parentPort } from 'node:worker_threads';
 import { toErrorPayload, isCodedError } from '#/_base/errors/serialize';
 import type { CpuRequest, CpuResponse } from './protocol';
-import { executeCpuOperation, type CpuOperation } from './tasks';
+import { executeCpuOperation, type CpuOperation, type CpuOperationMetrics } from './tasks';
 
 import { RESOURCE_DEFAULTS } from '#/_base/node/resourceDefaults';
 import { warnIfWorkerHeapLimit } from '#/_base/node/workerHeapPolicy';
@@ -41,15 +41,18 @@ function createRequestSignal(cancellation?: SharedArrayBuffer): { readonly signa
 async function execute(request: CpuRequest): Promise<void> {
   const { signal, dispose } = createRequestSignal(request.cancellation);
   let response: CpuResponse;
+  let metrics: CpuOperationMetrics | undefined;
   try {
     signal.throwIfAborted();
-    const result = await executeCpuOperation(request.operation as CpuOperation, signal);
+    const result = await executeCpuOperation(request.operation as CpuOperation, signal, (captured) => {
+      metrics = captured;
+    });
     signal.throwIfAborted();
-    response = { id: request.id, result, heapTotalBytes: getHeapStatistics().total_heap_size };
+    response = { id: request.id, result, heapTotalBytes: getHeapStatistics().total_heap_size, metrics };
   } catch (error) {
     const heapTotalBytes = getHeapStatistics().total_heap_size;
     if (signal.aborted) {
-      response = { id: request.id, cancelled: true, heapTotalBytes };
+      response = { id: request.id, cancelled: true, heapTotalBytes, metrics };
     } else {
       const value = error instanceof Error ? error : new Error(String(error));
       response = {
@@ -61,6 +64,7 @@ async function execute(request: CpuRequest): Promise<void> {
           payload: isCodedError(error) ? toErrorPayload(error) : undefined,
         },
         heapTotalBytes,
+        metrics,
       };
     }
   } finally {

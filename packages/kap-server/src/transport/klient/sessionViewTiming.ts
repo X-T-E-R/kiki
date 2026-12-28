@@ -34,6 +34,12 @@ export interface SessionViewTimingDiagnostics {
   readonly replayBytes?: number;
   readonly tailScanMs?: number;
   readonly tailScanWallMs?: number;
+  readonly tailOpenMs?: number;
+  readonly tailLockMs?: number;
+  readonly tailProofMs?: number;
+  readonly tailReadAtMs?: number;
+  readonly tailYieldMs?: number;
+  readonly tailYieldCount?: number;
   readonly projectionMs?: number;
   readonly projectionWallMs?: number;
   readonly mergeMs?: number;

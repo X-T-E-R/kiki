@@ -416,7 +416,7 @@ describe('server-v2 snapshot route enrichment', () => {
       }),
     ]);
     expect(getSnapshotState).toHaveBeenLastCalledWith(sessionId, expect.objectContaining({ captureMessages: false, capture: expect.any(Function) }));
-    expect(getMaterializedTranscriptToolCallCounts).toHaveBeenCalledWith(sessionId, ['agent-1']);
+    expect(getMaterializedTranscriptToolCallCounts).toHaveBeenCalledWith(sessionId);
     expect(getTranscriptToolCallCounts).not.toHaveBeenCalled();
     expect(loadParts).not.toHaveBeenCalled();
 

@@ -1724,6 +1724,23 @@ export class TranscriptService {
   private readonly wireRecordReader: NonNullable<TranscriptServiceDeps['wireRecordReader']>;
   private readonly coldSnapshotFlights = new Map<string, ColdSnapshotFlight>();
   private readonly coldWindowFlights = new Map<string, ColdWindowFlight>();
+  private readonly firstScreenTailFlights = new Map<string, {
+    readonly controller: AbortController;
+    readonly promise: Promise<{
+      start: number;
+      records: ColdWireRecord[];
+      complete: boolean;
+      skippedTurnIds: string[];
+      spanMarkers: ScannedSpanMarker[];
+      toolTurnIds: Array<readonly [string, string]>;
+      navigationProof?: import('../history/historyNavigationProof').HistoryNavigationProof;
+      witness?: WirePrefixWitness;
+      loopBytes: number;
+    }>;
+    waiters: number;
+    settled: boolean;
+    diagnostics?: SessionViewTimingDiagnostics;
+  }>();
   private readonly coldTodosFlights = new Map<string, ColdTodosFlight>();
   private readonly coldTodosCache = new Map<string, { fingerprint: string; todos: readonly TranscriptTodo[]; verified: boolean }>();
   private readonly coldPlanCache = new Map<string, {
@@ -2931,11 +2948,43 @@ export class TranscriptService {
 
   getMaterializedAgentToolCallCounts(
     sessionId: string,
-    agentIds: readonly string[],
+    agentIds?: readonly string[],
   ): ReadonlyMap<string, number> {
     const result = new Map<string, number>();
     const entry = this.live.get(sessionId);
     const resolved = this.resolvedToolCallCounts.get(sessionId);
+    if (agentIds === undefined) {
+      if (entry === undefined) {
+        if (resolved !== undefined) {
+          for (const [agentId, count] of resolved) result.set(agentId, count);
+        }
+        return result;
+      }
+      const candidates = new Set<string>();
+      for (const agentId of entry.agentHistory.keys()) candidates.add(agentId);
+      if (resolved !== undefined) {
+        for (const agentId of resolved.keys()) candidates.add(agentId);
+      }
+      for (const agentId of candidates) {
+        if (entry.unavailableAgents.has(agentId)) continue;
+        if (!this.isTranscriptLiveCoverageVerified(sessionId, agentId)) continue;
+        if (entry.agentHistory.get(agentId)?.status === 'complete') {
+          const state = entry.agentToolCallStates.get(agentId);
+          if (state?.known === true) {
+            result.set(agentId, state.toolCallCount);
+            continue;
+          }
+          const transcript = entry.store.getAgent(agentId);
+          if (transcript !== undefined) {
+            result.set(agentId, countToolCallFrames(transcript.getItems()));
+            continue;
+          }
+        }
+        const count = resolved?.get(agentId);
+        if (count !== undefined) result.set(agentId, count);
+      }
+      return result;
+    }
     if (entry === undefined) {
       for (const agentId of new Set(agentIds)) {
         const count = resolved?.get(agentId);
@@ -3955,6 +4004,14 @@ export class TranscriptService {
     if (existing !== undefined && !canTryTailExtend) this.forgetColdWindow(wirePath);
     const flightKey = `${wirePath}\0${fingerprint}\0${mode}`;
     let flight = this.coldWindowFlights.get(flightKey);
+    if ((flight === undefined || flight.controller.signal.aborted) && mode === 'first-screen') {
+      const richer =
+        this.coldWindowFlights.get(`${wirePath}\0${fingerprint}\0records`) ??
+        this.coldWindowFlights.get(`${wirePath}\0${fingerprint}\0headers`);
+      if (richer !== undefined && !richer.controller.signal.aborted) {
+        flight = richer;
+      }
+    }
     if (flight !== undefined && !flight.controller.signal.aborted) {
       this.coldReadsShared += 1;
       const waitStartedAt = performance.now();
@@ -5028,8 +5085,71 @@ export class TranscriptService {
     }
   }
 
-  private firstScreenRecords(agentId: string, wirePath: string, info: WireFileStat, signal: AbortSignal): Promise<{ start: number; records: ColdWireRecord[]; complete: boolean; skippedTurnIds: string[]; spanMarkers: ScannedSpanMarker[]; toolTurnIds: Array<readonly [string, string]>; navigationProof?: import('../history/historyNavigationProof').HistoryNavigationProof; witness?: WirePrefixWitness; loopBytes: number }> {
-    return this.scheduleHistoryRead(signal, owned => this.firstScreenRecordsInLane(agentId, wirePath, info, owned), true);
+  private async firstScreenRecords(agentId: string, wirePath: string, info: WireFileStat, signal: AbortSignal): Promise<{ start: number; records: ColdWireRecord[]; complete: boolean; skippedTurnIds: string[]; spanMarkers: ScannedSpanMarker[]; toolTurnIds: Array<readonly [string, string]>; navigationProof?: import('../history/historyNavigationProof').HistoryNavigationProof; witness?: WirePrefixWitness; loopBytes: number }> {
+    const tailKey = `${wirePath}\0${wireExactFingerprint(info)}`;
+    const awaitTailFlight = async (
+      flight: NonNullable<ReturnType<typeof this.firstScreenTailFlights.get>>,
+      callerSignal: AbortSignal,
+    ) => {
+      callerSignal.throwIfAborted();
+      flight.waiters += 1;
+      let released = false;
+      const release = (): void => {
+        if (released) return;
+        released = true;
+        flight.waiters -= 1;
+        if (flight.waiters <= 0 && !flight.settled) {
+          flight.controller.abort(callerSignal.reason ?? new DOMException('Aborted', 'AbortError'));
+        }
+      };
+      return new Promise<Awaited<typeof flight.promise>>((resolve, reject) => {
+        const onAbort = (): void => {
+          release();
+          reject(callerSignal.reason ?? new DOMException('Aborted', 'AbortError'));
+        };
+        callerSignal.addEventListener('abort', onAbort, { once: true });
+        flight.promise.then(
+          (result) => {
+            callerSignal.removeEventListener('abort', onAbort);
+            release();
+            if (callerSignal.aborted) reject(callerSignal.reason ?? new DOMException('Aborted', 'AbortError'));
+            else resolve(result);
+          },
+          (error: unknown) => {
+            callerSignal.removeEventListener('abort', onAbort);
+            release();
+            if (callerSignal.aborted) reject(callerSignal.reason ?? new DOMException('Aborted', 'AbortError'));
+            else reject(error);
+          },
+        );
+      });
+    };
+    const existing = this.firstScreenTailFlights.get(tailKey);
+    if (existing !== undefined && !existing.controller.signal.aborted) {
+      this.coldReadsShared += 1;
+      const waitStartedAt = performance.now();
+      const result = await awaitTailFlight(existing, signal);
+      this.recordWaiterDiagnostics(existing.diagnostics, performance.now() - waitStartedAt);
+      return result;
+    }
+    signal.throwIfAborted();
+    const controller = new AbortController();
+    let created!: NonNullable<ReturnType<typeof this.firstScreenTailFlights.get>>;
+    const promise = Promise.resolve()
+      .then(() =>
+        captureSessionViewTimingDiagnostics(
+          () => this.scheduleHistoryRead(controller.signal, (owned) => this.firstScreenRecordsInLane(agentId, wirePath, info, owned), true),
+          (diagnostics) => { created.diagnostics = diagnostics; },
+        ).then((captured) => captured.result),
+      )
+      .finally(() => {
+        created.settled = true;
+        if (this.firstScreenTailFlights.get(tailKey) === created) this.firstScreenTailFlights.delete(tailKey);
+      });
+    void promise.catch(() => undefined);
+    created = { controller, promise, waiters: 0, settled: false };
+    this.firstScreenTailFlights.set(tailKey, created);
+    return awaitTailFlight(created, signal);
   }
 
   private async firstScreenRecordsInLane(agentId: string, wirePath: string, info: WireFileStat, signal: AbortSignal): Promise<{ start: number; records: ColdWireRecord[]; complete: boolean; skippedTurnIds: string[]; spanMarkers: ScannedSpanMarker[]; toolTurnIds: Array<readonly [string, string]>; navigationProof?: import('../history/historyNavigationProof').HistoryNavigationProof; witness?: WirePrefixWitness; loopBytes: number }> {
@@ -5052,12 +5172,29 @@ export class TranscriptService {
     let boundary = end;
     const startedAt = performance.now();
     let tailScanSyncMs = 0;
+    let tailOpenMs = 0;
+    let tailLockMs = 0;
+    let tailProofMs = 0;
+    let tailReadAtMs = 0;
+    let tailYieldMs = 0;
+    let tailYieldCount = 0;
     let activeSliceStart: number | undefined;
     const pauseSyncSlice = (now = performance.now()): void => {
       if (activeSliceStart !== undefined) {
         tailScanSyncMs += now - activeSliceStart;
         activeSliceStart = undefined;
       }
+    };
+    const cooperativeYield = async (): Promise<void> => {
+      pauseSyncSlice();
+      const yieldStartedAt = performance.now();
+      await new Promise<void>((resolve) => { setImmediate(resolve); });
+      const resumedAt = performance.now();
+      tailYieldMs += resumedAt - yieldStartedAt;
+      tailYieldCount += 1;
+      signal.throwIfAborted();
+      activeSliceStart = resumedAt;
+      yieldedAt = resumedAt;
     };
     let navigationProof: import('../history/historyNavigationProof').HistoryNavigationProof | undefined;
     let witness: WirePrefixWitness | undefined;
@@ -5077,18 +5214,42 @@ export class TranscriptService {
         scannedRecords,
         tailScanMs: tailScanSyncMs,
         tailScanWallMs,
+        tailOpenMs,
+        tailLockMs,
+        tailProofMs,
+        tailReadAtMs,
+        tailYieldMs,
+        tailYieldCount,
         stopReason,
         flightRole: 'leader',
       });
       return { start: boundary, records, complete, skippedTurnIds: [...skippedTurnIds], spanMarkers, toolTurnIds, navigationProof, witness, loopBytes: timelineBytes };
     };
+    const openStartedAt = performance.now();
     const opened = await openLogicalWire(wirePath, signal);
+    tailOpenMs = performance.now() - openStartedAt;
     if (opened === undefined) {
-      recordSessionViewTimingDiagnostics({ tailBytes: 0, scannedRecords: 0, tailScanMs: 0, tailScanWallMs: performance.now() - startedAt, stopReason: 'open_unavailable', flightRole: 'leader' });
+      recordSessionViewTimingDiagnostics({
+        tailBytes: 0,
+        scannedRecords: 0,
+        tailScanMs: 0,
+        tailScanWallMs: performance.now() - startedAt,
+        tailOpenMs,
+        tailLockMs: 0,
+        tailProofMs: 0,
+        tailReadAtMs: 0,
+        tailYieldMs: 0,
+        tailYieldCount: 0,
+        stopReason: 'open_unavailable',
+        flightRole: 'leader',
+      });
       return { start: end, records, complete: false, skippedTurnIds: [], spanMarkers: [], toolTurnIds: [], loopBytes: 0 };
     }
+    tailLockMs = opened.lockWaitMs ?? 0;
     try {
+      const proofStartedAt = performance.now();
       const proofWithPrefix = await historyNavigationProofWithPrefix(wirePath, end, signal, opened);
+      tailProofMs = performance.now() - proofStartedAt;
       navigationProof = proofWithPrefix.proof;
       const sameIdentity =
         BigInt(info.dev) === proofWithPrefix.dev &&
@@ -5140,7 +5301,9 @@ export class TranscriptService {
         const { start, promise } = pendingRead;
         chunksRead += 1;
         pendingRead = chunksRead >= 4 ? startChunkRead(start) : undefined;
+        const readWaitStartedAt = performance.now();
         const rawChunk = await promise;
+        tailReadAtMs += performance.now() - readWaitStartedAt;
         const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk.buffer, rawChunk.byteOffset, rawChunk.byteLength);
         this.coldReadBytes += chunk.byteLength;
         tailBytesRead += chunk.byteLength;
@@ -5183,11 +5346,7 @@ export class TranscriptService {
             recordEnd = boundary;
             lineEnd = previous;
             if (performance.now() - yieldedAt >= WIRE_YIELD_BUDGET_MS) {
-              pauseSyncSlice();
-              await new Promise<void>(resolve => { setImmediate(resolve); });
-              signal.throwIfAborted();
-              activeSliceStart = performance.now();
-              yieldedAt = activeSliceStart;
+              await cooperativeYield();
             }
             continue;
           }
@@ -5229,11 +5388,7 @@ export class TranscriptService {
                 recordEnd = boundary;
                 lineEnd = previous;
                 if ((line.byteLength >= 16_384 || (scannedRecords & 15) === 0) && performance.now() - yieldedAt >= WIRE_YIELD_BUDGET_MS) {
-                  pauseSyncSlice();
-                  await new Promise<void>(resolve => { setImmediate(resolve); });
-                  signal.throwIfAborted();
-                  activeSliceStart = performance.now();
-                  yieldedAt = activeSliceStart;
+                  await cooperativeYield();
                 }
                 continue;
               }
@@ -5256,11 +5411,7 @@ export class TranscriptService {
                 recordEnd = boundary;
                 lineEnd = previous;
                 if ((line.byteLength >= 16_384 || (scannedRecords & 15) === 0) && performance.now() - yieldedAt >= WIRE_YIELD_BUDGET_MS) {
-                  pauseSyncSlice();
-                  await new Promise<void>(resolve => { setImmediate(resolve); });
-                  signal.throwIfAborted();
-                  activeSliceStart = performance.now();
-                  yieldedAt = activeSliceStart;
+                  await cooperativeYield();
                 }
                 continue;
               }
@@ -5373,11 +5524,7 @@ export class TranscriptService {
           recordEnd = boundary;
           lineEnd = previous;
           if (performance.now() - yieldedAt >= WIRE_YIELD_BUDGET_MS) {
-            pauseSyncSlice();
-            await new Promise<void>(resolve => { setImmediate(resolve); });
-            signal.throwIfAborted();
-            activeSliceStart = performance.now();
-            yieldedAt = activeSliceStart;
+            await cooperativeYield();
           }
         }
         pauseSyncSlice();
@@ -6516,12 +6663,14 @@ export class TranscriptService {
     const live = getLiveSessionById(this.deps.core.accessor, sessionId);
     if (live !== undefined) {
       const ctx = live.accessor.get(ISessionContext);
-      return {
-        workspaceId: ctx.workspaceId,
-        sessionDir: ctx.sessionDir,
-        sessionScope: ctx.scope(),
-        ephemeral: ctx.ephemeral === true,
-      };
+      if (ctx !== undefined) {
+        return {
+          workspaceId: ctx.workspaceId,
+          sessionDir: ctx.sessionDir,
+          sessionScope: ctx.scope(),
+          ephemeral: ctx.ephemeral === true,
+        };
+      }
     }
     const summary = await this.optionalCoreService<ISessionIndex>(ISessionIndex)?.get(sessionId, undefined, signal);
     signal?.throwIfAborted();
@@ -8172,6 +8321,10 @@ export class TranscriptService {
       if (!flight.settled) flight.controller.abort(new DOMException('Transcript service is disposing', 'AbortError'));
     }
     this.coldWindowFlights.clear();
+    for (const flight of this.firstScreenTailFlights.values()) {
+      if (!flight.settled) flight.controller.abort(new DOMException('Transcript service is disposing', 'AbortError'));
+    }
+    this.firstScreenTailFlights.clear();
     for (const flight of this.coldTodosFlights.values()) {
       if (!flight.settled) flight.controller.abort(new DOMException('Transcript service is disposing', 'AbortError'));
     }

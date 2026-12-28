@@ -1,6 +1,7 @@
 import { RESOURCE_DEFAULTS } from '#/_base/node/resourceDefaults';
 import type { IAtomicDocumentStore } from '#/persistence/interface/atomicDocumentStore';
 import type { IFileSystemStorageService } from '#/persistence/interface/storage';
+import { AGENT_META_OVERLAY_INDEX_KEY, canHaveAgentMetaOverlay, mergeAgentMetaOverlay } from './agentMetaOverlay';
 import type { SessionMeta } from './sessionMetadata';
 
 const META_KEY = 'state.json';
@@ -24,8 +25,10 @@ function resolveColdSessionMetaBudgets(): { readonly maxSourceBytes: number; rea
 }
 
 interface Entry {
+  readonly baseRevision: string;
   readonly revision: string;
   readonly bytes: number;
+  readonly baseMeta: SessionMeta;
   readonly meta: SessionMeta;
 }
 
@@ -50,6 +53,14 @@ function fingerprint(info: { readonly size: number; readonly identity?: string; 
   return `${String(info.size)}:${info.identity ?? ''}:${info.revision}`;
 }
 
+function combinedFingerprint(
+  baseInfo: { readonly size: number; readonly identity?: string; readonly revision: string },
+  overlayInfo: { readonly size: number; readonly identity?: string; readonly revision: string } | undefined,
+): string {
+  const baseFp = fingerprint(baseInfo);
+  return overlayInfo === undefined ? baseFp : `${baseFp}|${fingerprint(overlayInfo)}`;
+}
+
 function remove(cache: Cache, scope: string): void {
   const entry = cache.entries.get(scope);
   if (entry === undefined) return;
@@ -58,39 +69,63 @@ function remove(cache: Cache, scope: string): void {
 }
 
 /**
- * Reads a cold session's `state.json` and reuses the decoded object across concurrent
- * and repeated callers while the file's size, identity and modification revision stay
- * unchanged. Callers must not mutate the returned object.
+ * Reads a cold session's `state.json` (plus any active per-agent overlay) and reuses
+ * the decoded object across concurrent and repeated callers while the files' size,
+ * identity and modification revision stay unchanged. Callers must not mutate the
+ * returned object. Without a storage stat, every call decodes the file again.
  */
 export async function readCachedColdSessionMeta(
   storage: IFileSystemStorageService,
   docs: IAtomicDocumentStore,
   scope: string,
 ): Promise<SessionMeta | undefined> {
-  const info = storage.stat === undefined ? undefined : await storage.stat(scope, META_KEY);
-  if (info === undefined) return docs.get<SessionMeta>(scope, META_KEY);
+  if (storage.stat === undefined) {
+    const raw = await docs.get<SessionMeta>(scope, META_KEY);
+    if (raw === undefined) return undefined;
+    return (await mergeAgentMetaOverlay(docs, scope, raw, storage)).meta;
+  }
+  const [info, overlayInfo] = await Promise.all([
+    storage.stat(scope, META_KEY),
+    storage.stat(scope, AGENT_META_OVERLAY_INDEX_KEY),
+  ]);
+  if (info === undefined) {
+    const raw = await docs.get<SessionMeta>(scope, META_KEY);
+    if (raw === undefined) return undefined;
+    return (await mergeAgentMetaOverlay(docs, scope, raw, storage)).meta;
+  }
   const cache = cacheFor(storage);
-  const revision = fingerprint(info);
+  const baseRevision = fingerprint(info);
+  const revision = combinedFingerprint(info, overlayInfo);
   const cached = cache.entries.get(scope);
   if (cached?.revision === revision) {
     cache.entries.delete(scope);
     cache.entries.set(scope, cached);
     return cached.meta;
   }
+  const reusableBase = cached?.baseRevision === baseRevision ? cached.baseMeta : undefined;
   const inflightKey = `${scope}\0${revision}`;
   const pending = cache.inflight.get(inflightKey);
   if (pending !== undefined) return pending;
   const budgets = resolveColdSessionMetaBudgets();
   const load = (async (): Promise<SessionMeta | undefined> => {
+    const baseMeta = reusableBase ?? await docs.get<SessionMeta>(scope, META_KEY);
+    if (baseMeta === undefined) {
+      remove(cache, scope);
+      return undefined;
+    }
+    const meta = overlayInfo === undefined || !canHaveAgentMetaOverlay(baseMeta)
+      ? baseMeta
+      : (await mergeAgentMetaOverlay(docs, scope, baseMeta)).meta;
+    const totalBytes = info.size + (overlayInfo?.size ?? 0);
+    if (totalBytes > budgets.maxEntryBytes) return meta;
+    const [after, afterOverlay] = await Promise.all([
+      storage.stat!(scope, META_KEY),
+      storage.stat!(scope, AGENT_META_OVERLAY_INDEX_KEY),
+    ]);
+    if (after === undefined || combinedFingerprint(after, afterOverlay) !== revision) return meta;
     remove(cache, scope);
-    const meta = await docs.get<SessionMeta>(scope, META_KEY);
-    if (meta === undefined) return undefined;
-    if (info.size > budgets.maxEntryBytes) return meta;
-    const after = await storage.stat!(scope, META_KEY);
-    if (after === undefined || fingerprint(after) !== revision) return meta;
-    remove(cache, scope);
-    cache.entries.set(scope, { revision, bytes: info.size, meta });
-    cache.bytes += info.size;
+    cache.entries.set(scope, { baseRevision, revision, bytes: totalBytes, baseMeta, meta });
+    cache.bytes += totalBytes;
     while (cache.entries.size > MAX_ENTRIES || (cache.entries.size > 1 && cache.bytes > budgets.maxSourceBytes)) {
       const oldest = cache.entries.keys().next().value;
       if (oldest === undefined) break;

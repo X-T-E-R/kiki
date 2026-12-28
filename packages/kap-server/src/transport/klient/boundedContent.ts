@@ -33,6 +33,16 @@ export class ContentChangedError extends Error {
 
 export { contentRevision } from './contentRevision';
 
+/** Seeds the cached roster-ID revision for an already-ordered `subagents` array so unchanged order skips O(N) re-hashing. */
+export function primeRosterFieldRevision(subagents: readonly unknown[], revision: string): void {
+  let fields = fieldRevisions.get(subagents);
+  if (fields === undefined) {
+    fields = new Map();
+    fieldRevisions.set(subagents, fields);
+  }
+  fields.set(JSON.stringify([false, true, undefined, subagents.length]), revision);
+}
+
 function selectContent(entity: object, path: Path): unknown {
   let selected: unknown = entity;
   for (const key of path) {

@@ -234,6 +234,63 @@ export class AgentOutcomeDocuments {
     return compacted;
   }
 
+  async projectAgent(
+    id: string,
+    agent: AgentMeta,
+  ): Promise<{ readonly encoded: StoredAgentMeta; readonly resident: AgentMeta; readonly changed: boolean }> {
+    const cached = this.projections.get(agent);
+    if (cached !== undefined) {
+      return { encoded: cached, resident: agent, changed: false };
+    }
+    const existingRef = this.refOf(agent);
+    if (existingRef !== undefined && isWithinPreview(agent)) {
+      const { outcomeRef: _, ...residentEntry } = agent as StoredAgentMeta;
+      const saved: StoredAgentMeta = { ...residentEntry, outcomeRef: existingRef };
+      this.projections.set(residentEntry, saved);
+      this.unhydratedRefs.set(residentEntry, existingRef);
+      return { encoded: saved, resident: residentEntry, changed: residentEntry !== agent };
+    }
+    if (isWithinPreview(agent)) {
+      const { outcomeRef: _, ...clean } = agent as StoredAgentMeta;
+      const target = (agent as StoredAgentMeta).outcomeRef === undefined ? agent : clean;
+      this.invalidateAgent(id);
+      this.projections.set(target, target);
+      return { encoded: target, resident: target, changed: target !== agent };
+    }
+    const digest = outcomeDigest(agent.resultSummary, agent.error);
+    const previous = this.receipts.get(id);
+    let ref = previous !== undefined && previous.digest === digest ? previous.ref : undefined;
+    if (ref === undefined) {
+      const nextRef = `${OUTCOME_PREFIX}${randomUUID()}.json`;
+      try {
+        await this.store.set(
+          this.scope,
+          nextRef,
+          { version: 1, resultSummary: agent.resultSummary, error: agent.error } satisfies OutcomeDocument,
+          { cooperative: true },
+        );
+      } catch (error) {
+        this.onSidecarFailure?.(id, error, 'write');
+        return { encoded: agent, resident: agent, changed: false };
+      }
+      if (previous !== undefined) this.evictRef(previous.ref);
+      ref = nextRef;
+      this.receipts.set(id, { digest, ref });
+    }
+    this.rememberOutcome(ref, agent.resultSummary, agent.error);
+    const { outcomeRef: _, ...base } = agent as StoredAgentMeta;
+    const length = this.compactPreviews ? COMPACT_PREVIEW_LENGTH : PREVIEW_LENGTH;
+    const residentEntry: AgentMeta = {
+      ...base,
+      resultSummary: outcomePreview(agent.resultSummary, length),
+      error: outcomePreview(agent.error, length),
+    };
+    const saved: StoredAgentMeta = { ...residentEntry, outcomeRef: ref };
+    this.projections.set(residentEntry, saved);
+    this.unhydratedRefs.set(residentEntry, ref);
+    return { encoded: saved, resident: residentEntry, changed: true };
+  }
+
   async project(meta: SessionMeta): Promise<ProjectedSessionMeta> {
     if (meta.agents === undefined) {
       return { encoded: meta, resident: meta, sourceAgents: undefined };
@@ -245,69 +302,10 @@ export class AgentOutcomeDocuments {
     let residentChanged = (compacted?.size ?? 0) !== 0;
     for (const [id, source] of Object.entries(sourceAgents)) {
       const agent = compacted?.get(id) ?? source;
-      const cached = this.projections.get(agent);
-      if (cached !== undefined) {
-        encodedAgents[id] = cached;
-        residentAgents[id] = agent;
-        continue;
-      }
-      const existingRef = this.refOf(agent);
-      if (existingRef !== undefined && isWithinPreview(agent)) {
-        const { outcomeRef: _, ...residentEntry } = agent as StoredAgentMeta;
-        const saved: StoredAgentMeta = { ...residentEntry, outcomeRef: existingRef };
-        this.projections.set(residentEntry, saved);
-        this.unhydratedRefs.set(residentEntry, existingRef);
-        encodedAgents[id] = saved;
-        residentAgents[id] = residentEntry;
-        if (residentEntry !== agent) residentChanged = true;
-        continue;
-      }
-      if (isWithinPreview(agent)) {
-        const { outcomeRef: _, ...clean } = agent as StoredAgentMeta;
-        const target = (agent as StoredAgentMeta).outcomeRef === undefined ? agent : clean;
-        this.invalidateAgent(id);
-        this.projections.set(target, target);
-        encodedAgents[id] = target;
-        residentAgents[id] = target;
-        if (target !== agent) residentChanged = true;
-        continue;
-      }
-      const digest = outcomeDigest(agent.resultSummary, agent.error);
-      const previous = this.receipts.get(id);
-      let ref = previous !== undefined && previous.digest === digest ? previous.ref : undefined;
-      if (ref === undefined) {
-        const nextRef = `${OUTCOME_PREFIX}${randomUUID()}.json`;
-        try {
-          await this.store.set(
-            this.scope,
-            nextRef,
-            { version: 1, resultSummary: agent.resultSummary, error: agent.error } satisfies OutcomeDocument,
-            { cooperative: true },
-          );
-        } catch (error) {
-          this.onSidecarFailure?.(id, error, 'write');
-          encodedAgents[id] = agent;
-          residentAgents[id] = agent;
-          continue;
-        }
-        if (previous !== undefined) this.evictRef(previous.ref);
-        ref = nextRef;
-        this.receipts.set(id, { digest, ref });
-      }
-      this.rememberOutcome(ref, agent.resultSummary, agent.error);
-      const { outcomeRef: _, ...base } = agent as StoredAgentMeta;
-      const length = this.compactPreviews ? COMPACT_PREVIEW_LENGTH : PREVIEW_LENGTH;
-      const residentEntry: AgentMeta = {
-        ...base,
-        resultSummary: outcomePreview(agent.resultSummary, length),
-        error: outcomePreview(agent.error, length),
-      };
-      const saved: StoredAgentMeta = { ...residentEntry, outcomeRef: ref };
-      this.projections.set(residentEntry, saved);
-      this.unhydratedRefs.set(residentEntry, ref);
-      encodedAgents[id] = saved;
-      residentAgents[id] = residentEntry;
-      residentChanged = true;
+      const projected = await this.projectAgent(id, agent);
+      encodedAgents[id] = projected.encoded;
+      residentAgents[id] = projected.resident;
+      if (projected.changed) residentChanged = true;
     }
     const encoded: SessionMeta = { ...meta, agents: encodedAgents };
     const resident: SessionMeta = residentChanged ? { ...meta, agents: residentAgents } : meta;

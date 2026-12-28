@@ -42,7 +42,7 @@ const META_SCOPE = 'sessions/wd_test/s1/session-meta';
 function createFreshMetadata(ix: TestInstantiationService): SessionMetadata {
   return ix
     .createChild(new ServiceCollection([ISessionStateService, new SessionStateService()]))
-    .createInstance(SessionMetadata);
+    .createInstance(new SyncDescriptor(SessionMetadata));
 }
 
 function makeContext(): ISessionContext {
@@ -198,9 +198,10 @@ describe('SessionMetadata', () => {
     const gate = deferred();
     const storage = ix.get(IFileSystemStorageService);
     const original = storage.write.bind(storage);
-    const writes: number[] = [];
+    const writes: Array<{ readonly key: string; readonly bytes: number }> = [];
     vi.spyOn(storage, 'write').mockImplementation(async (scope, key, data, options) => {
-      if (key === 'state.json') { writes.push(data.byteLength); await gate.promise; }
+      writes.push({ key, bytes: data.byteLength });
+      if (key === 'agent-meta/index.json') { await gate.promise; }
       return original(scope, key, data, options);
     });
     let receipts = 0;
@@ -211,8 +212,11 @@ describe('SessionMetadata', () => {
     expect(writes).toEqual([]);
     expect(receipts).toBe(0);
     await vi.advanceTimersByTimeAsync(1);
-    expect(writes).toHaveLength(1);
-    expect(writes[0]).toBeGreaterThan(7_000_000);
+    const indexWrites = writes.filter((entry) => entry.key === 'agent-meta/index.json');
+    expect(indexWrites).toHaveLength(1);
+    expect(writes.filter((entry) => entry.key === 'state.json')).toEqual([]);
+    const totalBytes = writes.reduce((sum, entry) => sum + entry.bytes, 0);
+    expect(totalBytes).toBeLessThan(1_500_000);
     expect(receipts).toBe(0);
     gate.resolve();
     await Promise.all(pending);

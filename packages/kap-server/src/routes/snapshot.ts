@@ -1,9 +1,4 @@
 import {
-  resolveSubagentDisplayName,
-  subagentParentAgentId,
-  subagentUserLabel,
-} from '@kiki/transcript-live';
-import {
   IAgentProfileService,
   IAgentLifecycleService,
   IAgentActivityView,
@@ -17,7 +12,6 @@ import {
   ISessionMetadata,
   type SessionMeta,
   IWorkspaceService,
-  type AgentMeta,
   type ContextMessage,
   type IAgentScopeHandle,
   type Scope,
@@ -58,11 +52,20 @@ import { type SessionEventBroadcaster } from '../transport/ws/v1/sessionEventBro
 import { toAttentionCursor } from '../transport/ws/v1/sessionEventJournal';
 import { readAgentRuntimeControls } from './sessionAgentConfig';
 import { resolveSessionBindingFacts, resolveSessionFacts, toWireSession } from './sessions';
-import { boundedEntity, ContentChangedError, readContentSegment } from '../transport/klient/boundedContent';
+import { boundedEntity, ContentChangedError, primeRosterFieldRevision, readContentSegment } from '../transport/klient/boundedContent';
+import { contentRevisionOfArray } from '../transport/klient/contentRevision';
 import type { ContentRef, ContentSegment } from '@kiki/transcript';
 import { timeSessionViewPhase, type SessionViewTimingContext } from '../transport/klient/sessionViewTiming';
 import { sessionAgentCounts } from './sessionAgentCounts';
-import { sessionAgentRoster } from './sessionAgentRoster';
+import {
+  enrichSnapshotSubagents,
+  isSnapshotSubagentActive,
+  orderSnapshotSubagents,
+  SessionAgentRosterIndex,
+  sessionAgentRoster,
+  type RosterSyncResult,
+  type RuntimeAgentActivity,
+} from './sessionAgentRoster';
 
 const SNAPSHOT_MESSAGE_PAGE_SIZE = 100;
 
@@ -270,10 +273,56 @@ type ColdBrowseRoster = {
 
 const coldBrowseRosters = new WeakMap<SessionMeta, ColdBrowseRoster>();
 
+interface CachedLiveRoster {
+  readonly metadata: ISessionMetadata;
+  readonly index: SessionAgentRosterIndex;
+}
+
+const liveRosterIndexes = new WeakMap<SessionEventBroadcaster, Map<string, CachedLiveRoster>>();
+
+function syncLiveSessionRoster(
+  broadcaster: SessionEventBroadcaster,
+  sessionId: string,
+  metadata: ISessionMetadata,
+  meta: SessionMeta,
+  tracked: readonly SnapshotSubagent[],
+  runtime: ReadonlyMap<string, RuntimeAgentActivity>,
+): RosterSyncResult {
+  let perSession = liveRosterIndexes.get(broadcaster);
+  if (perSession === undefined) {
+    perSession = new Map();
+    liveRosterIndexes.set(broadcaster, perSession);
+  }
+  let cached = perSession.get(sessionId);
+  if (cached === undefined || cached.metadata !== metadata) {
+    cached = { metadata, index: new SessionAgentRosterIndex(sessionId) };
+    perSession.set(sessionId, cached);
+  }
+  const prevRev = cached.index.currentAgentsRevision;
+  const nextRev = metadata.agentsRevision?.();
+  const changedMetadataAgentIds =
+    prevRev !== undefined && nextRev !== undefined
+      ? metadata.getChangedAgentIdsSince?.(prevRev)
+      : undefined;
+  const toolCallCounts = broadcaster.getMaterializedTranscriptToolCallCounts(sessionId);
+  return cached.index.sync({
+    meta,
+    metadataAgentsRev: nextRev,
+    changedMetadataAgentIds,
+    tracked,
+    runtime,
+    toolCallCounts,
+  });
+}
+
 function coldBrowseRoster(sessionId: string, meta: SessionMeta): ColdBrowseRoster {
   const cached = coldBrowseRosters.get(meta);
   if (cached?.sessionId === sessionId) return cached;
   const subagents = orderSnapshotSubagents(sessionAgentRoster(sessionId, meta));
+  primeRosterFieldRevision(
+    subagents,
+    contentRevisionOfArray(subagents.length, (index) => subagents[index]!.agent_id ?? subagents[index]!.id),
+  );
   const entry: ColdBrowseRoster = { sessionId, subagents, counts: sessionAgentCounts(meta.agents, subagents) };
   coldBrowseRosters.set(meta, entry);
   return entry;
@@ -326,6 +375,7 @@ export async function searchSessionSubagents(
   const fields = { sessionId, requestId: timing.requestId };
   let subagents: readonly SnapshotSubagent[];
   let coldRoster: ColdBrowseRoster | undefined;
+  let liveById: ReadonlyMap<string, SnapshotSubagent> | undefined;
   const liveHandle = core.accessor.get(ISessionManager).get(sessionId);
   if (liveHandle === undefined) {
     const meta = await timeSessionViewPhase(
@@ -354,9 +404,16 @@ export async function searchSessionSubagents(
     });
     timing.signal?.throwIfAborted();
     if (state.captured === undefined) throw new SnapshotNotFoundError(sessionId);
-    const candidates = sessionAgentRoster(sessionId, state.captured.meta, state.subagents, state.captured.runtime);
-    subagents = orderSnapshotSubagents(enrichSnapshotSubagents(candidates, state.captured.meta.agents,
-      broadcaster.getMaterializedTranscriptToolCallCounts(sessionId, candidates.map((agent) => agent.id))));
+    const synced = syncLiveSessionRoster(
+      broadcaster,
+      sessionId,
+      metadata,
+      state.captured.meta,
+      state.subagents,
+      state.captured.runtime,
+    );
+    subagents = synced.subagents;
+    liveById = synced.byId;
   } else {
     const snapshot = await assembleSnapshotSource(core, broadcaster, sessionId, 'transcript', timing.signal, timing);
     subagents = snapshot.subagents ?? [];
@@ -364,7 +421,9 @@ export async function searchSessionSubagents(
   const total = subagents.length;
   if (exactAgentId !== '') {
     let hit: SnapshotSubagent | undefined;
-    if (coldRoster !== undefined) {
+    if (liveById !== undefined) {
+      hit = liveById.get(exactAgentId);
+    } else if (coldRoster !== undefined) {
       if (coldRoster.byId === undefined) {
         const map = new Map<string, SnapshotSubagent>();
         for (const row of coldRoster.subagents) map.set(row.agent_id ?? row.id, row);
@@ -512,8 +571,7 @@ async function assembleColdSnapshot(
     toAttentionCursor(cursor),
   );
   const coldRoster = coldBrowseRoster(sessionId, meta);
-  const subagentIds = coldRoster.subagents.map((subagent) => subagent.id);
-  const toolCallCounts = broadcaster.getMaterializedTranscriptToolCallCounts(sessionId, subagentIds);
+  const toolCallCounts = broadcaster.getMaterializedTranscriptToolCallCounts(sessionId);
   const subagents = toolCallCounts.size === 0
     ? coldRoster.subagents
     : orderSnapshotSubagents(enrichSnapshotSubagents(coldRoster.subagents, meta.agents, toolCallCounts));
@@ -608,14 +666,8 @@ async function prepareSnapshotFromLease(
   });
   if (snapState.captured === undefined) throw new SnapshotNotFoundError(sessionId);
   const { meta, session, runtime } = snapState.captured;
-  const subagentCandidates = sessionAgentRoster(sessionId, meta, snapState.subagents, runtime);
-  const subagentIds = subagentCandidates.map((subagent) => subagent.id);
-  const toolCallCounts = broadcaster.getMaterializedTranscriptToolCallCounts(sessionId, subagentIds);
-  const subagents = orderSnapshotSubagents(enrichSnapshotSubagents(
-    subagentCandidates,
-    meta.agents,
-    toolCallCounts,
-  ));
+  const syncedRoster = syncLiveSessionRoster(broadcaster, sessionId, metadata, meta, snapState.subagents, runtime);
+  const subagents = syncedRoster.subagents;
   const status = snapState.status;
 
   let deferredHistory: DeferredSnapshotHistory | undefined;
@@ -663,7 +715,7 @@ async function prepareSnapshotFromLease(
       messages: immediateMessages,
       in_flight_turn: inFlightTurn,
       subagents,
-      agent_counts: sessionAgentCounts(meta.agents, subagents),
+      agent_counts: syncedRoster.counts,
       context_tokens: status?.contextTokens,
       max_context_tokens: status?.maxContextTokens,
       context_breakdown:
@@ -678,84 +730,6 @@ async function prepareSnapshotFromLease(
   };
 }
 
-function isSnapshotSubagentActive(subagent: SnapshotSubagent): boolean {
-  return subagent.activity_status === 'running' ||
-    subagent.activity_status === 'suspended' ||
-    (subagent.live === true && subagent.status === 'running');
-}
-
-function snapshotSubagentRecency(subagent: SnapshotSubagent): number | undefined {
-  let latest: number | undefined;
-  const started = subagent.started_at;
-  if (started !== undefined) {
-    const parsed = Date.parse(started);
-    if (Number.isFinite(parsed)) latest = parsed;
-  }
-  const completed = subagent.completed_at;
-  if (completed !== undefined) {
-    const parsed = Date.parse(completed);
-    if (Number.isFinite(parsed) && (latest === undefined || parsed > latest)) latest = parsed;
-  }
-  const created = subagent.created_at;
-  if (created !== undefined) {
-    const parsed = Date.parse(created);
-    if (Number.isFinite(parsed) && (latest === undefined || parsed > latest)) latest = parsed;
-  }
-  return latest;
-}
-
-function snapshotSubagentOrdinal(subagent: SnapshotSubagent): number | undefined {
-  const id = subagent.agent_id ?? subagent.id;
-  if (!id.startsWith('agent-') || id.length <= 6) return undefined;
-  let value = 0;
-  for (let index = 6; index < id.length; index += 1) {
-    const point = id.codePointAt(index);
-    if (point === undefined || point < 48 || point > 57) return undefined;
-    value = value * 10 + (point - 48);
-  }
-  return Number.isSafeInteger(value) ? value : undefined;
-}
-
-function orderSnapshotSubagents(subagents: readonly SnapshotSubagent[]): SnapshotSubagent[] {
-  const length = subagents.length;
-  if (length <= 1) return [...subagents];
-  const entries = Array.from<{
-    readonly subagent: SnapshotSubagent;
-    readonly index: number;
-    readonly active: boolean;
-    readonly openBranch: boolean;
-    readonly recency: number | undefined;
-    readonly ordinal: number | undefined;
-  }>({ length });
-  for (let index = 0; index < length; index += 1) {
-    const subagent = subagents[index]!;
-    entries[index] = {
-      subagent,
-      index,
-      active: isSnapshotSubagentActive(subagent),
-      openBranch: subagent.is_branch === true && subagent.branch_sealed !== true,
-      recency: snapshotSubagentRecency(subagent),
-      ordinal: snapshotSubagentOrdinal(subagent),
-    };
-  }
-  entries.sort((left, right) => {
-    if (left.active !== right.active) return left.active ? -1 : 1;
-    if (left.openBranch !== right.openBranch) return left.openBranch ? -1 : 1;
-    if (left.recency !== right.recency) {
-      if (left.recency === undefined) return 1;
-      if (right.recency === undefined) return -1;
-      return right.recency - left.recency;
-    }
-    if (left.ordinal !== undefined && right.ordinal !== undefined && left.ordinal !== right.ordinal) {
-      return right.ordinal - left.ordinal;
-    }
-    return left.index - right.index;
-  });
-  const ordered = Array.from<SnapshotSubagent>({ length });
-  for (let index = 0; index < length; index += 1) ordered[index] = entries[index]!.subagent;
-  return ordered;
-}
-
 function readBoundModel(main: IAgentScopeHandle): string | undefined {
   try {
     const model = main.accessor.get(IAgentProfileService).getModel();
@@ -763,70 +737,6 @@ function readBoundModel(main: IAgentScopeHandle): string | undefined {
   } catch {
     return undefined;
   }
-}
-
-function enrichSnapshotSubagents(
-  subagents: readonly SnapshotSubagent[],
-  agents: Readonly<Record<string, AgentMeta>> | undefined,
-  toolCallCounts: ReadonlyMap<string, number>,
-): SnapshotSubagent[] {
-  return subagents.map((subagent) => {
-    const meta = agents?.[subagent.id];
-    const userLabel = firstNonEmpty(subagentUserLabel(meta), subagent.label);
-    const spawnedName = firstNonEmpty(subagent.profile, meta?.displayName);
-    const terminalAt = meta?.completedAt;
-    const runtimeActive = subagent.status_source === 'runtime' &&
-      (subagent.activity_status === 'running' || subagent.activity_status === 'suspended');
-    const currentOutcome = !runtimeActive && meta?.status !== undefined && terminalAt !== undefined &&
-      Number.isFinite(terminalAt) &&
-      subagent.started_at !== undefined &&
-      Date.parse(subagent.started_at) <= terminalAt &&
-      (subagent.completed_at === undefined || Date.parse(subagent.completed_at) <= terminalAt);
-    const status = currentOutcome ? meta.status : subagent.status;
-    return {
-      ...subagent,
-      description: resolveSubagentDisplayName(userLabel, spawnedName, subagent.id),
-      profile: spawnedName,
-      model: firstNonEmpty(subagent.model, meta?.model),
-      thinking_effort: firstNonEmpty(meta?.thinkingEffort, subagent.thinking_effort),
-      thinking_effort_explicit: meta?.thinkingEffort !== undefined ? meta.thinkingEffortExplicit : subagent.thinking_effort_explicit,
-      executor_id: firstNonEmpty(meta?.executor, subagent.executor_id),
-      executor_protocol: meta?.executor !== undefined ? meta.executorProtocol : subagent.executor_protocol,
-      parent_agent_id: firstNonEmpty(subagent.parent_agent_id, subagentParentAgentId(meta)),
-      label: userLabel,
-      is_branch: meta?.labels?.['branch'] === 'true' ? true : subagent.is_branch,
-      branch_seed: (meta?.labels?.['branchSeed'] as SnapshotSubagent['branch_seed']) ?? subagent.branch_seed,
-      branch_initiator: (meta?.labels?.['branchInitiator'] as SnapshotSubagent['branch_initiator']) ?? subagent.branch_initiator,
-      tools_locked: meta?.labels?.['branch'] === 'true'
-        ? meta.labels['toolsLocked'] === 'true'
-        : subagent.tools_locked,
-      branch_sealed: meta?.labels?.['branch'] === 'true'
-        ? !runtimeActive && meta.status !== 'failed' && meta.status !== 'cancelled' && meta.branchTurn?.outcome !== 'failed' && meta.branchTurn?.outcome !== 'cancelled' && meta.labels['branchSealed'] === 'true'
-        : subagent.branch_sealed,
-      branch_base_turn_id:
-        meta?.labels?.['branchBaseTurnId'] !== undefined && /^\d+$/.test(meta.labels['branchBaseTurnId'])
-          ? Number(meta.labels['branchBaseTurnId'])
-          : subagent.branch_base_turn_id,
-      branch_base_message_id:
-        meta?.labels?.['branchBaseMessageId'] !== undefined && meta.labels['branchBaseMessageId'].length > 0
-          ? meta.labels['branchBaseMessageId']
-          : subagent.branch_base_message_id,
-      status,
-      subagent_phase: currentOutcome
-        ? status === 'completed' || status === 'failed' ? status : undefined
-        : subagent.subagent_phase,
-      completed_at: currentOutcome ? new Date(terminalAt).toISOString() : subagent.completed_at,
-      output_preview: firstNonEmpty(subagent.output_preview, currentOutcome ? meta?.resultSummary : undefined),
-      stop_reason: firstNonEmpty(subagent.stop_reason, currentOutcome ? meta?.error : undefined),
-      tool_call_count: toolCallCounts.get(subagent.id) ?? (currentOutcome ? meta?.toolCallCount : undefined),
-    };
-  });
-}
-
-function firstNonEmpty(primary: string | undefined, secondary: string | undefined): string | undefined {
-  if (primary !== undefined && primary.length > 0) return primary;
-  if (secondary !== undefined && secondary.length > 0) return secondary;
-  return undefined;
 }
 
 function attachCurrentPromptIdToInFlight(
@@ -873,7 +783,7 @@ export async function readBrowseSnapshotContent(
           ? (() => {
             const rawCandidates = sessionAgentRoster(sessionId, meta);
             return orderSnapshotSubagents(enrichSnapshotSubagents(rawCandidates, meta.agents,
-              broadcaster.getMaterializedTranscriptToolCallCounts(sessionId, rawCandidates.map((agent) => agent.id))));
+              broadcaster.getMaterializedTranscriptToolCallCounts(sessionId)));
           })()
           : coldBrowseRoster(sessionId, meta).subagents;
         const index = ref.path[1];
@@ -934,9 +844,14 @@ export async function readBrowseSnapshotContent(
       });
       timing.signal?.throwIfAborted();
       if (state.captured === undefined) return undefined;
-      const candidates = sessionAgentRoster(sessionId, state.captured.meta, state.subagents, state.captured.runtime);
-      const subagents = orderSnapshotSubagents(enrichSnapshotSubagents(candidates, state.captured.meta.agents,
-        broadcaster.getMaterializedTranscriptToolCallCounts(sessionId, candidates.map((agent) => agent.id))));
+      const subagents = syncLiveSessionRoster(
+        broadcaster,
+        sessionId,
+        metadata,
+        state.captured.meta,
+        state.subagents,
+        state.captured.runtime,
+      ).subagents;
       const index = ref.path[1];
       const receiptField = ref.path[2];
       if (typeof index === 'number' && (receiptField === 'output_preview' || receiptField === 'stop_reason') && metadata.readAgentWithOutcome !== undefined) {
@@ -950,11 +865,13 @@ export async function readBrowseSnapshotContent(
           const outcome = await metadata.readAgentWithOutcome(candidate.id);
           timing.signal?.throwIfAborted();
           if (outcome !== undefined) {
-            subagents[index] = {
+            const patched = [...subagents];
+            patched[index] = {
               ...candidate,
               output_preview: outcome.resultSummary ?? candidate.output_preview,
               stop_reason: outcome.error ?? candidate.stop_reason,
             };
+            return readContentSegment({ subagents: patched }, ref);
           }
         }
       }
@@ -1007,9 +924,16 @@ export async function readBrowseSnapshotContent(
         };
       } else if (field === 'subagents') {
         if (state.captured === undefined) return undefined;
-        const candidates = sessionAgentRoster(sessionId, state.captured.meta, state.subagents, state.captured.runtime);
-        source = { subagents: orderSnapshotSubagents(enrichSnapshotSubagents(candidates, state.captured.meta.agents,
-          broadcaster.getMaterializedTranscriptToolCallCounts(sessionId, candidates.map((agent) => agent.id)))) };
+        source = {
+          subagents: syncLiveSessionRoster(
+            broadcaster,
+            sessionId,
+            metadata,
+            state.captured.meta,
+            state.subagents,
+            state.captured.runtime,
+          ).subagents,
+        };
       } else {
         source = {
           in_flight_turn: attachCurrentPromptIdToInFlight(state.inFlightTurn, state.currentPromptId),

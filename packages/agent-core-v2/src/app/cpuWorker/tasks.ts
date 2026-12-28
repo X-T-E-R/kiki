@@ -1,3 +1,4 @@
+import { getHeapStatistics } from 'node:v8';
 import type { MessagePort } from 'node:worker_threads';
 import { workspacePathInventory, workspacePathEntry, workspacePathFilter, workspacePathFilterPacked } from '#/os/backends/node-local/workspacePathInventory';
 import { executeWorkspaceTrigram, type WorkspaceTrigramOperation } from '#/os/backends/node-local/workspaceTrigramStore';
@@ -74,7 +75,47 @@ async function readCheckpointStatesFromFile(
   return readCheckpointStatesFromPath(filePath, new Set(names), REPLAY_ABI_VERSION, signal);
 }
 
-export async function executeCpuOperation(operation: CpuOperation, signal?: AbortSignal): Promise<unknown> {
+/** Lightweight, privacy-safe per-operation execution telemetry captured inside the CPU worker. */
+export interface CpuOperationMetrics {
+  readonly type: CpuOperation['type'];
+  readonly wallMs: number;
+  readonly cpuUserUs: number;
+  readonly cpuSystemUs: number;
+  readonly inputBytes: number;
+  readonly heapUsedBeforeBytes: number;
+  readonly heapUsedAfterBytes: number;
+  readonly heapDeltaBytes: number;
+  readonly outcome: 'ok' | 'cancelled' | 'error';
+}
+
+function estimateOperationBytes(operation: CpuOperation): number {
+  switch (operation.type) {
+    case 'image.decode':
+      return operation.bytes.byteLength;
+    case 'image.compress':
+    case 'image.crop':
+    case 'image.normalizeAvatar':
+    case 'image.dimensions':
+    case 'image.toPng':
+      return 'bytes' in operation && operation.bytes instanceof ArrayBuffer
+        ? operation.bytes.byteLength
+        : 'data' in operation && operation.data instanceof ArrayBuffer
+          ? operation.data.byteLength
+          : 0;
+    case 'workspace.pathFilterPacked':
+      return operation.pathsText.length;
+    case 'workspace.pathFilter':
+      return operation.paths.length;
+    case 'file.lineRange':
+      return operation.options.fileSize ?? 0;
+    case 'file.tailRange':
+      return operation.options.fileSize ?? 0;
+    default:
+      return 0;
+  }
+}
+
+async function runCpuOperation(operation: CpuOperation, signal?: AbortSignal): Promise<unknown> {
   signal?.throwIfAborted();
   switch (operation.type) {
     case 'workspace.pathFilter': return workspacePathFilter(operation.root, operation.paths, signal);
@@ -145,5 +186,40 @@ export async function executeCpuOperation(operation: CpuOperation, signal?: Abor
       return lines;
     }
     default: throw new TypeError('Unknown CPU operation');
+  }
+}
+
+export async function executeCpuOperation(
+  operation: CpuOperation,
+  signal?: AbortSignal,
+  onMetrics?: (metrics: CpuOperationMetrics) => void,
+): Promise<unknown> {
+  if (onMetrics === undefined) return runCpuOperation(operation, signal);
+  const startedAt = performance.now();
+  const cpuBefore = process.cpuUsage();
+  const heapUsedBeforeBytes = getHeapStatistics().used_heap_size;
+  const inputBytes = estimateOperationBytes(operation);
+  let outcome: CpuOperationMetrics['outcome'] = 'ok';
+  try {
+    const result = await runCpuOperation(operation, signal);
+    if (signal?.aborted) outcome = 'cancelled';
+    return result;
+  } catch (error) {
+    outcome = signal?.aborted ? 'cancelled' : 'error';
+    throw error;
+  } finally {
+    const cpuDiff = process.cpuUsage(cpuBefore);
+    const heapUsedAfterBytes = getHeapStatistics().used_heap_size;
+    onMetrics({
+      type: operation.type,
+      wallMs: Math.max(0, performance.now() - startedAt),
+      cpuUserUs: cpuDiff.user,
+      cpuSystemUs: cpuDiff.system,
+      inputBytes,
+      heapUsedBeforeBytes,
+      heapUsedAfterBytes,
+      heapDeltaBytes: heapUsedAfterBytes - heapUsedBeforeBytes,
+      outcome,
+    });
   }
 }
