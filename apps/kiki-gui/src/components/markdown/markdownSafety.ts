@@ -142,7 +142,7 @@ export function isPathologicalMarkdown(text: string): boolean {
       continue;
     }
 
-    const firstCode = text.codePointAt(pos);
+    const firstCode = text.codePointAt(pos) ?? 0;
     if (indentCols <= 3 && (firstCode === 96 || firstCode === 126)) {
       let run = 0;
       while (pos + run < contentEnd && text.codePointAt(pos + run) === firstCode) run += 1;
@@ -211,7 +211,9 @@ export function isPathologicalMarkdown(text: string): boolean {
         if (next === 32 || next === 9) return true;
       } else if (firstCode >= 48 && firstCode <= 57) {
         let dPos = pos + 1;
-        while (dPos < contentEnd && dPos - pos < 9 && text.codePointAt(dPos) >= 48 && text.codePointAt(dPos) <= 57) {
+        while (dPos < contentEnd && dPos - pos < 9) {
+          const digit = text.codePointAt(dPos) ?? 0;
+          if (digit < 48 || digit > 57) break;
           dPos += 1;
         }
         if (dPos < contentEnd) {
