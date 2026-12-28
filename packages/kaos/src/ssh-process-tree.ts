@@ -138,7 +138,7 @@ export function buildPosixKillCommand(
     'if [ ! -d "/proc/$$" ]; then me_uid=$(id -u 2>/dev/null); fi',
     'case "$me_uid" in ""|*[!0-9]*) me_uid="" ;; esac',
     'my_pgid=""',
-    'if [ -r "/proc/$$/stat" ]; then IFS= read -r _sl < "/proc/$$/stat" 2>/dev/null && { _sr=${_sl##*)}; set -- $_sr; my_pgid=$3; }; fi',
+    'if [ -r "/proc/$$/stat" ]; then { IFS= read -r _sl < "/proc/$$/stat"; } 2>/dev/null && { _sr=${_sl##*\')\'}; set -- $_sr; my_pgid=$3; }; fi',
     'case "$my_pgid" in ""|*[!0-9]*) my_pgid="" ;; esac',
     'if [ -z "$my_pgid" ]; then my_pgid=$(ps -o pgid= -p "$$" 2>/dev/null | tr -d " \\t\\r\\n"); fi',
     'case "$my_pgid" in ""|*[!0-9]*) my_pgid="" ;; esac',
@@ -171,7 +171,7 @@ export function buildPosixKillCommand(
     'is_live_pid() { ' +
       'is_owned "$1" || return 1; ' +
       'kill -0 "$1" 2>/dev/null || return 1; ' +
-      'if [ -r "/proc/$1/stat" ]; then IFS= read -r _st < "/proc/$1/stat" 2>/dev/null || return 1; _st=${_st##*)}; set -- $_st; [ "$1" = "Z" ] && return 1; fi; ' +
+      'if [ -r "/proc/$1/stat" ]; then { IFS= read -r _st < "/proc/$1/stat"; } 2>/dev/null || return 1; _st=${_st##*\')\'}; set -- $_st; [ "$1" = "Z" ] && return 1; fi; ' +
       'return 0; ' +
     '}',
     'filter_pairs() { ' +
@@ -192,15 +192,30 @@ export function buildPosixKillCommand(
       'done; ' +
     '}',
     'valid_pairs() { [ -n "$1" ] || return 1; case "$nl$1$nl" in *"$nl$$ "*) return 0 ;; *) return 1 ;; esac; }',
+    'read_proc_pairs() { ' +
+      'set +f; ' +
+      'for _s in /proc/[0-9]*/stat; do ' +
+        'set -f; ' +
+        '[ -r "$_s" ] || continue; ' +
+        '{ IFS= read -r _l < "$_s"; } 2>/dev/null || continue; ' +
+        '_pid=${_l%% *}; ' +
+        '_r=${_l##*\')\'}; ' +
+        'set -- $_r; ' +
+        'case "$_pid" in ""|*[!0-9]*) continue ;; esac; ' +
+        'case "$2" in ""|*[!0-9]*) continue ;; esac; ' +
+        'printf "%s %s\\n" "$_pid" "$2"; ' +
+      'done; ' +
+      'set -f; ' +
+    '}',
     'pairs=$(ps -eo pid=,ppid= 2>/dev/null | filter_pairs)',
     'valid_pairs "$pairs" || pairs=$(ps -o pid,ppid 2>/dev/null | filter_pairs)',
     'valid_pairs "$pairs" || pairs=$(ps -ef 2>/dev/null | filter_ps_ef)',
-    'valid_pairs "$pairs" || pairs=$(set +f; for s in /proc/[0-9]*/stat; do set -f; [ -r "$s" ] || continue; IFS= read -r l < "$s" 2>/dev/null || continue; pid=${l%% *}; r=${l##*)}; set -- $r; case "$pid" in ""|*[!0-9]*) continue ;; esac; case "$2" in ""|*[!0-9]*) continue ;; esac; printf "%s %s\\n" "$pid" "$2"; done)',
+    'valid_pairs "$pairs" || pairs=$(read_proc_pairs)',
     'valid_pairs "$pairs" || pairs=""',
     'roots=""',
     '[ -n "$w" ] && roots="$w"',
     '[ -n "$g" ] && [ "$g" != "$w" ] && roots="$roots $g"',
-    'for r in $rem_d; do case "$r" in ""|*[!0-9]*) continue ;; esac; [ "$r" -gt 1 ] && [ "$r" != "$$" ] || continue; case " $roots " in *" $r "*) ;; *) roots="$roots $r" ;; esac; done',
+    'for r in $rem_d; do case "$r" in ""|*[!0-9]*) continue ;; esac; [ "$r" -gt 1 ] && [ "$r" != "$$" ] || continue; case " $roots " in *" $r "*) : ;; *) roots="$roots $r" ;; esac; done',
     'q="$roots"; desc=""',
     'while [ -n "$q" ] && [ -n "$pairs" ]; do ' +
       'next=""; ' +
@@ -211,7 +226,7 @@ export function buildPosixKillCommand(
           '[ $# -eq 2 ] || continue; ' +
           'c=$1; p=$2; ' +
           'if [ "$p" = "$par" ] && [ "$c" != "$$" ]; then ' +
-            'case " $roots $desc $next " in *" $c "*) ;; *) next="$next $c" ;; esac; ' +
+            'case " $roots $desc $next " in *" $c "*) : ;; *) next="$next $c" ;; esac; ' +
           'fi; ' +
         'done; ' +
         'IFS=$old_ifs; ' +
@@ -219,7 +234,7 @@ export function buildPosixKillCommand(
       '[ -n "$next" ] && desc="$next $desc"; ' +
       'q="$next"; ' +
     'done',
-    'for r in $rem_d; do case "$r" in ""|*[!0-9]*) continue ;; esac; if [ "$r" -gt 1 ] && [ "$r" != "$$" ]; then case " $desc " in *" $r "*) ;; *) desc="$desc $r" ;; esac; fi; done',
+    'for r in $rem_d; do case "$r" in ""|*[!0-9]*) continue ;; esac; if [ "$r" -gt 1 ] && [ "$r" != "$$" ]; then case " $desc " in *" $r "*) : ;; *) desc="$desc $r" ;; esac; fi; done',
     'dcsv=""',
     'for c in $desc; do if [ -z "$dcsv" ]; then dcsv="$c"; else dcsv="$dcsv,$c"; fi; done',
     'printf "KIKI_TREE w=%s g=%s d=%s\\n" "$w" "$g" "$dcsv"',
@@ -239,8 +254,8 @@ export function buildPosixKillCommand(
                 'set +f; ' +
                 'for s in /proc/[0-9]*/stat; do ' +
                   'set -f; [ -r "$s" ] || continue; ' +
-                  'IFS= read -r l < "$s" 2>/dev/null || continue; ' +
-                  'r=${l##*)}; set -- $r; ' +
+                  '{ IFS= read -r l < "$s"; } 2>/dev/null || continue; ' +
+                  'r=${l##*\')\'}; set -- $r; ' +
                   'if [ "$3" = "$g" ] && [ "$1" != "Z" ]; then pg_live=1; break; fi; ' +
                 'done; set -f; ' +
               'fi; ' +
