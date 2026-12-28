@@ -36,7 +36,7 @@ function project(
   policy: RequestIdentityPolicy,
   options: {
     isKimiProvider?: boolean;
-    protocol?: 'openai_responses' | 'anthropic' | 'google-genai';
+    protocol?: 'openai' | 'openai_responses' | 'anthropic' | 'google-genai';
     model?: string;
     pricingModel?: string;
     isBranch?: boolean;
@@ -235,9 +235,13 @@ describe('request identity policy', () => {
     const input = { protocol: 'openai' as const, model: 'grok-example', rawSessionId: 'session-example',
       rawAgentId: 'agent-example', isKimiProvider: false, snapshot: SNAPSHOT,
       runtimeVersion: '1.0.0', platform: 'linux' as const, arch: 'x64' };
-    expect(projectRequestIdentity({ ...input, policy: resolveAuthoredRequestIdentity({ profile: 'grok_build' }) }).headers)
+    const grok = projectRequestIdentity({ ...input, policy: resolveAuthoredRequestIdentity({ profile: 'grok_build' }) });
+    expect(grok.headers)
       .toMatchObject({ 'x-grok-session-id': SNAPSHOT.agentSessionId, 'x-grok-req-id': SNAPSHOT.logicalId });
-    expect(projectRequestIdentity({ ...input, policy: resolveAuthoredRequestIdentity({ profile: 'none' }) }).wire?.suppressIdentity).toBe(true);
+    expect(grok.cacheKey).toBeUndefined();
+    const none = projectRequestIdentity({ ...input, policy: resolveAuthoredRequestIdentity({ profile: 'none' }) });
+    expect(none.wire?.suppressIdentity).toBe(true);
+    expect(none.cacheKey).toBeUndefined();
   });
 
   it('resolves no authored layers byte-for-byte as the built-in Kimi policy', () => {
@@ -397,7 +401,7 @@ describe('request identity policy', () => {
     expect(compatible.cacheKey).toBe(`session_${SNAPSHOT.agentSessionId}`);
   });
 
-  it.each(['openai_responses', 'anthropic'] as const)(
+  it.each(['openai', 'openai_responses', 'anthropic'] as const)(
     'uses the same Kimi agent-session default for omitted, preset and profile policies on %s',
     (protocol) => {
       const policy = resolveRequestIdentityLayers();
@@ -413,7 +417,7 @@ describe('request identity policy', () => {
     },
   );
 
-  it('namespaces agent-session wire identities by lineage format rather than the base preset', () => {
+  it('namespaces agent-session and shared-session wire identities by lineage format rather than the base preset', () => {
     const kimiFormat = project({
       preset: 'none',
       overrides: {
@@ -422,6 +426,22 @@ describe('request identity policy', () => {
       },
     });
     expect(kimiFormat.cacheKey).toBe(`session_${SNAPSHOT.agentSessionId}`);
+    const kimiChatFormat = project({
+      preset: 'none',
+      overrides: {
+        lineage: { format: 'kimi_code', sessionScope: 'agent_session' },
+        cache: { source: 'session' },
+      },
+    }, { protocol: 'openai' });
+    expect(kimiChatFormat.cacheKey).toBe(`session_${SNAPSHOT.agentSessionId}`);
+    const kimiSharedFormat = project({
+      preset: 'none',
+      overrides: {
+        lineage: { format: 'kimi_code', sessionScope: 'shared_session' },
+        cache: { source: 'session' },
+      },
+    }, { protocol: 'openai' });
+    expect(kimiSharedFormat.cacheKey).toBe('raw-session');
     const grokFormat = project({
       preset: 'kimi_code',
       overrides: {
@@ -431,6 +451,25 @@ describe('request identity policy', () => {
     });
     expect(grokFormat.cacheKey).toBe(SNAPSHOT.agentSessionId);
     expect(grokFormat.headers?.['x-grok-session-id']).toBe(SNAPSHOT.agentSessionId);
+    const grokChatFormat = project({
+      preset: 'kimi_code',
+      overrides: {
+        lineage: { format: 'grok_build' },
+        cache: { messages: 'none' },
+      },
+    }, { protocol: 'openai' });
+    expect(grokChatFormat.cacheKey).toBeUndefined();
+    expect(grokChatFormat.headers?.['x-grok-session-id']).toBe(SNAPSHOT.agentSessionId);
+    const opencodeSharedFormat = project({
+      preset: 'kimi_code',
+      overrides: {
+        lineage: { format: 'opencode', sessionScope: 'shared_session' },
+        cache: { messages: 'none' },
+      },
+    }, { protocol: 'openai' });
+    expect(opencodeSharedFormat.cacheKey).toBeUndefined();
+    expect(opencodeSharedFormat.headers?.['x-opencode-session']).toBe(SNAPSHOT.sharedSessionId);
+    expect(project({ preset: 'kimi_code' }, { protocol: 'google-genai' }).cacheKey).toBe(`session_${SNAPSHOT.agentSessionId}`);
   });
 
   it('round-trips snake-case public policy fields', () => {

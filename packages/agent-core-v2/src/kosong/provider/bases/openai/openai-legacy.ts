@@ -1,5 +1,6 @@
 import OpenAI from 'openai';
 
+import { Error2 } from '#/_base/errors/errors';
 import { APIConnectionError, ChatProviderError, createAbortError, parseTraceId } from '#/kosong/contract/errors';
 import type {
   ContentPart,
@@ -27,6 +28,7 @@ import type { RequestCompression } from '#/kosong/contract/requestCompression';
 import { createRequestCompressionFetch, withRequestCompressionDelivery } from '../request-compression';
 import { guardRequestDelivery } from '../request-delivery';
 import { matchesProviderTarget } from '../../providerTarget';
+import { RequestIdentityErrors } from '#/kosong/requestIdentity/errors';
 
 import {
   convertChatCompletionStreamToolCall,
@@ -692,6 +694,20 @@ export class OpenAILegacyChatProvider implements ChatProvider {
     applyMissingProperties(finalParams, options?.deterministicVendorFields);
     if (this._hooks?.withRequestParams === undefined) {
       applyMissingProperties(finalParams, options?.requestParams);
+    }
+    if (options?.requestIdentity?.suppressIdentity === true) {
+      delete finalParams['prompt_cache_key'];
+      delete finalParams['client_metadata'];
+    }
+
+    if (
+      options?.requestIdentity?.suppressUserAgent === true &&
+      (this._httpClient !== undefined || this._clientFactory !== undefined)
+    ) {
+      throw new Error2(
+        RequestIdentityErrors.codes.REQUEST_IDENTITY_UNSUPPORTED,
+        'request identity none requires the final fetch suppression seam',
+      );
     }
 
     try {

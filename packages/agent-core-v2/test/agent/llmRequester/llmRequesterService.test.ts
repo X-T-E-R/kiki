@@ -1441,6 +1441,7 @@ describe('AgentLLMRequesterService native tool and shared prompt preparation', (
 describe('AgentLLMRequesterService request attribution headers', () => {
   it.each([
     { protocol: 'anthropic', Provider: AnthropicChatProvider, field: 'metadata.user_id' },
+    { protocol: 'openai', Provider: OpenAILegacyChatProvider, field: 'prompt_cache_key' },
     { protocol: 'openai_responses', Provider: OpenAIResponsesChatProvider, field: 'prompt_cache_key' },
   ] as const)('sends stable, agent-separated Kimi $field through the real $protocol SDK', async ({ protocol, Provider, field }) => {
     const sent: Array<{ key: string | undefined; headers: Headers }> = [];
@@ -1451,6 +1452,15 @@ describe('AgentLLMRequesterService request attribution headers', () => {
       if (sent.length === 1) {
         return new Response(JSON.stringify({ error: { type: 'request_too_large', message: 'Request Entity Too Large' } }), {
           status: 413, headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (protocol === 'openai') {
+        const chunks = [
+          { id: 'chat_fixture', choices: [{ index: 0, delta: { role: 'assistant', content: 'ok' }, finish_reason: null }] },
+          { id: 'chat_fixture', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 7, completion_tokens: 1, total_tokens: 8 } },
+        ];
+        return new Response(`${chunks.map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`).join('')}data: [DONE]\n\n`, {
+          headers: { 'content-type': 'text/event-stream' },
         });
       }
       const frames = protocol === 'anthropic' ? [
@@ -1672,6 +1682,52 @@ describe('AgentLLMRequesterService request attribution headers', () => {
     await expect(service.request({ source: { type: 'turn', turnId: 1, step: 1 } }))
       .rejects.toThrow('request identity profile custom:gone does not exist');
     expect(captured).toHaveLength(0);
+  });
+
+  it('pairs shared_session allocation and projection by lineage format instead of base preset', async () => {
+    const opencodeDimensions: RequestIdentityDimensions[] = [];
+    const opencodeRequester = createRequester({ value: 0 }, null, [], undefined, { protocol: 'openai' });
+    const opencodeCaptured = captureRequestParams(opencodeRequester);
+    const { service: opencodeService } = createService(opencodeRequester, undefined, {
+      providers: {
+        p: {
+          requestIdentity: {
+            preset: 'kimi_code',
+            overrides: {
+              lineage: { format: 'opencode', sessionScope: 'shared_session' },
+              cache: { messages: 'none' },
+            },
+          },
+        },
+      },
+      identityDimensions: opencodeDimensions,
+    });
+    await opencodeService.request({ source: { type: 'turn', turnId: 1, step: 1 } });
+    expect(opencodeDimensions[0]?.sharedSessionIdentity).toBe(true);
+    expect(opencodeCaptured[0]?.headers?.['x-opencode-session']).toBe('00000000-0000-4000-8000-000000000002');
+    expect(opencodeCaptured[0]?.cacheKey).toBeUndefined();
+
+    const kimiDimensions: RequestIdentityDimensions[] = [];
+    const kimiRequester = createRequester({ value: 0 }, null, [], undefined, { protocol: 'openai' });
+    const kimiCaptured = captureRequestParams(kimiRequester);
+    const { service: kimiService } = createService(kimiRequester, undefined, {
+      providers: {
+        p: {
+          requestIdentity: {
+            preset: 'none',
+            overrides: {
+              lineage: { format: 'kimi_code', sessionScope: 'shared_session' },
+              client: { userAgent: 'kimi_code' },
+              cache: { source: 'session' },
+            },
+          },
+        },
+      },
+      identityDimensions: kimiDimensions,
+    });
+    await kimiService.request({ source: { type: 'turn', turnId: 1, step: 1 } });
+    expect(kimiDimensions).toEqual([]);
+    expect(kimiCaptured[0]?.cacheKey).toBe('session-test');
   });
 
   it('replays a captured Codex turn-state token inside the turn and drops it on the next turn', async () => {

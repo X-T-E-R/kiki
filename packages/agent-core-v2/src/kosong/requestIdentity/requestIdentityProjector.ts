@@ -96,7 +96,7 @@ export function projectRequestIdentity(input: {
           ? policy.lineage.format === 'claude_code'
             ? claudeCodeMetadataUserId(input, sessionIdentity())
             : sessionIdentity()
-          : protocol === 'other' && policy.preset === 'kimi_code'
+          : (protocol === 'chat' || protocol === 'other') && policy.lineage.format === 'kimi_code'
             ? sessionIdentity()
             : undefined;
   const headers: Record<string, string> = {};
@@ -503,7 +503,7 @@ function requestSessionIdentity(input: Parameters<typeof projectRequestIdentity>
     const rotated = compactionWindow > 0 ? deriveWindowUuid(base, compactionWindow) : base;
     return input.policy.lineage.format === 'kimi_code' ? `session_${rotated}` : rotated;
   }
-  return input.policy.preset === 'kimi_code'
+  return input.policy.lineage.format === 'kimi_code'
     ? input.rawSessionId
     : requiredSnapshot(input.snapshot.sharedSessionId, 'shared-session identity');
 }
