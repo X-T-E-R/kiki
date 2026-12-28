@@ -17,6 +17,12 @@ import { SESSION_LOCK_SCOPE, sessionLockKey } from '#/persistence/backends/node-
 import { IAppendLogStore } from '#/persistence/interface/appendLogStore';
 import { IAtomicDocumentStore } from '#/persistence/interface/atomicDocumentStore';
 import { IFileSystemStorageService, type IStorageLock } from '#/persistence/interface/storage';
+import {
+  AGENT_META_OVERLAY_INDEX_KEY,
+  mergeAgentMetaOverlay,
+  type AgentMetaOverlayIndex,
+  type BaseSessionMetaWithOverlay,
+} from '#/session/sessionMetadata/agentMetaOverlay';
 import { FORKED_FROM_KEY, PROMOTED_FROM_KEY, type SessionMeta } from '#/session/sessionMetadata/sessionMetadata';
 import { normalizeSessionMeta, encodeSessionMeta, withoutAgentStatistics } from '#/session/sessionMetadata/sessionMetadataService';
 
@@ -30,6 +36,21 @@ import {
   workspacePersistenceScope,
 } from './internal/addressing';
 import { SessionArchived } from './sessionLifecycleEvents';
+
+async function cleanupCompactedOverlay(
+  docs: IAtomicDocumentStore,
+  scope: string,
+  index: AgentMetaOverlayIndex,
+): Promise<void> {
+  await docs.delete(scope, AGENT_META_OVERLAY_INDEX_KEY).catch(() => {});
+  const rowKeys = Object.values(index.entries)
+    .filter((entry) => entry.deleted !== true)
+    .map((entry) => entry.docKey);
+  for (let offset = 0; offset < rowKeys.length; offset += 16) {
+    const slice = rowKeys.slice(offset, offset + 16);
+    await Promise.all(slice.map((key) => docs.delete(scope, key).catch(() => {})));
+  }
+}
 
 export type ColdSessionArchiveOutcome = 'updated' | 'not_found';
 
@@ -129,12 +150,21 @@ async function setColdArchived(
       raw = await docs.get<SessionMeta>(legacyMetaScope, 'state.json');
     }
     if (raw === undefined) return { kind: 'not_found' };
-    const persisted = normalizeSessionMeta(raw, sessionId);
+    const merged = legacyMetaScope !== undefined
+      ? { meta: raw, index: undefined as AgentMetaOverlayIndex | undefined, revision: 0 }
+      : await mergeAgentMetaOverlay(docs, metaScope, raw, storage);
+    const persisted = normalizeSessionMeta(merged.meta, sessionId);
     const archivedAt = archived ? persisted.archived ? persisted.archivedAt : Date.now() : undefined;
     const nextMeta: SessionMeta = { ...persisted, archived, archivedAt };
     const cwd = nextMeta.cwd ?? latestSummary.cwd;
-    const encoded = encodeSessionMeta(nextMeta);
+    const encodedBase = encodeSessionMeta(nextMeta);
+    const encoded = merged.revision > 0
+      ? { ...encodedBase, agentOverlayCompactedRevision: Math.max(merged.revision, (encodedBase as BaseSessionMetaWithOverlay).agentOverlayCompactedRevision ?? 0) }
+      : encodedBase;
     await docs.set(metaScope, 'state.json', encoded, { cooperative: true });
+    if (merged.index !== undefined) {
+      await cleanupCompactedOverlay(docs, metaScope, merged.index);
+    }
     if (legacyMetaScope !== undefined) await docs.delete(legacyMetaScope, 'state.json');
     mirror.record(
       buildSessionSummary({
@@ -258,7 +288,10 @@ async function applyColdProfilePatch(
       raw = await docs.get<SessionMeta>(legacyMetaScope, 'state.json');
     }
     if (raw === undefined) return { kind: 'not_found' };
-    const persisted = normalizeSessionMeta(raw, sessionId);
+    const merged = legacyMetaScope !== undefined
+      ? { meta: raw, index: undefined as AgentMetaOverlayIndex | undefined, revision: 0 }
+      : await mergeAgentMetaOverlay(docs, metaScope, raw, storage);
+    const persisted = normalizeSessionMeta(merged.meta, sessionId);
     const hasTitle = typeof patch.title === 'string';
     const hasPrivate = patch.private !== undefined;
     const hasCustom = patch.metadata !== undefined && Object.keys(patch.metadata).length > 0;
@@ -271,7 +304,7 @@ async function applyColdProfilePatch(
       title: hasTitle ? patch.title : persisted.title,
       titleKind: hasTitle ? 'custom' : persisted.titleKind,
       private: isPrivate,
-      agents: isPrivate === true && persisted.private !== true ? withoutAgentStatistics(persisted.agents) : persisted.agents,
+      agents: isPrivate === true ? withoutAgentStatistics(persisted.agents) : persisted.agents,
       usage: isPrivate === true ? undefined : persisted.usage,
       custom: hasCustom ? replaceCustomMetadata(persisted.custom, patch.metadata) : persisted.custom,
       updatedAt: hasPrivate || hasCustom ? Date.now() : persisted.updatedAt,
@@ -280,8 +313,14 @@ async function applyColdProfilePatch(
     if (patch.private === true && usageFacts !== undefined) {
       await usageFacts.setSessionPrivacy(buildSessionSummary({ ...nextMeta, id: sessionId, workspaceId: summary.workspaceId, cwd }));
     }
-    const encoded = encodeSessionMeta(nextMeta);
+    const encodedBase = encodeSessionMeta(nextMeta);
+    const encoded = merged.revision > 0
+      ? { ...encodedBase, agentOverlayCompactedRevision: Math.max(merged.revision, (encodedBase as BaseSessionMetaWithOverlay).agentOverlayCompactedRevision ?? 0) }
+      : encodedBase;
     await docs.set(metaScope, 'state.json', encoded, { cooperative: true });
+    if (merged.index !== undefined) {
+      await cleanupCompactedOverlay(docs, metaScope, merged.index);
+    }
     if (patch.private === true) {
       const statePath = storage.pathFor(metaScope, 'state.json');
       if (statePath !== undefined) {

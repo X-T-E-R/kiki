@@ -38,8 +38,14 @@ import {
 } from '#/persistence/interface/storage';
 import { MAIN_AGENT_ID } from '#/session/agentLifecycle/agentLifecycle';
 import {
+  AGENT_META_OVERLAY_INDEX_KEY,
+  mergeAgentMetaOverlay,
+  type AgentMetaOverlayIndex,
+} from '#/session/sessionMetadata/agentMetaOverlay';
+import {
   externalClientMetaOf,
   isDelegationSeatSession,
+  type AgentMeta,
   type SessionMeta,
 } from '#/session/sessionMetadata/sessionMetadata';
 import { SessionMetaUpdated } from '#/session/sessionMetadata/sessionMetaEvents';
@@ -254,11 +260,25 @@ async function readSessionState(
   docs: IAtomicDocumentStore,
   scope: string,
   options?: { readonly readOnly?: boolean },
-): Promise<{ readonly raw: Record<string, unknown>; readonly legacyScope?: string } | undefined> {
+): Promise<{
+  readonly raw: Record<string, unknown>;
+  readonly legacyScope?: string;
+  readonly overlayIndex?: AgentMetaOverlayIndex;
+  readonly overlayRevision?: number;
+} | undefined> {
   const readOptions = options?.readOnly === true ? { recoverMissing: false } : undefined;
   const direct = await docs.get<Record<string, unknown>>(scope, 'state.json', readOptions);
   if (direct !== undefined && typeof direct === 'object' && !Array.isArray(direct)) {
-    return { raw: direct };
+    const merged = await mergeAgentMetaOverlay(
+      docs,
+      scope,
+      direct as Record<string, unknown> & { readonly agents?: Record<string, AgentMeta>; readonly updatedAt?: number },
+    );
+    return {
+      raw: merged.meta,
+      overlayIndex: merged.index,
+      overlayRevision: merged.revision > 0 ? merged.revision : undefined,
+    };
   }
   const legacyScope = legacySessionMetaScopeOf(scope);
   const legacy = await docs.get<Record<string, unknown>>(legacyScope, 'state.json', readOptions);
@@ -665,13 +685,26 @@ async function finalizeMovedSession(
     );
   }
 
-  const rewrittenRaw = rewriteMovedSessionMeta(
+  const rewrittenBase = rewriteMovedSessionMeta(
     loaded.raw,
     sourceSessionDir,
     targetSessionDir,
     intent.targetCwd,
   );
+  const rewrittenRaw = loaded.overlayRevision !== undefined
+    ? { ...rewrittenBase, agentOverlayCompactedRevision: loaded.overlayRevision }
+    : rewrittenBase;
   await docs.set(targetScope, 'state.json', rewrittenRaw, { cooperative: true });
+  if (loaded.overlayIndex !== undefined) {
+    await docs.delete(targetScope, AGENT_META_OVERLAY_INDEX_KEY).catch(() => {});
+    const rowKeys = Object.values(loaded.overlayIndex.entries)
+      .filter((entry) => entry.deleted !== true)
+      .map((entry) => entry.docKey);
+    for (let offset = 0; offset < rowKeys.length; offset += 16) {
+      const slice = rowKeys.slice(offset, offset + 16);
+      await Promise.all(slice.map((key) => docs.delete(targetScope, key).catch(() => {})));
+    }
+  }
   if (loaded.legacyScope !== undefined) {
     await docs.delete(loaded.legacyScope, 'state.json');
   }

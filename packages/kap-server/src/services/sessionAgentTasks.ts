@@ -6,6 +6,7 @@ import {
   agentScopeOf, getLiveSessionById, sessionScopeOf, workspacePersistenceScope,
   type AgentTaskInfo, type Scope, type SessionSummary,
 } from '@kiki/agent-core-v2';
+import { mergeOverlayAgentIds } from '@kiki/agent-core-v2/session/sessionMetadata/agentMetaOverlay';
 import {
   agentTaskSummarySchema, taskReceiptSchema, agentRunSourceSchema,
   type AgentTaskSummary, type AgentTasksFailure, type ListAgentTasksQuery,
@@ -219,15 +220,18 @@ export async function readSessionAgentTasks(
   };
   try {
     const metadata = session === undefined
-      ? await docs.get<{ agents?: Record<string, unknown> }>(scope, 'state.json')
-        ?? await docs.get<{ agents?: Record<string, unknown> }>(`${scope}/session-meta`, 'state.json')
+      ? await docs.get<{ agents?: Record<string, unknown>; agentOverlayCompactedRevision?: unknown }>(scope, 'state.json')
+        ?? await docs.get<{ agents?: Record<string, unknown>; agentOverlayCompactedRevision?: unknown }>(`${scope}/session-meta`, 'state.json')
       : await session.accessor.get(ISessionMetadata).read();
     if (metadata === undefined) inventoryFailure('Session metadata is missing');
     if (metadata?.agents !== undefined) {
       if (typeof metadata.agents !== 'object' || metadata.agents === null || Array.isArray(metadata.agents)) {
         inventoryFailure('Invalid session agent inventory');
       } else {
-        for (const id of Object.keys(metadata.agents)) {
+        const agentIds = session === undefined
+          ? await mergeOverlayAgentIds(docs, scope, metadata)
+          : Object.keys(metadata.agents);
+        for (const id of agentIds) {
           if (safeSegment(id)) ids.add(id); else inventoryFailure('Invalid agent identity in session metadata');
         }
       }

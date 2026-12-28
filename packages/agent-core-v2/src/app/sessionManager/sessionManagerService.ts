@@ -83,6 +83,7 @@ interface SessionResidencyEntry {
   generation: number;
   activitySubscription?: IDisposable;
   closing?: Promise<void | boolean>;
+  closingPending?: number;
   evictionCommitted?: boolean;
 }
 
@@ -145,7 +146,10 @@ export class SessionManager implements ISessionManager {
   private readonly unloadRefusals = new Map<string, number>();
   private readonly willAccessEmitter = new Emitter<string>();
   readonly onWillAccessSession: Event<string> = this.willAccessEmitter.event;
-  private readonly maintenanceBarriers = new Set<(sessionId: string) => Promise<void> | void>();
+  private readonly maintenanceBarriers = new Set<{
+    readonly barrier: (sessionId: string) => Promise<void> | void;
+    readonly isActive?: (sessionId: string) => boolean;
+  }>();
   private readonly willCreateEmitter = new Emitter<SessionWillCreateEvent>();
   readonly onWillCreateSession: Event<SessionWillCreateEvent> = this.willCreateEmitter.event;
   private readonly didCreateEmitter = new Emitter<SessionCreatedEvent & IWaitUntil>();
@@ -199,18 +203,29 @@ export class SessionManager implements ISessionManager {
     if (recovery !== undefined) await recovery;
   }
 
-  registerMaintenanceBarrier(barrier: (sessionId: string) => Promise<void> | void): IDisposable {
-    this.maintenanceBarriers.add(barrier);
+  registerMaintenanceBarrier(
+    barrier: (sessionId: string) => Promise<void> | void,
+    isActive?: (sessionId: string) => boolean,
+  ): IDisposable {
+    const entry = { barrier, isActive };
+    this.maintenanceBarriers.add(entry);
     return toDisposable(() => {
-      this.maintenanceBarriers.delete(barrier);
+      this.maintenanceBarriers.delete(entry);
     });
+  }
+
+  private hasActiveMaintenanceBarrier(sessionId: string): boolean {
+    for (const entry of this.maintenanceBarriers) {
+      if (entry.isActive === undefined || entry.isActive(sessionId)) return true;
+    }
+    return false;
   }
 
   private async awaitSessionMaintenanceRelease(sessionId: string): Promise<void> {
     this.willAccessEmitter.fire(sessionId);
     if (this.maintenanceBarriers.size === 0) return;
     const barriers = [...this.maintenanceBarriers];
-    await Promise.all(barriers.map((barrier) => Promise.resolve(barrier(sessionId))));
+    await Promise.all(barriers.map(({ barrier }) => Promise.resolve(barrier(sessionId))));
   }
 
   async create(options: CreateManagedSessionOptions): Promise<ISessionScopeHandle> {
@@ -317,6 +332,8 @@ export class SessionManager implements ISessionManager {
   ): Promise<SessionLease | undefined> {
     signal?.throwIfAborted();
     this.willAccessEmitter.fire(sessionId);
+    const liveFast = this.tryAcquireLive(sessionId, reason);
+    if (liveFast !== undefined) return liveFast;
     for (let closing = this.finishCommittedEviction(sessionId); closing; closing = this.finishCommittedEviction(sessionId)) {
       if (signal) await abortable(closing, signal);
       else await closing;
@@ -348,6 +365,36 @@ export class SessionManager implements ISessionManager {
     } finally {
       detach?.();
     }
+  }
+
+  tryAcquireLive(sessionId: string, reason: string, options?: AcquireLiveSessionOptions): SessionLease | undefined {
+    if (this.hasActiveMaintenanceBarrier(sessionId)) return undefined;
+    const existing = this.residency.get(sessionId);
+    if (existing?.evictionCommitted || existing?.closing !== undefined || (existing?.closingPending ?? 0) > 0) {
+      return undefined;
+    }
+    const controller = this.owners.get(sessionId);
+    const workspaceId = controller === undefined ? undefined : this.controllerWorkspaces.get(controller);
+    if (workspaceId !== undefined && this.closingWorkspaces.has(workspaceId)) {
+      return undefined;
+    }
+    const preserveIdle = options?.preserveIdle === true;
+    const handle = preserveIdle ? this.sessions.get(sessionId) : this.get(sessionId);
+    if (handle === undefined) return undefined;
+    const entry = this.ensureResidency(sessionId);
+    if (entry.evictionCommitted || entry.closing !== undefined || (entry.closingPending ?? 0) > 0) {
+      return undefined;
+    }
+    this.addPin(entry, reason, preserveIdle);
+    let released = false;
+    return {
+      handle,
+      dispose: () => {
+        if (released) return;
+        released = true;
+        this.releasePin(sessionId, entry, reason);
+      },
+    };
   }
 
   acquireLive(sessionId: string, reason: string, options?: AcquireLiveSessionOptions): Promise<SessionLease | undefined> {
@@ -592,23 +639,40 @@ export class SessionManager implements ISessionManager {
     }
   }
 
+  private beginClosingPending(sessionId: string): () => void {
+    const entry = this.residency.get(sessionId);
+    if (entry === undefined) return () => {};
+    entry.closingPending = (entry.closingPending ?? 0) + 1;
+    let ended = false;
+    return () => {
+      if (ended) return;
+      ended = true;
+      entry.closingPending = Math.max(0, (entry.closingPending ?? 1) - 1);
+    };
+  }
+
   async close(sessionId: string): Promise<void> {
-    await this.serializeLifecycle(sessionId, async () => {
-      const temporary = this.ephemeral.get(sessionId);
-      if (temporary !== undefined) {
-        if (temporary.controller.isEphemeralSaveProtected(sessionId)) {
-          await this.savePendingEphemeralOnCloseInner(sessionId);
+    const endPending = this.beginClosingPending(sessionId);
+    try {
+      await this.serializeLifecycle(sessionId, async () => {
+        const temporary = this.ephemeral.get(sessionId);
+        if (temporary !== undefined) {
+          if (temporary.controller.isEphemeralSaveProtected(sessionId)) {
+            await this.savePendingEphemeralOnCloseInner(sessionId);
+            return;
+          }
+          await this.deleteInner(sessionId);
           return;
         }
-        await this.deleteInner(sessionId);
-        return;
-      }
-      const controller = this.owners.get(sessionId);
-      if (controller === undefined) return;
-      const workspaceId = this.controllerWorkspaces.get(controller);
-      if (workspaceId === undefined) return;
-      await this.runWorkspaceOperation(workspaceId, () => controller.close(sessionId));
-    });
+        const controller = this.owners.get(sessionId);
+        if (controller === undefined) return;
+        const workspaceId = this.controllerWorkspaces.get(controller);
+        if (workspaceId === undefined) return;
+        await this.runWorkspaceOperation(workspaceId, () => controller.close(sessionId));
+      });
+    } finally {
+      endPending();
+    }
   }
 
   async closeWorkspace(workspaceId: string): Promise<void> {
@@ -665,7 +729,12 @@ export class SessionManager implements ISessionManager {
 
   async archive(sessionId: string): Promise<void> {
     this.willAccessEmitter.fire(sessionId);
-    await this.serializeLifecycle(sessionId, () => this.archiveInner(sessionId));
+    const endPending = this.beginClosingPending(sessionId);
+    try {
+      await this.serializeLifecycle(sessionId, () => this.archiveInner(sessionId));
+    } finally {
+      endPending();
+    }
   }
 
   move(sessionId: string, request: MoveColdSessionRequest): Promise<MoveColdSessionResult> {
@@ -712,7 +781,12 @@ export class SessionManager implements ISessionManager {
 
   async delete(sessionId: string): Promise<void> {
     this.willAccessEmitter.fire(sessionId);
-    await this.serializeLifecycle(sessionId, () => this.deleteInner(sessionId));
+    const endPending = this.beginClosingPending(sessionId);
+    try {
+      await this.serializeLifecycle(sessionId, () => this.deleteInner(sessionId));
+    } finally {
+      endPending();
+    }
   }
 
   private async deleteInner(sessionId: string): Promise<void> {

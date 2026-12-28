@@ -251,15 +251,24 @@ export class FileSessionIndex extends Disposable implements ISessionIndex {
           if (entry.startsWith('..')) return true;
           const parts = entry === '' ? [] : entry.split(sep);
           if (parts.length <= 2) return false;
-          if (parts.length === 3) return parts[2] !== 'session-meta' && parts[2] !== 'state.json';
-          return parts.length !== 4 || parts[2] !== 'session-meta' || parts[3] !== 'state.json';
+          if (parts.length === 3) {
+            return parts[2] !== 'session-meta' && parts[2] !== 'agent-meta' && parts[2] !== 'state.json';
+          }
+          if (parts.length === 4) {
+            return !(
+              (parts[2] === 'session-meta' && parts[3] === 'state.json') ||
+              (parts[2] === 'agent-meta' && parts[3] === 'index.json')
+            );
+          }
+          return true;
         },
       }));
       this._register(watch.onDidChange((change) => {
         const path = relative(root, change.path);
         if (path.startsWith('..')) return;
         const parts = path === '' ? [] : path.split(sep);
-        if (parts.length >= 2 && (change.kind === 'directory' || parts.at(-1) === 'state.json')) {
+        const isOverlayIndexChange = parts.length === 4 && parts[2] === 'agent-meta' && parts[3] === 'index.json';
+        if (parts.length >= 2 && (change.kind === 'directory' || parts.at(-1) === 'state.json' || isOverlayIndexChange)) {
           this.projector.invalidateFingerprint(parts[0], parts[1]);
           this.watchedSessions.set(`${parts[0]}/${parts[1]}`, { workspaceId: parts[0]!, id: parts[1]! });
           if (parts.length === 2 && (change.action === 'created' || change.action === 'deleted')) this.watchInventory = true;

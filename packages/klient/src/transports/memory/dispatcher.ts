@@ -27,6 +27,8 @@ import { PersistedContextRebuildReader } from '@kiki/agent-core-v2/agent/context
 import { ISessionInteractionService } from '@kiki/agent-core-v2/session/interaction/interaction';
 import { IEventBus } from '@kiki/agent-core-v2/app/event/eventBus';
 import { ISessionMetadata, type SessionMeta } from '@kiki/agent-core-v2/session/sessionMetadata/sessionMetadata';
+import { readCachedColdSessionMeta } from '@kiki/agent-core-v2/session/sessionMetadata/coldSessionMetaRead';
+import { mergeAgentMetaOverlay } from '@kiki/agent-core-v2/session/sessionMetadata/agentMetaOverlay';
 import { ISessionContext, makeSessionContext } from '@kiki/agent-core-v2/session/sessionContext/sessionContext';
 import { ISessionIndex } from '@kiki/agent-core-v2/app/sessionIndex/sessionIndex';
 import { IBootstrapService } from '@kiki/agent-core-v2/app/bootstrap/bootstrap';
@@ -68,6 +70,22 @@ export interface ScopeLike {
 export function wireClone<T>(value: T): T {
   if (value === undefined) return value;
   return JSON.parse(JSON.stringify(value)) as T;
+}
+
+async function readColdSessionMeta(root: ScopeLike, sessionScope: string): Promise<SessionMeta | undefined> {
+  const docs = root.accessor.get(IAtomicDocumentStore);
+  let storage: IFileSystemStorageService | undefined;
+  try {
+    storage = root.accessor.get(IFileSystemStorageService);
+  } catch {
+    storage = undefined;
+  }
+  if (storage !== undefined) {
+    return readCachedColdSessionMeta(storage, docs, sessionScope);
+  }
+  const raw = await docs.get<SessionMeta>(sessionScope, 'state.json');
+  if (raw === undefined) return undefined;
+  return (await mergeAgentMetaOverlay(docs, sessionScope, raw)).meta;
 }
 
 export interface MemoryDispatcher {
@@ -382,7 +400,7 @@ export function createMemoryDispatcher(root: ScopeLike): MemoryDispatcher {
             if (disposed) return;
             if (session !== observedSession) continue;
             if (summary === undefined) throw new RPCError(NOT_FOUND, `session not found: ${sessionId}`);
-            metadata = await root.accessor.get(IAtomicDocumentStore).get<SessionMeta>(`sessions/${summary.workspaceId}/${sessionId}`, 'state.json');
+            metadata = await readColdSessionMeta(root, `sessions/${summary.workspaceId}/${sessionId}`);
           }
         } catch (error) {
           if (disposed) return;
@@ -420,7 +438,7 @@ export function createMemoryDispatcher(root: ScopeLike): MemoryDispatcher {
             const summary = live === undefined ? await root.accessor.get(ISessionIndex).get(scope.sessionId) : undefined;
             if (live === undefined && summary === undefined) throw new RPCError(NOT_FOUND, `session not found: ${scope.sessionId}`);
             const workspaceId = live?.accessor.get(ISessionContext).workspaceId ?? summary!.workspaceId;
-            const saved = metadata ?? await root.accessor.get(IAtomicDocumentStore).get<SessionMeta>(`sessions/${workspaceId}/${scope.sessionId}`, 'state.json');
+            const saved = metadata ?? await readColdSessionMeta(root, `sessions/${workspaceId}/${scope.sessionId}`);
             if (saved?.id !== scope.sessionId) throw new RPCError(NOT_FOUND, `session not found: ${scope.sessionId}`);
             if (!/^[a-zA-Z0-9_-]+$/.test(scope.agentId) || (scope.agentId !== 'main' && !Object.hasOwn(saved.agents ?? {}, scope.agentId))) {
               throw new RPCError(NOT_FOUND, `agent not found: ${scope.agentId}`);
@@ -552,7 +570,7 @@ export function createMemoryDispatcher(root: ScopeLike): MemoryDispatcher {
           if (scope.agentId !== 'main') {
             const metadata = live !== undefined
               ? await live.accessor.get(ISessionMetadata).read()
-              : await root.accessor.get(IAtomicDocumentStore).get<SessionMeta>(sessionScope, 'state.json');
+              : await readColdSessionMeta(root, sessionScope);
             if (!Object.hasOwn(metadata?.agents ?? {}, scope.agentId)) {
               throw new RPCError(NOT_FOUND, `agent not found: ${scope.agentId}`);
             }
@@ -585,7 +603,7 @@ export function createMemoryDispatcher(root: ScopeLike): MemoryDispatcher {
         getLiveSessionById(root.accessor, scope.sessionId) === undefined
       ) {
         const summary = await root.accessor.get(ISessionIndex).get(scope.sessionId);
-        const metadata = summary === undefined ? undefined : await root.accessor.get(IAtomicDocumentStore).get<SessionMeta>(`sessions/${summary.workspaceId}/${scope.sessionId}`, 'state.json');
+        const metadata = summary === undefined ? undefined : await readColdSessionMeta(root, `sessions/${summary.workspaceId}/${scope.sessionId}`);
         options?.signal?.throwIfAborted();
         if (metadata === undefined) throw new RPCError(NOT_FOUND, `session not found: ${scope.sessionId}`);
         if (method === 'read') return wireClone(metadata);
@@ -599,7 +617,7 @@ export function createMemoryDispatcher(root: ScopeLike): MemoryDispatcher {
           const summary = await root.accessor.get(ISessionIndex).get(scope.sessionId);
           if (summary === undefined) throw new RPCError(NOT_FOUND, `session not found: ${scope.sessionId}`);
           const sessionScope = `sessions/${summary.workspaceId}/${scope.sessionId}`;
-          const metadata = await root.accessor.get(IAtomicDocumentStore).get<SessionMeta>(sessionScope, 'state.json');
+          const metadata = await readColdSessionMeta(root, sessionScope);
           if (!/^[a-zA-Z0-9_-]+$/.test(scope.agentId) ||
               (scope.agentId !== 'main' && !Object.hasOwn(metadata?.agents ?? {}, scope.agentId))) {
             throw new RPCError(NOT_FOUND, `agent not found: ${scope.agentId}`);

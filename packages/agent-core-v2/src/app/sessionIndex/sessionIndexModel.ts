@@ -70,6 +70,8 @@ export interface SessionSourceFingerprint {
   readonly directSize: number;
   readonly nestedMtimeMs: number;
   readonly nestedSize: number;
+  readonly overlayMtimeMs?: number;
+  readonly overlaySize?: number;
 }
 
 export interface SessionWorkspaceSource {

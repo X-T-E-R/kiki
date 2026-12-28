@@ -12,6 +12,8 @@ import {
 } from '@kiki/transcript-live/wireRecords';
 
 export interface LogicalWire extends WireByteSource {
+  readonly openMs?: number;
+  readonly lockWaitMs?: number;
   chunks(): AsyncIterable<Uint8Array>;
   close(): void;
 }
@@ -41,6 +43,8 @@ export async function openLogicalWire(wirePath: string, signal?: AbortSignal): P
   let closed = false;
   return {
     size,
+    openMs: pinned.openMs,
+    lockWaitMs: pinned.lockWaitMs,
     readAt: (position, length) =>
       readPinnedRange(pinned, position, length, signal, Math.max(WIRE_READ_CHUNK_BYTES, Math.min(length, 8 << 20))),
     chunks: () => pinned.read({ start: 0, end: size - 1 }, { signal }),

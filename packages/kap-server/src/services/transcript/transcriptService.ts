@@ -40,6 +40,11 @@ import {
 import { IAgentScopeContext } from '@kiki/agent-core-v2/agent/scopeContext/scopeContext';
 import { IAppendLogStore } from '@kiki/agent-core-v2/persistence/interface/appendLogStore';
 import {
+  AGENT_META_OVERLAY_INDEX_KEY,
+  mergeAgentMetaOverlay,
+} from '@kiki/agent-core-v2/session/sessionMetadata/agentMetaOverlay';
+import { readCachedColdSessionMeta } from '@kiki/agent-core-v2/session/sessionMetadata/coldSessionMetaRead';
+import {
   captureSessionViewTimingDiagnostics,
   recordSessionViewTimingDiagnostics,
   snapshotSessionViewTimingDiagnostics,
@@ -2931,19 +2936,34 @@ export class TranscriptService {
 
   getMaterializedAgentToolCallCounts(
     sessionId: string,
-    agentIds: readonly string[],
+    agentIds?: readonly string[],
   ): ReadonlyMap<string, number> {
     const result = new Map<string, number>();
     const entry = this.live.get(sessionId);
     const resolved = this.resolvedToolCallCounts.get(sessionId);
+    let targetIds: Iterable<string>;
+    if (agentIds !== undefined) {
+      targetIds = new Set(agentIds);
+    } else if (entry === undefined) {
+      if (resolved !== undefined) {
+        for (const [agentId, count] of resolved) result.set(agentId, count);
+      }
+      return result;
+    } else {
+      const candidates = new Set<string>(entry.agentHistory.keys());
+      if (resolved !== undefined) {
+        for (const agentId of resolved.keys()) candidates.add(agentId);
+      }
+      targetIds = candidates;
+    }
     if (entry === undefined) {
-      for (const agentId of new Set(agentIds)) {
+      for (const agentId of targetIds) {
         const count = resolved?.get(agentId);
         if (count !== undefined) result.set(agentId, count);
       }
       return result;
     }
-    for (const agentId of new Set(agentIds)) {
+    for (const agentId of targetIds) {
       if (entry.unavailableAgents.has(agentId)) continue;
       if (!this.isTranscriptLiveCoverageVerified(sessionId, agentId)) continue;
       if (entry.agentHistory.get(agentId)?.status === 'complete') {
@@ -3341,20 +3361,41 @@ export class TranscriptService {
     signal?.throwIfAborted();
     if (location === undefined) return undefined;
     const path = join(location.sessionDir, STATE_FILE);
+    const overlayPath = join(location.sessionDir, AGENT_META_OVERLAY_INDEX_KEY);
+    const readRevision = async (): Promise<string> => {
+      const stateStatPromise = stat(path, { bigint: true });
+      const overlayStatPromise = stat(overlayPath, { bigint: true }).catch(() => undefined);
+      const [stateStat, overlayStat] = await Promise.all([
+        signal === undefined ? stateStatPromise : abortable(stateStatPromise, signal),
+        signal === undefined ? overlayStatPromise : abortable(overlayStatPromise, signal),
+      ]);
+      return `${stateFingerprint(stateStat)}\0${overlayStat === undefined ? 'none' : stateFingerprint(overlayStat)}`;
+    };
     let revision: string;
     let meta: SessionMeta;
     try {
-      const statPromise = stat(path, { bigint: true });
-      revision = stateFingerprint(signal === undefined ? await statPromise : await abortable(statPromise, signal));
+      revision = await readRevision();
       const cached = location.ephemeral ? undefined : this.coldRosterCache.get(sessionId);
       if (cached?.revision === revision) {
         this.coldRosterCache.delete(sessionId);
         this.coldRosterCache.set(sessionId, cached);
         return [...cached.roster];
       }
-      meta = JSON.parse(await readFile(path, { encoding: 'utf-8', signal })) as SessionMeta;
+      const storage = this.optionalCoreService<IFileSystemStorageService>(IFileSystemStorageService);
+      const docs = this.optionalCoreService<IAtomicDocumentStore>(IAtomicDocumentStore);
+      const fromStore = storage !== undefined && docs !== undefined
+        ? await readCachedColdSessionMeta(storage, docs, location.sessionScope)
+        : undefined;
+      if (fromStore !== undefined) {
+        meta = fromStore;
+      } else {
+        const base = JSON.parse(await readFile(path, { encoding: 'utf-8', signal })) as SessionMeta;
+        const merged = await this.mergeColdOverlayFromFs(location.sessionDir, location.sessionScope, base, signal);
+        meta = merged;
+      }
     } catch (error) {
       if (signal?.aborted === true || (error instanceof Error && (error.name === 'AbortError' || (error as { code?: unknown }).code === 'ABORT_ERR'))) throw error;
+      if (isError2(error) && error.code === ErrorCodes.STORAGE_DECODE_FAILED) throw error;
       return [];
     }
     signal?.throwIfAborted();
@@ -3362,11 +3403,10 @@ export class TranscriptService {
       descriptorFromMeta(agentId, agentMeta),
     );
     if (!location.ephemeral) {
-      const afterStat = stat(path, { bigint: true });
-      const after = await (signal === undefined ? afterStat : abortable(afterStat, signal)).catch(() => undefined);
+      const after = await readRevision().catch(() => undefined);
       signal?.throwIfAborted();
       this.coldRosterCache.delete(sessionId);
-      if (after !== undefined && stateFingerprint(after) === revision) {
+      if (after !== undefined && after === revision) {
         this.coldRosterCache.set(sessionId, { revision, roster });
         while (this.coldRosterCache.size > COLD_ROSTER_CACHE_MAX_ENTRIES) {
           this.coldRosterCache.delete(this.coldRosterCache.keys().next().value!);
@@ -3955,6 +3995,14 @@ export class TranscriptService {
     if (existing !== undefined && !canTryTailExtend) this.forgetColdWindow(wirePath);
     const flightKey = `${wirePath}\0${fingerprint}\0${mode}`;
     let flight = this.coldWindowFlights.get(flightKey);
+    if ((flight === undefined || flight.controller.signal.aborted) && mode === 'first-screen') {
+      const richer =
+        this.coldWindowFlights.get(`${wirePath}\0${fingerprint}\0records`) ??
+        this.coldWindowFlights.get(`${wirePath}\0${fingerprint}\0headers`);
+      if (richer !== undefined && !richer.controller.signal.aborted) {
+        flight = richer;
+      }
+    }
     if (flight !== undefined && !flight.controller.signal.aborted) {
       this.coldReadsShared += 1;
       const waitStartedAt = performance.now();
@@ -5028,8 +5076,8 @@ export class TranscriptService {
     }
   }
 
-  private firstScreenRecords(agentId: string, wirePath: string, info: WireFileStat, signal: AbortSignal): Promise<{ start: number; records: ColdWireRecord[]; complete: boolean; skippedTurnIds: string[]; spanMarkers: ScannedSpanMarker[]; toolTurnIds: Array<readonly [string, string]>; navigationProof?: import('../history/historyNavigationProof').HistoryNavigationProof; witness?: WirePrefixWitness; loopBytes: number }> {
-    return this.scheduleHistoryRead(signal, owned => this.firstScreenRecordsInLane(agentId, wirePath, info, owned), true);
+  private async firstScreenRecords(agentId: string, wirePath: string, info: WireFileStat, signal: AbortSignal): Promise<{ start: number; records: ColdWireRecord[]; complete: boolean; skippedTurnIds: string[]; spanMarkers: ScannedSpanMarker[]; toolTurnIds: Array<readonly [string, string]>; navigationProof?: import('../history/historyNavigationProof').HistoryNavigationProof; witness?: WirePrefixWitness; loopBytes: number }> {
+    return this.scheduleHistoryRead(signal, (owned) => this.firstScreenRecordsInLane(agentId, wirePath, info, owned), true);
   }
 
   private async firstScreenRecordsInLane(agentId: string, wirePath: string, info: WireFileStat, signal: AbortSignal): Promise<{ start: number; records: ColdWireRecord[]; complete: boolean; skippedTurnIds: string[]; spanMarkers: ScannedSpanMarker[]; toolTurnIds: Array<readonly [string, string]>; navigationProof?: import('../history/historyNavigationProof').HistoryNavigationProof; witness?: WirePrefixWitness; loopBytes: number }> {
@@ -5052,12 +5100,29 @@ export class TranscriptService {
     let boundary = end;
     const startedAt = performance.now();
     let tailScanSyncMs = 0;
+    let tailOpenMs = 0;
+    let tailLockMs = 0;
+    let tailProofMs = 0;
+    let tailReadAtMs = 0;
+    let tailYieldMs = 0;
+    let tailYieldCount = 0;
     let activeSliceStart: number | undefined;
     const pauseSyncSlice = (now = performance.now()): void => {
       if (activeSliceStart !== undefined) {
         tailScanSyncMs += now - activeSliceStart;
         activeSliceStart = undefined;
       }
+    };
+    const cooperativeYield = async (): Promise<void> => {
+      pauseSyncSlice();
+      const yieldStartedAt = performance.now();
+      await new Promise<void>((resolve) => { setImmediate(resolve); });
+      const resumedAt = performance.now();
+      tailYieldMs += resumedAt - yieldStartedAt;
+      tailYieldCount += 1;
+      signal.throwIfAborted();
+      activeSliceStart = resumedAt;
+      yieldedAt = resumedAt;
     };
     let navigationProof: import('../history/historyNavigationProof').HistoryNavigationProof | undefined;
     let witness: WirePrefixWitness | undefined;
@@ -5077,18 +5142,42 @@ export class TranscriptService {
         scannedRecords,
         tailScanMs: tailScanSyncMs,
         tailScanWallMs,
+        tailOpenMs,
+        tailLockMs,
+        tailProofMs,
+        tailReadAtMs,
+        tailYieldMs,
+        tailYieldCount,
         stopReason,
         flightRole: 'leader',
       });
       return { start: boundary, records, complete, skippedTurnIds: [...skippedTurnIds], spanMarkers, toolTurnIds, navigationProof, witness, loopBytes: timelineBytes };
     };
+    const openStartedAt = performance.now();
     const opened = await openLogicalWire(wirePath, signal);
+    tailOpenMs = performance.now() - openStartedAt;
     if (opened === undefined) {
-      recordSessionViewTimingDiagnostics({ tailBytes: 0, scannedRecords: 0, tailScanMs: 0, tailScanWallMs: performance.now() - startedAt, stopReason: 'open_unavailable', flightRole: 'leader' });
+      recordSessionViewTimingDiagnostics({
+        tailBytes: 0,
+        scannedRecords: 0,
+        tailScanMs: 0,
+        tailScanWallMs: performance.now() - startedAt,
+        tailOpenMs,
+        tailLockMs: 0,
+        tailProofMs: 0,
+        tailReadAtMs: 0,
+        tailYieldMs: 0,
+        tailYieldCount: 0,
+        stopReason: 'open_unavailable',
+        flightRole: 'leader',
+      });
       return { start: end, records, complete: false, skippedTurnIds: [], spanMarkers: [], toolTurnIds: [], loopBytes: 0 };
     }
+    tailLockMs = opened.lockWaitMs ?? 0;
     try {
+      const proofStartedAt = performance.now();
       const proofWithPrefix = await historyNavigationProofWithPrefix(wirePath, end, signal, opened);
+      tailProofMs = performance.now() - proofStartedAt;
       navigationProof = proofWithPrefix.proof;
       const sameIdentity =
         BigInt(info.dev) === proofWithPrefix.dev &&
@@ -5140,7 +5229,9 @@ export class TranscriptService {
         const { start, promise } = pendingRead;
         chunksRead += 1;
         pendingRead = chunksRead >= 4 ? startChunkRead(start) : undefined;
+        const readWaitStartedAt = performance.now();
         const rawChunk = await promise;
+        tailReadAtMs += performance.now() - readWaitStartedAt;
         const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk.buffer, rawChunk.byteOffset, rawChunk.byteLength);
         this.coldReadBytes += chunk.byteLength;
         tailBytesRead += chunk.byteLength;
@@ -5183,11 +5274,7 @@ export class TranscriptService {
             recordEnd = boundary;
             lineEnd = previous;
             if (performance.now() - yieldedAt >= WIRE_YIELD_BUDGET_MS) {
-              pauseSyncSlice();
-              await new Promise<void>(resolve => { setImmediate(resolve); });
-              signal.throwIfAborted();
-              activeSliceStart = performance.now();
-              yieldedAt = activeSliceStart;
+              await cooperativeYield();
             }
             continue;
           }
@@ -5229,11 +5316,7 @@ export class TranscriptService {
                 recordEnd = boundary;
                 lineEnd = previous;
                 if ((line.byteLength >= 16_384 || (scannedRecords & 15) === 0) && performance.now() - yieldedAt >= WIRE_YIELD_BUDGET_MS) {
-                  pauseSyncSlice();
-                  await new Promise<void>(resolve => { setImmediate(resolve); });
-                  signal.throwIfAborted();
-                  activeSliceStart = performance.now();
-                  yieldedAt = activeSliceStart;
+                  await cooperativeYield();
                 }
                 continue;
               }
@@ -5256,11 +5339,7 @@ export class TranscriptService {
                 recordEnd = boundary;
                 lineEnd = previous;
                 if ((line.byteLength >= 16_384 || (scannedRecords & 15) === 0) && performance.now() - yieldedAt >= WIRE_YIELD_BUDGET_MS) {
-                  pauseSyncSlice();
-                  await new Promise<void>(resolve => { setImmediate(resolve); });
-                  signal.throwIfAborted();
-                  activeSliceStart = performance.now();
-                  yieldedAt = activeSliceStart;
+                  await cooperativeYield();
                 }
                 continue;
               }
@@ -5373,11 +5452,7 @@ export class TranscriptService {
           recordEnd = boundary;
           lineEnd = previous;
           if (performance.now() - yieldedAt >= WIRE_YIELD_BUDGET_MS) {
-            pauseSyncSlice();
-            await new Promise<void>(resolve => { setImmediate(resolve); });
-            signal.throwIfAborted();
-            activeSliceStart = performance.now();
-            yieldedAt = activeSliceStart;
+            await cooperativeYield();
           }
         }
         pauseSyncSlice();
@@ -6266,6 +6341,30 @@ export class TranscriptService {
     }
   }
 
+  private async mergeColdOverlayFromFs(
+    sessionDir: string,
+    sessionScope: string,
+    base: SessionMeta,
+    signal?: AbortSignal,
+  ): Promise<SessionMeta> {
+    const merged = await mergeAgentMetaOverlay(
+      {
+        get: async <T>(_scope: string, key: string): Promise<T | undefined> => {
+          try {
+            const raw = await readFile(join(sessionDir, key), { encoding: 'utf8', signal });
+            return JSON.parse(raw) as T;
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') return undefined;
+            throw error;
+          }
+        },
+      },
+      sessionScope,
+      base,
+    );
+    return merged.meta;
+  }
+
   private async readSessionMetaDocument(
     sessionDir: string,
     sessionScope: string,
@@ -6274,17 +6373,45 @@ export class TranscriptService {
   ): Promise<SessionMeta | undefined> {
     signal?.throwIfAborted();
     if (docs !== undefined) {
-      const direct = await docs.get<SessionMeta>(sessionScope, STATE_FILE).catch(() => undefined);
-      if (direct !== undefined) return direct;
+      const storage = this.optionalCoreService<IFileSystemStorageService>(IFileSystemStorageService);
+      if (storage !== undefined) {
+        try {
+          const cached = await readCachedColdSessionMeta(storage, docs, sessionScope);
+          if (cached !== undefined) return cached;
+        } catch (error) {
+          if (isError2(error) && error.code === ErrorCodes.STORAGE_DECODE_FAILED) throw error;
+        }
+      } else {
+        const direct = await docs.get<SessionMeta>(sessionScope, STATE_FILE).catch(() => undefined);
+        if (direct !== undefined) {
+          try {
+            const merged = await mergeAgentMetaOverlay(docs, sessionScope, direct);
+            return merged.meta;
+          } catch (error) {
+            if (isError2(error) && error.code === ErrorCodes.STORAGE_DECODE_FAILED) throw error;
+            return direct;
+          }
+        }
+      }
       return docs.get<SessionMeta>(`${sessionScope}/session-meta`, STATE_FILE).catch(() => undefined);
     }
-    for (const candidate of [join(sessionDir, STATE_FILE), join(sessionDir, 'session-meta', STATE_FILE)]) {
+    for (const [index, candidate] of [join(sessionDir, STATE_FILE), join(sessionDir, 'session-meta', STATE_FILE)].entries()) {
       const raw = await readFile(candidate, 'utf8').catch(() => undefined);
       signal?.throwIfAborted();
       if (raw === undefined) continue;
       try {
-        return JSON.parse(raw) as SessionMeta;
-      } catch {
+        const parsed = JSON.parse(raw) as SessionMeta;
+        if (index === 0) {
+          try {
+            return await this.mergeColdOverlayFromFs(sessionDir, sessionScope, parsed, signal);
+          } catch (error) {
+            if (isError2(error) && error.code === ErrorCodes.STORAGE_DECODE_FAILED) throw error;
+            return parsed;
+          }
+        }
+        return parsed;
+      } catch (error) {
+        if (isError2(error) && error.code === ErrorCodes.STORAGE_DECODE_FAILED) throw error;
         continue;
       }
     }
@@ -6513,15 +6640,22 @@ export class TranscriptService {
     sessionId: string,
     signal?: AbortSignal,
   ): Promise<{ readonly workspaceId: string; readonly sessionDir: string; readonly sessionScope: string; readonly ephemeral: boolean } | undefined> {
-    const live = getLiveSessionById(this.deps.core.accessor, sessionId);
+    let live: ReturnType<typeof getLiveSessionById>;
+    try {
+      live = getLiveSessionById(this.deps.core.accessor, sessionId);
+    } catch {
+      live = undefined;
+    }
     if (live !== undefined) {
       const ctx = live.accessor.get(ISessionContext);
-      return {
-        workspaceId: ctx.workspaceId,
-        sessionDir: ctx.sessionDir,
-        sessionScope: ctx.scope(),
-        ephemeral: ctx.ephemeral === true,
-      };
+      if (ctx !== undefined) {
+        return {
+          workspaceId: ctx.workspaceId,
+          sessionDir: ctx.sessionDir,
+          sessionScope: ctx.scope(),
+          ephemeral: ctx.ephemeral === true,
+        };
+      }
     }
     const summary = await this.optionalCoreService<ISessionIndex>(ISessionIndex)?.get(sessionId, undefined, signal);
     signal?.throwIfAborted();
@@ -7382,7 +7516,7 @@ export class TranscriptService {
     }
     if (
       snapshot === undefined ||
-      !this.completeColdReplays.has(snapshot) ||
+      (!this.completeColdReplays.has(snapshot) && !snapshotToolCallCountKnown(snapshot)) ||
       this.live.get(sessionId) !== entry
     ) {
       const failureSignature = await this.historyFailureSignature(sessionId, agentId);

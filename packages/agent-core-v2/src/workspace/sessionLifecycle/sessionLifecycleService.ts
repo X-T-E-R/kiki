@@ -24,6 +24,7 @@ import { IAgentLoopService } from '#/agent/loop/loop';
 import { IAgentTaskService } from '#/agent/task/task';
 import { TERMINAL_STATUSES, type AgentTaskStatus } from '#/agent/task/types';
 import { pruneResumeRecords, type DispatchResumeRecord } from '#/session/dispatch/resume';
+import { AGENT_META_OVERLAY_INDEX_KEY, mergeAgentMetaOverlay, type BaseSessionMetaWithOverlay } from '#/session/sessionMetadata/agentMetaOverlay';
 import { LifecycleScope } from '#/app/scopes';
 import { IBootstrapService } from '#/app/bootstrap/bootstrap';
 import { IConfigService } from '#/app/config/config';
@@ -1357,7 +1358,10 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
           item.deliveryReason === 'external_retry' || item.deliveryReason === 'interrupted_turn')) return false;
         if (record.turnId === undefined) return agentQuiescent();
         if (openTurns.has(record.turnId)) return false;
-        const promptId = record.request.kind === 'prompt' ? record.request.promptId ?? `resume-prompt:${record.operationId}` : undefined;
+        const requestKind = record.request?.kind ?? record.requestKind;
+        const promptId = requestKind === 'prompt'
+          ? (record.request?.kind === 'prompt' ? record.request.promptId : record.promptId) ?? `resume-prompt:${record.operationId}`
+          : undefined;
         if (promptId !== undefined && queuedPromptIds.has(promptId)) return false;
         if (record.taskId !== undefined) {
           const task = tasks.getTask(record.taskId) ?? parentTasks.map((owner) => owner.getTask(record.taskId!)).find((info) => info !== undefined);
@@ -1540,13 +1544,21 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
         sessionCwd ??= staleHandle.accessor.get(ISessionContext).cwd;
         await this.close(sessionId);
       }
-      const movedMeta = await this.docs.get<SessionMeta>(targetScope, 'state.json');
-      if (movedMeta === undefined) {
+      const rawMovedMeta = await this.docs.get<SessionMeta>(targetScope, 'state.json');
+      if (rawMovedMeta === undefined) {
         throw new Error2(ErrorCodes.SESSION_NOT_FOUND, `temporary session ${sessionId} metadata is missing`);
       }
+      const mergedMoved = await mergeAgentMetaOverlay(this.docs, targetScope, rawMovedMeta, this.storage);
+      const movedMeta = mergedMoved.meta;
       const updatedMeta = rewriteSavedEphemeralAgentHomedirs(movedMeta, ephemeralDir, targetDir);
-      if (updatedMeta !== movedMeta) {
-        await this.docs.set(targetScope, 'state.json', updatedMeta);
+      if (updatedMeta !== movedMeta || mergedMoved.index !== undefined) {
+        const compacted: BaseSessionMetaWithOverlay = mergedMoved.revision > 0
+          ? { ...updatedMeta, agentOverlayCompactedRevision: mergedMoved.revision }
+          : updatedMeta;
+        await this.docs.set(targetScope, 'state.json', compacted);
+        if (mergedMoved.index !== undefined) {
+          await this.docs.delete(targetScope, AGENT_META_OVERLAY_INDEX_KEY).catch(() => {});
+        }
       }
       const effectiveCwd = sessionCwd ?? updatedMeta.cwd ?? this.workspaceContext.cwd;
       await this.optionalPluginUsage()?.promoteEphemeralSession?.(sessionId);

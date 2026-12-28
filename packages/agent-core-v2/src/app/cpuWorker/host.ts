@@ -1,9 +1,52 @@
+import { channel } from 'node:diagnostics_channel';
 import { availableParallelism } from 'node:os';
 import { Worker, type Transferable } from 'node:worker_threads';
 import type { CpuRequest, CpuResponse } from './protocol';
+import { normalizeCpuOperationType, type CpuOperationMetrics } from './tasks';
 import { fromErrorPayload } from '#/_base/errors/serialize';
 import { isSharedPointerCage, RESOURCE_DEFAULTS, SHARED_POINTER_CAGE_WORKER_IDLE_MS, workerResourceLimits } from '#/_base/node/resourceDefaults';
 import { reportUnexpectedWorkerFailure, workerErrorFields } from '#/_base/node/workerDiagnostics';
+
+const cpuOpChannel = channel('kiki.cpu-worker.operation');
+
+/** Privacy-safe per-operation-type aggregate telemetry collected by `CpuWorkerPool`. */
+export interface CpuOperationStats {
+  readonly type: string;
+  readonly count: number;
+  readonly okCount: number;
+  readonly errorCount: number;
+  readonly cancelledCount: number;
+  readonly totalQueueWaitMs: number;
+  readonly maxQueueWaitMs: number;
+  readonly totalWallMs: number;
+  readonly maxWallMs: number;
+  readonly totalCpuUs: number;
+  readonly totalBytes: number;
+  readonly totalHeapDeltaBytes: number;
+  readonly maxHeapDeltaBytes: number;
+}
+
+interface MutableCpuOperationStats {
+  count: number;
+  okCount: number;
+  errorCount: number;
+  cancelledCount: number;
+  totalQueueWaitMs: number;
+  maxQueueWaitMs: number;
+  totalWallMs: number;
+  maxWallMs: number;
+  totalCpuUs: number;
+  totalBytes: number;
+  totalHeapDeltaBytes: number;
+  maxHeapDeltaBytes: number;
+}
+
+function operationTypeOf(operation: unknown): string {
+  if (operation !== null && typeof operation === 'object' && 'type' in operation) {
+    return normalizeCpuOperationType((operation as { readonly type?: unknown }).type);
+  }
+  return 'unknown';
+}
 
 const DEFAULT_IDLE_TIMEOUT_MS = 60_000;
 const HARD_TERMINATE_GRACE_MS = 5_000;
@@ -42,8 +85,11 @@ export class CpuWorkerError extends Error {
 interface Pending {
   readonly id: number;
   readonly operation: unknown;
+  readonly operationType: string;
   readonly options: CpuRequestOptions;
   readonly bytes: number;
+  readonly enqueuedAt: number;
+  dispatchedAt?: number;
   readonly deadlineAt: number;
   readonly cancellation: SharedArrayBuffer;
   readonly cancelFlag: Int32Array;
@@ -105,6 +151,7 @@ export class CpuWorkerPool {
   private queuedBytes = 0;
   private serial = 0;
   private closing?: Promise<void>;
+  private readonly statsByType = new Map<string, MutableCpuOperationStats>();
 
   constructor(private readonly entry: URL, options: CpuPoolOptions = {}) {
     const cap = positiveInteger(options.maxWorkers ?? RESOURCE_DEFAULTS.cpuWorkers, 'maxWorkers');
@@ -153,6 +200,78 @@ export class CpuWorkerPool {
     }
   }
 
+  /** Returns privacy-safe per-operation-type CPU, queue wait, byte, and heap-delta statistics. */
+  operationStats(): readonly CpuOperationStats[] {
+    const result: CpuOperationStats[] = [];
+    for (const [type, stats] of this.statsByType) {
+      result.push({ type, ...stats });
+    }
+    return result;
+  }
+
+  private recordOperationMetrics(
+    pending: Pending,
+    outcome: 'ok' | 'cancelled' | 'error',
+    metrics?: CpuOperationMetrics,
+    heapTotalBytes?: number,
+  ): void {
+    const type = normalizeCpuOperationType(metrics?.type ?? pending.operationType);
+    const now = performance.now();
+    const queueWaitMs = pending.dispatchedAt === undefined
+      ? Math.max(0, now - pending.enqueuedAt)
+      : Math.max(0, pending.dispatchedAt - pending.enqueuedAt);
+    const wallMs = metrics?.wallMs ?? (pending.dispatchedAt === undefined ? 0 : Math.max(0, now - pending.dispatchedAt));
+    const cpuUserUs = metrics?.cpuUserUs ?? 0;
+    const cpuSystemUs = metrics?.cpuSystemUs ?? 0;
+    const cpuUs = cpuUserUs + cpuSystemUs;
+    const bytes = Math.max(pending.bytes, metrics?.inputBytes ?? 0);
+    const heapDeltaBytes = metrics?.heapDeltaBytes ?? 0;
+    let bucket = this.statsByType.get(type);
+    if (bucket === undefined) {
+      bucket = {
+        count: 0,
+        okCount: 0,
+        errorCount: 0,
+        cancelledCount: 0,
+        totalQueueWaitMs: 0,
+        maxQueueWaitMs: 0,
+        totalWallMs: 0,
+        maxWallMs: 0,
+        totalCpuUs: 0,
+        totalBytes: 0,
+        totalHeapDeltaBytes: 0,
+        maxHeapDeltaBytes: 0,
+      };
+      this.statsByType.set(type, bucket);
+    }
+    bucket.count += 1;
+    if (outcome === 'ok') bucket.okCount += 1;
+    else if (outcome === 'cancelled') bucket.cancelledCount += 1;
+    else bucket.errorCount += 1;
+    bucket.totalQueueWaitMs += queueWaitMs;
+    if (queueWaitMs > bucket.maxQueueWaitMs) bucket.maxQueueWaitMs = queueWaitMs;
+    bucket.totalWallMs += wallMs;
+    if (wallMs > bucket.maxWallMs) bucket.maxWallMs = wallMs;
+    bucket.totalCpuUs += cpuUs;
+    bucket.totalBytes += bytes;
+    bucket.totalHeapDeltaBytes += heapDeltaBytes;
+    if (heapDeltaBytes > bucket.maxHeapDeltaBytes) bucket.maxHeapDeltaBytes = heapDeltaBytes;
+    if (cpuOpChannel.hasSubscribers) {
+      cpuOpChannel.publish({
+        type,
+        priority: pending.options.priority ?? 'normal',
+        outcome,
+        queueWaitMs,
+        wallMs,
+        cpuUserUs,
+        cpuSystemUs,
+        bytes,
+        heapDeltaBytes,
+        heapTotalBytes,
+      });
+    }
+  }
+
   request<T>(operation: unknown, options: CpuRequestOptions = {}): Promise<T> {
     if (options.signal?.aborted) return Promise.reject(options.signal.reason);
     if (this.closing !== undefined) return Promise.reject(new CpuWorkerError('CPU_POOL_CLOSED', 'CPU worker pool is closed'));
@@ -165,8 +284,9 @@ export class CpuWorkerPool {
     const cancellation = new SharedArrayBuffer(4);
     const cancelFlag = new Int32Array(cancellation);
     return new Promise<T>((resolve, reject) => {
+      const enqueuedAt = performance.now();
       const deadlineAt = Date.now() + timeoutMs;
-      const pending: Pending = { id: ++this.serial, operation, options, bytes, deadlineAt, cancellation, cancelFlag, resolve: (value) => { resolve(value as T); }, reject };
+      const pending: Pending = { id: ++this.serial, operation, operationType: operationTypeOf(operation), options, bytes, enqueuedAt, deadlineAt, cancellation, cancelFlag, resolve: (value) => { resolve(value as T); }, reject };
       pending.abort = () => { this.cancel(pending, options.signal!.reason, false); };
       options.signal?.addEventListener('abort', pending.abort, { once: true });
       pending.timer = setTimeout(() => { this.cancel(pending, new CpuWorkerError('CPU_TIMEOUT', 'CPU worker request timed out'), true); }, timeoutMs);
@@ -284,6 +404,7 @@ export class CpuWorkerPool {
       const pending = this.dequeueNext(this.canRunLow(activeCount, activeLowCount));
       if (pending === undefined) break;
       this.queuedBytes -= pending.bytes;
+      pending.dispatchedAt = performance.now();
       slot.active = pending;
       activeCount += 1;
       if (pending.options.priority === 'low') activeLowCount += 1;
@@ -534,11 +655,18 @@ export class CpuWorkerPool {
         const pending = slot.active;
         if (pending === undefined || response.id !== pending.id) return;
         slot.active = undefined;
-        if ('cancelled' in response) this.settle(pending, new DOMException('CPU operation cancelled', 'AbortError'));
-        else if ('error' in response) this.settle(pending, response.error.payload === undefined
-          ? Object.assign(new Error(response.error.message), { name: response.error.name, code: response.error.code })
-          : fromErrorPayload(response.error.payload));
-        else this.settle(pending, undefined, response.result);
+        if ('cancelled' in response) {
+          this.recordOperationMetrics(pending, 'cancelled', response.metrics, response.heapTotalBytes);
+          this.settle(pending, new DOMException('CPU operation cancelled', 'AbortError'));
+        } else if ('error' in response) {
+          this.recordOperationMetrics(pending, 'error', response.metrics, response.heapTotalBytes);
+          this.settle(pending, response.error.payload === undefined
+            ? Object.assign(new Error(response.error.message), { name: response.error.name, code: response.error.code })
+            : fromErrorPayload(response.error.payload));
+        } else {
+          this.recordOperationMetrics(pending, 'ok', response.metrics, response.heapTotalBytes);
+          this.settle(pending, undefined, response.result);
+        }
       }
       slot.checkHeapOnIdle = this.maxRetainedHeapBytes > 0 && (response.heapTotalBytes ?? 0) > this.maxRetainedHeapBytes;
       worker.unref();
@@ -599,10 +727,12 @@ export class CpuWorkerPool {
 
   private cancel(pending: Pending, error: unknown, hardTimeout: boolean): void {
     Atomics.store(pending.cancelFlag, 0, 1);
+    const outcome = hardTimeout ? 'error' : 'cancelled';
     const highIndex = this.highWaiting.indexOf(pending);
     if (highIndex >= 0) {
       this.highWaiting.splice(highIndex, 1);
       this.queuedBytes -= pending.bytes;
+      this.recordOperationMetrics(pending, outcome);
       this.settle(pending, error);
       return;
     }
@@ -610,6 +740,7 @@ export class CpuWorkerPool {
     if (index >= 0) {
       this.waiting.splice(index, 1);
       this.queuedBytes -= pending.bytes;
+      this.recordOperationMetrics(pending, outcome);
       this.settle(pending, error);
       return;
     }
@@ -617,12 +748,14 @@ export class CpuWorkerPool {
     if (lowIndex >= 0) {
       this.lowWaiting.splice(lowIndex, 1);
       this.queuedBytes -= pending.bytes;
+      this.recordOperationMetrics(pending, outcome);
       this.settle(pending, error);
       return;
     }
     const slot = this.slots.find((candidate) => candidate.active === pending);
     if (slot === undefined) return;
     slot.active = undefined;
+    this.recordOperationMetrics(pending, outcome);
     this.settle(pending, error);
     this.beginDrainingCancel(slot, pending.id, hardTimeout, pending.options.priority, pending.deadlineAt);
     this.reconcileIdleTimers();

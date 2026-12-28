@@ -5,12 +5,13 @@ import { isSharedPointerCage, SHARED_POINTER_CAGE_WORKER_IDLE_MS } from '#/_base
 import { IConfigService } from '#/app/config/config';
 import { LifecycleScope } from '#/app/scopes';
 import { CPU_WORKERS_SECTION, CpuWorkersConfigSchema } from './configSection';
-import type { CpuWorkerPool, CpuRequestOptions } from './host';
+import type { CpuOperationStats, CpuWorkerPool, CpuRequestOptions } from './host';
 import { createCpuPool, registerCpuPool } from './runtime';
 
 export interface ICpuWorkerService {
   readonly _serviceBrand: undefined;
   request<T>(operation: unknown, options?: CpuRequestOptions): Promise<T>;
+  operationStats?(): readonly CpuOperationStats[];
 }
 export const ICpuWorkerService: ServiceIdentifier<ICpuWorkerService> = createDecorator<ICpuWorkerService>('cpuWorkerService');
 
@@ -36,6 +37,10 @@ export class CpuWorkerService extends Disposable implements ICpuWorkerService {
 
   request<T>(operation: unknown, options?: CpuRequestOptions): Promise<T> {
     return this.pool.request<T>(operation, options);
+  }
+
+  operationStats(): readonly CpuOperationStats[] {
+    return this.pool.operationStats();
   }
 }
 registerScopedService(LifecycleScope.App, ICpuWorkerService, CpuWorkerService, ScopeActivation.OnScopeCreated, 'runtime');

@@ -19,6 +19,7 @@ import { IAppendLogStore } from '@kiki/agent-core-v2/persistence/interface/appen
 import { IFileSystemStorageService } from '@kiki/agent-core-v2/persistence/interface/storage';
 import { ISessionContext } from '@kiki/agent-core-v2/session/sessionContext/sessionContext';
 import { ISessionMetadata, type SessionMeta } from '@kiki/agent-core-v2/session/sessionMetadata/sessionMetadata';
+import { AGENT_META_OVERLAY_INDEX_KEY, type AgentMetaOverlayIndex } from '@kiki/agent-core-v2/session/sessionMetadata/agentMetaOverlay';
 import { Emitter } from '@kiki/agent-core-v2/_base/event';
 import { IInstantiationService, type ServiceIdentifier } from '@kiki/agent-core-v2/_base/di/instantiation';
 import { IAgentLifecycleService } from '@kiki/agent-core-v2/session/agentLifecycle/agentLifecycle';
@@ -737,6 +738,123 @@ describe('memory dispatcher specifics', () => {
     expect(again.some((w) => w.id === 'polluted')).toBe(false);
     await app.dispose();
     await rm(homeDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 25 });
+  });
+
+  it('merges agent-meta overlay on cold sessionMetadata reads and cold child lookups via MemoryDispatcher', async () => {
+    const { homeDir, app } = await makeEngine();
+    const klient = createKlient({ scope: app });
+    const dispatcher = createMemoryDispatcher(app);
+    try {
+      const created = await klient.global.sessions.create({ workDir: homeDir });
+      const manager = app.accessor.get(ISessionManager);
+      const liveSession = manager.get(created.id);
+      expect(liveSession).toBeDefined();
+      const liveMeta = liveSession!.accessor.get(ISessionMetadata);
+      await liveMeta.ready;
+
+      for (let i = 1; i <= 36; i += 1) {
+        await liveMeta.registerAgent(`agent-${i}`, {
+          type: 'sub',
+          status: 'completed',
+          displayName: `Base Child ${i}`,
+          executor: 'native',
+        });
+      }
+      await liveMeta.setTitle('overlay-base-committed');
+
+      await liveMeta.registerAgent('agent-overlay-new', {
+        type: 'sub',
+        status: 'completed',
+        displayName: 'Overlay New Child',
+        executor: 'codex',
+      });
+      await liveMeta.updateAgent('agent-1', (current) => ({
+        ...current,
+        displayName: 'Updated In Overlay',
+        executor: 'acp',
+      }));
+
+      const session = klient.session(created.id);
+      await session.close();
+      expect(manager.get(created.id)).toBeUndefined();
+
+      const summary = await app.accessor.get(ISessionIndex).get(created.id);
+      expect(summary).toBeDefined();
+      const sessionScope = `sessions/${summary!.workspaceId}/${created.id}`;
+      const docs = app.accessor.get(IAtomicDocumentStore);
+      const rawState = await docs.get<SessionMeta>(sessionScope, 'state.json');
+      const rawOverlayIndex = await docs.get<AgentMetaOverlayIndex>(sessionScope, AGENT_META_OVERLAY_INDEX_KEY);
+      expect(rawOverlayIndex?.entries['agent-overlay-new']).toBeDefined();
+      expect(rawOverlayIndex?.entries['agent-1']).toBeDefined();
+      expect(rawState?.agents?.['agent-overlay-new']).toBeUndefined();
+      expect(rawState?.agents?.['agent-1']?.displayName).toBe('Base Child 1');
+      expect(rawState?.agents?.['agent-1']?.executor).toBe('native');
+
+      const resumeSpy = vi.spyOn(manager, 'resume');
+      const coldMeta = (await dispatcher.call({ sessionId: created.id }, 'sessionMetadata', 'read', [])) as SessionMeta;
+      expect(coldMeta.agents?.['agent-overlay-new']).toMatchObject({
+        type: 'sub',
+        status: 'completed',
+        displayName: 'Overlay New Child',
+        executor: 'codex',
+      });
+      expect(coldMeta.agents?.['agent-1']).toMatchObject({
+        displayName: 'Updated In Overlay',
+        executor: 'acp',
+      });
+
+      expect(
+        await dispatcher.call({ sessionId: created.id }, 'sessionMetadata', 'getAgentExecutor', ['agent-overlay-new']),
+      ).toBe('codex');
+      expect(
+        await dispatcher.call({ sessionId: created.id }, 'sessionMetadata', 'getAgentExecutor', ['agent-1']),
+      ).toBe('acp');
+
+      expect(await session.agent('agent-overlay-new').listModelSwitches()).toEqual([]);
+      await expect(
+        dispatcher.call({ sessionId: created.id, agentId: 'agent-overlay-new' }, 'agentPlanService', 'status', []),
+      ).resolves.toBeDefined();
+      await expect(
+        dispatcher.call({ sessionId: created.id, agentId: 'agent-overlay-new' }, 'agentContextRebuildService', 'control', []),
+      ).resolves.toBeDefined();
+
+      let watchError: Error | undefined;
+      let readyFired = false;
+      let sub: { dispose(): void } | undefined;
+      try {
+        await new Promise<void>((resolve, reject) => {
+          sub = dispatcher.listen(
+            { sessionId: created.id, agentId: 'agent-overlay-new' },
+            { kind: 'stream', name: 'events' },
+            () => {},
+            (error) => {
+              watchError = error;
+              reject(error);
+            },
+            () => {
+              readyFired = true;
+              resolve();
+            },
+          );
+        });
+      } finally {
+        sub?.dispose();
+      }
+      expect(readyFired).toBe(true);
+      expect(watchError).toBeUndefined();
+
+      await expect(session.agent('truly-missing-agent').listModelSwitches()).rejects.toMatchObject({ code: 40404 });
+      expect(manager.get(created.id)).toBeUndefined();
+      expect(resumeSpy).not.toHaveBeenCalled();
+    } finally {
+      await klient.close();
+      await app.accessor.get(IThreadCommunicationService).shutdown();
+      await app.accessor.get(IThreadMailboxStore).close();
+      await app.accessor.get(IHomeRuntimeService).close();
+      await app.dispose();
+      await drainQueryStoreDisposals();
+      await rm(homeDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 25 });
+    }
   });
 });
 

@@ -1,6 +1,9 @@
 import { basename, sep } from 'node:path';
 
 import { FORKED_FROM_KEY, parseSessionExecutionPhase, parseSessionInterruptedWork, type AgentMeta, type SessionInterruptedWork } from '#/session/sessionMetadata/sessionMetadata';
+import {
+  AGENT_META_OVERLAY_INDEX_KEY,
+} from '#/session/sessionMetadata/agentMetaOverlay';
 import { readCachedColdSessionMeta } from '#/session/sessionMetadata/coldSessionMetaRead';
 import { workspaceRootKey } from '#/_base/utils/workdir-slug';
 import { ILogService } from '#/_base/log/log';
@@ -602,11 +605,21 @@ export async function sessionStateFingerprint(
       tolerantStat(() => readMeta(base, META_KEY), `${base}/${META_KEY}`, log),
       tolerantStat(() => readMeta(nestedScope, META_KEY), `${nestedScope}/${META_KEY}`, log),
     ]);
+    const overlayMeta =
+      directMeta !== undefined
+        ? await tolerantStat(
+            () => readMeta(base, AGENT_META_OVERLAY_INDEX_KEY),
+            `${base}/${AGENT_META_OVERLAY_INDEX_KEY}`,
+            log,
+          )
+        : undefined;
     return {
       directMtimeMs: directMeta?.mtimeMs ?? 0,
       directSize: directMeta?.size ?? 0,
       nestedMtimeMs: nestedMeta?.mtimeMs ?? 0,
       nestedSize: nestedMeta?.size ?? 0,
+      overlayMtimeMs: overlayMeta?.mtimeMs ?? 0,
+      overlaySize: overlayMeta?.size ?? 0,
     };
   }
   const [directMtimeMs, directSize, nestedMtimeMs, nestedSize] = await Promise.all([
@@ -615,11 +628,23 @@ export async function sessionStateFingerprint(
     tolerantStat(() => storage.mtime(nestedScope, META_KEY), `${nestedScope}/${META_KEY}`, log),
     tolerantStat(() => storage.size(nestedScope, META_KEY), `${nestedScope}/${META_KEY}`, log),
   ]);
+  let overlayMtimeMs = 0;
+  let overlaySize = 0;
+  if (directMtimeMs !== undefined || directSize !== undefined) {
+    const [mtime, size] = await Promise.all([
+      tolerantStat(() => storage.mtime(base, AGENT_META_OVERLAY_INDEX_KEY), `${base}/${AGENT_META_OVERLAY_INDEX_KEY}`, log),
+      tolerantStat(() => storage.size(base, AGENT_META_OVERLAY_INDEX_KEY), `${base}/${AGENT_META_OVERLAY_INDEX_KEY}`, log),
+    ]);
+    overlayMtimeMs = mtime ?? 0;
+    overlaySize = size ?? 0;
+  }
   return {
     directMtimeMs: directMtimeMs ?? 0,
     directSize: directSize ?? 0,
     nestedMtimeMs: nestedMtimeMs ?? 0,
     nestedSize: nestedSize ?? 0,
+    overlayMtimeMs,
+    overlaySize,
   };
 }
 
@@ -637,7 +662,7 @@ export async function sessionStateMaxMtime(
     sessionId,
     log,
   );
-  return Math.max(fingerprint.directMtimeMs, fingerprint.nestedMtimeMs);
+  return Math.max(fingerprint.directMtimeMs, fingerprint.nestedMtimeMs, fingerprint.overlayMtimeMs ?? 0);
 }
 
 export async function scanSessionsMaxMtime(

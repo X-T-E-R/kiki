@@ -1,3 +1,4 @@
+import { getHeapStatistics } from 'node:v8';
 import type { MessagePort } from 'node:worker_threads';
 import { workspacePathInventory, workspacePathEntry, workspacePathFilter, workspacePathFilterPacked } from '#/os/backends/node-local/workspacePathInventory';
 import { executeWorkspaceTrigram, type WorkspaceTrigramOperation } from '#/os/backends/node-local/workspaceTrigramStore';
@@ -64,6 +65,41 @@ export type CpuOperation =
   | { readonly type: 'workspace.paths'; readonly root: string; readonly limit: number }
   | WorkspaceTrigramOperation;
 
+const BUILTIN_CPU_OPERATION_TYPE_MAP: Readonly<Record<CpuOperation['type'], true>> = {
+  'image.decode': true,
+  'image.compress': true,
+  'image.crop': true,
+  'image.normalizeAvatar': true,
+  'image.dimensions': true,
+  'image.toPng': true,
+  'wire.context': true,
+  'wire.parseJournalSlice': true,
+  'wire.parseJournalStream': true,
+  'wire.threadTurnRecord': true,
+  'wire.goalScan': true,
+  'checkpoint.read': true,
+  'checkpoint.slim': true,
+  'storage.checkSqliteSuccessor': true,
+  'file.lineRange': true,
+  'file.tailRange': true,
+  'workspace.pathFilter': true,
+  'workspace.pathFilterPacked': true,
+  'workspace.path': true,
+  'workspace.paths': true,
+  'workspace.trigram.begin': true,
+  'workspace.trigram.update': true,
+  'workspace.trigram.finish': true,
+  'workspace.trigram.query': true,
+  'workspace.trigram.maintain': true,
+};
+
+/** Normalizes any CPU worker operation type to a formal built-in operation name or `'unknown'`. */
+export function normalizeCpuOperationType(value: unknown): CpuOperation['type'] | 'unknown' {
+  return typeof value === 'string' && Object.hasOwn(BUILTIN_CPU_OPERATION_TYPE_MAP, value)
+    ? (value as CpuOperation['type'])
+    : 'unknown';
+}
+
 const lineReader = new LocalLineReader();
 
 async function readCheckpointStatesFromFile(
@@ -74,7 +110,59 @@ async function readCheckpointStatesFromFile(
   return readCheckpointStatesFromPath(filePath, new Set(names), REPLAY_ABI_VERSION, signal);
 }
 
-export async function executeCpuOperation(operation: CpuOperation, signal?: AbortSignal): Promise<unknown> {
+/** Lightweight, privacy-safe per-operation execution telemetry captured inside the CPU worker. */
+export interface CpuOperationMetrics {
+  readonly type: CpuOperation['type'] | 'unknown';
+  readonly wallMs: number;
+  readonly cpuUserUs: number;
+  readonly cpuSystemUs: number;
+  readonly inputBytes: number;
+  readonly heapUsedBeforeBytes: number;
+  readonly heapUsedAfterBytes: number;
+  readonly heapDeltaBytes: number;
+  readonly outcome: 'ok' | 'cancelled' | 'error';
+}
+
+function readWorkerThreadCpuUsage(previous?: NodeJS.CpuUsage): NodeJS.CpuUsage {
+  const proc = process as NodeJS.Process & {
+    readonly threadCpuUsage?: (previousValue?: NodeJS.CpuUsage) => NodeJS.CpuUsage;
+  };
+  if (typeof proc.threadCpuUsage === 'function') {
+    return proc.threadCpuUsage(previous);
+  }
+  return process.cpuUsage(previous);
+}
+
+function estimateOperationBytes(operation: CpuOperation): number {
+  switch (operation.type) {
+    case 'image.decode':
+      return operation.bytes.byteLength;
+    case 'image.compress':
+    case 'image.crop':
+    case 'image.normalizeAvatar':
+    case 'image.dimensions':
+    case 'image.toPng':
+      return 'bytes' in operation && operation.bytes instanceof ArrayBuffer
+        ? operation.bytes.byteLength
+        : 'data' in operation && operation.data instanceof ArrayBuffer
+          ? operation.data.byteLength
+          : 0;
+    case 'workspace.pathFilterPacked':
+      return Buffer.byteLength(operation.pathsText, 'utf8');
+    case 'workspace.pathFilter': {
+      let bytes = 0;
+      for (const path of operation.paths) bytes += Buffer.byteLength(path, 'utf8');
+      return bytes;
+    }
+    case 'file.lineRange':
+    case 'file.tailRange':
+      return operation.options.fileSize ?? 0;
+    default:
+      return 0;
+  }
+}
+
+async function runCpuOperation(operation: CpuOperation, signal?: AbortSignal): Promise<unknown> {
   signal?.throwIfAborted();
   switch (operation.type) {
     case 'workspace.pathFilter': return workspacePathFilter(operation.root, operation.paths, signal);
@@ -145,5 +233,40 @@ export async function executeCpuOperation(operation: CpuOperation, signal?: Abor
       return lines;
     }
     default: throw new TypeError('Unknown CPU operation');
+  }
+}
+
+export async function executeCpuOperation(
+  operation: CpuOperation,
+  signal?: AbortSignal,
+  onMetrics?: (metrics: CpuOperationMetrics) => void,
+): Promise<unknown> {
+  if (onMetrics === undefined) return runCpuOperation(operation, signal);
+  const startedAt = performance.now();
+  const cpuBefore = readWorkerThreadCpuUsage();
+  const heapUsedBeforeBytes = getHeapStatistics().used_heap_size;
+  const inputBytes = estimateOperationBytes(operation);
+  let outcome: CpuOperationMetrics['outcome'] = 'ok';
+  try {
+    const result = await runCpuOperation(operation, signal);
+    if (signal?.aborted) outcome = 'cancelled';
+    return result;
+  } catch (error) {
+    outcome = signal?.aborted ? 'cancelled' : 'error';
+    throw error;
+  } finally {
+    const cpuDiff = readWorkerThreadCpuUsage(cpuBefore);
+    const heapUsedAfterBytes = getHeapStatistics().used_heap_size;
+    onMetrics({
+      type: normalizeCpuOperationType(operation.type),
+      wallMs: Math.max(0, performance.now() - startedAt),
+      cpuUserUs: cpuDiff.user,
+      cpuSystemUs: cpuDiff.system,
+      inputBytes,
+      heapUsedBeforeBytes,
+      heapUsedAfterBytes,
+      heapDeltaBytes: heapUsedAfterBytes - heapUsedBeforeBytes,
+      outcome,
+    });
   }
 }

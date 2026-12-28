@@ -3512,7 +3512,7 @@ describe('FileSessionIndex (read model)', () => {
     });
     try {
       await store.reconcileNow({ reuseFingerprints: true });
-      expect(reads).toEqual([3001, 3]);
+      expect(reads).toEqual([3001, 4]);
       expect((await store.get('s1499'))?.title).toBe('managed active turn');
       expect(await store.count({ workspaceIds: [workspaceId] })).toBe(1500);
       console.log('session-index-reconcile-retry', { sessions: 1500, fingerprintReads: reads });
@@ -3557,7 +3557,7 @@ describe('FileSessionIndex (read model)', () => {
     try {
       storage.stats = 0;
       await store.reconcileNow({ reuseFingerprints: true });
-      expect(storage.stats).toBe(3);
+      expect(storage.stats).toBe(4);
       expect((await store.get('a'))?.title).toBe('later');
     } finally {
       date.mockRestore();
@@ -3738,7 +3738,7 @@ describe('FileSessionIndex (read model)', () => {
     await vi.waitFor(async () => {
       expect((await store.get('a'))?.title).toBe('after');
     }, { timeout: 5000 });
-    expect(storage.stats).toBe(3);
+    expect(storage.stats).toBe(4);
 
     await fsp.rm(join(sessionsDir, workspaceId, 'b'), { recursive: true, force: true });
     sourceChanges.fire({
@@ -4876,7 +4876,7 @@ describe('FileSessionIndex (read model)', () => {
     await seedSession('a', { title: 'a-external', createdAt: 1, updatedAt: 11 });
     storage.stats = 0;
     await store.reconcileNow({ reuseFingerprints: true });
-    expect(storage.stats).toBe(3);
+    expect(storage.stats).toBe(4);
     expect((await store.get('a'))?.title).toBe('a-external');
 
     let gateCommit = false;
@@ -5092,7 +5092,7 @@ describe('FileSessionIndex (read model)', () => {
       const elapsedMs = performance.now() - startedAt;
       expect(fingerprints).toHaveLength(10_000);
       expect(maxInFlight).toBeLessThanOrEqual(16);
-      expect(statMetaCalls).toBe(20_000);
+      expect(statMetaCalls).toBe(30_000);
       expect(mtimeCalls).toBe(0);
       expect(sizeCalls).toBe(0);
       expect(immediateTicks).toBeGreaterThanOrEqual(8);

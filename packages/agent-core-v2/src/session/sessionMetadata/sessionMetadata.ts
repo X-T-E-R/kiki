@@ -318,6 +318,17 @@ export interface ISessionMetadata {
   peekAgent?(agentId: string): AgentMeta | undefined;
   readAgentWithOutcome?(agentId: string): Promise<AgentMeta | undefined>;
   readHydrated?(): Promise<SessionMeta>;
+  /** Monotonic counter incremented whenever `agents` changes, paired with `getChangedAgentIdsSince`. */
+  agentsRevision?(): number;
+  /** Returns the set of agent IDs mutated since `sinceRevision`, or `undefined` if a full rescan is required. */
+  getChangedAgentIdsSince?(sinceRevision: number): readonly string[] | undefined;
+  /** Atomically writes an externalized dispatch-resume request document before publishing its metadata reference. */
+  writeDispatchResumePayload?(
+    agentId: string,
+    operationId: string,
+    fingerprint: string,
+    request: import('#/session/subagent/subagent').AgentRunRequest,
+  ): Promise<{ readonly payloadRef: string; readonly payloadSha256: string }>;
   getAgentExecutor(agentId: string): Promise<string | undefined>;
   usage(): SessionUsageSummary | undefined;
   recordUsage(model: string, usage: TokenUsage, usageKnown?: boolean): void;

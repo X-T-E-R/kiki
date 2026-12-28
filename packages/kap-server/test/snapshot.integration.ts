@@ -416,7 +416,7 @@ describe('server-v2 snapshot route enrichment', () => {
       }),
     ]);
     expect(getSnapshotState).toHaveBeenLastCalledWith(sessionId, expect.objectContaining({ captureMessages: false, capture: expect.any(Function) }));
-    expect(getMaterializedTranscriptToolCallCounts).toHaveBeenCalledWith(sessionId, ['agent-1']);
+    expect(getMaterializedTranscriptToolCallCounts).toHaveBeenCalledWith(sessionId);
     expect(getTranscriptToolCallCounts).not.toHaveBeenCalled();
     expect(loadParts).not.toHaveBeenCalled();
 
@@ -2109,14 +2109,14 @@ describe('server-v2 session operation lease', () => {
     const approvalId = session.accessor.get(ISessionApprovalService).enqueue({
       toolCallId: 'tc-lease', toolName: 'Bash', action: 'run', display: { kind: 'command', command: 'pwd' },
     }).id;
-    const resume = manager.resume.bind(manager);
+    const acquire = manager.acquire!.bind(manager);
     const gate = deferred();
     const reached = deferred();
-    vi.spyOn(manager, 'resume').mockImplementation(async (id, options) => {
-      const handle = await resume(id, options);
+    vi.spyOn(manager, 'acquire').mockImplementation(async (id, reason, options, signal) => {
+      const lease = await acquire(id, reason, options, signal);
       reached.resolve();
       await gate.promise;
-      return handle;
+      return lease;
     });
     const response = fetch(`${base}/api/sessions/${sessionId}/approvals/${approvalId}`, {
       method: 'POST',
@@ -2210,13 +2210,22 @@ describe('server-v2 session operation lease', () => {
       await Promise.race([pausedIndex.reached, response.then(() => { throw new Error('list finished before index read'); })]);
       expect(await manager.resume(sessionId)).toBeDefined();
       const questionId = enqueueInteraction(sessionId, 'questions');
-      const originalResume = manager.resume.bind(manager);
-      vi.spyOn(manager, 'resume').mockImplementation(async (id, options) => {
+      const leases = { acquires: [] as string[], disposals: [] as string[] };
+      const originalAcquire = manager.acquire!.bind(manager);
+      vi.spyOn(manager, 'acquire').mockImplementation(async (id, reason, options, signal) => {
+        leases.acquires.push(`${id}:${reason}`);
+        const lease = await originalAcquire(id, reason, options, signal);
         acquireEntered.resolve();
         await acquireGate.promise;
-        return originalResume(id, options);
+        if (lease === undefined) return undefined;
+        return {
+          handle: lease.handle,
+          dispose: async () => {
+            leases.disposals.push(id);
+            await lease.dispose();
+          },
+        };
       });
-      const leases = spyLeases(manager);
       pausedIndex.release();
       await Promise.race([acquireEntered.promise, response.then(() => { throw new Error('list finished before lease acquire'); })]);
       expect(manager.residencyReport!().pinnedSessions).toBe(1);
@@ -2578,7 +2587,9 @@ describe('cold session snapshot', () => {
     const page = await pageResponse.json() as { code: number; data: { items: unknown[]; has_more: boolean; next_offset: number } };
     expect(page.code).toBe(0);
     expect(page.data).toMatchObject({ items: [expect.any(Object)], has_more: true, next_offset: 1 });
-    expect(reads.mock.calls.filter(([, key]) => key.endsWith('.json') && key !== 'state.json')).toHaveLength(1);
+    expect(reads.mock.calls.filter(([, key]) => key.endsWith('.json') && key !== 'state.json')).toHaveLength(
+      taskId < otherId ? 0 : 1,
+    );
     expect(spies.acquire).not.toHaveBeenCalled();
     expect(spies.resume).not.toHaveBeenCalled();
     expect(getLiveSessionById(server!.core.accessor, sessionId)).toBeUndefined();
