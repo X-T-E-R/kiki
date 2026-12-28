@@ -232,6 +232,7 @@ function VirtualizedTableBody({
   lastScrollTopRef,
   userScrollIntentUntilRef,
   pointerDownOnScrollRef,
+  cancelFollowScrollRef,
 }: {
   readonly table: StreamingTableState;
   readonly scrollContainer: HTMLDivElement | null;
@@ -242,17 +243,21 @@ function VirtualizedTableBody({
   readonly lastScrollTopRef?: { current: number };
   readonly userScrollIntentUntilRef?: { current: number };
   readonly pointerDownOnScrollRef?: { current: boolean };
+  readonly cancelFollowScrollRef?: { current: (() => void) | null };
 }) {
   const theadRowRef = useRef<HTMLTableRowElement>(null);
   const colCount = table.headers.length;
   const rowCount = table.rows.length;
   const colMinWidthsRef = useRef<number[]>([]);
   const [colMinWidths, setColMinWidths] = useState<readonly number[]>([]);
-  const scrollTailRafRef = useRef<number | null>(null);
   const modeAlignRafRef = useRef<number | null>(null);
+  const scrollTailRafRef = useRef<number | null>(null);
   const prevRowCountRef = useRef(rowCount);
   const prevTotalSizeRef = useRef(0);
   const wasLiveTailRef = useRef(isLiveTail);
+  const isLiveTailRef = useRef(isLiveTail);
+  isLiveTailRef.current = isLiveTail;
+  const settlingTailRef = useRef(false);
   const prevModeRef = useRef<TableViewMode>(mode);
   const modeRef = useRef<TableViewMode>(mode);
   modeRef.current = mode;
@@ -260,6 +265,7 @@ function VirtualizedTableBody({
   const aligningModeRef = useRef(false);
   const tableRef = useRef(table);
   tableRef.current = table;
+  const suppressTailSizeAdjust = useCallback(() => false, []);
 
   if (colMinWidthsRef.current.length !== colCount) {
     colMinWidthsRef.current = Array.from({ length: colCount }, () => 0);
@@ -289,13 +295,42 @@ function VirtualizedTableBody({
       const index = instance.indexFromElement(element);
       return instance.options.estimateSize(Math.max(index, 0));
     },
+    onChange: (instance) => {
+      if (
+        settlingTailRef.current &&
+        scrollTailRafRef.current === null &&
+        !isLiveTailRef.current &&
+        !instance.isScrolling &&
+        instance.isAtEnd(1)
+      ) {
+        settlingTailRef.current = false;
+        instance.shouldAdjustScrollPositionOnItemSizeChange = undefined;
+      }
+    },
   });
+
+  virtualizer.shouldAdjustScrollPositionOnItemSizeChange =
+    followingTailRef?.current === true && (isLiveTail || settlingTailRef.current)
+      ? suppressTailSizeAdjust
+      : undefined;
 
   // Track the top-most visible row index continuously before any mode switch, and
   // record explicit user scroll gestures (wheel/touch/pointer/keyboard) so TanStack's
   // programmatic `measureElement` scrollTop corrections never pause live tail-following.
   useEffect(() => {
     if (scrollContainer === null) return;
+    const cancelTailFollowCommand = () => {
+      if (scrollTailRafRef.current !== null) {
+        cancelAnimationFrame(scrollTailRafRef.current);
+        scrollTailRafRef.current = null;
+      }
+      settlingTailRef.current = false;
+      virtualizer.shouldAdjustScrollPositionOnItemSizeChange = undefined;
+      virtualizer.cancelScroll();
+    };
+    if (cancelFollowScrollRef !== undefined) {
+      cancelFollowScrollRef.current = cancelTailFollowCommand;
+    }
     const captureTopRow = () => {
       if (aligningModeRef.current) return;
       const stickyHeight =
@@ -328,9 +363,15 @@ function VirtualizedTableBody({
           modeAlignRafRef.current = null;
         }
       }
-      if (event.deltaY < 0) markUserIntent();
+      if (event.deltaY < 0) {
+        cancelTailFollowCommand();
+        markUserIntent();
+      } else if (event.deltaY > 0 && userScrollIntentUntilRef !== undefined) {
+        userScrollIntentUntilRef.current = 0;
+      }
     };
     const onTouch = () => {
+      cancelTailFollowCommand();
       markUserIntent(800);
     };
     const onPointerDown = () => {
@@ -347,6 +388,7 @@ function VirtualizedTableBody({
         event.key === 'Home' ||
         (event.key === ' ' && event.shiftKey)
       ) {
+        cancelTailFollowCommand();
         markUserIntent();
       }
     };
@@ -361,6 +403,9 @@ function VirtualizedTableBody({
     window.addEventListener('pointerup', onPointerRelease, { passive: true });
     window.addEventListener('pointercancel', onPointerRelease, { passive: true });
     return () => {
+      if (cancelFollowScrollRef !== undefined) {
+        cancelFollowScrollRef.current = null;
+      }
       scrollContainer.removeEventListener('scroll', captureTopRow);
       scrollContainer.removeEventListener('wheel', onWheel);
       scrollContainer.removeEventListener('touchstart', onTouch);
@@ -371,26 +416,18 @@ function VirtualizedTableBody({
       window.removeEventListener('pointercancel', onPointerRelease);
       if (pointerDownOnScrollRef !== undefined) pointerDownOnScrollRef.current = false;
     };
-  }, [scrollContainer, userScrollIntentUntilRef, pointerDownOnScrollRef]);
+  }, [scrollContainer, virtualizer, userScrollIntentUntilRef, pointerDownOnScrollRef, cancelFollowScrollRef]);
 
   // Invalidate cached row measurements and preserve the pre-switch reading row when toggling Table <-> Cards.
   useLayoutEffect(() => {
-    if (prevModeRef.current === mode) {
-      if (!aligningModeRef.current && scrollContainer !== null) {
-        const stickyHeight = mode === 'table' ? (theadRowRef.current?.getBoundingClientRect().height ?? 0) : 0;
-        const visibleIndex = readTopVisibleRowIndex(scrollContainer, stickyHeight);
-        if (visibleIndex !== null) {
-          topVisibleRowIndexRef.current = visibleIndex;
-        }
-      }
-      return;
-    }
+    if (prevModeRef.current === mode) return;
     prevModeRef.current = mode;
     if (modeAlignRafRef.current !== null) {
       cancelAnimationFrame(modeAlignRafRef.current);
       modeAlignRafRef.current = null;
     }
-    const anchorIndex = Math.min(Math.max(0, topVisibleRowIndexRef.current), Math.max(0, rowCount - 1));
+    const currentRowCount = tableRef.current.rows.length;
+    const anchorIndex = Math.min(Math.max(0, topVisibleRowIndexRef.current), Math.max(0, currentRowCount - 1));
     virtualizer.measure();
     if (scrollContainer === null || anchorIndex <= 0) {
       aligningModeRef.current = false;
@@ -430,7 +467,7 @@ function VirtualizedTableBody({
       }
     };
     modeAlignRafRef.current = requestAnimationFrame(settleAnchor);
-  }, [mode, rowCount, scrollContainer, virtualizer, lastScrollTopRef]);
+  }, [mode, scrollContainer, virtualizer, lastScrollTopRef]);
 
   // Latch monotonically non-shrinking column min-widths after initial layout so
   // scrolling through virtualized rows avoids column-width jitter.
@@ -458,30 +495,60 @@ function VirtualizedTableBody({
   const virtualItems = virtualizer.getVirtualItems();
   const totalSize = virtualizer.getTotalSize();
 
-  // Auto-follow the latest rows while streaming (and on the final settling batch)
-  // when the user has not explicitly scrolled upward.
-  useEffect(() => {
-    const grew = rowCount > prevRowCountRef.current || totalSize > prevTotalSizeRef.current;
-    const activeOrSettlingTail = isLiveTail || wasLiveTailRef.current;
+  // Auto-follow the latest rows via TanStack's managed `scrollToEnd()` command while
+  // streaming (and through final row measurement settling) unless the user scrolled up.
+  useLayoutEffect(() => {
+    if (scrollContainer === null) return;
+    const rowCountChanged = rowCount !== prevRowCountRef.current;
+    const totalSizeChanged = totalSize !== prevTotalSizeRef.current;
+    const liveTailSettled = wasLiveTailRef.current && !isLiveTail;
+    const activeOrSettlingTail = isLiveTail || wasLiveTailRef.current || settlingTailRef.current;
     prevRowCountRef.current = rowCount;
     prevTotalSizeRef.current = totalSize;
     wasLiveTailRef.current = isLiveTail;
-    if (!grew || !activeOrSettlingTail || scrollContainer === null || followingTailRef?.current !== true) return;
+
+    if (!activeOrSettlingTail || followingTailRef?.current !== true || rowCount === 0) {
+      if (!isLiveTail && settlingTailRef.current) {
+        if (scrollTailRafRef.current !== null) {
+          cancelAnimationFrame(scrollTailRafRef.current);
+          scrollTailRafRef.current = null;
+        }
+        settlingTailRef.current = false;
+        virtualizer.shouldAdjustScrollPositionOnItemSizeChange = undefined;
+      }
+      return;
+    }
+    if (!rowCountChanged && !totalSizeChanged && !liveTailSettled) return;
+
+    if (liveTailSettled) {
+      settlingTailRef.current = true;
+    }
+    virtualizer.shouldAdjustScrollPositionOnItemSizeChange = suppressTailSizeAdjust;
     if (scrollTailRafRef.current !== null) return;
     scrollTailRafRef.current = requestAnimationFrame(() => {
       scrollTailRafRef.current = null;
-      if (followingTailRef.current) {
-        scrollContainer.scrollTop = scrollContainer.scrollHeight;
-        if (lastScrollTopRef !== undefined) {
-          lastScrollTopRef.current = scrollContainer.scrollTop;
-        }
+      if (!followingTailRef.current) return;
+      if (!isLiveTailRef.current && !settlingTailRef.current) return;
+      virtualizer.shouldAdjustScrollPositionOnItemSizeChange = suppressTailSizeAdjust;
+      virtualizer.scrollToEnd();
+      if (lastScrollTopRef !== undefined) {
+        lastScrollTopRef.current = scrollContainer.scrollTop;
       }
     });
-  }, [rowCount, totalSize, isLiveTail, scrollContainer, followingTailRef, lastScrollTopRef]);
+  }, [
+    rowCount,
+    totalSize,
+    isLiveTail,
+    scrollContainer,
+    virtualizer,
+    followingTailRef,
+    lastScrollTopRef,
+    suppressTailSizeAdjust,
+  ]);
 
   useEffect(() => () => {
-    if (scrollTailRafRef.current !== null) cancelAnimationFrame(scrollTailRafRef.current);
     if (modeAlignRafRef.current !== null) cancelAnimationFrame(modeAlignRafRef.current);
+    if (scrollTailRafRef.current !== null) cancelAnimationFrame(scrollTailRafRef.current);
   }, []);
 
   // Wire Ctrl+F find-in-transcript reveal and full-table match counting across multiple tables.
@@ -628,6 +695,7 @@ export const VirtualizedMarkdownTable = memo(function VirtualizedMarkdownTable({
   const lastScrollTopRef = useRef(0);
   const userScrollIntentUntilRef = useRef(0);
   const pointerDownOnScrollRef = useRef(false);
+  const cancelFollowScrollRef = useRef<(() => void) | null>(null);
 
   const inlineRenderers = useMemo<Components>(() => ({
     ...renderers,
@@ -665,8 +733,10 @@ export const VirtualizedMarkdownTable = memo(function VirtualizedMarkdownTable({
       pointerDownOnScrollRef.current || performance.now() <= userScrollIntentUntilRef.current;
     if (hasUserScrollIntent && scrolledUp && distanceFromBottom > TAIL_FOLLOW_RELEASE_PX) {
       followingTailRef.current = false;
+      cancelFollowScrollRef.current?.();
     } else if (distanceFromBottom <= TAIL_FOLLOW_REENGAGE_PX) {
       followingTailRef.current = true;
+      userScrollIntentUntilRef.current = 0;
     }
   }, []);
 
@@ -682,6 +752,7 @@ export const VirtualizedMarkdownTable = memo(function VirtualizedMarkdownTable({
         lastScrollTopRef={lastScrollTopRef}
         userScrollIntentUntilRef={userScrollIntentUntilRef}
         pointerDownOnScrollRef={pointerDownOnScrollRef}
+        cancelFollowScrollRef={cancelFollowScrollRef}
       />
     ),
     [table, isLiveTail, cellCtx],
