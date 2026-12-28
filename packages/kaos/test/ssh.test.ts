@@ -2218,23 +2218,70 @@ describe.skipIf(!HAS_POSIX_SH)('POSIX SSH process-tree wrapper & killer (real sh
       siblingToken,
     );
 
-    const env = { ...process.env, TMPDIR: tempDir };
-    const target = spawn('sh', ['-c', targetWrapped], { env });
-    const sibling = spawn('sh', ['-c', siblingWrapped], { env });
-    target.stdin.end();
-    sibling.stdout.setEncoding('utf8');
-    let siblingStdout = '';
-    sibling.stdout.on('data', (chunk: string) => {
-      siblingStdout += chunk;
-    });
-    const siblingExit = new Promise<number | null>((resolve) => sibling.once('close', resolve));
+    const readPidFile = (path: string): number => {
+      try {
+        const parsed = Number(readFileSync(path, 'utf8').trim());
+        return Number.isSafeInteger(parsed) && parsed > 1 ? parsed : -1;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return -1;
+        throw error;
+      }
+    };
+    const readTrackingEntries = (token: string): { pids: number[]; pgids: number[] } => {
+      const pidPath = join(tempDir, `.kiki-ssh-${token}`, 'pid');
+      let raw: string;
+      try {
+        raw = readFileSync(pidPath, 'utf8');
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { pids: [], pgids: [] };
+        throw error;
+      }
+      const pids: number[] = [];
+      const pgids: number[] = [];
+      for (const line of raw.split(/\r?\n/)) {
+        const match = /^([wg]):(\d+)$/.exec(line.trim());
+        if (!match) continue;
+        const id = Number(match[2]);
+        if (!Number.isSafeInteger(id) || id <= 1) continue;
+        if (match[1] === 'g') pgids.push(id);
+        else pids.push(id);
+      }
+      return { pids, pgids };
+    };
+    const waitCloseBounded = (
+      proc: ReturnType<typeof spawn> | undefined,
+      exitPromise: Promise<number | null> | undefined,
+    ): Promise<void> => {
+      if (!proc || !exitPromise || proc.exitCode !== null) return Promise.resolve();
+      return Promise.race([
+        exitPromise.then(() => undefined),
+        new Promise<void>((resolve) => setTimeout(resolve, 2_000)),
+      ]);
+    };
 
+    const env = { ...process.env, TMPDIR: tempDir };
+    let target: ReturnType<typeof spawn> | undefined;
+    let sibling: ReturnType<typeof spawn> | undefined;
+    let targetExit: Promise<number | null> | undefined;
+    let siblingExit: Promise<number | null> | undefined;
+    let siblingStdout = '';
     let childPid = -1;
     let grandchildPid = -1;
     let sleepPid = -1;
     let siblingPid = -1;
     let targetTreeKilled = false;
     try {
+      target = spawn('sh', ['-c', targetWrapped], { env });
+      targetExit = new Promise<number | null>((resolve) => target!.once('close', resolve));
+      target.stdin?.end();
+
+      sibling = spawn('sh', ['-c', siblingWrapped], { env });
+      siblingExit = new Promise<number | null>((resolve) => sibling!.once('close', resolve));
+      sibling.stdout?.setEncoding('utf8');
+      sibling.stdout?.on('data', (chunk: string) => {
+        siblingStdout += chunk;
+      });
+
       await vi.waitFor(() => {
         expect(existsSync(childPidFile)).toBe(true);
         expect(existsSync(grandchildPidFile)).toBe(true);
@@ -2242,9 +2289,9 @@ describe.skipIf(!HAS_POSIX_SH)('POSIX SSH process-tree wrapper & killer (real sh
         expect(siblingStdout).toMatch(/^sibling-ready:\d+\r?\n/m);
       }, { timeout: 10_000, interval: 50 });
 
-      childPid = Number(readFileSync(childPidFile, 'utf8').trim());
-      grandchildPid = Number(readFileSync(grandchildPidFile, 'utf8').trim());
-      sleepPid = Number(readFileSync(sleepPidFile, 'utf8').trim());
+      childPid = readPidFile(childPidFile);
+      grandchildPid = readPidFile(grandchildPidFile);
+      sleepPid = readPidFile(sleepPidFile);
       siblingPid = Number(/^sibling-ready:(\d+)/m.exec(siblingStdout)?.[1]);
       expect(isPosixPidAlive(childPid)).toBe(true);
       expect(isPosixPidAlive(grandchildPid)).toBe(true);
@@ -2298,24 +2345,55 @@ describe.skipIf(!HAS_POSIX_SH)('POSIX SSH process-tree wrapper & killer (real sh
 
       expect(sibling.exitCode).toBeNull();
       expect(isPosixPidAlive(siblingPid)).toBe(true);
-      sibling.stdin.write('post-kill-probe\n');
-      sibling.stdin.end();
+      sibling.stdin?.write('post-kill-probe\n');
+      sibling.stdin?.end();
 
       expect(await siblingExit).toBe(0);
       expect(siblingStdout).toMatch(/^sibling-alive:post-kill-probe\r?\n/m);
     } finally {
-      if (!sibling.stdin.destroyed && !sibling.stdin.writableEnded) {
+      if (sibling?.stdin && !sibling.stdin.destroyed && !sibling.stdin.writableEnded) {
         sibling.stdin.end();
       }
-      const leftoverPids = [
-        ...(targetTreeKilled ? [] : [sleepPid, grandchildPid, childPid]),
-        ...(sibling.exitCode === null ? [siblingPid] : []),
-      ].filter((pid) => pid > 0 && isPosixPidAlive(pid));
-      if (leftoverPids.length > 0) {
-        spawnSync('sh', ['-c', `kill -KILL ${leftoverPids.join(' ')} 2>/dev/null || true`], { stdio: 'ignore' });
+      const killTargets = new Set<string>();
+      if (!targetTreeKilled) {
+        const trackedTarget = readTrackingEntries(targetToken);
+        const recordedTargetPids = [
+          sleepPid,
+          grandchildPid,
+          childPid,
+          readPidFile(sleepPidFile),
+          readPidFile(grandchildPidFile),
+          readPidFile(childPidFile),
+          ...trackedTarget.pids,
+        ].filter((pid) => pid > 1);
+        if (trackedTarget.pids.length > 0 || trackedTarget.pgids.length > 0 || recordedTargetPids.length > 0) {
+          spawnSync('sh', ['-c', buildPosixKillCommand(targetToken, 'KILL', { descendants: recordedTargetPids })], {
+            env,
+            stdio: 'ignore',
+          });
+        }
+        for (const pgid of trackedTarget.pgids) killTargets.add(`-${String(pgid)}`);
+        for (const pid of recordedTargetPids) {
+          if (isPosixPidAlive(pid)) killTargets.add(String(pid));
+        }
       }
-      if (target.exitCode === null) target.kill('SIGKILL');
-      if (sibling.exitCode === null) sibling.kill('SIGKILL');
+      if (sibling && sibling.exitCode === null) {
+        const parsedSiblingPid = siblingPid > 1 ? siblingPid : Number(/^sibling-ready:(\d+)/m.exec(siblingStdout)?.[1] ?? -1);
+        const trackedSibling = readTrackingEntries(siblingToken);
+        for (const pgid of trackedSibling.pgids) killTargets.add(`-${String(pgid)}`);
+        for (const pid of [parsedSiblingPid, ...trackedSibling.pids]) {
+          if (pid > 1 && isPosixPidAlive(pid)) killTargets.add(String(pid));
+        }
+      }
+      if (killTargets.size > 0) {
+        spawnSync('sh', ['-c', `kill -KILL ${[...killTargets].join(' ')} 2>/dev/null || true`], { stdio: 'ignore' });
+      }
+      if (target && target.exitCode === null) target.kill('SIGKILL');
+      if (sibling && sibling.exitCode === null) sibling.kill('SIGKILL');
+      await Promise.all([
+        waitCloseBounded(target, targetExit),
+        waitCloseBounded(sibling, siblingExit),
+      ]);
     }
   }, 30_000);
 });
