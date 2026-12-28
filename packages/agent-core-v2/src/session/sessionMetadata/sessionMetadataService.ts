@@ -22,6 +22,7 @@ import {
   AGENT_META_OVERLAY_INDEX_KEY,
   AGENT_META_OVERLAY_THRESHOLD,
   agentMetaOverlayRowKey,
+  canHaveAgentMetaOverlay,
   mergeAgentMetaOverlay,
   type AgentMetaOverlayEntry,
   type AgentMetaOverlayIndex,
@@ -153,6 +154,7 @@ export class SessionMetadata extends Service implements ISessionMetadata {
   private readonly resumes: DispatchResumeDocuments;
   private overlayIndex: AgentMetaOverlayIndex | undefined;
   private overlayRevision = 0;
+  private baseSupportsOverlay = false;
   private agentsRev = 0;
   private readonly agentChangeLog: Array<{ readonly rev: number; readonly ids: readonly string[] }> = [];
 
@@ -188,6 +190,7 @@ export class SessionMetadata extends Service implements ISessionMetadata {
       ? encodedBase
       : { ...encodedBase, agentOverlayCompactedRevision: compactedRevision };
     await this.store.set(this.scope, META_KEY, encoded, { cooperative: true });
+    this.baseSupportsOverlay = canHaveAgentMetaOverlay(encoded);
     const previousIndex = this.overlayIndex;
     this.overlayIndex = undefined;
     const residentAgents = projected.resident.agents ?? resumeProjected.meta.agents;
@@ -214,7 +217,7 @@ export class SessionMetadata extends Service implements ISessionMetadata {
     nextUpdatedAt: number,
   ): Promise<{ readonly residentAgents: Record<string, AgentMeta>; readonly reclaimedRefs: readonly string[]; readonly deletedRowKeys: readonly string[] }> {
     const residentAgents: Record<string, AgentMeta> = { ...agents };
-    const nextRevision = this.overlayRevision + 1;
+    const nextRevision = ++this.overlayRevision;
     const prevEntries = this.overlayIndex?.entries ?? {};
     const nextEntries: Record<string, AgentMetaOverlayEntry> = { ...prevEntries };
     const rowsToWrite: Array<{ readonly key: string; readonly doc: AgentMetaOverlayRowDocument }> = [];
@@ -269,7 +272,6 @@ export class SessionMetadata extends Service implements ISessionMetadata {
       };
       await this.store.set(this.scope, AGENT_META_OVERLAY_INDEX_KEY, nextIndex, { cooperative: true });
       this.overlayIndex = nextIndex;
-      this.overlayRevision = nextRevision;
     } catch (error) {
       if (writtenKeys.length > 0) {
         void this.deleteOverlayRowKeys(writtenKeys);
@@ -838,6 +840,7 @@ export class SessionMetadata extends Service implements ISessionMetadata {
           }
         }
         const useOverlay =
+          this.baseSupportsOverlay &&
           (previousAgentsCount >= AGENT_META_OVERLAY_THRESHOLD || this.overlayIndex !== undefined) &&
           nextDirtyCount <= AGENT_META_OVERLAY_COMPACT_LIMIT;
         if (useOverlay) {
@@ -954,6 +957,7 @@ export class SessionMetadata extends Service implements ISessionMetadata {
   private async load(): Promise<void> {
     const existing = await this.store.get<SessionMeta>(this.scope, META_KEY);
     if (existing !== undefined) {
+      this.baseSupportsOverlay = canHaveAgentMetaOverlay(existing as BaseSessionMetaWithOverlay);
       const merged = await mergeAgentMetaOverlay(this.store, this.scope, existing, this.storage?.current);
       this.overlayIndex = merged.index;
       this.overlayRevision = merged.revision;

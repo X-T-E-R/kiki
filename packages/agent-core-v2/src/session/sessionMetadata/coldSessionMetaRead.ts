@@ -3,7 +3,6 @@ import type { IAtomicDocumentStore } from '#/persistence/interface/atomicDocumen
 import type { IFileSystemStorageService } from '#/persistence/interface/storage';
 import {
   AGENT_META_OVERLAY_INDEX_KEY,
-  AGENT_META_OVERLAY_MIN_BASE_BYTES,
   canHaveAgentMetaOverlay,
   mergeAgentMetaOverlay,
 } from './agentMetaOverlay';
@@ -95,9 +94,7 @@ export async function readCachedColdSessionMeta(
     if (raw === undefined) return undefined;
     return (await mergeAgentMetaOverlay(docs, scope, raw, storage)).meta;
   }
-  const overlayInfo = info.size >= AGENT_META_OVERLAY_MIN_BASE_BYTES
-    ? await storage.stat(scope, AGENT_META_OVERLAY_INDEX_KEY)
-    : undefined;
+  const overlayInfo = await storage.stat(scope, AGENT_META_OVERLAY_INDEX_KEY);
   const cache = cacheFor(storage);
   const baseRevision = fingerprint(info);
   const revision = combinedFingerprint(info, overlayInfo);
@@ -125,7 +122,7 @@ export async function readCachedColdSessionMeta(
     const totalBytes = info.size + (overlayInfo?.size ?? 0) + merged.overlayRowBytes;
     if (totalBytes > budgets.maxEntryBytes) return meta;
     const after = await storage.stat!(scope, META_KEY);
-    const afterOverlay = after !== undefined && after.size >= AGENT_META_OVERLAY_MIN_BASE_BYTES
+    const afterOverlay = after !== undefined
       ? await storage.stat!(scope, AGENT_META_OVERLAY_INDEX_KEY)
       : undefined;
     if (after === undefined || combinedFingerprint(after, afterOverlay) !== revision) return meta;

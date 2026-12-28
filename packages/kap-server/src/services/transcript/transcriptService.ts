@@ -3395,6 +3395,7 @@ export class TranscriptService {
       }
     } catch (error) {
       if (signal?.aborted === true || (error instanceof Error && (error.name === 'AbortError' || (error as { code?: unknown }).code === 'ABORT_ERR'))) throw error;
+      if (isError2(error) && error.code === ErrorCodes.STORAGE_DECODE_FAILED) throw error;
       return [];
     }
     signal?.throwIfAborted();
@@ -6374,14 +6375,22 @@ export class TranscriptService {
     if (docs !== undefined) {
       const storage = this.optionalCoreService<IFileSystemStorageService>(IFileSystemStorageService);
       if (storage !== undefined) {
-        const cached = await readCachedColdSessionMeta(storage, docs, sessionScope).catch(() => undefined);
-        if (cached !== undefined) return cached;
+        try {
+          const cached = await readCachedColdSessionMeta(storage, docs, sessionScope);
+          if (cached !== undefined) return cached;
+        } catch (error) {
+          if (isError2(error) && error.code === ErrorCodes.STORAGE_DECODE_FAILED) throw error;
+        }
       } else {
         const direct = await docs.get<SessionMeta>(sessionScope, STATE_FILE).catch(() => undefined);
         if (direct !== undefined) {
-          const merged = await mergeAgentMetaOverlay(docs, sessionScope, direct).catch(() => undefined);
-          if (merged !== undefined) return merged.meta;
-          return direct;
+          try {
+            const merged = await mergeAgentMetaOverlay(docs, sessionScope, direct);
+            return merged.meta;
+          } catch (error) {
+            if (isError2(error) && error.code === ErrorCodes.STORAGE_DECODE_FAILED) throw error;
+            return direct;
+          }
         }
       }
       return docs.get<SessionMeta>(`${sessionScope}/session-meta`, STATE_FILE).catch(() => undefined);
@@ -6393,10 +6402,16 @@ export class TranscriptService {
       try {
         const parsed = JSON.parse(raw) as SessionMeta;
         if (index === 0) {
-          return await this.mergeColdOverlayFromFs(sessionDir, sessionScope, parsed, signal).catch(() => parsed);
+          try {
+            return await this.mergeColdOverlayFromFs(sessionDir, sessionScope, parsed, signal);
+          } catch (error) {
+            if (isError2(error) && error.code === ErrorCodes.STORAGE_DECODE_FAILED) throw error;
+            return parsed;
+          }
         }
         return parsed;
-      } catch {
+      } catch (error) {
+        if (isError2(error) && error.code === ErrorCodes.STORAGE_DECODE_FAILED) throw error;
         continue;
       }
     }

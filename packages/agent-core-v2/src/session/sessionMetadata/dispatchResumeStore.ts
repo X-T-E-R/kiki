@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 
+import { Error2, ErrorCodes } from '#/errors';
 import type { IAtomicDocumentStore } from '#/persistence/interface/atomicDocumentStore';
 import type { AgentRunRequest } from '#/session/subagent/subagent';
 import type { AgentMeta, SessionMeta } from './sessionMetadata';
@@ -226,7 +227,7 @@ export class DispatchResumeDocuments {
   constructor(
     private readonly store: IAtomicDocumentStore,
     private readonly scope: string,
-    private readonly onFailure?: (agentId: string, operationId: string, error: unknown, operation: 'read' | 'write' | 'delete') => void,
+    private readonly onFailure?: (agentId: string, operationId: string, error: unknown, operation: 'write' | 'delete') => void,
   ) {}
 
   async writePayload(
@@ -251,28 +252,6 @@ export class DispatchResumeDocuments {
     await this.store.set(this.scope, payloadRef, document, { cooperative: true });
     this.writtenDigests.set(payloadRef, cacheToken);
     return { payloadRef, payloadSha256 };
-  }
-
-  async readPayload(
-    payloadRef: string,
-    operationId: string,
-    fingerprint: string,
-    expectedSha256?: string,
-  ): Promise<AgentRunRequest | undefined> {
-    if (!isValidDispatchResumeRef(payloadRef)) return undefined;
-    try {
-      return await readDispatchResumePayloadDocument(
-        this.store,
-        this.scope,
-        payloadRef,
-        operationId,
-        fingerprint,
-        expectedSha256,
-      );
-    } catch (error) {
-      this.onFailure?.('', operationId, error, 'read');
-      return undefined;
-    }
   }
 
   async deletePayloads(refs: readonly string[]): Promise<void> {
@@ -416,6 +395,9 @@ export async function inlineExternalDispatchResumes<
 ): Promise<T> {
   const sourceAgents = meta.agents;
   if (sourceAgents === undefined) return meta;
+  const storeAdapter: Pick<IAtomicDocumentStore, 'get'> = {
+    get: async <D>(_scope: string, key: string): Promise<D | undefined> => (await readDoc(key)) as D | undefined,
+  };
   let nextAgents: Record<string, AgentMeta> | undefined;
   for (const [agentId, agent] of Object.entries(sourceAgents)) {
     const labels = agent.labels;
@@ -432,14 +414,24 @@ export async function inlineExternalDispatchResumes<
       if (!isCompactDispatchResumeLabel(parsed) || parsed.payloadReclaimed === true || parsed.payloadRef === undefined) {
         continue;
       }
-      const doc = await readDoc(parsed.payloadRef);
-      if (!isValidPayloadDocument(doc, parsed.operationId, parsed.fingerprint, parsed.payloadSha256)) {
-        continue;
+      const request = await readDispatchResumePayloadDocument(
+        storeAdapter,
+        '',
+        parsed.payloadRef,
+        parsed.operationId,
+        parsed.fingerprint,
+        parsed.payloadSha256,
+      );
+      if (request === undefined) {
+        throw new Error2(
+          ErrorCodes.STORAGE_DECODE_FAILED,
+          `Missing or invalid external dispatch resume payload "${parsed.payloadRef}" for agent "${agentId}" operation "${parsed.operationId}".`,
+        );
       }
       const inlined = {
         operationId: parsed.operationId,
         fingerprint: parsed.fingerprint,
-        request: doc.request,
+        request,
         switchInput: parsed.switchInput,
         toolOverride: parsed.toolOverride,
         endpoint: parsed.endpoint,

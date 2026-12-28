@@ -14,6 +14,7 @@ import { CpuWorkerPool } from '#/app/cpuWorker/host';
 import { runCpuStream } from '#/app/cpuWorker/stream';
 import type { FileLineRangeOperation } from '#/app/cpuWorker/tasks';
 import { ISessionIndex, ISessionIndexMirror, type SessionSummary } from '#/app/sessionIndex/sessionIndex';
+import { sessionStateFingerprint } from '#/app/sessionIndex/sessionIndexSource';
 import { SessionManager } from '#/app/sessionManager/sessionManagerService';
 import { IUsageFactStore } from '#/app/usageFacts/usageFactStore';
 import { InMemoryStorageService } from '#/persistence/backends/memory/inMemoryStorageService';
@@ -36,7 +37,7 @@ import {
 import { readCachedColdSessionMeta } from '#/session/sessionMetadata/coldSessionMetaRead';
 import {
   dispatchResumePayloadRef,
-  readDispatchResumePayloadDocument,
+  inlineExternalDispatchResumes,
 } from '#/session/sessionMetadata/dispatchResumeStore';
 import { ISessionMetadata, type AgentMeta, type SessionMeta } from '#/session/sessionMetadata/sessionMetadata';
 import { normalizeSessionMeta, SessionMetadata } from '#/session/sessionMetadata/sessionMetadataService';
@@ -187,15 +188,12 @@ describe('dispatchResume:* externalization, migration, outcome preservation, and
 
     const storedDoc = await docs.get<{ fingerprint?: string }>(META_SCOPE, expectedRef);
     expect(storedDoc?.fingerprint).toBe('fp-binding-2');
-    const verifiedRequest = await readDispatchResumePayloadDocument(
-      docs,
-      META_SCOPE,
-      expectedRef,
-      'op-1',
-      'fp-binding-2',
-      decodedLarge?.payloadSha256,
+    const exportedMeta = await inlineExternalDispatchResumes(
+      storedState!,
+      (docKey) => docs.get(META_SCOPE, docKey),
     );
-    expect(verifiedRequest).toEqual(retryDifferentBinding.request);
+    const exportedRecord = readResumeRecord(exportedMeta.agents?.['child-1'], 'op-1');
+    expect(exportedRecord?.request).toEqual(retryDifferentBinding.request);
 
     await writeResumeRecord(meta, 'child-1', { ...decodedLarge!, state: 'started', taskId: 'task-1' });
     const afterStart = readResumeRecord((await meta.read()).agents?.['child-1'], 'op-1');
@@ -329,17 +327,14 @@ describe('dispatchResume:* externalization, migration, outcome preservation, and
 
     const activeSample = readResumeRecord((await meta.read()).agents?.['agent-1'], 'op-0-1');
     expect(activeSample?.payloadRef).toBeDefined();
-    const activeRequest = await readDispatchResumePayloadDocument(
-      docs,
-      META_SCOPE,
-      activeSample!.payloadRef!,
-      'op-0-1',
-      activeSample!.fingerprint,
-      activeSample!.payloadSha256,
+    const exportedMigrated = await inlineExternalDispatchResumes(
+      { agents: { 'agent-1': (await meta.read()).agents!['agent-1']! } },
+      (docKey) => docs.get(META_SCOPE, docKey),
     );
-    expect(activeRequest?.kind).toBe('prompt');
-    if (activeRequest?.kind === 'prompt') {
-      expect(activeRequest.prompt).toContain('legacy-prompt-op-0-1-');
+    const exportedActive = readResumeRecord(exportedMigrated.agents?.['agent-1'], 'op-0-1');
+    expect(exportedActive?.request?.kind).toBe('prompt');
+    if (exportedActive?.request?.kind === 'prompt') {
+      expect(exportedActive.request.prompt).toContain('legacy-prompt-op-0-1-');
     }
 
     const terminalSample = readResumeRecord((await meta.read()).agents?.['agent-1'], 'op-0-0');
@@ -681,4 +676,211 @@ describe('dispatchResume:* externalization, migration, outcome preservation, and
       unsubscribe('kiki.cpu-worker.operation', listener);
     }
   }, 20_000);
+
+  it('never reuses a failed overlay revision across a 17-agent batch cleanup delay and retry (F1-a)', async () => {
+    const { storage, docs } = createMetadataHarness();
+    await docs.set(META_SCOPE, 'state.json', {
+      id: 's-perf',
+      version: 2,
+      createdAt: 1,
+      updatedAt: 1,
+      archived: false,
+      custom: {},
+      agents: seedManyAgents(64),
+    });
+
+    const meta = createFreshMetadata(storage, docs);
+    await meta.ready;
+
+    let failIndexOnce = true;
+    const originalSet = docs.set.bind(docs);
+    vi.spyOn(docs, 'set').mockImplementation(async (scope, key, value, options) => {
+      if (key === AGENT_META_OVERLAY_INDEX_KEY && failIndexOnce) {
+        failIndexOnce = false;
+        throw new Error('injected index publish failure on 17-agent batch');
+      }
+      return originalSet(scope, key, value, options);
+    });
+
+    let releaseFirstDelete!: () => void;
+    const firstDeleteGate = new Promise<void>((resolve) => {
+      releaseFirstDelete = resolve;
+    });
+    let deleteCount = 0;
+    let firstDeleteReached!: () => void;
+    const firstDeleteStarted = new Promise<void>((resolve) => {
+      firstDeleteReached = resolve;
+    });
+    const originalDelete = storage.delete.bind(storage);
+    vi.spyOn(storage, 'delete').mockImplementation(async (scope, key) => {
+      const seq = ++deleteCount;
+      if (seq === 1) {
+        firstDeleteReached();
+        await firstDeleteGate;
+      }
+      return originalDelete(scope, key);
+    });
+
+    const batchUpdates = Array.from({ length: 17 }, (_, i) =>
+      meta.updateAgent(`agent-${i + 1}`, (current) => ({ ...current, taskId: `failed-batch-${i + 1}` })),
+    );
+    const settled = await Promise.allSettled(batchUpdates);
+    expect(settled.every((item) => item.status === 'rejected')).toBe(true);
+    await firstDeleteStarted;
+
+    await meta.updateAgent('agent-17', (current) => ({ ...current, taskId: 'retry-ok' }));
+    expect((await meta.read()).agents?.['agent-17']?.taskId).toBe('retry-ok');
+
+    releaseFirstDelete();
+    await vi.waitFor(() => {
+      expect(deleteCount).toBe(17);
+    });
+
+    const reloaded = createFreshMetadata(storage, docs);
+    await reloaded.ready;
+    expect((await reloaded.read()).agents?.['agent-17']?.taskId).toBe('retry-ok');
+    const cold = await readCachedColdSessionMeta(storage, docs, META_SCOPE);
+    expect(cold?.agents?.['agent-17']?.taskId).toBe('retry-ok');
+  });
+
+  it('retries cold overlay reads cleanly across concurrent generation updates while still rejecting genuine missing rows (F1-b)', async () => {
+    const { storage, docs } = createMetadataHarness();
+    await docs.set(META_SCOPE, 'state.json', {
+      id: 's-perf',
+      version: 2,
+      createdAt: 1,
+      updatedAt: 1,
+      archived: false,
+      custom: {},
+      agents: seedManyAgents(64),
+    });
+
+    const writer = createFreshMetadata(storage, docs);
+    await writer.ready;
+    await Promise.all(
+      Array.from({ length: 24 }, (_, i) =>
+        writer.updateAgent(`agent-${i + 1}`, (current) => ({ ...current, taskId: `rev1-${i + 1}` })),
+      ),
+    );
+    await writer.drain();
+
+    const indexRev1 = await docs.get<{ entries: Record<string, { docKey: string }> }>(
+      META_SCOPE,
+      AGENT_META_OVERLAY_INDEX_KEY,
+    );
+    const agent24Rev1Key = indexRev1?.entries['agent-24']?.docKey;
+    expect(agent24Rev1Key).toBeDefined();
+
+    let pauseFirstRow = true;
+    let firstRowPaused!: () => void;
+    const pausedPromise = new Promise<void>((resolve) => {
+      firstRowPaused = resolve;
+    });
+    let releaseFirstRow!: () => void;
+    const releasePromise = new Promise<void>((resolve) => {
+      releaseFirstRow = resolve;
+    });
+    const originalGet = docs.get.bind(docs);
+    const getSpy = vi.spyOn(docs, 'get').mockImplementation(async (scope, key) => {
+      if (pauseFirstRow && key.startsWith('agent-meta/rows/')) {
+        pauseFirstRow = false;
+        firstRowPaused();
+        await releasePromise;
+      }
+      return originalGet(scope, key);
+    });
+
+    const coldReadPromise = readCachedColdSessionMeta(storage, docs, META_SCOPE);
+    await pausedPromise;
+
+    await writer.updateAgent('agent-24', (current) => ({ ...current, taskId: 'rev2-updated' }));
+    await writer.drain();
+    await vi.waitFor(async () => {
+      expect(await originalGet(META_SCOPE, agent24Rev1Key!)).toBeUndefined();
+    });
+
+    releaseFirstRow();
+    const coldMeta = await coldReadPromise;
+    expect(coldMeta?.agents?.['agent-24']?.taskId).toBe('rev2-updated');
+    expect(coldMeta?.agents?.['agent-1']?.taskId).toBe('rev1-1');
+
+    getSpy.mockRestore();
+    const indexRev2 = await docs.get<{ entries: Record<string, { docKey: string }> }>(
+      META_SCOPE,
+      AGENT_META_OVERLAY_INDEX_KEY,
+    );
+    await storage.delete(META_SCOPE, indexRev2!.entries['agent-24']!.docKey);
+    await expect(readCachedColdSessionMeta(storage, docs, META_SCOPE)).rejects.toMatchObject({
+      code: 'storage.decode_failed',
+    });
+  });
+
+  it('reads compact 32-agent overlays below 1024 B consistently across cold cache, SessionMetadata, and sessionIndex fingerprint (F4-a)', async () => {
+    const { storage, docs } = createMetadataHarness();
+    const meta = createFreshMetadata(storage, docs);
+    await meta.ready;
+
+    await Promise.all(
+      Array.from({ length: 32 }, (_, i) =>
+        meta.registerAgent(`agent-${i + 1}`, { model: 'm' }),
+      ),
+    );
+    await meta.drain();
+
+    const baseSize = await storage.size(META_SCOPE, 'state.json');
+    expect(baseSize).toBeDefined();
+    expect(baseSize!).toBeLessThan(1024);
+
+    await meta.updateAgent('agent-32', (current) => ({ ...current, taskId: 'compact-overlay-latest' }));
+    await meta.registerAgent('agent-33', { model: 'm', displayName: 'Compact New' });
+    await meta.drain();
+
+    const indexExists = await docs.get(META_SCOPE, AGENT_META_OVERLAY_INDEX_KEY);
+    expect(indexExists).toBeDefined();
+
+    const cold = await readCachedColdSessionMeta(storage, docs, META_SCOPE);
+    expect(cold?.agents?.['agent-32']?.taskId).toBe('compact-overlay-latest');
+    expect(cold?.agents?.['agent-33']?.displayName).toBe('Compact New');
+
+    const reloaded = createFreshMetadata(storage, docs);
+    await reloaded.ready;
+    expect((await reloaded.read()).agents?.['agent-32']?.taskId).toBe('compact-overlay-latest');
+    expect((await reloaded.read()).agents?.['agent-33']?.displayName).toBe('Compact New');
+
+    const fp = await sessionStateFingerprint(storage, 'sessions', 'ws-perf', 's-perf');
+    expect(fp.directSize).toBeLessThan(1024);
+    expect(fp.overlaySize).toBeGreaterThan(0);
+  });
+
+  it('rejects export when an active external dispatch-resume payload file is missing while allowing reclaimed terminal records (F4-b)', async () => {
+    const { storage, docs } = createMetadataHarness();
+    const meta = createFreshMetadata(storage, docs);
+    await meta.ready;
+    await meta.registerAgent('child-export', { type: 'sub' });
+
+    const activeRecord = makeResumeRecord('op-active-missing', 'X'.repeat(5_000), 'accepted');
+    const terminalRecord: DispatchResumeRecord = {
+      ...makeResumeRecord('op-terminal-done', 'Y'.repeat(5_000), 'started'),
+      taskId: 't-done',
+    };
+    await writeResumeRecord(meta, 'child-export', activeRecord);
+    await writeResumeRecord(meta, 'child-export', terminalRecord);
+    await meta.updateAgent('child-export', (current) => acknowledgeResumeOutcome(current, 't-done', 1_700_000_005_000));
+    await meta.drain();
+
+    const stateDoc = await docs.get<SessionMeta>(META_SCOPE, 'state.json');
+    expect(stateDoc).toBeDefined();
+
+    const exportedValid = await inlineExternalDispatchResumes(stateDoc!, (docKey) => docs.get(META_SCOPE, docKey));
+    const validActive = readResumeRecord(exportedValid.agents?.['child-export'], 'op-active-missing');
+    expect(validActive?.request).toEqual(activeRecord.request);
+    const validTerminal = readResumeRecord(exportedValid.agents?.['child-export'], 'op-terminal-done');
+    expect(validTerminal?.payloadReclaimed).toBe(true);
+
+    const activeRef = dispatchResumePayloadRef('child-export', 'op-active-missing');
+    await storage.delete(META_SCOPE, activeRef);
+    await expect(
+      inlineExternalDispatchResumes(stateDoc!, (docKey) => docs.get(META_SCOPE, docKey)),
+    ).rejects.toMatchObject({ code: 'storage.decode_failed' });
+  });
 });

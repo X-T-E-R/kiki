@@ -3,7 +3,6 @@ import { basename, sep } from 'node:path';
 import { FORKED_FROM_KEY, parseSessionExecutionPhase, parseSessionInterruptedWork, type AgentMeta, type SessionInterruptedWork } from '#/session/sessionMetadata/sessionMetadata';
 import {
   AGENT_META_OVERLAY_INDEX_KEY,
-  AGENT_META_OVERLAY_MIN_BASE_BYTES,
 } from '#/session/sessionMetadata/agentMetaOverlay';
 import { readCachedColdSessionMeta } from '#/session/sessionMetadata/coldSessionMetaRead';
 import { workspaceRootKey } from '#/_base/utils/workdir-slug';
@@ -607,7 +606,7 @@ export async function sessionStateFingerprint(
       tolerantStat(() => readMeta(nestedScope, META_KEY), `${nestedScope}/${META_KEY}`, log),
     ]);
     const overlayMeta =
-      directMeta !== undefined && directMeta.size >= AGENT_META_OVERLAY_MIN_BASE_BYTES
+      directMeta !== undefined
         ? await tolerantStat(
             () => readMeta(base, AGENT_META_OVERLAY_INDEX_KEY),
             `${base}/${AGENT_META_OVERLAY_INDEX_KEY}`,
@@ -631,7 +630,7 @@ export async function sessionStateFingerprint(
   ]);
   let overlayMtimeMs = 0;
   let overlaySize = 0;
-  if ((directSize ?? 0) >= AGENT_META_OVERLAY_MIN_BASE_BYTES) {
+  if (directMtimeMs !== undefined || directSize !== undefined) {
     const [mtime, size] = await Promise.all([
       tolerantStat(() => storage.mtime(base, AGENT_META_OVERLAY_INDEX_KEY), `${base}/${AGENT_META_OVERLAY_INDEX_KEY}`, log),
       tolerantStat(() => storage.size(base, AGENT_META_OVERLAY_INDEX_KEY), `${base}/${AGENT_META_OVERLAY_INDEX_KEY}`, log),

@@ -5092,7 +5092,7 @@ describe('FileSessionIndex (read model)', () => {
       const elapsedMs = performance.now() - startedAt;
       expect(fingerprints).toHaveLength(10_000);
       expect(maxInFlight).toBeLessThanOrEqual(16);
-      expect(statMetaCalls).toBe(20_000);
+      expect(statMetaCalls).toBe(30_000);
       expect(mtimeCalls).toBe(0);
       expect(sizeCalls).toBe(0);
       expect(immediateTicks).toBeGreaterThanOrEqual(8);
