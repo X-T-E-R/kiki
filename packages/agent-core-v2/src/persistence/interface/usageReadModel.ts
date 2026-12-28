@@ -82,6 +82,7 @@ export interface UsageReadModelQuery {
   readonly quotes: readonly UsageReadModelQuote[];
   readonly expectedRevision?: string;
   readonly excludedSources?: readonly string[];
+  readonly excludedSessions?: readonly { readonly workspaceId: string; readonly sessionId: string }[];
   readonly drilldownSessionLimit: number;
   readonly drilldownTurnLimit: number;
 }

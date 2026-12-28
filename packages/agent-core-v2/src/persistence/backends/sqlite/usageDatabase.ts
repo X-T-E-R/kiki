@@ -381,8 +381,11 @@ export class UsageDatabase {
     this.db.exec('CREATE TEMP TABLE IF NOT EXISTS excluded_source(id TEXT PRIMARY KEY) WITHOUT ROWID; DELETE FROM excluded_source');
     const exclude = this.db.prepare('INSERT OR IGNORE INTO excluded_source VALUES(?)');
     for (const source of query.excludedSources ?? []) exclude.run(source);
+    this.db.exec('CREATE TEMP TABLE IF NOT EXISTS excluded_session(workspace TEXT,id TEXT,PRIMARY KEY(workspace,id)) WITHOUT ROWID; DELETE FROM excluded_session');
+    const excludeSession = this.db.prepare('INSERT OR IGNORE INTO excluded_session VALUES(?,?)');
+    for (const session of query.excludedSessions ?? []) excludeSession.run(session.workspaceId, session.sessionId);
     const sourceParameters: SQLInputValue[] = [];
-    const sourceClauses = ['s.present=1', 's.ordinal>0', 'u.present=1', 'NOT EXISTS(SELECT 1 FROM private_session p WHERE p.workspace=u.workspace AND p.id=u.id)', "((s.kind='wire' AND u.deleted=0) OR (s.kind='retained' AND u.deleted=1) OR s.kind='operation')", 'usage_check()=1'];
+    const sourceClauses = ['s.present=1', 's.ordinal>0', 'u.present=1', 'NOT EXISTS(SELECT 1 FROM private_session p WHERE p.workspace=u.workspace AND p.id=u.id)', 'NOT EXISTS(SELECT 1 FROM excluded_session x WHERE x.workspace=u.workspace AND x.id=u.id)', "((s.kind='wire' AND u.deleted=0) OR (s.kind='retained' AND u.deleted=1) OR s.kind='operation')", 'usage_check()=1'];
     if (!query.includeArchived) sourceClauses.push('u.archived=0');
     if (query.workspaceIds.length > 0) { sourceClauses.push(`s.workspace IN (${query.workspaceIds.map(() => '?').join(',')})`); sourceParameters.push(...query.workspaceIds); }
     if (query.providers.length + query.profiles.length + query.agentIds.length > 0) sourceClauses.push('u.ephemeral=0');
@@ -477,6 +480,7 @@ export class UsageDatabase {
       's.present=1',
       'u.present=1',
       'NOT EXISTS(SELECT 1 FROM private_session p WHERE p.workspace=u.workspace AND p.id=u.id)',
+      'NOT EXISTS(SELECT 1 FROM excluded_session x WHERE x.workspace=u.workspace AND x.id=u.id)',
       "((s.kind='wire' AND u.deleted=0) OR (s.kind='retained' AND u.deleted=1) OR s.kind='operation')",
     ];
     const selectedArgs: SQLInputValue[] = [];

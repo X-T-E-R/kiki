@@ -3218,7 +3218,7 @@ describe('SQLite Usage history source lifecycle', () => {
     const documents = f.core.accessor.get(IAtomicDocumentStore);
     const storage = f.core.accessor.get(IFileSystemStorageService);
     const logs = f.core.accessor.get(IAppendLogStore);
-    const publicState = { id: 's-damaged-wire', createdAt: 1, updatedAt: 20, archived: false, private: false };
+    const publicState = { id: 's-damaged-wire', title: 'title-s-damaged-wire', createdAt: 1, updatedAt: 20, archived: false, private: false };
     await documents.set('sessions/w/s-damaged-wire', 'state.json', publicState);
     await documents.set('sessions/w/s-real-priv', 'state.json', { id: 's-real-priv', createdAt: 1, updatedAt: 30, archived: false, private: true });
 
@@ -3248,28 +3248,69 @@ describe('SQLite Usage history source lifecycle', () => {
     expect(await f.model.isPrivateSession('w', 's-real-priv')).toBe(true);
 
     await storage.write('sessions/w/s-damaged-wire', 'state.json', Buffer.from('{bad-json'));
-    const whileDamaged = await query(f.restart());
-    expect(whileDamaged.reliability.complete).toBe(false);
-    expect(whileDamaged.reliability.incomplete_reason).toBe('deadline');
+    const damagedSvc = f.restart();
+    for (let i = 0; i < 2; i += 1) {
+      const whileDamaged = await query(damagedSvc);
+      expect(whileDamaged.reliability.complete).toBe(false);
+      expect(whileDamaged.reliability.incomplete_reason).toBe('deadline');
+      expect(whileDamaged.summary.tokens.output).toBe(160);
+      expect(whileDamaged.sessions.items.map((item) => item.id)).toEqual(['s-base']);
+      expect(whileDamaged.sessions.items.some((item) => item.title === 'title-s-damaged-wire')).toBe(false);
+    }
     expect(await f.model.isPrivateSession('w', 's-damaged-wire')).toBe(false);
     expect(await f.model.isPrivateSession('w', 's-real-priv')).toBe(true);
     expect((await f.model.source(damagedScope))?.present).toBe(true);
 
     const index = f.core.accessor.get(ISessionIndex);
     const originalGet = index.get.bind(index);
-    const synthSpy = vi.spyOn(index, 'get').mockImplementation(async (id, workspaceId, signal) => {
+    const originalListRecent = index.listRecent.bind(index);
+    const synthGetSpy = vi.spyOn(index, 'get').mockImplementation(async (id, workspaceId, signal) => {
       if (id === 's-damaged-wire') {
         return { id, workspaceId: workspaceId ?? 'w', createdAt: 1, updatedAt: 20, archived: true, private: true };
       }
       return originalGet(id, workspaceId, signal);
     });
-    const whileIndexedPlaceholder = await query(f.restart());
-    expect(whileIndexedPlaceholder.reliability.complete).toBe(false);
-    expect(whileIndexedPlaceholder.reliability.incomplete_reason).toBe('deadline');
+    const getPlaceholderSvc = f.restart();
+    for (let i = 0; i < 2; i += 1) {
+      const whileIndexedPlaceholder = await query(getPlaceholderSvc);
+      expect(whileIndexedPlaceholder.reliability.complete).toBe(false);
+      expect(whileIndexedPlaceholder.reliability.incomplete_reason).toBe('deadline');
+      expect(whileIndexedPlaceholder.summary.tokens.output).toBe(160);
+      expect(whileIndexedPlaceholder.sessions.items.map((item) => item.id)).toEqual(['s-base']);
+    }
     expect(await f.model.isPrivateSession('w', 's-damaged-wire')).toBe(false);
-    synthSpy.mockRestore();
+    expect((await f.model.source(damagedScope))?.present).toBe(true);
+
+    const synthListSpy = vi.spyOn(index, 'listRecent').mockImplementation(async (options) => {
+      const page = await originalListRecent(options);
+      return {
+        ...page,
+        items: [
+          ...page.items,
+          { id: 's-damaged-wire', workspaceId: 'w', createdAt: 1, updatedAt: 20, archived: true, private: true },
+          { id: 's-real-priv', workspaceId: 'w', createdAt: 1, updatedAt: 30, archived: false, private: true },
+        ],
+      };
+    });
+    const listPlaceholderSvc = f.restart();
+    for (let i = 0; i < 2; i += 1) {
+      const whileListPlaceholder = await query(listPlaceholderSvc);
+      expect(whileListPlaceholder.reliability.complete).toBe(false);
+      expect(whileListPlaceholder.reliability.incomplete_reason).toBe('deadline');
+      expect(whileListPlaceholder.summary.tokens.output).toBe(160);
+      expect(whileListPlaceholder.sessions.items.map((item) => item.id)).toEqual(['s-base']);
+    }
+    expect(await f.model.isPrivateSession('w', 's-damaged-wire')).toBe(false);
+    expect(await f.model.isPrivateSession('w', 's-real-priv')).toBe(true);
+    expect((await f.model.source(damagedScope))?.present).toBe(true);
+    synthListSpy.mockRestore();
+    synthGetSpy.mockRestore();
 
     await documents.set('sessions/w/s-damaged-wire', 'state.json', publicState);
+    const sameSvcRecovered = await query(listPlaceholderSvc);
+    expect(sameSvcRecovered.reliability).toMatchObject({ complete: true, incomplete_sessions: 0 });
+    expect(sameSvcRecovered.summary.tokens.output).toBe(203);
+
     const afterRestore1 = await query(f.restart());
     expect(afterRestore1.reliability).toMatchObject({ complete: true, incomplete_sessions: 0 });
     expect(afterRestore1.summary.tokens.output).toBe(203);

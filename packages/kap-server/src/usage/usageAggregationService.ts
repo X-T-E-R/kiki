@@ -178,6 +178,7 @@ interface UsageInventory {
   readonly wireSourcesByOwner: Map<string, readonly string[]>;
   readonly prefetchedUnindexed: Map<string, SessionSummary>;
   readonly privateResolved: Set<string>;
+  readonly unresolvedMetadataSessions: Map<string, { readonly workspaceId: string; readonly sessionId: string }>;
   unindexedChecked: boolean;
   hadMetadataError: boolean;
   needsFullCatalogSync: boolean;
@@ -1203,6 +1204,7 @@ export class UsageAggregationService {
 
   private modelRangeStart = -Infinity;
   private readonly modelExcludedSources = new Set<string>();
+  private readonly modelExcludedSessions = new Map<string, { readonly workspaceId: string; readonly sessionId: string }>();
 
   private markPreparationRecovery(): void {
     this.preparationRecovering = true;
@@ -1487,7 +1489,7 @@ export class UsageAggregationService {
     return { verified_sources, total_sources, read_bytes, total_bytes };
   }
 
-  private async resolveSessionSummary(
+  private async readAuthoritativeSessionMetadata(
     workspaceId: string,
     sessionId: string,
     signal: AbortSignal,
@@ -1495,6 +1497,34 @@ export class UsageAggregationService {
     const documents = this.core.accessor.get(IAtomicDocumentStore);
     const storage = this.core.accessor.get(IFileSystemStorageService);
     const log = this.core.accessor.get(ILogService);
+    const base = `sessions/${workspaceId}/${sessionId}`;
+    if (typeof storage.size === 'function' && await waitForSource(storage.size(base, SESSION_STAGING_MARKER_KEY), signal) !== undefined) {
+      return { kind: 'missing' };
+    }
+    const meta = await waitForSource(readSessionMetadataResult(documents, 'sessions', workspaceId, sessionId, log), signal);
+    if (meta.kind === 'error') {
+      log.warn('Failed to read cold session metadata for usage reconciliation', { workspaceId, sessionId, error: String(meta.error) });
+      return { kind: 'error', error: meta.error };
+    }
+    if (meta.kind === 'missing') return { kind: 'missing' };
+    const summary: SessionSummary = {
+      id: sessionId,
+      workspaceId,
+      title: typeof meta.meta['title'] === 'string' && meta.meta['title'].length > 0 ? meta.meta['title'] : undefined,
+      createdAt: typeof meta.meta['createdAt'] === 'number' && Number.isFinite(meta.meta['createdAt']) ? meta.meta['createdAt'] : 0,
+      updatedAt: typeof meta.meta['updatedAt'] === 'number' && Number.isFinite(meta.meta['updatedAt']) ? meta.meta['updatedAt'] : 0,
+      archived: meta.meta['archived'] === true,
+      ...(meta.meta['private'] === true ? { private: true } : {}),
+    };
+    return { kind: 'found', summary };
+  }
+
+  private async resolveSessionSummary(
+    workspaceId: string,
+    sessionId: string,
+    signal: AbortSignal,
+  ): Promise<{ readonly kind: 'found'; readonly summary: SessionSummary } | { readonly kind: 'missing' } | { readonly kind: 'error'; readonly error: unknown }> {
+    const storage = this.core.accessor.get(IFileSystemStorageService);
     const base = `sessions/${workspaceId}/${sessionId}`;
     if (typeof storage.size === 'function' && await waitForSource(storage.size(base, SESSION_STAGING_MARKER_KEY), signal) !== undefined) {
       return { kind: 'missing' };
@@ -1508,25 +1538,9 @@ export class UsageAggregationService {
       else throw error;
     }
     if (indexed !== undefined && indexed.private !== true) return { kind: 'found', summary: indexed };
-    const meta = await waitForSource(readSessionMetadataResult(documents, 'sessions', workspaceId, sessionId, log), signal);
-    if (meta.kind === 'error') {
-      log.warn('Failed to read cold session metadata for usage reconciliation', { workspaceId, sessionId, error: String(meta.error) });
-      return { kind: 'error', error: meta.error };
-    }
-    if (meta.kind === 'missing') {
-      if (indexed !== undefined) return { kind: 'found', summary: indexed };
-      return { kind: 'missing' };
-    }
-    const summary: SessionSummary = {
-      id: sessionId,
-      workspaceId,
-      title: typeof meta.meta['title'] === 'string' && meta.meta['title'].length > 0 ? meta.meta['title'] : undefined,
-      createdAt: typeof meta.meta['createdAt'] === 'number' && Number.isFinite(meta.meta['createdAt']) ? meta.meta['createdAt'] : 0,
-      updatedAt: typeof meta.meta['updatedAt'] === 'number' && Number.isFinite(meta.meta['updatedAt']) ? meta.meta['updatedAt'] : 0,
-      archived: meta.meta['archived'] === true,
-      ...(meta.meta['private'] === true ? { private: true } : {}),
-    };
-    return { kind: 'found', summary };
+    const authoritative = await this.readAuthoritativeSessionMetadata(workspaceId, sessionId, signal);
+    if (authoritative.kind === 'missing' && indexed !== undefined) return { kind: 'found', summary: indexed };
+    return authoritative;
   }
 
   private async repairUnattachedAndGappedSources(
@@ -1537,6 +1551,7 @@ export class UsageAggregationService {
     readonly wireSourcesByOwner: Map<string, readonly string[]>;
     readonly prefetchedUnindexed: Map<string, SessionSummary>;
     readonly privateResolved: Set<string>;
+    readonly unresolvedMetadataSessions: Map<string, { readonly workspaceId: string; readonly sessionId: string }>;
     readonly hadMetadataError: boolean;
   }> {
     const wireOwnerMap = new Map<string, { readonly workspaceId: string; readonly sessionId: string }>();
@@ -1577,18 +1592,24 @@ export class UsageAggregationService {
     const wireOwners = [...wireOwnerMap.values()];
     const prefetchedUnindexed = new Map<string, SessionSummary>();
     const privateResolved = new Set<string>();
+    const unresolvedMetadataSessions = new Map<string, { readonly workspaceId: string; readonly sessionId: string }>();
     let hadMetadataError = false;
-    if (unattachedBySession.size === 0) return { wireOwners, wireSourcesByOwner, prefetchedUnindexed, privateResolved, hadMetadataError };
+    if (unattachedBySession.size === 0) return { wireOwners, wireSourcesByOwner, prefetchedUnindexed, privateResolved, unresolvedMetadataSessions, hadMetadataError };
     const model = this.core.accessor.get(IUsageReadModel);
     const catalogSessions: UsageReadModelSession[] = [];
     const catalogSources: { source: string; workspaceId: string; sessionId: string }[] = [];
     for (const entry of unattachedBySession.values()) {
       signal.throwIfAborted();
+      const ownerKey = `${entry.workspaceId}\0${entry.sessionId}`;
       const resolved = await this.resolveSessionSummary(entry.workspaceId, entry.sessionId, signal);
       if (resolved.kind === 'error') {
         hadMetadataError = true;
+        const target = { workspaceId: entry.workspaceId, sessionId: entry.sessionId };
+        unresolvedMetadataSessions.set(ownerKey, target);
+        this.modelExcludedSessions.set(ownerKey, target);
         continue;
       }
+      this.modelExcludedSessions.delete(ownerKey);
       if (resolved.kind !== 'found') continue;
       if (resolved.summary.private === true) {
         await waitForSource(model.setSessionPrivacy(resolved.summary.workspaceId, resolved.summary.id, true), signal);
@@ -1599,11 +1620,11 @@ export class UsageAggregationService {
       catalogSources.push(...entry.sources);
       prefetchedUnindexed.set(sessionKey(resolved.summary), resolved.summary);
     }
-    if (catalogSessions.length === 0 && catalogSources.length === 0) return { wireOwners, wireSourcesByOwner, prefetchedUnindexed, privateResolved, hadMetadataError };
+    if (catalogSessions.length === 0 && catalogSources.length === 0) return { wireOwners, wireSourcesByOwner, prefetchedUnindexed, privateResolved, unresolvedMetadataSessions, hadMetadataError };
     const batchLimit = resolveCatalogBatchSources();
     if (catalogSources.length <= batchLimit) {
       await waitForSource(model.catalog(catalogSessions, catalogSources), signal);
-      return { wireOwners, wireSourcesByOwner, prefetchedUnindexed, privateResolved, hadMetadataError };
+      return { wireOwners, wireSourcesByOwner, prefetchedUnindexed, privateResolved, unresolvedMetadataSessions, hadMetadataError };
     }
     for (let start = 0; start < catalogSources.length; start += batchLimit) {
       if (start > 0) await yieldToEventLoop(undefined, { signal });
@@ -1612,7 +1633,7 @@ export class UsageAggregationService {
         signal,
       );
     }
-    return { wireOwners, wireSourcesByOwner, prefetchedUnindexed, privateResolved, hadMetadataError };
+    return { wireOwners, wireSourcesByOwner, prefetchedUnindexed, privateResolved, unresolvedMetadataSessions, hadMetadataError };
   }
 
   private startReadModelPreparation(full = false, startAt?: number): Promise<void> {
@@ -1634,11 +1655,11 @@ export class UsageAggregationService {
       const index = this.core.accessor.get(ISessionIndex);
       const model = this.core.accessor.get(IUsageReadModel);
       if (this.inventory === undefined) {
-        const verifyAll = full || this.verifiedInventoryRevision !== this.inventoryRevision || !this.sourceChanges?.ready || this.now() - this.modelVerifiedAt >= SOURCE_RECHECK_MS || rangeStart < this.modelRangeStart;
+        const verifyAll = full || this.verifiedInventoryRevision !== this.inventoryRevision || !this.sourceChanges?.ready || this.now() - this.modelVerifiedAt >= SOURCE_RECHECK_MS || rangeStart < this.modelRangeStart || this.modelExcludedSessions.size > 0;
         const allSources = verifyAll ? await waitForSource(model.sources(signal), signal) : [];
         const repaired = verifyAll
           ? await this.repairUnattachedAndGappedSources(allSources, signal)
-          : { wireOwners: [], wireSourcesByOwner: new Map<string, readonly string[]>(), prefetchedUnindexed: new Map<string, SessionSummary>(), privateResolved: new Set<string>(), hadMetadataError: false };
+          : { wireOwners: [], wireSourcesByOwner: new Map<string, readonly string[]>(), prefetchedUnindexed: new Map<string, SessionSummary>(), privateResolved: new Set<string>(), unresolvedMetadataSessions: new Map<string, { readonly workspaceId: string; readonly sessionId: string }>(), hadMetadataError: false };
         const heads = new Map(allSources.map((row) => [row.source, row.head]));
         if (verifyAll) {
           if (full || this.verifiedInventoryRevision >= 0 && (!this.sourceChanges?.ready || this.now() - this.modelVerifiedAt >= SOURCE_RECHECK_MS)) {
@@ -1671,6 +1692,7 @@ export class UsageAggregationService {
           wireSourcesByOwner: repaired.wireSourcesByOwner,
           prefetchedUnindexed: repaired.prefetchedUnindexed,
           privateResolved: repaired.privateResolved,
+          unresolvedMetadataSessions: repaired.unresolvedMetadataSessions,
           unindexedChecked: !verifyAll,
           hadMetadataError: repaired.hadMetadataError,
           needsFullCatalogSync: verifyAll,
@@ -1763,7 +1785,36 @@ export class UsageAggregationService {
                 }
                 throw error;
               }
-              await catalogInventoryPage(page.items);
+              const verifiedItems: SessionSummary[] = [];
+              for (const item of page.items) {
+                signal.throwIfAborted();
+                const itemKey = sessionKey(item);
+                if (item.private !== true) {
+                  this.modelExcludedSessions.delete(itemKey);
+                  verifiedItems.push(item);
+                  continue;
+                }
+                const authoritative = await this.readAuthoritativeSessionMetadata(item.workspaceId, item.id, signal);
+                if (authoritative.kind === 'error') {
+                  inventory.hadMetadataError = true;
+                  const target = { workspaceId: item.workspaceId, sessionId: item.id };
+                  inventory.unresolvedMetadataSessions.set(itemKey, target);
+                  this.modelExcludedSessions.set(itemKey, target);
+                  continue;
+                }
+                this.modelExcludedSessions.delete(itemKey);
+                if (authoritative.kind === 'found') {
+                  if (authoritative.summary.private === true) {
+                    await waitForSource(model.setSessionPrivacy(item.workspaceId, item.id, true), signal);
+                    inventory.privateResolved.add(itemKey);
+                    continue;
+                  }
+                  verifiedItems.push(authoritative.summary);
+                  continue;
+                }
+                verifiedItems.push(item);
+              }
+              await catalogInventoryPage(verifiedItems);
               inventory.before = page.nextCursor;
               inventory.exhausted = page.nextCursor === undefined;
               continue;
@@ -1774,7 +1825,7 @@ export class UsageAggregationService {
               for (const owner of inventory.wireOwners) {
                 signal.throwIfAborted();
                 const ownerKey = `${owner.workspaceId}\0${owner.sessionId}`;
-                if (inventory.summaries.has(ownerKey)) continue;
+                if (inventory.summaries.has(ownerKey) || inventory.privateResolved.has(ownerKey) || inventory.unresolvedMetadataSessions.has(ownerKey)) continue;
                 const prefetched = inventory.prefetchedUnindexed.get(ownerKey);
                 if (prefetched !== undefined) {
                   unindexedItems.push(prefetched);
@@ -1783,8 +1834,12 @@ export class UsageAggregationService {
                 const resolved = await this.resolveSessionSummary(owner.workspaceId, owner.sessionId, signal);
                 if (resolved.kind === 'error') {
                   hadError = true;
+                  const target = { workspaceId: owner.workspaceId, sessionId: owner.sessionId };
+                  inventory.unresolvedMetadataSessions.set(ownerKey, target);
+                  this.modelExcludedSessions.set(ownerKey, target);
                   continue;
                 }
+                this.modelExcludedSessions.delete(ownerKey);
                 if (resolved.kind !== 'found') continue;
                 if (resolved.summary.private === true) {
                   await waitForSource(model.setSessionPrivacy(owner.workspaceId, owner.sessionId, true), signal);
@@ -1810,10 +1865,14 @@ export class UsageAggregationService {
             const resolved = await this.resolveSessionSummary(workspaceId, sessionId, signal);
             if (resolved.kind === 'error') {
               inventory.hadMetadataError = true;
+              const target = { workspaceId, sessionId };
+              inventory.unresolvedMetadataSessions.set(dirtyKey!, target);
+              this.modelExcludedSessions.set(dirtyKey!, target);
               inventory.nextSession++;
               scannedSessions++;
               continue;
             }
+            this.modelExcludedSessions.delete(dirtyKey!);
             if (resolved.kind === 'found') {
               if (resolved.summary.private === true) {
                 await waitForSource(model.setSessionPrivacy(workspaceId, sessionId, true), signal);
@@ -2039,6 +2098,7 @@ export class UsageAggregationService {
             }
           }
         }
+        this.modelExcludedSessions.clear();
         this.modelVerifiedAt = this.now();
         this.verifiedInventoryRevision = inventory.revision;
       }
@@ -2093,7 +2153,7 @@ export class UsageAggregationService {
         position = token.k; expectedRevision = token.r;
       }
       let result;
-      try { result = await model.query({ ...query, startAt: query.range.startAt, endAt: query.range.endAt, quotes, position, expectedRevision, excludedSources: [...this.modelExcludedSources], drilldownSessionLimit: this.limits.drilldownSessionLimit, drilldownTurnLimit: this.limits.drilldownTurnLimit }, readSignal); }
+      try { result = await model.query({ ...query, startAt: query.range.startAt, endAt: query.range.endAt, quotes, position, expectedRevision, excludedSources: [...this.modelExcludedSources], excludedSessions: [...this.modelExcludedSessions.values()], drilldownSessionLimit: this.limits.drilldownSessionLimit, drilldownTurnLimit: this.limits.drilldownTurnLimit }, readSignal); }
       catch (error) { if ((error as { code?: string }).code === 'usage.revision_changed') throw new UsagePageTokenMismatchError('Usage statistics changed; restart from the first page'); throw error; }
       if (this.now() - started >= this.limits.deadlineMs) incompleteReason = 'deadline';
       const last = result.sessions.at(-1);
