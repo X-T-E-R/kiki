@@ -3,9 +3,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import {
-  DisposableStore,
   IAppendLogStore,
-  ILogService,
+  IInstantiationService,
   IRetainedUsageService,
   ISessionIndex,
   LifecycleScope,
@@ -13,7 +12,8 @@ import {
   SessionTitleService,
   type SessionSummary,
 } from '@kiki/agent-core-v2';
-import { createServices, type TestInstantiationService } from '@kiki/agent-core-v2/_base/di/test';
+import { SyncDescriptor } from '@kiki/agent-core-v2/_base/di/descriptors';
+import { ServiceCollection } from '@kiki/agent-core-v2/_base/di/serviceCollection';
 import type { IAgentScopeHandle } from '@kiki/agent-core-v2/_base/di/scope';
 import { Event } from '@kiki/agent-core-v2/_base/event';
 import { AgentUsageService } from '@kiki/agent-core-v2/agent/usage/usageService';
@@ -601,7 +601,6 @@ describe('server /api/usage', () => {
     const core = (server as RunningServer).core;
     const logs = core.accessor.get(IAppendLogStore);
     const retained = core.accessor.get(IRetainedUsageService);
-    const log = core.accessor.get(ILogService);
 
     const baseline = await getData();
     expect(baseline.summary.tokens.output).toBe(160);
@@ -644,81 +643,78 @@ describe('server /api/usage', () => {
         registerAgent: async () => {},
         updateAgent: async () => {},
       };
-      const localDisposables = new DisposableStore();
-      let localIx!: TestInstantiationService;
+      let localIx!: IInstantiationService;
       const mainAgent: IAgentScopeHandle = {
         id: MAIN_AGENT_ID,
         kind: LifecycleScope.Agent,
-        accessor: { get: (id) => localIx.get(id) },
+        accessor: { get: (id) => localIx.invokeFunction((accessor) => accessor.get(id)) },
         dispose: () => undefined,
       };
-      localIx = createServices(localDisposables, {
-        additionalServices: (reg) => {
-          reg.defineInstance(ILogService, log);
-          reg.defineInstance(ISessionContext, ctx);
-          reg.defineInstance(ISessionMetadata, metadata);
-          reg.defineInstance(IAgentScopeContext, makeAgentScopeContext({ agentId: MAIN_AGENT_ID, agentScope: wireScope }));
-          reg.defineInstance(IAppendLogStore, logs);
-          reg.defineInstance(IRetainedUsageService, retained);
-          reg.definePartialInstance(IAgentLifecycleService, {
-            get: () => mainAgent,
-            onDidCreate: () => ({ dispose: () => {} }),
-            onDidDispose: () => ({ dispose: () => {} }),
+      const localServices = new ServiceCollection();
+      const setPartial = <T>(id: Parameters<ServiceCollection['set']>[0], value: Partial<T>): void => {
+        localServices.set(id, value as T);
+      };
+      localServices.set(ISessionContext, ctx);
+      localServices.set(ISessionMetadata, metadata);
+      localServices.set(IAgentScopeContext, makeAgentScopeContext({ agentId: MAIN_AGENT_ID, agentScope: wireScope }));
+      setPartial<IAgentLifecycleService>(IAgentLifecycleService, {
+        get: () => mainAgent,
+        onDidCreate: () => ({ dispose: () => {} }),
+        onDidDispose: () => ({ dispose: () => {} }),
+      });
+      const stateValues = new Map<string, unknown>([['turn', { nextTurnId: 1 }]]);
+      setPartial<IAgentStateService>(IAgentStateService, {
+        contributeState: () => ({ dispose: () => {} }),
+        get: ((key: { name: string }) => stateValues.get(key.name)) as IAgentStateService['get'],
+        set: ((key: { name: string }, value: unknown) => { stateValues.set(key.name, value); }) as IAgentStateService['set'],
+      });
+      setPartial<IAgentProfileService>(IAgentProfileService, {
+        data: () => ({ profileName: 'default', modelAlias: 'alias-a', executorId: 'native' }) as ReturnType<IAgentProfileService['data']>,
+      });
+      setPartial<IEventDispatcher>(IEventDispatcher, {
+        dispatch: async () => undefined,
+        dispatchDurably: async (event) => {
+          logs.append(wireScope, AGENT_WIRE_RECORD_KEY, {
+            ...event.serialize(),
+            time: BASE_TIME + 4 * DAY + 1000,
           });
-          const stateValues = new Map<string, unknown>([['turn', { nextTurnId: 1 }]]);
-          reg.definePartialInstance(IAgentStateService, {
-            contributeState: () => ({ dispose: () => {} }),
-            get: ((key: { name: string }) => stateValues.get(key.name)) as IAgentStateService['get'],
-            set: ((key: { name: string }, value: unknown) => { stateValues.set(key.name, value); }) as IAgentStateService['set'],
-          });
-          reg.definePartialInstance(IAgentProfileService, {
-            data: () => ({ profileName: 'default', modelAlias: 'alias-a', executorId: 'native' }) as ReturnType<IAgentProfileService['data']>,
-          });
-          reg.definePartialInstance(IEventDispatcher, {
-            dispatch: async () => undefined,
-            dispatchDurably: async (event) => {
-              logs.append(wireScope, AGENT_WIRE_RECORD_KEY, {
-                ...event.serialize(),
-                time: BASE_TIME + 4 * DAY + 1000,
-              });
-            },
-          });
-          reg.definePartialInstance(IEventService, { publish: () => {} });
-          reg.define(IEventBus, EventBusService);
-          reg.definePartialInstance(IAgentPromptService, { list: () => ({ active: undefined, pending: [] }) });
-          reg.definePartialInstance(IFlagService, { enabled: () => true });
-          reg.definePartialInstance(IConfigService, {
-            get: ((key: string) => key === SESSION_TITLE_SECTION ? { model: 'alias-a' } : undefined) as IConfigService['get'],
-          });
-          reg.definePartialInstance(IModelCatalog, {
-            getRequester: () => ({
-              model: { id: 'billing-a', providerName: 'provider-a' } as ModelRequester['model'],
-              request: (_input, _signal, params) => {
-                params?.onRequestAttempt?.();
-                return (async function* (): AsyncGenerator<ModelRequestEvent> {
-                  yield { type: 'usage', usage: { inputOther: 12, output: opts.output, inputCacheRead: 0, inputCacheCreation: 0 } };
-                  yield { type: 'finish', message: { role: 'assistant', content: [{ type: 'text', text: `Title-${opts.sessionId}` }], toolCalls: [] } };
-                })();
-              },
-            }),
-          });
-          reg.definePartialInstance(IProviderService, { get: () => ({ type: 'kimi', oauth: { storage: 'file', key: 'test-only' } }) });
-          reg.definePartialInstance(IOAuthService, { resolveTokenProvider: () => ({ getAccessToken: async () => 'tok' }) });
-          reg.defineInstance(IAgentTitlePromptSource, {
-            _serviceBrand: undefined,
-            firstUserPrompts: async () => ['hello world'],
-            firstTurnExcerpt: async () => ({ user: 'hello world', assistant: 'reply' }),
-            digestExcerpt: async () => ({ recentUsers: [] }),
-          });
-          reg.define(IAgentUsageService, AgentUsageService);
-          reg.define(ISessionTitleService, SessionTitleService);
         },
       });
+      setPartial<IEventService>(IEventService, { publish: () => {} });
+      localServices.set(IEventBus, new SyncDescriptor(EventBusService));
+      setPartial<IAgentPromptService>(IAgentPromptService, { list: () => ({ active: undefined, pending: [] }) });
+      setPartial<IFlagService>(IFlagService, { enabled: () => true });
+      setPartial<IConfigService>(IConfigService, {
+        get: ((key: string) => key === SESSION_TITLE_SECTION ? { model: 'alias-a' } : undefined) as IConfigService['get'],
+      });
+      setPartial<IModelCatalog>(IModelCatalog, {
+        getRequester: () => ({
+          model: { id: 'billing-a', providerName: 'provider-a' } as ModelRequester['model'],
+          request: (_input, _signal, params) => {
+            params?.onRequestAttempt?.();
+            return (async function* (): AsyncGenerator<ModelRequestEvent> {
+              yield { type: 'usage', usage: { inputOther: 12, output: opts.output, inputCacheRead: 0, inputCacheCreation: 0 } };
+              yield { type: 'finish', message: { role: 'assistant', content: [{ type: 'text', text: `Title-${opts.sessionId}` }], toolCalls: [] } };
+            })();
+          },
+        }),
+      });
+      setPartial<IProviderService>(IProviderService, { get: () => ({ type: 'kimi', oauth: { storage: 'file', key: 'test-only' } }) });
+      setPartial<IOAuthService>(IOAuthService, { resolveTokenProvider: () => ({ getAccessToken: async () => 'tok' }) });
+      localServices.set(IAgentTitlePromptSource, {
+        _serviceBrand: undefined,
+        firstUserPrompts: async () => ['hello world'],
+        firstTurnExcerpt: async () => ({ user: 'hello world', assistant: 'reply' }),
+        digestExcerpt: async () => ({ recentUsers: [] }),
+      });
+      localServices.set(IAgentUsageService, new SyncDescriptor(AgentUsageService));
+      localServices.set(ISessionTitleService, new SyncDescriptor(SessionTitleService));
+      localIx = core.accessor.get(IInstantiationService).createChild(localServices);
       try {
-        await expect(localIx.get(ISessionTitleService).generateTitle({ force: true })).resolves.toBe(`Title-${opts.sessionId}`);
+        await expect(localIx.invokeFunction((accessor) => accessor.get(ISessionTitleService)).generateTitle({ force: true })).resolves.toBe(`Title-${opts.sessionId}`);
         if (opts.ephemeral) await logs.flush(wireScope, 'wire.jsonl');
       } finally {
-        await localDisposables.dispose();
+        await localIx.dispose();
       }
     };
 
@@ -733,6 +729,10 @@ describe('server /api/usage', () => {
     expect((await getData()).summary.tokens.output).toBe(190);
 
     await retained.retainEphemeralUsage!(`ephemeral/${WS_A}/session-ephemeral`, WS_A);
+
+    const afterRetain = await getData();
+    expect(afterRetain.summary.tokens.output).toBe(190 + 777);
+    expect(afterRetain.reliability).toMatchObject({ complete: true, incomplete_sessions: 0 });
 
     const aggregation = usageRuntime(core).service;
     const exportedOptOutOutputs: number[] = [];
