@@ -31,6 +31,7 @@ export interface AgentMetaOverlayEntry {
 export interface AgentMetaOverlayIndex {
   readonly version: 1;
   readonly revision: number;
+  readonly baseCompactedRevision?: number;
   readonly updatedAt?: number;
   readonly entries: Readonly<Record<string, AgentMetaOverlayEntry>>;
 }
@@ -65,6 +66,13 @@ export function isValidAgentMetaOverlayIndex(value: unknown): value is AgentMeta
   const candidate = value as Record<string, unknown>;
   if (candidate['version'] !== 1) return false;
   if (typeof candidate['revision'] !== 'number' || !Number.isSafeInteger(candidate['revision']) || candidate['revision'] < 0) {
+    return false;
+  }
+  const baseCompacted = candidate['baseCompactedRevision'];
+  if (
+    baseCompacted !== undefined &&
+    (typeof baseCompacted !== 'number' || !Number.isSafeInteger(baseCompacted) || baseCompacted < 0)
+  ) {
     return false;
   }
   const entries = candidate['entries'];
@@ -146,6 +154,22 @@ export async function mergeAgentMetaOverlay<T extends { readonly agents?: Record
     if (rawIndex.revision <= compactedRevision) {
       return { meta: currentBase, index: undefined, revision: compactedRevision, overlayRowBytes: 0 };
     }
+    if (
+      typeof rawIndex.baseCompactedRevision === 'number' &&
+      rawIndex.baseCompactedRevision > compactedRevision
+    ) {
+      if (attempt < MAX_OVERLAY_READ_RETRIES) {
+        const latestBase = await store.get<T>(scope, META_KEY);
+        if (latestBase !== undefined) {
+          currentBase = latestBase;
+          continue;
+        }
+      }
+      throw new Error2(
+        ErrorCodes.STORAGE_DECODE_FAILED,
+        `Stale base session metadata for overlay index in "${scope}".`,
+      );
+    }
     const activeEntries = Object.entries(rawIndex.entries).filter(
       ([, entry]) =>
         entry !== null &&
@@ -195,16 +219,17 @@ export async function mergeAgentMetaOverlay<T extends { readonly agents?: Record
         if (row === undefined) {
           if (attempt < MAX_OVERLAY_READ_RETRIES) {
             const latestIndex = await store.get<AgentMetaOverlayIndex>(scope, AGENT_META_OVERLAY_INDEX_KEY);
-            if (latestIndex === undefined) {
+            const indexChanged =
+              latestIndex === undefined ||
+              (isValidAgentMetaOverlayIndex(latestIndex) &&
+                (latestIndex.revision !== rawIndex.revision || latestIndex.entries[agentId]?.docKey !== entry.docKey));
+            if (indexChanged) {
               const latestBase = await store.get<T>(scope, META_KEY);
               if (latestBase !== undefined) {
                 currentBase = latestBase;
                 superseded = true;
                 break;
               }
-            } else if (isValidAgentMetaOverlayIndex(latestIndex) && latestIndex.revision > rawIndex.revision) {
-              superseded = true;
-              break;
             }
           }
           throw new Error2(
@@ -268,8 +293,30 @@ export async function mergeOverlayAgentIds(
   if (rawIndex.revision <= compactedRevision) {
     return ids;
   }
+  let effectiveCompactedRevision = compactedRevision;
+  if (
+    typeof rawIndex.baseCompactedRevision === 'number' &&
+    rawIndex.baseCompactedRevision > effectiveCompactedRevision
+  ) {
+    const latestBase = await store.get<{ readonly agents?: Record<string, unknown>; readonly agentOverlayCompactedRevision?: unknown }>(
+      scope,
+      META_KEY,
+    );
+    if (latestBase !== undefined) {
+      ids.clear();
+      for (const id of Object.keys(latestBase.agents ?? {})) ids.add(id);
+      effectiveCompactedRevision =
+        typeof latestBase.agentOverlayCompactedRevision === 'number' &&
+        Number.isSafeInteger(latestBase.agentOverlayCompactedRevision)
+          ? latestBase.agentOverlayCompactedRevision
+          : 0;
+      if (rawIndex.revision <= effectiveCompactedRevision) {
+        return ids;
+      }
+    }
+  }
   for (const [agentId, entry] of Object.entries(rawIndex.entries)) {
-    if (entry === null || typeof entry !== 'object' || typeof entry.revision !== 'number' || entry.revision <= compactedRevision) {
+    if (entry === null || typeof entry !== 'object' || typeof entry.revision !== 'number' || entry.revision <= effectiveCompactedRevision) {
       continue;
     }
     if (entry.deleted === true) ids.delete(agentId);

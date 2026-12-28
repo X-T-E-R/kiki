@@ -152,8 +152,10 @@ export class SessionMetadata extends Service implements ISessionMetadata {
   private lastMirroredSummary: SessionSummary | undefined;
   private readonly outcomes: AgentOutcomeDocuments;
   private readonly resumes: DispatchResumeDocuments;
+  private readonly pendingCleanups = new Set<Promise<void>>();
   private overlayIndex: AgentMetaOverlayIndex | undefined;
   private overlayRevision = 0;
+  private baseCompactedRevision = 0;
   private baseSupportsOverlay = false;
   private agentsRev = 0;
   private readonly agentChangeLog: Array<{ readonly rev: number; readonly ids: readonly string[] }> = [];
@@ -168,6 +170,21 @@ export class SessionMetadata extends Service implements ISessionMetadata {
     this.agentChangeLog.push({ rev: this.agentsRev, ids });
     if (this.agentChangeLog.length > AGENT_CHANGE_LOG_LIMIT) {
       this.agentChangeLog.splice(0, this.agentChangeLog.length - AGENT_CHANGE_LOG_LIMIT);
+    }
+  }
+
+  private trackCleanup(run: Promise<void>): Promise<void> {
+    const tracked = run.catch(() => {});
+    this.pendingCleanups.add(tracked);
+    void tracked.finally(() => {
+      this.pendingCleanups.delete(tracked);
+    });
+    return tracked;
+  }
+
+  private async drainPendingCleanups(): Promise<void> {
+    while (this.pendingCleanups.size > 0) {
+      await Promise.allSettled(this.pendingCleanups);
     }
   }
 
@@ -190,6 +207,7 @@ export class SessionMetadata extends Service implements ISessionMetadata {
       ? encodedBase
       : { ...encodedBase, agentOverlayCompactedRevision: compactedRevision };
     await this.store.set(this.scope, META_KEY, encoded, { cooperative: true });
+    this.baseCompactedRevision = compactedRevision ?? 0;
     this.baseSupportsOverlay = canHaveAgentMetaOverlay(encoded);
     const previousIndex = this.overlayIndex;
     this.overlayIndex = undefined;
@@ -201,11 +219,11 @@ export class SessionMetadata extends Service implements ISessionMetadata {
         .filter((entry) => entry.deleted !== true)
         .map((entry) => entry.docKey);
       if (rowKeys.length > 0) {
-        void this.deleteOverlayRowKeys(rowKeys);
+        void this.trackCleanup(this.deleteOverlayRowKeys(rowKeys));
       }
     }
     if (resumeProjected.reclaimedRefs.length > 0) {
-      void this.resumes.deletePayloads(resumeProjected.reclaimedRefs);
+      void this.trackCleanup(this.resumes.deletePayloads(resumeProjected.reclaimedRefs));
     }
     return encoded;
   }
@@ -267,6 +285,7 @@ export class SessionMetadata extends Service implements ISessionMetadata {
       const nextIndex: AgentMetaOverlayIndex = {
         version: 1,
         revision: nextRevision,
+        baseCompactedRevision: this.baseCompactedRevision > 0 ? this.baseCompactedRevision : undefined,
         updatedAt: touched ? nextUpdatedAt : this.overlayIndex?.updatedAt,
         entries: nextEntries,
       };
@@ -274,7 +293,7 @@ export class SessionMetadata extends Service implements ISessionMetadata {
       this.overlayIndex = nextIndex;
     } catch (error) {
       if (writtenKeys.length > 0) {
-        void this.deleteOverlayRowKeys(writtenKeys);
+        await this.trackCleanup(this.deleteOverlayRowKeys(writtenKeys));
       }
       throw error;
     }
@@ -386,9 +405,7 @@ export class SessionMetadata extends Service implements ISessionMetadata {
       this.log.warn(
         operation === 'write'
           ? 'dispatch resume payload sidecar write failed; retaining inline record'
-          : operation === 'delete'
-            ? 'dispatch resume payload sidecar cleanup failed'
-            : 'dispatch resume payload sidecar read failed; retaining compact record',
+          : 'dispatch resume payload sidecar cleanup failed',
         {
           sessionId: this.ctx.sessionId,
           agentId,
@@ -412,6 +429,7 @@ export class SessionMetadata extends Service implements ISessionMetadata {
       flushFailed = true;
       flushError = error;
     }
+    await this.drainPendingCleanups();
     this.disposed = true;
     metadataInstances.delete(this);
     if (this.usageTimer !== undefined) clearTimeout(this.usageTimer);
@@ -855,9 +873,9 @@ export class SessionMetadata extends Service implements ISessionMetadata {
           this.data = { ...this.data, agents: overlayResult.residentAgents, updatedAt: nextUpdatedAt };
           this.recordAgentChanges([...mutatedIds]);
           const allReclaimed = [...reclaimedResumeRefs, ...overlayResult.reclaimedRefs];
-          if (allReclaimed.length > 0) void this.resumes.deletePayloads(allReclaimed);
+          if (allReclaimed.length > 0) void this.trackCleanup(this.resumes.deletePayloads(allReclaimed));
           if (overlayResult.deletedRowKeys.length > 0) {
-            void Promise.all(overlayResult.deletedRowKeys.map((key) => this.store.delete(this.scope, key).catch(() => {})));
+            void this.trackCleanup(this.deleteOverlayRowKeys(overlayResult.deletedRowKeys));
           }
           this.mirrorToReadModel(this.data);
           this._onDidChangeMetadata.fire({ changed: ['agents'] });
@@ -872,7 +890,7 @@ export class SessionMetadata extends Service implements ISessionMetadata {
           throw error;
         }
         this.recordAgentChanges([...mutatedIds]);
-        if (reclaimedResumeRefs.length > 0) void this.resumes.deletePayloads(reclaimedResumeRefs);
+        if (reclaimedResumeRefs.length > 0) void this.trackCleanup(this.resumes.deletePayloads(reclaimedResumeRefs));
         this.mirrorToReadModel(persisted.encoded);
         this._onDidChangeMetadata.fire({ changed: [...new Set<keyof SessionMeta>(['agents', ...persisted.absorbed])] });
       }, false);
@@ -892,14 +910,19 @@ export class SessionMetadata extends Service implements ISessionMetadata {
     await this.ready.catch(() => undefined);
     if (!this.initialized) {
       await Promise.allSettled(this.pendingWrites);
+      await this.drainPendingCleanups();
       return;
     }
     const results = await Promise.allSettled([...this.pendingWrites, this.flushUsage()]);
     const remaining = await Promise.allSettled(this.pendingWrites);
+    await this.drainPendingCleanups();
     const failures = [...new Set([...results, ...remaining].flatMap((result) => result.status === 'rejected' ? [result.reason] : []))];
     if (failures.length === 1) throw failures[0];
     if (failures.length > 1) throw new AggregateError(failures, 'Session metadata drain failed');
-    if (this.usageDirty) await this.flushUsage();
+    if (this.usageDirty) {
+      await this.flushUsage();
+      await this.drainPendingCleanups();
+    }
   }
 
   private trackWrite<T>(run: Promise<T>): Promise<T> {
@@ -959,6 +982,13 @@ export class SessionMetadata extends Service implements ISessionMetadata {
     if (existing !== undefined) {
       this.baseSupportsOverlay = canHaveAgentMetaOverlay(existing as BaseSessionMetaWithOverlay);
       const merged = await mergeAgentMetaOverlay(this.store, this.scope, existing, this.storage?.current);
+      const mergedBase = merged.meta as BaseSessionMetaWithOverlay;
+      this.baseCompactedRevision =
+        typeof mergedBase.agentOverlayCompactedRevision === 'number' &&
+        Number.isSafeInteger(mergedBase.agentOverlayCompactedRevision) &&
+        mergedBase.agentOverlayCompactedRevision >= 0
+          ? mergedBase.agentOverlayCompactedRevision
+          : 0;
       this.overlayIndex = merged.index;
       this.overlayRevision = merged.revision;
       this.data = this.outcomes.prepareLoaded(normalizeSessionMeta(merged.meta, this.ctx.sessionId));

@@ -19,6 +19,7 @@ import { SessionManager } from '#/app/sessionManager/sessionManagerService';
 import { IUsageFactStore } from '#/app/usageFacts/usageFactStore';
 import { InMemoryStorageService } from '#/persistence/backends/memory/inMemoryStorageService';
 import { JsonAtomicDocumentStore } from '#/persistence/backends/node-fs/atomicDocumentStore';
+import { FileStorageService } from '#/persistence/backends/node-fs/fileStorageService';
 import { IAtomicDocumentStore } from '#/persistence/interface/atomicDocumentStore';
 import { IFileSystemStorageService } from '#/persistence/interface/storage';
 import {
@@ -74,7 +75,7 @@ function createMetadataHarness() {
   return { ix, storage, docs };
 }
 
-function createFreshMetadata(storage: InMemoryStorageService, docs: JsonAtomicDocumentStore): SessionMetadata {
+function createFreshMetadata(storage: IFileSystemStorageService, docs: JsonAtomicDocumentStore): SessionMetadata {
   const ix = new TestInstantiationService();
   ix.set(IFileSystemStorageService, storage);
   ix.set(IAtomicDocumentStore, docs);
@@ -724,17 +725,24 @@ describe('dispatchResume:* externalization, migration, outcome preservation, and
     const batchUpdates = Array.from({ length: 17 }, (_, i) =>
       meta.updateAgent(`agent-${i + 1}`, (current) => ({ ...current, taskId: `failed-batch-${i + 1}` })),
     );
-    const settled = await Promise.allSettled(batchUpdates);
-    expect(settled.every((item) => item.status === 'rejected')).toBe(true);
+    const settledPromise = Promise.allSettled(batchUpdates);
     await firstDeleteStarted;
 
-    await meta.updateAgent('agent-17', (current) => ({ ...current, taskId: 'retry-ok' }));
-    expect((await meta.read()).agents?.['agent-17']?.taskId).toBe('retry-ok');
-
-    releaseFirstDelete();
-    await vi.waitFor(() => {
-      expect(deleteCount).toBe(17);
+    let batchFinishedBeforeCleanup = false;
+    void settledPromise.then(() => {
+      batchFinishedBeforeCleanup = true;
     });
+    await Promise.resolve();
+    expect(batchFinishedBeforeCleanup).toBe(false);
+
+    const retryPromise = meta.updateAgent('agent-17', (current) => ({ ...current, taskId: 'retry-ok' }));
+    releaseFirstDelete();
+    const settled = await settledPromise;
+    expect(settled.every((item) => item.status === 'rejected')).toBe(true);
+    expect(deleteCount).toBe(17);
+
+    await retryPromise;
+    expect((await meta.read()).agents?.['agent-17']?.taskId).toBe('retry-ok');
 
     const reloaded = createFreshMetadata(storage, docs);
     await reloaded.ready;
@@ -882,5 +890,196 @@ describe('dispatchResume:* externalization, migration, outcome preservation, and
     await expect(
       inlineExternalDispatchResumes(stateDoc!, (docKey) => docs.get(META_SCOPE, docKey)),
     ).rejects.toMatchObject({ code: 'storage.decode_failed' });
+  });
+
+  it('drains failed-batch overlay cleanup before dispose/close handoff so a reopened instance retry is never clobbered (F1-a close->resume)', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'kiki-f1a-handoff-'));
+    cleanupDirs.push(dir);
+    const storage = new FileStorageService(dir);
+    const docs = new JsonAtomicDocumentStore(storage);
+    const coldStorage = new FileStorageService(dir);
+    const coldDocs = new JsonAtomicDocumentStore(coldStorage);
+    try {
+      await docs.set(META_SCOPE, 'state.json', {
+        id: 's-perf',
+        version: 2,
+        createdAt: 1,
+        updatedAt: 1,
+        archived: false,
+        custom: {},
+        agents: seedManyAgents(64),
+      });
+
+      const firstInstance = createFreshMetadata(storage, docs);
+      await firstInstance.ready;
+
+      let failIndexOnce = true;
+      const originalSet = docs.set.bind(docs);
+      const setSpy = vi.spyOn(docs, 'set').mockImplementation(async (scope, key, value, options) => {
+        if (key === AGENT_META_OVERLAY_INDEX_KEY && failIndexOnce) {
+          failIndexOnce = false;
+          throw new Error('injected index publish failure before close->resume');
+        }
+        return originalSet(scope, key, value, options);
+      });
+
+      let releaseFirstDelete!: () => void;
+      const firstDeleteGate = new Promise<void>((resolve) => {
+        releaseFirstDelete = resolve;
+      });
+      let firstDeleteReached!: () => void;
+      const firstDeleteStarted = new Promise<void>((resolve) => {
+        firstDeleteReached = resolve;
+      });
+      let completedDeletes = 0;
+      const originalDelete = storage.delete.bind(storage);
+      const deleteSpy = vi.spyOn(storage, 'delete').mockImplementation(async (scope, key) => {
+        if (completedDeletes === 0 && key.startsWith('agent-meta/rows/')) {
+          firstDeleteReached();
+          await firstDeleteGate;
+        }
+        await originalDelete(scope, key);
+        if (key.startsWith('agent-meta/rows/')) completedDeletes += 1;
+      });
+
+      const batchPromise = Promise.allSettled(
+        Array.from({ length: 17 }, (_, i) =>
+          firstInstance.updateAgent(`agent-${i + 1}`, (current) => ({ ...current, taskId: `failed-17-${i + 1}` })),
+        ),
+      );
+      await firstDeleteStarted;
+
+      let disposeFinished = false;
+      const disposePromise = firstInstance.dispose().catch(() => {}).finally(() => {
+        disposeFinished = true;
+      });
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(disposeFinished).toBe(false);
+
+      releaseFirstDelete();
+      const settled = await batchPromise;
+      expect(settled.every((item) => item.status === 'rejected')).toBe(true);
+      await disposePromise;
+      expect(completedDeletes).toBe(17);
+
+      setSpy.mockRestore();
+      deleteSpy.mockRestore();
+
+      const reopened = createFreshMetadata(storage, docs);
+      await reopened.ready;
+      await reopened.updateAgent('agent-17', (current) => ({ ...current, taskId: 'retry-ok' }));
+      await reopened.drain();
+
+      const indexDoc = await coldDocs.get<{ entries: Record<string, { docKey: string }> }>(
+        META_SCOPE,
+        AGENT_META_OVERLAY_INDEX_KEY,
+      );
+      const committedRowKey = indexDoc?.entries['agent-17']?.docKey;
+      expect(committedRowKey).toBeDefined();
+      expect((await coldStorage.size(META_SCOPE, committedRowKey!)) ?? 0).toBeGreaterThan(0);
+
+      expect((await reopened.read()).agents?.['agent-17']?.taskId).toBe('retry-ok');
+      const reloaded = createFreshMetadata(coldStorage, coldDocs);
+      await reloaded.ready;
+      expect((await reloaded.read()).agents?.['agent-17']?.taskId).toBe('retry-ok');
+      const cold = await readCachedColdSessionMeta(coldStorage, coldDocs, META_SCOPE);
+      expect(cold?.agents?.['agent-17']?.taskId).toBe('retry-ok');
+
+      await reopened.dispose();
+      await reloaded.dispose();
+    } finally {
+      await storage.close();
+      await coldStorage.close();
+    }
+  });
+
+  it('re-reads compacted state.json alongside newer overlay index during concurrent cold read so no compacted rows are dropped (F1-b compaction+overlay)', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'kiki-f1b-compact-'));
+    cleanupDirs.push(dir);
+    const storage = new FileStorageService(dir);
+    const docs = new JsonAtomicDocumentStore(storage);
+    const readerStorage = new FileStorageService(dir);
+    const readerDocs = new JsonAtomicDocumentStore(readerStorage);
+    try {
+      await docs.set(META_SCOPE, 'state.json', {
+        id: 's-perf',
+        version: 2,
+        createdAt: 1,
+        updatedAt: 1,
+        archived: false,
+        custom: {},
+        agents: seedManyAgents(64),
+      });
+
+      const writer = createFreshMetadata(storage, docs);
+      await writer.ready;
+      await Promise.all(
+        Array.from({ length: 24 }, (_, i) =>
+          writer.updateAgent(`agent-${i + 1}`, (current) => ({ ...current, taskId: `r1-${i + 1}` })),
+        ),
+      );
+      await writer.drain();
+
+      const indexRev1 = await docs.get<{ entries: Record<string, { docKey: string }> }>(
+        META_SCOPE,
+        AGENT_META_OVERLAY_INDEX_KEY,
+      );
+      const agent24Rev1Key = indexRev1?.entries['agent-24']?.docKey;
+      expect(agent24Rev1Key).toBeDefined();
+
+      let pauseFirstRow = true;
+      let firstRowPaused!: () => void;
+      const pausedPromise = new Promise<void>((resolve) => {
+        firstRowPaused = resolve;
+      });
+      let releaseFirstRow!: () => void;
+      const releasePromise = new Promise<void>((resolve) => {
+        releaseFirstRow = resolve;
+      });
+      const originalReaderGet = readerDocs.get.bind(readerDocs);
+      const getSpy = vi.spyOn(readerDocs, 'get').mockImplementation(async (scope, key) => {
+        if (pauseFirstRow && key.startsWith('agent-meta/rows/')) {
+          pauseFirstRow = false;
+          firstRowPaused();
+          await releasePromise;
+        }
+        return originalReaderGet(scope, key);
+      });
+
+      const firstColdReadPromise = readCachedColdSessionMeta(readerStorage, readerDocs, META_SCOPE);
+      await pausedPromise;
+
+      await writer.setTitle('compacted title');
+      await writer.updateAgent('agent-24', (current) => ({ ...current, taskId: 'r2-latest' }));
+      await writer.drain();
+
+      expect(await docs.get(META_SCOPE, agent24Rev1Key!)).toBeUndefined();
+      const compactedBase = await docs.get<SessionMeta & { agentOverlayCompactedRevision?: number }>(META_SCOPE, 'state.json');
+      expect(compactedBase?.agentOverlayCompactedRevision).toBe(1);
+      expect(compactedBase?.agents?.['agent-1']?.taskId).toBe('r1-1');
+      const indexRev2 = await docs.get<{ revision: number; entries: Record<string, unknown> }>(
+        META_SCOPE,
+        AGENT_META_OVERLAY_INDEX_KEY,
+      );
+      expect(indexRev2?.revision).toBe(2);
+      expect(Object.keys(indexRev2?.entries ?? {})).toEqual(['agent-24']);
+
+      releaseFirstRow();
+      const firstColdRead = await firstColdReadPromise;
+      getSpy.mockRestore();
+
+      const secondColdRead = await readCachedColdSessionMeta(readerStorage, readerDocs, META_SCOPE);
+      expect(firstColdRead?.title).toBe('compacted title');
+      expect(firstColdRead?.agents?.['agent-24']?.taskId).toBe('r2-latest');
+      for (let i = 1; i <= 23; i += 1) {
+        expect(firstColdRead?.agents?.[`agent-${i}`]?.taskId).toBe(`r1-${i}`);
+      }
+      expect(firstColdRead).toEqual(secondColdRead);
+
+      await writer.dispose();
+    } finally {
+      await storage.close();
+      await readerStorage.close();
+    }
   });
 });
