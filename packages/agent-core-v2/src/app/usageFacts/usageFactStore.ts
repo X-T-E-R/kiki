@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { setImmediate as yieldToEventLoop } from 'node:timers/promises';
+import { isDeepStrictEqual } from 'node:util';
 import { createDecorator, ref, type LiveRef } from '#/_base/di/instantiation';
 import { Disposable, type IDisposable } from '#/_base/di/lifecycle';
 import { ScopeActivation, registerScopedService } from '#/_base/di/scope';
@@ -13,9 +14,10 @@ import { readCachedColdSessionMeta } from '#/session/sessionMetadata/coldSession
 import type { SessionSummary } from '#/app/sessionIndex/sessionIndex';
 import { normalizeUsageFact, type UsageFact, type UsageFactTotals } from '#/agent/usage/usageFact';
 import { UsageJsonStream, type UsageFactJsonObserver } from '#/agent/usage/usageJson';
+import { parseWireAgentScope } from '#/agent/usage/wireAgentScope';
 import { IAppendLogStore, type AppendLogCommit } from '#/persistence/interface/appendLogStore';
 import { IFileSystemStorageService } from '#/persistence/interface/storage';
-import { IUsageReadModel, type UsageImportProgress, type UsageSourcePage } from '#/persistence/interface/usageReadModel';
+import { IUsageReadModel, type UsageImportProgress, type UsageReadModelSession, type UsageSourcePage } from '#/persistence/interface/usageReadModel';
 import { AGENT_WIRE_RECORD_KEY, type WireRecord } from '#/wire/record';
 
 export interface UsageFactCheckpoint {
@@ -77,9 +79,10 @@ export class UsageFactStore extends Disposable implements IUsageFactStore {
   private readonly pendingEmpty = new Map<string, PendingEmptyCommit>();
   private readonly retainedLogs = new Map<string, RetainedLogEntry>();
   private readonly damaged = new Set<string>();
+  private readonly gappedSizes = new Map<string, number>();
   private readonly privacyEpochs = new Map<string, number>();
   private readonly privateSessions = new Map<string, Promise<string | undefined>>();
-  private readonly privacyCache = new Map<string, { fingerprint: string; epoch: number; private: boolean; agentIds: ReadonlySet<string> }>();
+  private readonly privacyCache = new Map<string, { fingerprint: string; epoch: number; private: boolean; agentIds: ReadonlySet<string>; session?: UsageReadModelSession }>();
   private readonly privacyFlights = new Map<string, { fingerprint: string; epoch: number; result: Promise<boolean | undefined> }>();
   private disposed = false;
   private lastReadOnlyProjectionLogAt = 0;
@@ -261,6 +264,7 @@ export class UsageFactStore extends Disposable implements IUsageFactStore {
     }
     while (this.operations.size > 0) await Promise.allSettled(this.operations.values());
     await this.releaseAllRetainedLogs();
+    this.gappedSizes.clear();
     this.privacyCache.clear();
     this.privacyFlights.clear();
     this.privateSessions.clear();
@@ -357,6 +361,7 @@ export class UsageFactStore extends Disposable implements IUsageFactStore {
             epoch,
             private: value,
             agentIds: new Set(Object.keys(doc?.agents ?? {})),
+            session: !value && doc !== undefined ? wireSessionOf(workspaceId, sessionId, doc) : undefined,
           });
           if (this.privacyCache.size > PRIVACY_CACHE_MAX_ENTRIES) {
             this.privacyCache.delete(this.privacyCache.keys().next().value!);
@@ -388,6 +393,31 @@ export class UsageFactStore extends Disposable implements IUsageFactStore {
     }
     return this.exclusive(scope, () => this.commitBatch(scope, effectiveStart, checkpoint, records));
   }
+  private async resolveWireOwner(scope: string): Promise<{ readonly workspaceId: string; readonly sessionId: string; readonly session?: UsageReadModelSession } | undefined> {
+    const owner = parseWireAgentScope(scope);
+    if (owner === undefined) return undefined;
+    const live = this.sessions?.current?.get(owner.sessionId);
+    if (live !== undefined) {
+      try {
+        const ctx = live.accessor.get(ISessionContext);
+        if (ctx.workspaceId === owner.workspaceId) {
+          if (ctx.ephemeral === true || ctx.isPrivate?.() === true) return owner;
+          const meta = await live.accessor.get(ISessionMetadata).read();
+          if (meta.private === true) return owner;
+          return { ...owner, session: wireSessionOf(owner.workspaceId, owner.sessionId, meta) };
+        }
+      } catch (error) {
+        this.log.warn('Failed to resolve live session metadata for usage wire owner', { scope, error: String(error) });
+        return owner;
+      }
+    }
+    const sessionScope = `sessions/${owner.workspaceId}/${owner.sessionId}`;
+    const cached = this.privacyCache.get(sessionScope);
+    if (cached !== undefined) {
+      return { ...owner, session: cached.private ? undefined : cached.session };
+    }
+    return owner;
+  }
   private async commitBatch(scope: string, start: number, checkpoint: UsageFactCheckpoint, records: readonly UsageFact[]): Promise<void> {
     if (await this.isPrivate(scope)) return;
     const directory = factDirectory(scope);
@@ -395,13 +425,19 @@ export class UsageFactStore extends Disposable implements IUsageFactStore {
     let failed = false;
     try {
       const batch: FactBatch = { version: 1, start, checkpoint, records };
+      let startOffset: number | undefined;
       if (this.damaged.has(scope)) {
         if (start !== 0) return;
         await this.logs.rewrite(directory, LOG, [batch]);
         await this.model.abandon(scope);
         this.damaged.delete(scope);
-      } else { this.logs.append(directory, LOG, batch); await this.logs.flush(directory, LOG); }
-      await this.prepare(scope);
+        this.gappedSizes.delete(scope);
+      } else {
+        startOffset = await this.storage.size(directory, LOG) ?? 0;
+        this.logs.append(directory, LOG, batch);
+        await this.logs.flush(directory, LOG);
+      }
+      await this.prepare(scope, undefined, undefined, startOffset === undefined ? undefined : { startOffset, start, checkpoint });
     } catch (error) {
       failed = true;
       throw error;
@@ -477,7 +513,12 @@ export class UsageFactStore extends Disposable implements IUsageFactStore {
       return { checkpoint: result.head?.checkpoint, totals: result.totals };
     }), signal);
   }
-  private async prepare(scope: string, signal?: AbortSignal, budget?: UsageFactReadBudget): Promise<boolean> {
+  private async prepare(
+    scope: string,
+    signal?: AbortSignal,
+    budget?: UsageFactReadBudget,
+    commitHint?: { readonly startOffset: number; readonly start: number; readonly checkpoint: UsageFactCheckpoint },
+  ): Promise<boolean> {
     signal?.throwIfAborted();
     const directory = factDirectory(scope);
     await abortable(this.logs.flush(directory, LOG), signal);
@@ -485,70 +526,199 @@ export class UsageFactStore extends Disposable implements IUsageFactStore {
     if (size === 0) return true;
     let head = await this.model.source(scope, signal);
     let progress = await this.model.progress(scope, signal);
-    if (size < (progress?.offset ?? head?.journalOffset ?? 0)) { await this.model.invalidate(scope); progress = undefined; head = undefined; }
+    if (size < (progress?.offset ?? head?.journalOffset ?? 0)) {
+      await this.model.invalidate(scope);
+      this.gappedSizes.delete(scope);
+      progress = undefined;
+      head = undefined;
+    }
     let offset = progress?.offset ?? head?.journalOffset ?? 0;
-    if (offset === size && progress === undefined) return true;
-    let ordinal = progress?.ordinal ?? 0;
-    let batchStart = progress?.batchStart ?? offset;
-    let queued: UsageFact[] = [];
-    let reset = false;
-    const observer: UsageFactJsonObserver = {
-      reset: () => { queued = []; ordinal = 0; reset = true; },
-      record: (raw) => { const fact = raw as unknown as UsageFact; if (!validFact(fact)) throw new SyntaxError('Invalid usage fact'); queued.push(fact); ordinal++; },
-    };
-    let parser = progress?.parser === undefined ? undefined : UsageJsonStream.resume(progress.parser, observer);
-    const pages: UsageSourcePage[] = [];
-    const publish = async (): Promise<void> => {
-      if (pages.length === 0) return;
-      signal?.throwIfAborted();
-      const accepted = pages.length === 1 ? await this.model.apply(pages[0]!) : await this.model.applyBatch(pages);
-      if (!accepted) throw new UsageFactCursorChangedError();
-      pages.length = 0;
-      await yieldToEventLoop(undefined, { signal });
-    };
-    try {
-      while (offset < size) {
+    if (offset === size && progress === undefined) {
+      this.gappedSizes.delete(scope);
+      return true;
+    }
+    const priorCheckpoint = head?.pendingCheckpoint ?? head?.checkpoint;
+    let jumpedGapEnd: number | undefined;
+    if (progress === undefined && head !== undefined && head.journalOffset < size) {
+      const previous = head.pendingCheckpoint ?? head.checkpoint;
+      const hintContiguous = commitHint !== undefined && commitHint.startOffset < size &&
+        (commitHint.startOffset === 0 || commitHint.startOffset >= head.journalOffset) &&
+        (commitHint.start === 0 || (previous !== undefined && previous.generation === commitHint.checkpoint.generation && commitHint.start === previous.offset));
+      if (hintContiguous) {
+        offset = commitHint.startOffset;
+        const generationReplaced = commitHint.start === 0 && previous?.generation !== commitHint.checkpoint.generation;
+        if (!generationReplaced && commitHint.startOffset > head.journalOffset) {
+          jumpedGapEnd = commitHint.startOffset;
+        }
+      } else {
+        const scannedGapSize = this.gappedSizes.get(scope);
+        if (scannedGapSize === size) return true;
+        if (scannedGapSize !== undefined && scannedGapSize > offset && scannedGapSize < size) {
+          offset = scannedGapSize;
+          jumpedGapEnd = scannedGapSize;
+        }
+      }
+    }
+    const wireOwner = await this.resolveWireOwner(scope);
+    const scanRange = async (
+      startOffset: number,
+      endOffset: number,
+      initialHead: typeof head,
+      initialProgress: typeof progress,
+      historicalRescan = false,
+    ): Promise<{ readonly sawDiscontinuous: boolean; readonly acceptedAny: boolean }> => {
+      let cursor = startOffset;
+      let currentProgress = initialProgress;
+      let runningCheckpoint = initialHead?.pendingCheckpoint ?? initialHead?.checkpoint;
+      let lastPageAccepted = false;
+      let sawDiscontinuous = false;
+      let acceptedAny = false;
+      let ordinal = currentProgress?.ordinal ?? 0;
+      let batchStart = currentProgress?.batchStart ?? cursor;
+      let queued: UsageFact[] = [];
+      let reset = false;
+      const observer: UsageFactJsonObserver = {
+        reset: () => { queued = []; ordinal = 0; reset = true; },
+        record: (raw) => { const fact = raw as unknown as UsageFact; if (!validFact(fact)) throw new SyntaxError('Invalid usage fact'); queued.push(fact); ordinal++; },
+      };
+      let parser = currentProgress?.parser === undefined ? undefined : UsageJsonStream.resume(currentProgress.parser, observer);
+      const pages: UsageSourcePage[] = [];
+      const publish = async (): Promise<void> => {
+        if (pages.length === 0) return;
+        signal?.throwIfAborted();
+        const accepted = pages.length === 1 ? await this.model.apply(pages[0]!) : await this.model.applyBatch(pages);
+        if (!accepted) throw new UsageFactCursorChangedError();
+        pages.length = 0;
+        await yieldToEventLoop(undefined, { signal });
+      };
+      while (cursor < endOffset) {
         signal?.throwIfAborted();
         if ((budget?.remainingRecords ?? Infinity) <= 0) throw new FactBudgetReached();
-        const count = Math.min(1 << 20, Math.max(4, (budget?.remainingRecords ?? Infinity) * 16), size - offset);
+        const count = Math.min(1 << 20, Math.max(4, (budget?.remainingRecords ?? Infinity) * 16), endOffset - cursor);
         let bytes: Uint8Array = new Uint8Array(0);
-        for await (const chunk of this.storage.readStream(directory, LOG, { start: offset, end: offset + count - 1 }, { signal, chunkBytes: count })) { bytes = bytes.length === 0 ? chunk : Buffer.concat([bytes, chunk]); }
+        for await (const chunk of this.storage.readStream(directory, LOG, { start: cursor, end: cursor + count - 1 }, { signal, chunkBytes: count })) { bytes = bytes.length === 0 ? chunk : Buffer.concat([bytes, chunk]); }
         if (bytes.length === 0) throw new SyntaxError('Truncated Usage journal');
         let consumed = 0;
         while (consumed < bytes.length) {
-          if (parser === undefined) { batchStart = offset; ordinal = 0; parser = new UsageJsonStream(observer); }
+          if (parser === undefined) { batchStart = cursor; ordinal = 0; parser = new UsageJsonStream(observer); }
           const newline = bytes.indexOf(10, consumed);
           const end = newline >= 0 ? newline : utf8End(bytes, consumed);
           if (end === consumed && newline < 0) break;
           parser.write(new TextDecoder().decode(bytes.subarray(consumed, end)));
           const delta = end - consumed + Number(newline >= 0);
-          offset += delta;
+          cursor += delta;
           consumed += delta;
           if (budget !== undefined) budget.remainingRecords -= queued.length;
           const complete = newline >= 0;
           const batch = complete ? parser.finishBatch() as unknown as FactBatch : undefined;
           if (batch !== undefined && !validBatch(batch)) throw new SyntaxError('Invalid Usage batch envelope');
-          const next: UsageImportProgress = { batchStart, offset, ordinal, parser: complete ? undefined : parser.snapshot() };
-          const page: UsageSourcePage = { source: scope, expected: progress, progress: next, records: queued, reset, publish: batch === undefined ? undefined : { start: batch.start, checkpoint: batch.checkpoint, journalSize: size } };
+          const supersededHistoricalReplace = historicalRescan && batch !== undefined && runningCheckpoint !== undefined
+            && batch.start === 0 && runningCheckpoint.generation === batch.checkpoint.generation
+            && batch.checkpoint.offset <= runningCheckpoint.offset && (runningCheckpoint.valid || !batch.checkpoint.valid);
+          const effectiveRecords = supersededHistoricalReplace ? [] : queued;
+          const effectivePublish = batch === undefined ? undefined : supersededHistoricalReplace ? {
+            start: runningCheckpoint!.offset,
+            checkpoint: runningCheckpoint!,
+            journalSize: size,
+            ...(wireOwner === undefined ? {} : { kind: 'wire' as const, workspaceId: wireOwner.workspaceId, sessionId: wireOwner.sessionId, session: wireOwner.session }),
+          } : {
+            start: batch.start,
+            checkpoint: batch.checkpoint,
+            journalSize: size,
+            ...(wireOwner === undefined ? {} : { kind: 'wire' as const, workspaceId: wireOwner.workspaceId, sessionId: wireOwner.sessionId, session: wireOwner.session }),
+          };
+          const next: UsageImportProgress = { batchStart, offset: cursor, ordinal: supersededHistoricalReplace ? 0 : ordinal, parser: complete ? undefined : parser.snapshot() };
+          const page: UsageSourcePage = {
+            source: scope,
+            expected: currentProgress,
+            progress: next,
+            records: effectiveRecords,
+            reset,
+            publish: effectivePublish,
+          };
           const prior = pages.at(-1);
-          if (prior?.publish !== undefined && page.publish !== undefined && prior.progress.parser === undefined && page.expected === undefined && page.publish.start === prior.publish.checkpoint.offset && page.publish.start > 0 && page.publish.checkpoint.generation === prior.publish.checkpoint.generation) {
+          const isReplayed = batch !== undefined && runningCheckpoint !== undefined && (
+            supersededHistoricalReplace ||
+            (runningCheckpoint.generation === batch.checkpoint.generation && runningCheckpoint.offset === batch.checkpoint.offset && runningCheckpoint.size === batch.checkpoint.size && runningCheckpoint.mtimeMs === batch.checkpoint.mtimeMs && runningCheckpoint.boundaryHash === batch.checkpoint.boundaryHash && runningCheckpoint.valid === batch.checkpoint.valid) ||
+            (batch.start > 0 && runningCheckpoint.generation === batch.checkpoint.generation && batch.checkpoint.offset <= runningCheckpoint.offset)
+          );
+          const contiguousWithRunning = batch !== undefined && !isReplayed && (
+            batch.start === 0 || (runningCheckpoint !== undefined && runningCheckpoint.generation === batch.checkpoint.generation && batch.start === runningCheckpoint.offset)
+          );
+          const canCoalesce = lastPageAccepted && prior?.publish !== undefined && page.publish !== undefined && prior.progress.parser === undefined && page.expected === undefined
+            && page.publish.start === prior.publish.checkpoint.offset && page.publish.start > 0 && page.publish.checkpoint.generation === prior.publish.checkpoint.generation
+            && contiguousWithRunning;
+          if (batch !== undefined && !contiguousWithRunning && !isReplayed) sawDiscontinuous = true;
+          if (contiguousWithRunning) acceptedAny = true;
+          if (canCoalesce) {
             pages[pages.length - 1] = { ...prior, progress: { ...next, ordinal: prior.progress.ordinal + page.progress.ordinal }, records: [...prior.records, ...page.records], publish: { ...page.publish, start: prior.publish.start, checkpoint: { ...page.publish.checkpoint, valid: prior.publish.checkpoint.valid && page.publish.checkpoint.valid } } };
-          } else pages.push(page);
+            runningCheckpoint = pages.at(-1)!.publish!.checkpoint;
+            lastPageAccepted = true;
+          } else {
+            pages.push(page);
+            if (contiguousWithRunning) runningCheckpoint = batch.checkpoint;
+            lastPageAccepted = contiguousWithRunning;
+          }
           queued = []; reset = false;
-          progress = complete ? undefined : next;
+          currentProgress = complete ? undefined : next;
           if (complete) parser = undefined;
-          if ((budget?.remainingRecords ?? Infinity) <= 0 && offset < size) { await publish(); throw new FactBudgetReached(); }
+          if ((budget?.remainingRecords ?? Infinity) <= 0 && cursor < endOffset) { await publish(); throw new FactBudgetReached(); }
           if (pages.length >= 128) await publish();
         }
         await publish();
       }
       if (parser !== undefined) throw new SyntaxError('Incomplete Usage batch');
+      return { sawDiscontinuous, acceptedAny };
+    };
+    try {
+      const firstPass = await scanRange(offset, size, head, progress);
+      if (firstPass.acceptedAny && (jumpedGapEnd !== undefined || firstPass.sawDiscontinuous)) {
+        const afterFirst = await this.model.source(scope, signal);
+        const rescanEnd = jumpedGapEnd ?? size;
+        const checkpointAdvanced = afterFirst !== undefined && !isDeepStrictEqual(afterFirst.pendingCheckpoint ?? afterFirst.checkpoint, priorCheckpoint);
+        if (afterFirst !== undefined && afterFirst.journalOffset < rescanEnd && checkpointAdvanced) {
+          const gapPass = await scanRange(afterFirst.journalOffset, rescanEnd, afterFirst, undefined, true);
+          const afterGap = await this.model.source(scope, signal);
+          if (!gapPass.sawDiscontinuous && afterGap !== undefined && afterGap.journalOffset === rescanEnd && afterGap.checkpoint !== undefined) {
+            if (rescanEnd < size) {
+              const ackCheckpoint = afterGap.pendingCheckpoint ?? afterGap.checkpoint;
+              const ackPage: UsageSourcePage = {
+                source: scope,
+                expected: undefined,
+                progress: { batchStart: rescanEnd, offset: size, ordinal: 0 },
+                records: [],
+                reset: false,
+                publish: {
+                  start: ackCheckpoint.offset,
+                  checkpoint: ackCheckpoint,
+                  journalSize: size,
+                  ...(wireOwner === undefined ? {} : { kind: 'wire' as const, workspaceId: wireOwner.workspaceId, sessionId: wireOwner.sessionId, session: wireOwner.session }),
+                },
+              };
+              if (!await this.model.apply(ackPage)) throw new UsageFactCursorChangedError();
+            }
+            this.gappedSizes.delete(scope);
+            return true;
+          }
+          if (afterGap !== undefined && afterGap.journalOffset < size) this.gappedSizes.set(scope, size);
+          else this.gappedSizes.delete(scope);
+          return true;
+        }
+      }
+      if (firstPass.sawDiscontinuous || jumpedGapEnd !== undefined) {
+        const updatedHead = await this.model.source(scope, signal);
+        if (updatedHead !== undefined && updatedHead.journalOffset < size) this.gappedSizes.set(scope, size);
+        else this.gappedSizes.delete(scope);
+      } else {
+        this.gappedSizes.delete(scope);
+      }
       return true;
     } catch (error) {
       signal?.throwIfAborted();
       if (error instanceof FactBudgetReached) return false;
       if (!(error instanceof SyntaxError)) throw error;
       this.damaged.add(scope);
+      this.gappedSizes.delete(scope);
       await this.model.invalidate(scope);
       this.log.warn('Usage journal requires canonical recovery', error);
       return true;
@@ -561,6 +731,21 @@ export class UsageFactStore extends Disposable implements IUsageFactStore {
     void next.finally(() => { if (this.operations.get(scope) === next) this.operations.delete(scope); }).catch(() => undefined);
     return next;
   }
+}
+function wireSessionOf(
+  workspaceId: string,
+  sessionId: string,
+  meta: { readonly title?: unknown; readonly createdAt?: unknown; readonly updatedAt?: unknown; readonly archived?: unknown },
+): UsageReadModelSession {
+  return {
+    id: sessionId,
+    workspaceId,
+    title: typeof meta.title === 'string' && meta.title.length > 0 ? meta.title : undefined,
+    createdAt: typeof meta.createdAt === 'number' && Number.isFinite(meta.createdAt) ? meta.createdAt : 0,
+    updatedAt: typeof meta.updatedAt === 'number' && Number.isFinite(meta.updatedAt) ? meta.updatedAt : 0,
+    archived: meta.archived === true,
+    deleted: false,
+  };
 }
 function factDirectory(scope: string): string { return `cache/usage-facts-v1/${createHash('sha256').update(scope).digest('hex')}`; }
 function validFact(record: UsageFact): boolean { return record !== null && typeof record === 'object' && Number.isFinite(record.time) && typeof record.model === 'string' && record.usage !== null && typeof record.usage === 'object' && Object.values(record.usage).every((token) => typeof token === 'number' && Number.isFinite(token) && token >= 0); }

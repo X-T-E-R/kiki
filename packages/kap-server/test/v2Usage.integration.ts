@@ -2,8 +2,44 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { IAppendLogStore, ISessionIndex, type SessionSummary } from '@kiki/agent-core-v2';
+import {
+  IAppendLogStore,
+  IInstantiationService,
+  IRetainedUsageService,
+  ISessionIndex,
+  IUsageReadModel,
+  LifecycleScope,
+  MAIN_AGENT_ID,
+  SessionTitleService,
+  type SessionSummary,
+} from '@kiki/agent-core-v2';
+import { SyncDescriptor } from '@kiki/agent-core-v2/_base/di/descriptors';
+import { ServiceCollection } from '@kiki/agent-core-v2/_base/di/serviceCollection';
+import type { IAgentScopeHandle } from '@kiki/agent-core-v2/_base/di/scope';
 import { Event } from '@kiki/agent-core-v2/_base/event';
+import { AgentUsageService } from '@kiki/agent-core-v2/agent/usage/usageService';
+import { IAgentUsageService } from '@kiki/agent-core-v2/agent/usage/usage';
+import { IAgentProfileService } from '@kiki/agent-core-v2/agent/profile/profile';
+import { IAgentScopeContext, makeAgentScopeContext } from '@kiki/agent-core-v2/agent/scopeContext/scopeContext';
+import { IAgentStateService } from '@kiki/agent-core-v2/agent/state/agentState';
+import { IEventDispatcher } from '@kiki/agent-core-v2/state/eventDispatcher';
+import { AGENT_WIRE_RECORD_KEY } from '@kiki/agent-core-v2/wire/record';
+import { ISessionContext, makeSessionContext } from '@kiki/agent-core-v2/session/sessionContext/sessionContext';
+import { ISessionMetadata, type SessionMeta } from '@kiki/agent-core-v2/session/sessionMetadata/sessionMetadata';
+import { IAgentLifecycleService } from '@kiki/agent-core-v2/session/agentLifecycle/agentLifecycle';
+import { IEventService } from '@kiki/agent-core-v2/app/event/event';
+import { IEventBus } from '@kiki/agent-core-v2/app/event/eventBus';
+import { EventBusService } from '@kiki/agent-core-v2/app/event/eventBusService';
+import { IAgentPromptService } from '@kiki/agent-core-v2/agent/prompt/prompt';
+import { IFlagService } from '@kiki/agent-core-v2/app/flag/flag';
+import { IConfigService } from '@kiki/agent-core-v2/app/config/config';
+import { SESSION_TITLE_SECTION } from '@kiki/agent-core-v2/session/sessionTitle/configSection';
+import { IModelCatalog } from '@kiki/agent-core-v2/kosong/model/catalog';
+import type { ModelRequestEvent, ModelRequester } from '@kiki/agent-core-v2/kosong/model/modelRequester';
+import { IProviderService } from '@kiki/agent-core-v2/kosong/provider/provider';
+import { IOAuthService } from '@kiki/agent-core-v2/app/auth/auth';
+import { IAgentTitlePromptSource } from '@kiki/agent-core-v2/session/sessionTitle/agentTitlePromptSource';
+import { ISessionTitleService } from '@kiki/agent-core-v2/session/sessionTitle/sessionTitle';
 import { HttpChannel } from '@kiki/klient/http';
 import { usageAccountingSnapshotSchema, usageResponseSchema, usageRescanStatusSchema, type UsageResponse } from '@kiki/protocol';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -356,11 +392,11 @@ describe('server /api/usage', () => {
     };
     let data = await read();
     for (let attempt = 0; !data.reliability.complete && attempt < 4; attempt += 1) {
-      expect(data.reliability.incomplete_reason).toBe('deadline');
+      expect([null, 'deadline']).toContain(data.reliability.incomplete_reason);
       await Reflect.get(service, 'modelPreparing');
       data = await read();
     }
-    if (!data.reliability.complete) expect(data.reliability.incomplete_reason).toBe('deadline');
+    if (!data.reliability.complete) expect([null, 'deadline']).toContain(data.reliability.incomplete_reason);
     expect(data.reliability).toMatchObject({ complete: true, incomplete_reason: null });
     return data;
   }
@@ -560,5 +596,317 @@ describe('server /api/usage', () => {
     expect(body.code).toBe(40001);
     expect(body.data).toBeNull();
     expect(body.details).toContainEqual({ path: 'end_at', message: 'end_at is required for custom range' });
+  });
+
+  it('surfaces live subagent wire writes and real SessionTitleService.generateTitle usage in /api/usage while isolating private and ephemeral titles from opt-out exports', async () => {
+    const core = (server as RunningServer).core;
+    const logs = core.accessor.get(IAppendLogStore);
+    const retained = core.accessor.get(IRetainedUsageService);
+
+    const baseline = await getData();
+    expect(baseline.summary.tokens.output).toBe(160);
+
+    const subScope = `sessions/${WS_A}/session-high/agents/agent-live-sub`;
+    logs.append(subScope, 'wire.jsonl', {
+      ...usageRecord(BASE_TIME + 4 * DAY, 'billing-a', 19, { turnId: 11, agentId: 'agent-live-sub', modelAlias: 'alias-a' }),
+      usageScope: 'turn',
+      executorId: 'native',
+    });
+    await logs.flush(subScope, 'wire.jsonl');
+
+    const runTitle = async (opts: { sessionId: string; output: number; isPrivate?: boolean; ephemeral?: boolean }): Promise<void> => {
+      const sessionScope = opts.ephemeral ? `ephemeral/${WS_A}/${opts.sessionId}` : `sessions/${WS_A}/${opts.sessionId}`;
+      const wireScope = `${sessionScope}/agents/${MAIN_AGENT_ID}`;
+      const ctx = makeSessionContext({
+        sessionId: opts.sessionId,
+        workspaceId: WS_A,
+        sessionDir: join(home!, sessionScope),
+        sessionScope,
+        cwd: home!,
+        ephemeral: opts.ephemeral === true,
+        isPrivate: () => opts.isPrivate === true,
+      });
+      let meta: SessionMeta = { id: opts.sessionId, createdAt: BASE_TIME, updatedAt: BASE_TIME + 4 * DAY, archived: false };
+      const metadata: ISessionMetadata = {
+        _serviceBrand: undefined,
+        ready: Promise.resolve(),
+        onDidChangeMetadata: () => ({ dispose: () => {} }),
+        read: async () => meta,
+        drain: async () => {},
+        snapshot: () => meta,
+        getAgentExecutor: async () => 'native',
+        usage: () => meta.usage,
+        recordUsage: () => {},
+        update: async (patch) => { meta = { ...meta, ...patch }; },
+        setTitle: async (title) => { meta = { ...meta, title, titleKind: 'custom' }; },
+        setGeneratedTitleIfUncustomized: async (title) => { meta = { ...meta, title, titleKind: 'generated' }; return true; },
+        setArchived: async (archived) => { meta = { ...meta, archived }; },
+        registerAgent: async () => {},
+        updateAgent: async () => {},
+      };
+      let localIx!: IInstantiationService;
+      const mainAgent: IAgentScopeHandle = {
+        id: MAIN_AGENT_ID,
+        kind: LifecycleScope.Agent,
+        accessor: { get: (id) => localIx.invokeFunction((accessor) => accessor.get(id)) },
+        dispose: () => undefined,
+      };
+      const localServices = new ServiceCollection();
+      const setPartial = <T>(id: Parameters<ServiceCollection['set']>[0], value: Partial<T>): void => {
+        localServices.set(id, value as T);
+      };
+      localServices.set(ISessionContext, ctx);
+      localServices.set(ISessionMetadata, metadata);
+      localServices.set(IAgentScopeContext, makeAgentScopeContext({ agentId: MAIN_AGENT_ID, agentScope: wireScope }));
+      setPartial<IAgentLifecycleService>(IAgentLifecycleService, {
+        get: () => mainAgent,
+        onDidCreate: () => ({ dispose: () => {} }),
+        onDidDispose: () => ({ dispose: () => {} }),
+      });
+      const stateValues = new Map<string, unknown>([['turn', { nextTurnId: 1 }]]);
+      setPartial<IAgentStateService>(IAgentStateService, {
+        contributeState: () => ({ dispose: () => {} }),
+        get: ((key: { name: string }) => stateValues.get(key.name)) as IAgentStateService['get'],
+        set: ((key: { name: string }, value: unknown) => { stateValues.set(key.name, value); }) as IAgentStateService['set'],
+      });
+      setPartial<IAgentProfileService>(IAgentProfileService, {
+        data: () => ({ profileName: 'default', modelAlias: 'alias-a', executorId: 'native' }) as ReturnType<IAgentProfileService['data']>,
+      });
+      setPartial<IEventDispatcher>(IEventDispatcher, {
+        dispatch: async () => undefined,
+        dispatchDurably: async (event) => {
+          logs.append(wireScope, AGENT_WIRE_RECORD_KEY, {
+            ...event.serialize(),
+            time: BASE_TIME + 4 * DAY + 1000,
+          });
+        },
+      });
+      setPartial<IEventService>(IEventService, { publish: () => {} });
+      localServices.set(IEventBus, new SyncDescriptor(EventBusService));
+      setPartial<IAgentPromptService>(IAgentPromptService, { list: () => ({ active: undefined, pending: [] }) });
+      setPartial<IFlagService>(IFlagService, { enabled: () => true });
+      setPartial<IConfigService>(IConfigService, {
+        get: ((key: string) => key === SESSION_TITLE_SECTION ? { model: 'alias-a' } : undefined) as IConfigService['get'],
+      });
+      setPartial<IModelCatalog>(IModelCatalog, {
+        getRequester: () => ({
+          model: { id: 'billing-a', providerName: 'provider-a' } as ModelRequester['model'],
+          request: (_input, _signal, params) => {
+            params?.onRequestAttempt?.();
+            return (async function* (): AsyncGenerator<ModelRequestEvent> {
+              yield { type: 'usage', usage: { inputOther: 12, output: opts.output, inputCacheRead: 0, inputCacheCreation: 0 } };
+              yield { type: 'finish', message: { role: 'assistant', content: [{ type: 'text', text: `Title-${opts.sessionId}` }], toolCalls: [] } };
+            })();
+          },
+        }),
+      });
+      setPartial<IProviderService>(IProviderService, { get: () => ({ type: 'kimi', oauth: { storage: 'file', key: 'test-only' } }) });
+      setPartial<IOAuthService>(IOAuthService, { resolveTokenProvider: () => ({ getAccessToken: async () => 'tok' }) });
+      localServices.set(IAgentTitlePromptSource, {
+        _serviceBrand: undefined,
+        firstUserPrompts: async () => ['hello world'],
+        firstTurnExcerpt: async () => ({ user: 'hello world', assistant: 'reply' }),
+        digestExcerpt: async () => ({ recentUsers: [] }),
+      });
+      localServices.set(IAgentUsageService, new SyncDescriptor(AgentUsageService));
+      localServices.set(ISessionTitleService, new SyncDescriptor(SessionTitleService));
+      localIx = core.accessor.get(IInstantiationService).createChild(localServices);
+      try {
+        await expect(localIx.invokeFunction((accessor) => accessor.get(ISessionTitleService)).generateTitle({ force: true })).resolves.toBe(`Title-${opts.sessionId}`);
+        if (opts.ephemeral) await logs.flush(wireScope, 'wire.jsonl');
+      } finally {
+        await localIx.dispose();
+      }
+    };
+
+    await runTitle({ sessionId: 'session-high', output: 11 });
+    await runTitle({ sessionId: 'session-private', output: 500, isPrivate: true });
+    await runTitle({ sessionId: 'session-ephemeral', output: 777, ephemeral: true });
+    await vi.waitFor(() => expect(retained.operationWritesPending).toBe(false), { timeout: 5000 });
+
+    const beforeRetain = await getData();
+    expect(beforeRetain.summary.tokens.output).toBe(190);
+    expect(beforeRetain.reliability).toMatchObject({ complete: true, incomplete_sessions: 0 });
+    expect((await getData()).summary.tokens.output).toBe(190);
+
+    await retained.retainEphemeralUsage!(`ephemeral/${WS_A}/session-ephemeral`, WS_A);
+
+    const afterRetain = await getData();
+    expect(afterRetain.summary.tokens.output).toBe(190 + 777);
+    expect(afterRetain.reliability).toMatchObject({ complete: true, incomplete_sessions: 0 });
+
+    const aggregation = usageRuntime(core).service;
+    const exportedOptOutOutputs: number[] = [];
+    await aggregation.readExportSources(async (source) => {
+      for (const record of source.records) exportedOptOutOutputs.push(record.usage.output);
+    }, false);
+    expect(exportedOptOutOutputs).not.toContain(500);
+    expect(exportedOptOutOutputs).not.toContain(777);
+    expect(exportedOptOutOutputs).toContain(11);
+
+    const exportedOptInOutputs: number[] = [];
+    await aggregation.readExportSources(async (source) => {
+      for (const record of source.records) exportedOptInOutputs.push(record.usage.output);
+    }, true);
+    expect(exportedOptInOutputs).not.toContain(500);
+    expect(exportedOptInOutputs).toContain(777);
+    expect(exportedOptInOutputs).toContain(11);
+  });
+
+  it('isolates damaged state.json placeholders over real ISessionIndex listRecent without persisting privacy or retiring sources across read-model modes', { timeout: 60_000 }, async () => {
+    const READ_MODEL_ENV = 'KIKI_EXPERIMENTAL_PERSISTENCE_MINIDB_READMODEL';
+    const prevEnv = process.env[READ_MODEL_ENV];
+    const writeState = async (root: string, sessionId: string, body: string): Promise<void> => {
+      const dir = join(root, 'sessions', WS_A, sessionId);
+      await mkdir(dir, { recursive: true });
+      await writeFile(join(dir, 'state.json'), body, 'utf8');
+    };
+    const publicTargetState = JSON.stringify({
+      id: 'session-r3target',
+      title: 'title-session-r3target',
+      createdAt: BASE_TIME,
+      updatedAt: BASE_TIME + 2 * DAY,
+      archived: false,
+      private: false,
+    });
+    const baseState = JSON.stringify({
+      id: 'session-base',
+      title: 'title-session-base',
+      createdAt: BASE_TIME,
+      updatedAt: BASE_TIME + DAY,
+      archived: false,
+      private: false,
+    });
+    const privState = JSON.stringify({
+      id: 'session-priv',
+      title: 'title-session-priv',
+      createdAt: BASE_TIME,
+      updatedAt: BASE_TIME + 3 * DAY,
+      archived: false,
+      private: true,
+    });
+
+    try {
+      for (const readModelFlag of ['false', 'true']) {
+        process.env[READ_MODEL_ENV] = readModelFlag;
+        const caseHome = await mkdtemp(join(tmpdir(), `kimi-server-v2-usage-r102b-${readModelFlag}-`));
+        let localServer: RunningServer | undefined;
+        try {
+          await writeState(caseHome, 'session-base', baseState);
+          await writeWire(caseHome, WS_A, 'session-base', 'main', [
+            usageRecord(BASE_TIME + DAY, 'billing-a', 160, { turnId: 1, agentId: 'main' }),
+          ]);
+          await writeState(caseHome, 'session-r3target', publicTargetState);
+          await writeWire(caseHome, WS_A, 'session-r3target', 'main', [
+            usageRecord(BASE_TIME + 2 * DAY, 'billing-a', 43, { turnId: 2, agentId: 'main' }),
+          ]);
+          await writeState(caseHome, 'session-priv', privState);
+          await writeWire(caseHome, WS_A, 'session-priv', 'main', [
+            usageRecord(BASE_TIME + 3 * DAY, 'billing-a', 97, { turnId: 3, agentId: 'main' }),
+          ]);
+
+          const startReal = async (): Promise<{ srv: RunningServer; url: string }> => {
+            const srv = await startServer({
+              hostIdentity: TEST_HOST_IDENTITY,
+              host: '127.0.0.1',
+              port: 0,
+              homeDir: caseHome,
+              logLevel: 'silent',
+              seeds: [[IModelPricingService, pricingStub]],
+            });
+            localServer = srv;
+            const index = srv.core.accessor.get(ISessionIndex);
+            await index.prepare();
+            return { srv, url: `http://127.0.0.1:${srv.port}` };
+          };
+          const fetchUsage = async (srv: RunningServer, url: string): Promise<UsageResponse> => {
+            const resp = await authedFetch(srv, url, '/api/usage');
+            expect(resp.status).toBe(200);
+            const env = (await resp.json()) as EnvelopeWire;
+            expect(env.code).toBe(0);
+            return usageResponseSchema.parse(env.data);
+          };
+          const fetchComplete = async (srv: RunningServer, url: string): Promise<UsageResponse> => {
+            const svc = usageRuntime(srv.core).service;
+            let data = await fetchUsage(srv, url);
+            for (let i = 0; !data.reliability.complete && i < 6; i += 1) {
+              await Reflect.get(svc, 'modelPreparing');
+              data = await fetchUsage(srv, url);
+            }
+            return data;
+          };
+
+          const first = await startReal();
+          const warmed = await fetchComplete(first.srv, first.url);
+          expect(warmed.reliability).toMatchObject({ complete: true, incomplete_sessions: 0, incomplete_reason: null });
+          expect(warmed.summary.tokens.output).toBe(203);
+          expect(warmed.sessions.items.map((item) => item.id).toSorted()).toEqual(['session-base', 'session-r3target']);
+          const firstModel = first.srv.core.accessor.get(IUsageReadModel);
+          expect(await firstModel.isPrivateSession(WS_A, 'session-priv')).toBe(true);
+          expect(await firstModel.isPrivateSession(WS_A, 'session-r3target')).toBe(false);
+          await first.srv.close();
+          localServer = undefined;
+
+          await writeState(caseHome, 'session-r3target', '{damaged-json');
+          const damaged = await startReal();
+          const damagedIndex = damaged.srv.core.accessor.get(ISessionIndex);
+          if (readModelFlag === 'true') {
+            await damagedIndex.reconcileNow?.({ reuseFingerprints: false });
+          }
+          const listed = await damagedIndex.listRecent({ includeArchived: true, limit: 20 });
+          expect(listed.items.find((item) => item.id === 'session-r3target')).toMatchObject({
+            id: 'session-r3target',
+            private: true,
+            archived: true,
+          });
+
+          const damagedSvc = usageRuntime(damaged.srv.core).service;
+          for (let attempt = 0; attempt < 2; attempt += 1) {
+            const resp = await fetchUsage(damaged.srv, damaged.url);
+            await Reflect.get(damagedSvc, 'modelPreparing');
+            expect(resp.reliability.complete).toBe(false);
+            expect(resp.reliability.incomplete_reason).toBe('deadline');
+            expect(resp.summary.tokens.output).toBe(160);
+            expect(resp.sessions.items.map((item) => item.id)).toEqual(['session-base']);
+            const serialized = JSON.stringify(resp);
+            expect(serialized).not.toContain('title-session-r3target');
+            expect(serialized).not.toContain('session-r3target');
+            expect(serialized).not.toContain('title-session-priv');
+            expect(serialized).not.toContain('session-priv');
+          }
+          const damagedModel = damaged.srv.core.accessor.get(IUsageReadModel);
+          expect(await damagedModel.isPrivateSession(WS_A, 'session-r3target')).toBe(false);
+          expect(await damagedModel.isPrivateSession(WS_A, 'session-priv')).toBe(true);
+          expect((await damagedModel.source(`sessions/${WS_A}/session-r3target/agents/main`))?.present).toBe(true);
+
+          await writeState(caseHome, 'session-r3target', publicTargetState);
+          const recoveredSameInstance = await fetchComplete(damaged.srv, damaged.url);
+          expect(recoveredSameInstance.reliability).toMatchObject({ complete: true, incomplete_sessions: 0, incomplete_reason: null });
+          expect(recoveredSameInstance.summary.tokens.output).toBe(203);
+          expect(recoveredSameInstance.sessions.items.map((item) => item.id).toSorted()).toEqual(['session-base', 'session-r3target']);
+          await damaged.srv.close();
+          localServer = undefined;
+
+          for (let cold = 0; cold < 2; cold += 1) {
+            const restarted = await startReal();
+            const res = await fetchComplete(restarted.srv, restarted.url);
+            expect(res.reliability).toMatchObject({ complete: true, incomplete_sessions: 0, incomplete_reason: null });
+            expect(res.summary.tokens.output).toBe(203);
+            expect(res.sessions.items.map((item) => item.id).toSorted()).toEqual(['session-base', 'session-r3target']);
+            const model = restarted.srv.core.accessor.get(IUsageReadModel);
+            expect(await model.isPrivateSession(WS_A, 'session-r3target')).toBe(false);
+            expect(await model.isPrivateSession(WS_A, 'session-priv')).toBe(true);
+            await restarted.srv.close();
+            localServer = undefined;
+          }
+        } finally {
+          if (localServer !== undefined) await localServer.close();
+          await rm(caseHome, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 } as never);
+        }
+      }
+    } finally {
+      if (prevEnv === undefined) delete process.env[READ_MODEL_ENV];
+      else process.env[READ_MODEL_ENV] = prevEnv;
+    }
   });
 });

@@ -5,6 +5,7 @@ import type { WireRecord } from '#/wire/record';
 export interface UsageFact {
   readonly usageScope?: 'session' | 'turn';
   readonly executorId?: string;
+  readonly requestKind?: string;
   readonly invalid?: boolean;
   readonly upstreamModelId?: string;
   readonly sourceAgentId?: string;
@@ -41,6 +42,7 @@ export function normalizeUsageFact(raw: WireRecord, sourceAgentId?: string): Usa
     upstreamModelId: optionalString(raw['upstreamModelId']),
     usageScope: raw['usageScope'] === 'session' || raw['usageScope'] === 'turn' ? raw['usageScope'] : undefined,
     executorId: optionalString(raw['executorId']),
+    requestKind: optionalString(raw['requestKind']),
     sourceAgentId,
     invalid: invalid || undefined,
     usage: invalid ? { inputOther: 0, output: 0, inputCacheRead: 0, inputCacheCreation: 0 } : { inputOther: inputOther ?? 0, output: output ?? 0, inputCacheRead: inputCacheRead ?? 0, inputCacheCreation: inputCacheCreation ?? 0 },

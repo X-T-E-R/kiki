@@ -1,3 +1,6 @@
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { DisposableStore } from '#/_base/di/lifecycle';
@@ -10,13 +13,27 @@ import { IConfigRegistry, IConfigService } from '#/app/config/config';
 import { ConfigRegistry, ConfigService } from '#/app/config/configService';
 import { IBootstrapService } from '#/app/bootstrap/bootstrap';
 import { IFileSystemStorageService } from '#/persistence/interface/storage';
-import { IAtomicTomlDocumentStore } from '#/persistence/interface/atomicDocumentStore';
+import { IAppendLogStore } from '#/persistence/interface/appendLogStore';
+import { IAtomicDocumentStore, IAtomicTomlDocumentStore } from '#/persistence/interface/atomicDocumentStore';
+import { IUsageReadModel } from '#/persistence/interface/usageReadModel';
 import { InMemoryStorageService } from '#/persistence/backends/memory/inMemoryStorageService';
-import { TomlAtomicDocumentStore } from '#/persistence/backends/node-fs/atomicDocumentStore';
+import { AppendLogStore } from '#/persistence/backends/node-fs/appendLogStore';
+import { JsonAtomicDocumentStore, TomlAtomicDocumentStore } from '#/persistence/backends/node-fs/atomicDocumentStore';
+import { FileStorageService } from '#/persistence/backends/node-fs/fileStorageService';
+import { SqliteUsageReadModel } from '#/persistence/backends/sqlite/sqliteUsageReadModel';
 import { DEFAULT_SESSION_TITLE_PROMPT } from '#/session/sessionTitle/defaultPrompt';
 import { stubBootstrap } from '../../app/bootstrap/stubs';
 import { IFlagService } from '#/app/flag/flag';
 import { IEventService } from '#/app/event/event';
+import { EventService } from '#/app/event/eventService';
+import { IRetainedUsageService, RETAINED_USAGE_SCOPE, type EphemeralUsageTotal, type OperationUsageRecord, type OperationUsageSession, type RetainedUsageRecord } from '#/app/retainedUsage/retainedUsage';
+import { RetainedUsageService } from '#/app/retainedUsage/retainedUsageService';
+import { IAgentUsageService } from '#/agent/usage/usage';
+import { AgentUsageService } from '#/agent/usage/usageService';
+import { IAgentProfileService } from '#/agent/profile/profile';
+import { IAgentScopeContext, makeAgentScopeContext } from '#/agent/scopeContext/scopeContext';
+import { IEventDispatcher } from '#/state/eventDispatcher';
+import { AGENT_WIRE_RECORD_KEY } from '#/wire/record';
 import { EventBusService } from '#/app/event/eventBusService';
 import { IEventBus } from '#/app/event/eventBus';
 import type { Event2 } from '#/app/event/event2';
@@ -128,6 +145,10 @@ describe('SessionTitleService', () => {
   let responseScript: ((attempt: number, signal?: AbortSignal) => AsyncIterable<ModelRequestEvent>) | undefined;
   let fetchMock: ReturnType<typeof vi.fn>;
   let tokenMock: ReturnType<typeof vi.fn<() => Promise<string>>>;
+  let recordedOperations: { session: OperationUsageSession; record: OperationUsageRecord }[];
+  let recordedAgentUsages: { model: string; usage: Parameters<IAgentUsageService['record']>[1]; source: Parameters<IAgentUsageService['record']>[2]; options: Parameters<IAgentUsageService['record']>[3] }[];
+  let sessionPrivate: boolean;
+  let sessionEphemeral: boolean;
 
   beforeEach(() => {
     titlePrompts = ['hello']; turnExcerpt = {}; digestExcerpt = { recentUsers: [] };
@@ -137,6 +158,7 @@ describe('SessionTitleService', () => {
     nextTurnId = 0; beforeReply = undefined; retryConfig = undefined; responseScript = undefined;
     metadata = new FakeSessionMetadata();
     fetchMock = vi.fn(); tokenMock = vi.fn(async () => 'test-token');
+    recordedOperations = []; recordedAgentUsages = []; sessionPrivate = false; sessionEphemeral = false;
     vi.stubGlobal('fetch', fetchMock);
     disposables = new DisposableStore();
     created = disposables.add(new Emitter<IAgentScopeHandle>());
@@ -148,10 +170,18 @@ describe('SessionTitleService', () => {
     ix = createServices(disposables, {
       base: [registerLogServices],
       additionalServices: (reg) => {
-        reg.defineInstance(ISessionContext, makeSessionContext({
+        const ctx = makeSessionContext({
           sessionId: SESSION_ID, workspaceId: 'ws-1', sessionDir: '/tmp/sess-1', sessionScope: 'sessions/sess-1', cwd: '/tmp',
-        }));
+          isPrivate: () => sessionPrivate,
+        });
+        Object.defineProperty(ctx, 'ephemeral', { get: () => sessionEphemeral, enumerable: true });
+        reg.defineInstance(ISessionContext, ctx);
         reg.defineInstance(ISessionMetadata, metadata);
+        reg.definePartialInstance(IAgentUsageService, {
+          record: (model, usage, source, options) => {
+            recordedAgentUsages.push({ model, usage, source, options });
+          },
+        });
         reg.definePartialInstance(IAgentLifecycleService, { get: () => main, onDidCreate: created.event, onDidDispose: removed.event });
         reg.definePartialInstance(IEventService, { publish: (event) => { published.push(event); } });
         reg.define(IEventBus, EventBusService);
@@ -175,6 +205,12 @@ describe('SessionTitleService', () => {
             return requester;
           },
         });
+        reg.definePartialInstance(IRetainedUsageService, {
+          recordOperation: async (session, record) => {
+            if (session.private === true) return;
+            recordedOperations.push({ session, record });
+          },
+        });
         reg.define(ISessionTitleService, SessionTitleService);
       },
     });
@@ -191,6 +227,7 @@ describe('SessionTitleService', () => {
         titleRequests.push({
           params, text: input.messages.flatMap((message) => message.content).map((part) => part.type === 'text' ? part.text : '').join(''),
         });
+        params?.onRequestAttempt?.();
         if (responseScript !== undefined) return responseScript(titleRequests.length, _signal);
         return (async function* (): AsyncGenerator<ModelRequestEvent> {
           await beforeReply?.();
@@ -231,6 +268,7 @@ describe('SessionTitleService', () => {
         reg.defineInstance(IEventService, ix.get(IEventService));
         reg.defineInstance(IFlagService, ix.get(IFlagService));
         reg.defineInstance(IModelCatalog, ix.get(IModelCatalog));
+        reg.defineInstance(IRetainedUsageService, ix.get(IRetainedUsageService));
         reg.define(ISessionTitleService, SessionTitleService);
       },
     });
@@ -546,5 +584,315 @@ describe('SessionTitleService', () => {
   it('does not turn lastPrompt slash metadata or empty input into a model request', async () => {
     titlePrompts = []; await metadata.update({ lastPrompt: '/compact' });
     await expect(ix.get(ISessionTitleService).generateTitle()).resolves.toBeUndefined(); expect(titleRequests).toHaveLength(0);
+    expect(recordedOperations).toHaveLength(0);
   });
+
+  it('records session_title operation usage on success, retry, usage-bearing failure, unknown failure, and skips private or unattempted requests', async () => {
+    const sampleUsage = { inputOther: 120, output: 14, inputCacheRead: 30, inputCacheCreation: 5 };
+    const retryUsage = { inputOther: 90, output: 8, inputCacheRead: 0, inputCacheCreation: 0 };
+    responseScript = () => (async function* (): AsyncGenerator<ModelRequestEvent> {
+      yield { type: 'usage', usage: sampleUsage };
+      yield { type: 'finish', message: { role: 'assistant', content: [{ type: 'text', text: '标题一' }], toolCalls: [] } };
+    })();
+    await expect(ix.get(ISessionTitleService).generateTitle({ force: true })).resolves.toBe('标题一');
+    expect(recordedOperations).toHaveLength(1);
+    expect(recordedOperations[0]!.session).toMatchObject({ id: SESSION_ID, workspaceId: 'ws-1' });
+    expect(recordedOperations[0]!.record).toMatchObject({
+      model: 'title-model',
+      modelAlias: 'title-model',
+      provider: 'example-provider',
+      agentId: MAIN_AGENT_ID,
+      executorId: 'native',
+      requestKind: 'session_title',
+      usage: sampleUsage,
+      usageKnown: true,
+    });
+
+    recordedOperations.length = 0;
+    let retryAttempt = 0;
+    retryConfig = { maxAttempts: 2, policies: [{ match: 'APIConnectionError', backoff: 1, retry: true }] };
+    responseScript = () => (async function* (): AsyncGenerator<ModelRequestEvent> {
+      retryAttempt += 1;
+      if (retryAttempt === 1) {
+        yield { type: 'usage', usage: retryUsage };
+        throw new APIConnectionError('transient disconnect');
+      }
+      yield { type: 'usage', usage: sampleUsage };
+      yield { type: 'finish', message: { role: 'assistant', content: [{ type: 'text', text: '重试标题' }], toolCalls: [] } };
+    })();
+    await expect(ix.get(ISessionTitleService).generateTitle({ force: true })).resolves.toBe('重试标题');
+    expect(recordedOperations).toHaveLength(2);
+    expect(recordedOperations[0]!.record).toMatchObject({ requestKind: 'session_title', usage: retryUsage, usageKnown: true });
+    expect(recordedOperations[1]!.record).toMatchObject({ requestKind: 'session_title', usage: sampleUsage, usageKnown: true });
+
+    recordedOperations.length = 0;
+    retryConfig = { maxAttempts: 1, policies: [{ match: '.*', backoff: 0, retry: false }] };
+    responseScript = () => (async function* (): AsyncGenerator<ModelRequestEvent> {
+      yield { type: 'usage', usage: retryUsage };
+      throw new APIStatusError(500, 'upstream boom');
+    })();
+    await expect(ix.get(ISessionTitleService).generateTitle({ force: true })).rejects.toThrow(/upstream boom/);
+    expect(recordedOperations).toHaveLength(1);
+    expect(recordedOperations[0]!.record).toMatchObject({ requestKind: 'session_title', usage: retryUsage, usageKnown: true });
+
+    recordedOperations.length = 0;
+    responseScript = () => failedStream(new APIConnectionError('socket hang up'));
+    await expect(ix.get(ISessionTitleService).generateTitle({ force: true })).rejects.toThrow(/socket hang up/);
+    expect(recordedOperations).toHaveLength(1);
+    expect(recordedOperations[0]!.record).toMatchObject({
+      requestKind: 'session_title',
+      usage: { inputOther: 0, output: 0, inputCacheRead: 0, inputCacheCreation: 0 },
+      usageKnown: false,
+    });
+
+    recordedOperations.length = 0;
+    titleModelAlias = 'missing-model';
+    await expect(ix.get(ISessionTitleService).generateTitle({ force: true })).rejects.toThrow(/Unknown model/);
+    expect(recordedOperations).toHaveLength(0);
+
+    titleModelAlias = 'title-model';
+    sessionPrivate = true;
+    responseScript = () => (async function* (): AsyncGenerator<ModelRequestEvent> {
+      yield { type: 'usage', usage: sampleUsage };
+      yield { type: 'finish', message: { role: 'assistant', content: [{ type: 'text', text: '私有标题' }], toolCalls: [] } };
+    })();
+    await expect(ix.get(ISessionTitleService).generateTitle({ force: true })).resolves.toBe('私有标题');
+    expect(recordedOperations).toHaveLength(0);
+
+    sessionPrivate = false;
+    sessionEphemeral = true;
+    recordedOperations.length = 0;
+    recordedAgentUsages.length = 0;
+    responseScript = () => (async function* (): AsyncGenerator<ModelRequestEvent> {
+      yield { type: 'usage', usage: sampleUsage };
+      yield { type: 'finish', message: { role: 'assistant', content: [{ type: 'text', text: '临时标题' }], toolCalls: [] } };
+    })();
+    await expect(ix.get(ISessionTitleService).generateTitle({ force: true })).resolves.toBe('临时标题');
+    expect(recordedOperations).toHaveLength(0);
+    expect(recordedAgentUsages).toHaveLength(1);
+    expect(recordedAgentUsages[0]).toMatchObject({
+      model: 'title-model',
+      usage: sampleUsage,
+      source: { type: 'operation', requestKind: 'session_title' },
+      options: { provider: 'example-provider', modelAlias: 'title-model', executorId: 'native', usageKnown: true },
+    });
+
+    sessionEphemeral = false;
+    await metadata.setTitle('手动标题');
+    await expect(ix.get(ISessionTitleService).generateTitle()).resolves.toBeUndefined();
+    expect(recordedOperations).toHaveLength(0);
+  });
+
+  it('does not block title publication on a contended operation ledger lock and persists one session_title fact after release, while keeping ephemeral titles out of opt-out exports', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'kiki-title-ops-'));
+    const realDisposables = new DisposableStore();
+    try {
+      const storage = new FileStorageService(home);
+      const appendLog = new AppendLogStore(storage);
+      const documents = new JsonAtomicDocumentStore(storage);
+      const eventService = new EventService();
+      const retainedIx = createServices(realDisposables, {
+        base: [registerLogServices],
+        additionalServices: (reg) => {
+          reg.defineInstance(IBootstrapService, stubBootstrap(home));
+          reg.defineInstance(IFileSystemStorageService, storage);
+          reg.defineInstance(IAppendLogStore, appendLog);
+          reg.defineInstance(IAtomicDocumentStore, documents);
+          reg.define(IUsageReadModel, SqliteUsageReadModel);
+          reg.defineInstance(IEventService, eventService);
+          reg.define(IRetainedUsageService, RetainedUsageService);
+        },
+      });
+      const model = retainedIx.get(IUsageReadModel);
+      const retained = retainedIx.get(IRetainedUsageService);
+
+      const sampleUsage = { inputOther: 88, output: 19, inputCacheRead: 7, inputCacheCreation: 2 };
+      const buildTitleHarness = (opts: { sessionId: string; ephemeral?: boolean; isPrivate?: boolean }) => {
+        const harnessDisposables = new DisposableStore();
+        const localPublished: Event2[] = [];
+        const localMeta = new FakeSessionMetadata();
+        localMeta.meta = { id: opts.sessionId, createdAt: 100, updatedAt: 100, archived: false };
+        const sessionScope = opts.ephemeral ? `ephemeral/ws-real/${opts.sessionId}` : `sessions/ws-real/${opts.sessionId}`;
+        const wireScope = `${sessionScope}/agents/${MAIN_AGENT_ID}`;
+        const ctx = makeSessionContext({
+          sessionId: opts.sessionId,
+          workspaceId: 'ws-real',
+          sessionDir: join(home, sessionScope),
+          sessionScope,
+          cwd: home,
+          ephemeral: opts.ephemeral === true,
+          isPrivate: () => opts.isPrivate === true,
+        });
+        const localCreated = harnessDisposables.add(new Emitter<IAgentScopeHandle>());
+        const localRemoved = harnessDisposables.add(new Emitter<string>());
+        let localIx!: TestInstantiationService;
+        const localMain: IAgentScopeHandle = {
+          id: MAIN_AGENT_ID,
+          kind: LifecycleScope.Agent,
+          accessor: { get: (id) => localIx.get(id) },
+          dispose: () => undefined,
+        };
+        localIx = createServices(harnessDisposables, {
+          base: [registerLogServices],
+          additionalServices: (reg) => {
+            reg.defineInstance(ISessionContext, ctx);
+            reg.defineInstance(ISessionMetadata, localMeta);
+            reg.defineInstance(IAgentScopeContext, makeAgentScopeContext({ agentId: MAIN_AGENT_ID, agentScope: wireScope }));
+            reg.defineInstance(IAppendLogStore, appendLog);
+            reg.defineInstance(IRetainedUsageService, retained);
+            reg.definePartialInstance(IAgentLifecycleService, { get: () => localMain, onDidCreate: localCreated.event, onDidDispose: localRemoved.event });
+            reg.definePartialInstance(IEventService, { publish: (event) => { localPublished.push(event); } });
+            reg.define(IEventBus, EventBusService);
+            reg.definePartialInstance(IAgentPromptService, { list: () => ({ active: undefined, pending: [] }) });
+            const stateValues = new Map<string, unknown>([['turn', { nextTurnId: 1 }]]);
+            reg.definePartialInstance(IAgentStateService, {
+              contributeState: () => ({ dispose: () => {} }),
+              get: ((key: { name: string }) => stateValues.get(key.name)) as IAgentStateService['get'],
+              set: ((key: { name: string }, value: unknown) => { stateValues.set(key.name, value); }) as IAgentStateService['set'],
+            });
+            reg.definePartialInstance(IAgentProfileService, { data: () => ({ profileName: 'default', modelAlias: 'title-model', executorId: 'native' }) as ReturnType<IAgentProfileService['data']> });
+            reg.definePartialInstance(IEventDispatcher, {
+              dispatch: async () => undefined,
+              dispatchDurably: async (event) => {
+                appendLog.append(wireScope, AGENT_WIRE_RECORD_KEY, event.serialize());
+              },
+            });
+            reg.defineInstance(IAgentTitlePromptSource, {
+              _serviceBrand: undefined,
+              firstUserPrompts: async () => ['hello world'],
+              firstTurnExcerpt: async () => ({ user: 'hello world', assistant: 'reply' }),
+              digestExcerpt: async () => ({ recentUsers: [] }),
+            });
+            reg.definePartialInstance(IProviderService, { get: () => ({ type: 'kimi', oauth: { storage: 'file', key: 'test-only' } }) });
+            reg.definePartialInstance(IOAuthService, { resolveTokenProvider: () => ({ getAccessToken: async () => 'tok' }) });
+            reg.definePartialInstance(IFlagService, { enabled: () => true });
+            reg.definePartialInstance(IConfigService, {
+              get: ((key: string) => key === SESSION_TITLE_SECTION ? { model: 'title-model' } : undefined) as IConfigService['get'],
+            });
+            reg.definePartialInstance(IModelCatalog, {
+              getRequester: () => ({
+                model: { id: 'title-model', providerName: 'example-provider' } as ModelRequester['model'],
+                request: (_input, _signal, params) => {
+                  params?.onRequestAttempt?.();
+                  return (async function* (): AsyncGenerator<ModelRequestEvent> {
+                    yield { type: 'usage', usage: sampleUsage };
+                    yield { type: 'finish', message: { role: 'assistant', content: [{ type: 'text', text: `标题-${opts.sessionId}` }], toolCalls: [] } };
+                  })();
+                },
+              }),
+            });
+            reg.define(IAgentUsageService, AgentUsageService);
+            reg.define(ISessionTitleService, SessionTitleService);
+          },
+        });
+        return {
+          titleService: localIx.get(ISessionTitleService),
+          published: localPublished,
+          wireScope,
+          dispose: () => harnessDisposables.dispose(),
+        };
+      };
+
+      const lock = await storage.acquireLock(RETAINED_USAGE_SCOPE, 'session-operations-v1.lock', { waitForMs: 1000, owner: { kind: 'test-holder' } });
+      const persistent = buildTitleHarness({ sessionId: 'sess-normal' });
+      const privateSession = buildTitleHarness({ sessionId: 'sess-priv', isPrivate: true });
+      const ephemeral = buildTitleHarness({ sessionId: 'sess-ephem', ephemeral: true });
+      try {
+        const startedAt = Date.now();
+        const title = await persistent.titleService.generateTitle({ force: true });
+        const elapsedMs = Date.now() - startedAt;
+        expect(title).toBe('标题-sess-normal');
+        expect(elapsedMs).toBeLessThan(1500);
+        expect(persistent.published.some((event) => event instanceof SessionMetaUpdated)).toBe(true);
+        expect(retained.operationWritesPending).toBe(true);
+
+        await expect(privateSession.titleService.generateTitle({ force: true })).resolves.toBe('标题-sess-priv');
+        await expect(ephemeral.titleService.generateTitle({ force: true })).resolves.toBe('标题-sess-ephem');
+        await appendLog.flush(ephemeral.wireScope, AGENT_WIRE_RECORD_KEY);
+      } finally {
+        await lock.release();
+      }
+
+      await vi.waitFor(() => expect(retained.operationWritesPending).toBe(false), { timeout: 5000 });
+      await retained.retainEphemeralUsage!('ephemeral/ws-real/sess-ephem', 'ws-real');
+
+      const collectExports = async (includeEphemeral: boolean) => {
+        const operations: { session: OperationUsageSession; record: RetainedUsageRecord }[] = [];
+        const ephemeralTotals: EphemeralUsageTotal[] = [];
+        for await (const item of retained.readExportUsage!(includeEphemeral)) {
+          if (item.kind === 'operation') operations.push({ session: item.session, record: item.record });
+          if (item.kind === 'ephemeral') ephemeralTotals.push(item.record);
+        }
+        return { operations, ephemeralTotals };
+      };
+
+      const exportOptOut = await collectExports(false);
+      expect(exportOptOut.ephemeralTotals).toHaveLength(0);
+      expect(exportOptOut.operations).toHaveLength(1);
+      expect(exportOptOut.operations[0]!.session.id).toBe('sess-normal');
+      expect(exportOptOut.operations[0]!.record).toMatchObject({
+        model: 'title-model',
+        usageScope: 'session',
+        executorId: 'native',
+        requestKind: 'session_title',
+        usage: sampleUsage,
+        usageKnown: true,
+      });
+
+      const exportOptIn = await collectExports(true);
+      expect(exportOptIn.operations).toHaveLength(1);
+      expect(exportOptIn.ephemeralTotals).toHaveLength(1);
+      expect(exportOptIn.ephemeralTotals[0]!.usage).toEqual(sampleUsage);
+
+      const prep = await retained.prepareReadModel!({ deadlineAt: Infinity, recordLimit: 1000 });
+      expect(prep.complete).toBe(true);
+      const opSource = `operation:ws-real\0sess-normal`;
+      const beforeRestart = await model.read(opSource, undefined, 0, 10);
+      expect(beforeRestart.records).toHaveLength(1);
+      expect(beforeRestart.records[0]).toMatchObject({
+        model: 'title-model',
+        usageScope: 'session',
+        executorId: 'native',
+        requestKind: 'session_title',
+        usage: sampleUsage,
+      });
+
+      await persistent.dispose();
+      await privateSession.dispose();
+      await ephemeral.dispose();
+      await model.close();
+      await realDisposables.dispose();
+      await appendLog.dispose();
+
+      const reopenDisposables = new DisposableStore();
+      try {
+        const reopenIx = createServices(reopenDisposables, {
+          base: [registerLogServices],
+          additionalServices: (reg) => {
+            reg.defineInstance(IBootstrapService, stubBootstrap(home));
+            reg.define(IUsageReadModel, SqliteUsageReadModel);
+          },
+        });
+        const reopened = reopenIx.get(IUsageReadModel);
+        try {
+          const afterRestart = await reopened.read(opSource, undefined, 0, 10);
+          expect(afterRestart.records).toHaveLength(1);
+          expect(afterRestart.records[0]).toMatchObject({
+            model: 'title-model',
+            usageScope: 'session',
+            executorId: 'native',
+            requestKind: 'session_title',
+            usage: sampleUsage,
+          });
+        } finally {
+          await reopened.close();
+        }
+      } finally {
+        await reopenDisposables.dispose();
+      }
+    } finally {
+      await realDisposables.dispose();
+      await rm(home, { recursive: true, force: true });
+    }
+  }, 15_000);
 });

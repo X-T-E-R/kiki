@@ -5,6 +5,8 @@ import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import { deserialize, serialize } from 'node:v8';
 import { isDeepStrictEqual } from 'node:util';
 import type { UsageFact } from '../../../agent/usage/usageFact.ts';
+// oxlint-disable-next-line import/extensions -- Node worker executes usageDatabase.ts directly under strip-types
+import { parseWireAgentScope } from '../../../agent/usage/wireAgentScope.ts';
 import type { UsageReadModelAggregate, UsageReadModelQuery, UsageReadModelResult, UsageReadModelSession, UsageSourceHead, UsageImportProgress, UsageSourcePage } from '../../interface/usageReadModel.ts';
 import type { UsageStoreOperation } from './usageProtocol.ts';
 
@@ -18,7 +20,9 @@ type Row = Record<string, unknown>;
 export class UsageDatabase {
   private readonly db: DatabaseSync;
   private readonly insertStage;
+  private readonly insertStageRequestKind;
   private readonly hourTotalsAvailable;
+  private readonly requestKindAvailable;
   constructor(path: string, private readonly writable: boolean, private readonly check: () => void = () => {}) {
     if (writable) mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
     this.db = new DatabaseSync(path, { readOnly: !writable });
@@ -37,6 +41,7 @@ export class UsageDatabase {
           CREATE TABLE IF NOT EXISTS source(id TEXT PRIMARY KEY,workspace TEXT,session_id TEXT,generation TEXT NOT NULL,checkpoint TEXT,journal_offset INTEGER NOT NULL DEFAULT 0,journal_size INTEGER NOT NULL DEFAULT 0,ordinal INTEGER NOT NULL DEFAULT 0,revision INTEGER NOT NULL DEFAULT 0,present INTEGER NOT NULL DEFAULT 1,kind TEXT NOT NULL DEFAULT 'wire',retained_meta TEXT,building_generation TEXT,building_checkpoint TEXT,building_ordinal INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
           CREATE INDEX IF NOT EXISTS source_session ON source(workspace,session_id);
           CREATE TABLE IF NOT EXISTS fact(source TEXT NOT NULL,generation TEXT NOT NULL,ordinal INTEGER NOT NULL,time REAL NOT NULL,model TEXT NOT NULL,upstream_model TEXT,source_agent TEXT,agent TEXT,parent_agent TEXT,provider TEXT,model_alias TEXT,profile TEXT,turn REAL,input_other REAL NOT NULL,output REAL NOT NULL,cache_read REAL NOT NULL,cache_creation REAL NOT NULL,state INTEGER NOT NULL,mask INTEGER NOT NULL,known INTEGER,usage_scope TEXT,executor TEXT,PRIMARY KEY(source,generation,ordinal)) WITHOUT ROWID;
+          CREATE TABLE IF NOT EXISTS fact_request_kind_v1(source TEXT NOT NULL,generation TEXT NOT NULL,ordinal INTEGER NOT NULL,request_kind TEXT NOT NULL,PRIMARY KEY(source,generation,ordinal)) WITHOUT ROWID;
           CREATE INDEX IF NOT EXISTS fact_time ON fact(time,source,generation,ordinal);
           CREATE TABLE IF NOT EXISTS source_model_total(source TEXT NOT NULL,generation TEXT NOT NULL,model TEXT NOT NULL,state INTEGER NOT NULL,mask INTEGER NOT NULL,input_other REAL NOT NULL,output REAL NOT NULL,cache_read REAL NOT NULL,cache_creation REAL NOT NULL,records INTEGER NOT NULL,PRIMARY KEY(source,generation,model,state,mask)) WITHOUT ROWID;
           CREATE TABLE IF NOT EXISTS source_hour_total_v1(source TEXT NOT NULL,generation TEXT NOT NULL,identity TEXT NOT NULL,time REAL NOT NULL,latest_time REAL NOT NULL,model TEXT NOT NULL,source_agent TEXT,agent TEXT,parent_agent TEXT,provider TEXT,model_alias TEXT,profile TEXT,turn REAL,input_other REAL NOT NULL,output REAL NOT NULL,cache_read REAL NOT NULL,cache_creation REAL NOT NULL,state INTEGER NOT NULL,mask INTEGER NOT NULL,record_count INTEGER NOT NULL,precise INTEGER NOT NULL,PRIMARY KEY(source,generation,identity)) WITHOUT ROWID;
@@ -45,14 +50,19 @@ export class UsageDatabase {
           CREATE TABLE IF NOT EXISTS retained_publication(ledger TEXT NOT NULL,target TEXT NOT NULL,generation TEXT NOT NULL,PRIMARY KEY(ledger,target)) WITHOUT ROWID;
           CREATE TABLE IF NOT EXISTS import(source TEXT PRIMARY KEY,progress TEXT NOT NULL) WITHOUT ROWID;
           CREATE TABLE IF NOT EXISTS stage(source TEXT NOT NULL,ordinal INTEGER NOT NULL,time REAL NOT NULL,model TEXT NOT NULL,upstream_model TEXT,source_agent TEXT,agent TEXT,parent_agent TEXT,provider TEXT,model_alias TEXT,profile TEXT,turn REAL,input_other REAL NOT NULL,output REAL NOT NULL,cache_read REAL NOT NULL,cache_creation REAL NOT NULL,state INTEGER NOT NULL,mask INTEGER NOT NULL,known INTEGER,usage_scope TEXT,executor TEXT,PRIMARY KEY(source,ordinal)) WITHOUT ROWID;
+          CREATE TABLE IF NOT EXISTS stage_request_kind_v1(source TEXT NOT NULL,ordinal INTEGER NOT NULL,request_kind TEXT NOT NULL,PRIMARY KEY(source,ordinal)) WITHOUT ROWID;
           PRAGMA application_id=${APPLICATION_ID}; PRAGMA user_version=2; COMMIT;`);
         this.db.prepare('INSERT OR IGNORE INTO meta VALUES(1,?,0)').run(randomUUID());
       } else if (app !== APPLICATION_ID || version !== 2) throw new Error('Usage read model is preparing');
       this.hourTotalsAvailable = this.db.prepare("SELECT 1 FROM sqlite_master WHERE name='source_hour_head_v1'").get() !== undefined;
+      this.requestKindAvailable = this.db.prepare("SELECT 1 FROM sqlite_master WHERE name='fact_request_kind_v1'").get() !== undefined;
       this.db.function('usage_check', () => { this.check(); return 1; });
       this.db.aggregate<number>('usage_finite_sum', { start: 0, step: (total, value) => { const next = total + Number(value); return Number.isFinite(next) ? next : total; } });
       this.db.function('usage_bucket', { deterministic: true }, (time, granularity, offset) => bucket(Number(time), String(granularity), Number(offset)));
+      this.db.function('usage_wire_workspace', { deterministic: true }, (source) => parseWireAgentScope(String(source))?.workspaceId ?? null);
+      this.db.function('usage_wire_session', { deterministic: true }, (source) => parseWireAgentScope(String(source))?.sessionId ?? null);
       this.insertStage = writable ? this.db.prepare(`INSERT INTO stage(source,ordinal,${COLUMNS}) VALUES(${Array.from({ length: 21 }, () => '?').join(',')})`) : undefined;
+      this.insertStageRequestKind = writable ? this.db.prepare('INSERT INTO stage_request_kind_v1(source,ordinal,request_kind) VALUES(?,?,?)') : undefined;
     } catch (error) { this.db.close(); throw error; }
   }
 
@@ -76,7 +86,7 @@ export class UsageDatabase {
         this.reclaimFreelist();
         return hasMore;
       }
-      case 'abandon': return this.transaction(() => { this.db.prepare('DELETE FROM stage WHERE source=?').run(operation.source); this.db.prepare('DELETE FROM import WHERE source=?').run(operation.source); });
+      case 'abandon': return this.transaction(() => { this.db.prepare('DELETE FROM stage WHERE source=?').run(operation.source); if (this.requestKindAvailable) this.db.prepare('DELETE FROM stage_request_kind_v1 WHERE source=?').run(operation.source); this.db.prepare('DELETE FROM import WHERE source=?').run(operation.source); });
       case 'invalidate': {
         this.transaction(() => {
           const row = this.db.prepare('SELECT generation,building_generation FROM source WHERE id=?').get(operation.source);
@@ -87,6 +97,7 @@ export class UsageDatabase {
             this.db.exec('UPDATE meta SET revision=revision+1 WHERE id=1');
           }
           this.db.prepare('DELETE FROM stage WHERE source=?').run(operation.source);
+          if (this.requestKindAvailable) this.db.prepare('DELETE FROM stage_request_kind_v1 WHERE source=?').run(operation.source);
           this.db.prepare('DELETE FROM import WHERE source=?').run(operation.source);
           this.collectRetired();
         });
@@ -98,12 +109,15 @@ export class UsageDatabase {
         if (head?.checkpoint === undefined) return { head, records: [] };
         const row = this.db.prepare('SELECT generation FROM source WHERE id=?').get(operation.source)!;
         const parameters: SQLInputValue[] = [operation.source, String(row['generation']), operation.offset ?? 0];
-        const clauses = ['source=?', 'generation=?', 'ordinal>=?'];
-        if (operation.until !== undefined) { clauses.push('ordinal<?'); parameters.push(operation.until); }
-        if (operation.range?.startAt !== undefined) { clauses.push('(time>=? OR state=3)'); parameters.push(operation.range.startAt); }
-        if (operation.range?.endAt !== undefined) { clauses.push('(time<? OR state=3)'); parameters.push(operation.range.endAt); }
+        const clauses = ['f.source=?', 'f.generation=?', 'f.ordinal>=?'];
+        if (operation.until !== undefined) { clauses.push('f.ordinal<?'); parameters.push(operation.until); }
+        if (operation.range?.startAt !== undefined) { clauses.push('(f.time>=? OR f.state=3)'); parameters.push(operation.range.startAt); }
+        if (operation.range?.endAt !== undefined) { clauses.push('(f.time<? OR f.state=3)'); parameters.push(operation.range.endAt); }
         parameters.push((operation.limit ?? 1000) + 1);
-        const rows = this.db.prepare(`SELECT * FROM fact WHERE ${clauses.join(' AND ')} ORDER BY ordinal LIMIT ?`).all(...parameters);
+        const sql = this.requestKindAvailable
+          ? `SELECT f.*,k.request_kind AS request_kind FROM fact f LEFT JOIN fact_request_kind_v1 k ON k.source=f.source AND k.generation=f.generation AND k.ordinal=f.ordinal WHERE ${clauses.join(' AND ')} ORDER BY f.ordinal LIMIT ?`
+          : `SELECT f.* FROM fact f WHERE ${clauses.join(' AND ')} ORDER BY f.ordinal LIMIT ?`;
+        const rows = this.db.prepare(sql).all(...parameters);
         const more = rows.length > (operation.limit ?? 1000);
         if (more) rows.pop();
         return { head, records: rows.map(factOf), nextOffset: more ? Number(rows.at(-1)!['ordinal']) + 1 : undefined };
@@ -168,7 +182,7 @@ export class UsageDatabase {
     try { const value = work(); this.db.exec('COMMIT'); return value; } catch (error) { this.rollbackQuietly(); throw error; }
   }
   private source(source: string): UsageSourceHead | undefined {
-    const row = this.db.prepare('SELECT * FROM source s WHERE id=? AND NOT EXISTS(SELECT 1 FROM private_session p WHERE p.workspace=s.workspace AND p.id=s.session_id)').get(source);
+    const row = this.db.prepare('SELECT * FROM source s WHERE id=? AND NOT EXISTS(SELECT 1 FROM private_session p WHERE p.workspace=coalesce(s.workspace,usage_wire_workspace(s.id)) AND p.id=coalesce(s.session_id,usage_wire_session(s.id)))').get(source);
     return row === undefined ? undefined : sourceHeadOf(row);
   }
   private summary(source: string) {
@@ -203,54 +217,94 @@ export class UsageDatabase {
   private apply(page: UsageSourcePage): boolean {
     if (!isDeepStrictEqual(this.progress(page.source), page.expected)) return false;
     this.db.prepare('INSERT OR IGNORE INTO source(id,generation) VALUES(?,?)').run(page.source, randomUUID());
-    if (page.reset) this.db.prepare('DELETE FROM stage WHERE source=?').run(page.source);
+    if (page.reset) {
+      this.db.prepare('DELETE FROM stage WHERE source=?').run(page.source);
+      if (this.requestKindAvailable) this.db.prepare('DELETE FROM stage_request_kind_v1 WHERE source=?').run(page.source);
+    }
     const first = page.progress.ordinal - page.records.length;
     if (!Number.isSafeInteger(first) || first < 0) throw new Error('Invalid Usage ordinal');
     for (const [index, fact] of page.records.entries()) {
       this.check();
       const state = fact.invalid ? 3 : fact.usageKnown === false ? 1 : fact.usageKnown === undefined && Object.values(fact.usage).every((value) => value === 0) ? 2 : 0;
       this.insertStage!.run(page.source, first + index, fact.time, fact.model, fact.upstreamModelId ?? null, fact.sourceAgentId ?? null, fact.agentId ?? null, fact.parentAgentId ?? null, fact.provider ?? null, fact.modelAlias ?? null, fact.profileName ?? null, fact.turnId ?? null, fact.usage.inputOther, fact.usage.output, fact.usage.inputCacheRead, fact.usage.inputCacheCreation, state, maskOf(fact), fact.usageKnown === undefined ? null : Number(fact.usageKnown), fact.usageScope ?? null, fact.executorId ?? null);
+      if (fact.requestKind !== undefined) this.insertStageRequestKind!.run(page.source, first + index, fact.requestKind);
     }
     this.db.prepare('INSERT INTO import VALUES(?,?) ON CONFLICT(source) DO UPDATE SET progress=excluded.progress').run(page.source, serialize(page.progress).toString('base64'));
     if (page.publish === undefined) return true;
-    const { start, checkpoint, journalSize, session } = page.publish;
+    const { start, checkpoint, journalSize, session, kind } = page.publish;
     const target = page.publish.source ?? page.source;
     this.db.prepare('INSERT OR IGNORE INTO source(id,generation) VALUES(?,?)').run(target, randomUUID());
     const current = this.db.prepare('SELECT * FROM source WHERE id=?').get(target)!;
     const head = sourceHeadOf(current);
     const previous = head.pendingCheckpoint ?? head.checkpoint;
     const replace = start === 0;
-    const workspace = session?.workspaceId ?? current['workspace'];
-    const sessionId = session?.id ?? current['session_id'];
+    const wireOwner = kind === 'wire' || (session === undefined && page.publish.workspaceId !== undefined && page.publish.sessionId !== undefined);
+    const workspace = page.publish.workspaceId ?? session?.workspaceId ?? current['workspace'];
+    const sessionId = page.publish.sessionId ?? session?.id ?? current['session_id'];
     const privateSource = typeof workspace === 'string' && typeof sessionId === 'string' &&
       this.db.prepare('SELECT 1 FROM private_session WHERE workspace=? AND id=?').get(workspace, sessionId) !== undefined;
-    const accepted = !privateSource && !isDeepStrictEqual(previous, checkpoint) && (replace || previous?.generation === checkpoint.generation && start === previous.offset);
+    const replayed = !privateSource && (
+      isDeepStrictEqual(previous, checkpoint) ||
+      (previous !== undefined && !replace && previous.generation === checkpoint.generation && checkpoint.offset <= previous.offset)
+    );
+    const accepted = !privateSource && !replayed && (replace || (previous?.generation === checkpoint.generation && start === previous.offset));
+    const discontinuous = !privateSource && !replayed && !accepted;
+    let revisionBumped = false;
+    let ownerChanges = 0;
+    if (!privateSource && wireOwner && typeof workspace === 'string' && typeof sessionId === 'string') {
+      ownerChanges = Number(this.db.prepare('UPDATE source SET workspace=?,session_id=? WHERE id=? AND (workspace IS NOT ? OR session_id IS NOT ?)').run(workspace, sessionId, target, workspace, sessionId).changes);
+      if (session !== undefined && session.private !== true && !session.deleted) {
+        const live = this.db.prepare('SELECT 1 FROM session WHERE workspace=? AND id=?').get(session.workspaceId, session.id);
+        if (live === undefined) this.catalog([session], [], false);
+      }
+    }
     if (accepted) {
       const generation = replace ? randomUUID() : String(current['building_generation'] ?? current['generation']);
       const ordinal = replace ? 0 : Number(current['building_generation'] === null ? current['ordinal'] : current['building_ordinal']);
       this.db.prepare(`INSERT INTO fact SELECT ?,?,ordinal+?,${COLUMNS} FROM stage WHERE source=?`).run(target, generation, ordinal, page.source);
+      if (this.requestKindAvailable) {
+        this.db.prepare('INSERT INTO fact_request_kind_v1 SELECT ?,?,ordinal+?,request_kind FROM stage_request_kind_v1 WHERE source=?').run(target, generation, ordinal, page.source);
+      }
       this.db.prepare(`INSERT INTO source_model_total SELECT ?,?,model,state,mask,SUM(input_other),SUM(output),SUM(cache_read),SUM(cache_creation),COUNT(*) FROM stage WHERE source=? GROUP BY model,state,mask
         ON CONFLICT(source,generation,model,state,mask) DO UPDATE SET input_other=input_other+excluded.input_other,output=output+excluded.output,cache_read=cache_read+excluded.cache_read,cache_creation=cache_creation+excluded.cache_creation,records=records+excluded.records`).run(target, generation, page.source);
       const totalHead = this.db.prepare('SELECT ordinal FROM source_hour_head_v1 WHERE source=? AND generation=?').get(target, generation);
       if (ordinal === 0 || totalHead?.['ordinal'] === ordinal) this.extendHourTotals(target, generation, ordinal, ordinal + page.progress.ordinal);
       const valid = checkpoint.valid && (replace || previous?.valid !== false) && this.db.prepare('SELECT 1 FROM stage WHERE source=? AND state=3 LIMIT 1').get(page.source) === undefined;
-      const building = session === undefined && head.checkpoint !== undefined && checkpoint.offset < checkpoint.size && (replace || head.pendingCheckpoint !== undefined);
+      const building = (wireOwner || session === undefined) && head.checkpoint !== undefined && checkpoint.offset < checkpoint.size && (replace || head.pendingCheckpoint !== undefined);
       const retire = this.db.prepare('INSERT OR IGNORE INTO retired_generation VALUES(?,?)');
       if (!building && current['generation'] !== generation) retire.run(target, String(current['generation']));
       if (current['building_generation'] !== null && current['building_generation'] !== generation) retire.run(target, String(current['building_generation']));
-      if (building) this.db.prepare('UPDATE source SET building_generation=?,building_checkpoint=?,building_ordinal=?,revision=revision+1 WHERE id=?').run(generation, JSON.stringify({ ...checkpoint, valid }), ordinal + page.progress.ordinal, target);
-      else this.db.prepare('UPDATE source SET generation=?,checkpoint=?,ordinal=?,building_generation=NULL,building_checkpoint=NULL,building_ordinal=0,revision=revision+1 WHERE id=?').run(generation, JSON.stringify({ ...checkpoint, valid }), ordinal + page.progress.ordinal, target);
-      if (session !== undefined) {
+      if (building) this.db.prepare('UPDATE source SET building_generation=?,building_checkpoint=?,building_ordinal=?,present=1,revision=revision+1 WHERE id=?').run(generation, JSON.stringify({ ...checkpoint, valid }), ordinal + page.progress.ordinal, target);
+      else this.db.prepare('UPDATE source SET generation=?,checkpoint=?,ordinal=?,building_generation=NULL,building_checkpoint=NULL,building_ordinal=0,present=1,revision=revision+1 WHERE id=?').run(generation, JSON.stringify({ ...checkpoint, valid }), ordinal + page.progress.ordinal, target);
+      if (!wireOwner && session !== undefined) {
         this.db.prepare('INSERT INTO retained_publication VALUES(?,?,?) ON CONFLICT(ledger,target) DO UPDATE SET generation=excluded.generation').run(page.source, target, checkpoint.generation);
-        const kind = page.publish.kind ?? 'retained';
-        this.db.prepare('UPDATE source SET kind=?,workspace=?,session_id=?,retained_meta=?,present=1 WHERE id=?').run(kind, session.workspaceId, session.id, JSON.stringify(session), target);
+        const retainedKind = kind ?? 'retained';
+        this.db.prepare('UPDATE source SET kind=?,workspace=?,session_id=?,retained_meta=?,present=1 WHERE id=?').run(retainedKind, session.workspaceId, session.id, JSON.stringify(session), target);
         const live = this.db.prepare('SELECT present,deleted FROM session WHERE workspace=? AND id=?').get(session.workspaceId, session.id);
-        if (live === undefined || (kind === 'retained' && (!live['present'] || live['deleted']))) this.catalog([session], [], false);
+        if (live === undefined || (retainedKind === 'retained' && (!live['present'] || live['deleted']))) this.catalog([session], [], false);
       }
-      if (page.progress.ordinal > 0 || replace) this.db.exec('UPDATE meta SET revision=revision+1 WHERE id=1');
+      this.db.exec('UPDATE meta SET revision=revision+1 WHERE id=1');
+      revisionBumped = true;
     }
-    this.db.prepare('UPDATE source SET journal_offset=?,journal_size=? WHERE id=?').run(page.progress.offset, journalSize, page.source);
+    const priorJournalOffset = Number(current['journal_offset']);
+    const priorJournalSize = Number(current['journal_size']);
+    const generationReplaced = replace && previous?.generation !== checkpoint.generation;
+    const hasPriorGap = page.progress.batchStart > priorJournalOffset;
+    const nextJournalSize = generationReplaced ? Math.max(journalSize, page.progress.offset) : Math.max(priorJournalSize, journalSize, page.progress.offset);
+    if (discontinuous || (hasPriorGap && !generationReplaced)) {
+      this.db.prepare('UPDATE source SET journal_size=? WHERE id=?').run(nextJournalSize, page.source);
+      if (!revisionBumped && (ownerChanges > 0 || (priorJournalSize <= priorJournalOffset && nextJournalSize > priorJournalOffset))) {
+        this.db.exec('UPDATE meta SET revision=revision+1 WHERE id=1');
+      }
+    } else {
+      const nextJournalOffset = generationReplaced ? page.progress.offset : Math.max(priorJournalOffset, page.progress.offset);
+      this.db.prepare('UPDATE source SET journal_offset=?,journal_size=? WHERE id=?').run(nextJournalOffset, nextJournalSize, page.source);
+      if (!revisionBumped && (ownerChanges > 0 || (priorJournalOffset < priorJournalSize && nextJournalOffset >= nextJournalSize))) {
+        this.db.exec('UPDATE meta SET revision=revision+1 WHERE id=1');
+      }
+    }
     this.db.prepare('DELETE FROM stage WHERE source=?').run(page.source);
+    if (this.requestKindAvailable) this.db.prepare('DELETE FROM stage_request_kind_v1 WHERE source=?').run(page.source);
     if (page.continuation === undefined) this.db.prepare('DELETE FROM import WHERE source=?').run(page.source);
     else this.db.prepare('UPDATE import SET progress=? WHERE source=?').run(serialize(page.continuation).toString('base64'), page.source);
     this.collectRetired();
@@ -283,6 +337,10 @@ export class UsageDatabase {
     const source = String(retired['source']), generation = String(retired['generation']);
     this.db.prepare('DELETE FROM fact WHERE (source,generation,ordinal) IN (SELECT source,generation,ordinal FROM fact WHERE source=? AND generation=? LIMIT 2048)').run(source, generation);
     if (this.db.prepare('SELECT 1 FROM fact WHERE source=? AND generation=? LIMIT 1').get(source, generation) !== undefined) return;
+    if (this.requestKindAvailable) {
+      this.db.prepare('DELETE FROM fact_request_kind_v1 WHERE (source,generation,ordinal) IN (SELECT source,generation,ordinal FROM fact_request_kind_v1 WHERE source=? AND generation=? LIMIT 2048)').run(source, generation);
+      if (this.db.prepare('SELECT 1 FROM fact_request_kind_v1 WHERE source=? AND generation=? LIMIT 1').get(source, generation) !== undefined) return;
+    }
     this.db.prepare('DELETE FROM source_model_total WHERE source=? AND generation=?').run(source, generation);
     this.db.prepare('DELETE FROM source_hour_total_v1 WHERE (source,generation,identity) IN (SELECT source,generation,identity FROM source_hour_total_v1 WHERE source=? AND generation=? LIMIT 2048)').run(source, generation);
     if (this.db.prepare('SELECT 1 FROM source_hour_total_v1 WHERE source=? AND generation=? LIMIT 1').get(source, generation) !== undefined) return;
@@ -300,6 +358,7 @@ export class UsageDatabase {
       for (const item of sources) source.run(item.source);
       changed += Number(this.db.prepare('UPDATE session SET present=0 WHERE deleted=0 AND present=1 AND NOT EXISTS(SELECT 1 FROM inventory_session i WHERE i.workspace=session.workspace AND i.id=session.id)').run().changes);
       changed += Number(this.db.prepare("UPDATE source SET present=0 WHERE kind='wire' AND present=1 AND NOT EXISTS(SELECT 1 FROM inventory_source i WHERE i.id=source.id) AND EXISTS(SELECT 1 FROM session s WHERE s.workspace=source.workspace AND s.id=source.session_id AND s.deleted=0)").run().changes);
+      changed += Number(this.db.prepare("UPDATE source SET present=0 WHERE kind='wire' AND present=1 AND NOT EXISTS(SELECT 1 FROM inventory_source i WHERE i.id=source.id) AND EXISTS(SELECT 1 FROM session s WHERE s.workspace=coalesce(source.workspace,usage_wire_workspace(source.id)) AND s.id=coalesce(source.session_id,usage_wire_session(source.id)) AND s.present=1 AND s.deleted=1)").run().changes);
       for (const row of this.db.prepare("SELECT retained_meta FROM source s WHERE kind='retained' AND present=1 AND EXISTS(SELECT 1 FROM session u WHERE u.workspace=s.workspace AND u.id=s.session_id AND u.present=0)").all()) this.catalog([JSON.parse(String(row['retained_meta'])) as UsageReadModelSession], [], false);
     }
     const put = this.db.prepare(`INSERT INTO session VALUES(?,?,?,?,?,?,?,?,1) ON CONFLICT(workspace,id) DO UPDATE SET title=excluded.title,created=excluded.created,updated=excluded.updated,archived=excluded.archived,deleted=excluded.deleted,ephemeral=excluded.ephemeral,present=1
@@ -322,8 +381,11 @@ export class UsageDatabase {
     this.db.exec('CREATE TEMP TABLE IF NOT EXISTS excluded_source(id TEXT PRIMARY KEY) WITHOUT ROWID; DELETE FROM excluded_source');
     const exclude = this.db.prepare('INSERT OR IGNORE INTO excluded_source VALUES(?)');
     for (const source of query.excludedSources ?? []) exclude.run(source);
+    this.db.exec('CREATE TEMP TABLE IF NOT EXISTS excluded_session(workspace TEXT,id TEXT,PRIMARY KEY(workspace,id)) WITHOUT ROWID; DELETE FROM excluded_session');
+    const excludeSession = this.db.prepare('INSERT OR IGNORE INTO excluded_session VALUES(?,?)');
+    for (const session of query.excludedSessions ?? []) excludeSession.run(session.workspaceId, session.sessionId);
     const sourceParameters: SQLInputValue[] = [];
-    const sourceClauses = ['s.present=1', 's.ordinal>0', 'u.present=1', 'NOT EXISTS(SELECT 1 FROM private_session p WHERE p.workspace=u.workspace AND p.id=u.id)', "((s.kind='wire' AND u.deleted=0) OR (s.kind='retained' AND u.deleted=1) OR s.kind='operation')", 'usage_check()=1'];
+    const sourceClauses = ['s.present=1', 's.ordinal>0', 'u.present=1', 'NOT EXISTS(SELECT 1 FROM private_session p WHERE p.workspace=u.workspace AND p.id=u.id)', 'NOT EXISTS(SELECT 1 FROM excluded_session x WHERE x.workspace=u.workspace AND x.id=u.id)', "((s.kind='wire' AND u.deleted=0) OR (s.kind='retained' AND u.deleted=1) OR s.kind='operation')", 'usage_check()=1'];
     if (!query.includeArchived) sourceClauses.push('u.archived=0');
     if (query.workspaceIds.length > 0) { sourceClauses.push(`s.workspace IN (${query.workspaceIds.map(() => '?').join(',')})`); sourceParameters.push(...query.workspaceIds); }
     if (query.providers.length + query.profiles.length + query.agentIds.length > 0) sourceClauses.push('u.ephemeral=0');
@@ -414,11 +476,38 @@ export class UsageDatabase {
       const missing = all('SELECT DISTINCT model FROM priced WHERE workspace=? AND session_id=? AND price_unknown ORDER BY model', [workspace, id]).map((item) => String(item['model']));
       return { ...aggregateOf(row), session: sessionOf(session), sortValue: Number(row[sortColumn]), primaryModel: model === undefined ? undefined : String(model['model']), profileNames: profiles, unknownPriceModels: missing };
     });
-    const selection: string[] = ['s.present=1', 'u.present=1', 'NOT EXISTS(SELECT 1 FROM private_session p WHERE p.workspace=u.workspace AND p.id=u.id)'];
+    const selection: string[] = [
+      's.present=1',
+      'u.present=1',
+      'NOT EXISTS(SELECT 1 FROM private_session p WHERE p.workspace=u.workspace AND p.id=u.id)',
+      'NOT EXISTS(SELECT 1 FROM excluded_session x WHERE x.workspace=u.workspace AND x.id=u.id)',
+      "((s.kind='wire' AND u.deleted=0) OR (s.kind='retained' AND u.deleted=1) OR s.kind='operation')",
+    ];
     const selectedArgs: SQLInputValue[] = [];
     if (!query.includeArchived) selection.push('u.archived=0');
     if (query.workspaceIds.length > 0) { selection.push(`s.workspace IN (${query.workspaceIds.map(() => '?').join(',')})`); selectedArgs.push(...query.workspaceIds); }
-    const status = this.db.prepare(`SELECT count(DISTINCT u.id) AS scanned,count(DISTINCT CASE WHEN NOT EXISTS(SELECT 1 FROM excluded_source e WHERE e.id=s.id) AND (s.building_checkpoint IS NOT NULL OR s.checkpoint IS NULL OR json_extract(s.checkpoint,'$.valid')=0 OR json_extract(s.checkpoint,'$.offset')!=json_extract(s.checkpoint,'$.size')) THEN u.id END) AS incomplete,max(u.deleted) AS deleted FROM source s JOIN session u ON s.workspace=u.workspace AND s.session_id=u.id WHERE ${selection.join(' AND ')}`).get(...selectedArgs)!;
+    const status = this.db.prepare(`SELECT count(DISTINCT u.id) AS scanned,max(u.deleted) AS deleted FROM source s JOIN session u ON s.workspace=u.workspace AND s.session_id=u.id WHERE ${selection.join(' AND ')}`).get(...selectedArgs)!;
+    const unattachedClauses: string[] = [
+      's.present=1',
+      "s.kind='wire'",
+      'usage_wire_session(s.id) IS NOT NULL',
+      '(u.id IS NULL OR u.present=0 OR (s.workspace IS NULL AND u.deleted=0))',
+      '(u.id IS NULL OR u.present=0 OR u.deleted=0)',
+      '(s.ordinal>0 OR s.checkpoint IS NOT NULL OR s.building_checkpoint IS NOT NULL OR s.journal_offset<s.journal_size)',
+      'NOT EXISTS(SELECT 1 FROM excluded_source e WHERE e.id=s.id)',
+      'NOT EXISTS(SELECT 1 FROM private_session p WHERE p.workspace=coalesce(s.workspace,usage_wire_workspace(s.id)) AND p.id=coalesce(s.session_id,usage_wire_session(s.id)))',
+    ];
+    if (!query.includeArchived) unattachedClauses.push('(u.id IS NULL OR u.present=0 OR u.archived=0)');
+    const unattachedArgs: SQLInputValue[] = [];
+    if (query.workspaceIds.length > 0) {
+      unattachedClauses.push(`coalesce(s.workspace,usage_wire_workspace(s.id)) IN (${query.workspaceIds.map(() => '?').join(',')})`);
+      unattachedArgs.push(...query.workspaceIds);
+    }
+    const incompleteStatus = this.db.prepare(`SELECT count(*) AS incomplete FROM (
+      SELECT u.workspace AS ws,u.id AS sid FROM source s JOIN session u ON s.workspace=u.workspace AND s.session_id=u.id WHERE ${selection.join(' AND ')} AND NOT EXISTS(SELECT 1 FROM excluded_source e WHERE e.id=s.id) AND (s.building_checkpoint IS NOT NULL OR s.checkpoint IS NULL OR json_extract(s.checkpoint,'$.valid')=0 OR json_extract(s.checkpoint,'$.offset')!=json_extract(s.checkpoint,'$.size') OR (s.kind='wire' AND s.journal_offset<s.journal_size))
+      UNION
+      SELECT coalesce(s.workspace,usage_wire_workspace(s.id)) AS ws,coalesce(s.session_id,usage_wire_session(s.id),s.id) AS sid FROM source s LEFT JOIN session u ON coalesce(s.workspace,usage_wire_workspace(s.id))=u.workspace AND coalesce(s.session_id,usage_wire_session(s.id))=u.id WHERE ${unattachedClauses.join(' AND ')}
+    )`).get(...selectedArgs, ...unattachedArgs)!;
     const groupRows = (rows: Row[], column: string): Map<string, Row[]> => {
       const grouped = new Map<string, Row[]>();
       for (const row of rows) {
@@ -439,7 +528,7 @@ export class UsageDatabase {
       const turnsBySession = groupRows(drillTurnsByBucket.get(key) ?? [], 'session_id');
       return { key, startAt, endAt: query.granularity === 'session' ? Number(row['latest']) + 1 : bucketEnd(startAt, query.granularity, query.timezoneOffsetMinutes), requests: Number(row['requests']), turns: turnsByBucket.get(key) ?? 0, groups: (groupsByBucket.get(key) ?? []).map((item) => ({ ...aggregateOf(item), key: String(item['group_key']), provider: nullable(item['provider']), modelAlias: nullable(item['model_alias']), agentId: nullable(item['agent']), parentAgentId: nullable(item['parent_agent']), profileName: nullable(item['profile']) })), sessions: members.slice(0, query.drilldownSessionLimit).map((item) => ({ id: String(item['session_id']), turns: Number(item['turns']), unknownTurnRecords: Number(item['unknown']), turnIds: (turnsBySession.get(String(item['session_id'])) ?? []).map((turn) => Number(turn['turn'])) })), sessionsTruncated: members.length > query.drilldownSessionLimit };
     }).toSorted((left, right) => left.startAt -right.startAt || left.key.localeCompare(right.key));
-    return { revision, total: aggregateOf(totals), earliestAt: totals['earliest'] === null ? undefined : Number(totals['earliest']), latestAt: totals['latest'] === null ? undefined : Number(totals['latest']), sessionCount: Number(totals['sessions']), turnCount: Number(totalTurns['turns']), requestCount: Number(totals['requests']), incompleteSessions: Number(status['incomplete']), scannedSessions: Number(status['scanned']), includesDeletedSessions: Boolean(status['deleted']), unknownPriceModels: unknown, trend, sessions, hasMore };
+    return { revision, total: aggregateOf(totals), earliestAt: totals['earliest'] === null ? undefined : Number(totals['earliest']), latestAt: totals['latest'] === null ? undefined : Number(totals['latest']), sessionCount: Number(totals['sessions']), turnCount: Number(totalTurns['turns']), requestCount: Number(totals['requests']), incompleteSessions: Number(incompleteStatus['incomplete']), scannedSessions: Number(status['scanned']), includesDeletedSessions: Boolean(status['deleted']), unknownPriceModels: unknown, trend, sessions, hasMore };
     } finally { this.db.exec('DROP TABLE IF EXISTS temp.usage_selected; DROP TABLE IF EXISTS temp.usage_unsafe; DROP TABLE IF EXISTS temp.usage_sources'); }
   }
 }
@@ -450,10 +539,22 @@ function tokenOf(row: Row): typeof EMPTY { return { inputOther: Number(row['inpu
 function aggregateOf(row: Row): UsageReadModelAggregate { return { usage: tokenOf(row), cost: Number(row['cost']), costUnknown: Boolean(row['cost_unknown']), knownRecords: Number(row['known'] ?? 0), missingRecords: Number(row['missing'] ?? 0), legacyZeroRecords: Number(row['legacy'] ?? 0) }; }
 function maskOf(fact: UsageFact): number { return Number(fact.usage.inputOther !== 0) | Number(fact.usage.output !== 0) << 1 | Number(fact.usage.inputCacheRead !== 0) << 2 | Number(fact.usage.inputCacheCreation !== 0) << 3; }
 function sourceHeadOf(row: Row): UsageSourceHead {
-  return { dataGeneration: String(row['generation']), checkpoint: row['checkpoint'] === null ? undefined : JSON.parse(text(row['checkpoint'])), pendingCheckpoint: row['building_checkpoint'] === null ? undefined : JSON.parse(text(row['building_checkpoint'])), journalOffset: Number(row['journal_offset']), journalSize: Number(row['journal_size']), ordinal: Number(row['ordinal']), revision: Number(row['revision']) };
+  return {
+    dataGeneration: String(row['generation']),
+    checkpoint: row['checkpoint'] === null ? undefined : JSON.parse(text(row['checkpoint'])),
+    pendingCheckpoint: row['building_checkpoint'] === null ? undefined : JSON.parse(text(row['building_checkpoint'])),
+    journalOffset: Number(row['journal_offset']),
+    journalSize: Number(row['journal_size']),
+    ordinal: Number(row['ordinal']),
+    revision: Number(row['revision']),
+    workspaceId: nullable(row['workspace']) ?? undefined,
+    sessionId: nullable(row['session_id']) ?? undefined,
+    present: Boolean(row['present']),
+    kind: text(row['kind']),
+  };
 }
 function factOf(row: Row): UsageFact {
-  const fact: UsageFact = { time: Number(row['time']), model: String(row['model']), usage: tokenOf(row), invalid: Number(row['state']) === 3 || undefined, upstreamModelId: nullable(row['upstream_model']) ?? undefined, sourceAgentId: nullable(row['source_agent']) ?? undefined, agentId: nullable(row['agent']) ?? undefined, parentAgentId: nullable(row['parent_agent']) ?? undefined, provider: nullable(row['provider']) ?? undefined, modelAlias: nullable(row['model_alias']) ?? undefined, profileName: nullable(row['profile']) ?? undefined, turnId: row['turn'] === null ? undefined : Number(row['turn']), usageScope: row['usage_scope'] === 'turn' ? 'turn' : row['usage_scope'] === 'session' ? 'session' : undefined, executorId: nullable(row['executor']) ?? undefined };
+  const fact: UsageFact = { time: Number(row['time']), model: String(row['model']), usage: tokenOf(row), invalid: Number(row['state']) === 3 || undefined, upstreamModelId: nullable(row['upstream_model']) ?? undefined, sourceAgentId: nullable(row['source_agent']) ?? undefined, agentId: nullable(row['agent']) ?? undefined, parentAgentId: nullable(row['parent_agent']) ?? undefined, provider: nullable(row['provider']) ?? undefined, modelAlias: nullable(row['model_alias']) ?? undefined, profileName: nullable(row['profile']) ?? undefined, turnId: row['turn'] === null ? undefined : Number(row['turn']), usageScope: row['usage_scope'] === 'turn' ? 'turn' : row['usage_scope'] === 'session' ? 'session' : undefined, executorId: nullable(row['executor']) ?? undefined, requestKind: nullable(row['request_kind']) ?? undefined };
   if (row['known'] !== null) Object.defineProperty(fact, 'usageKnown', { value: Boolean(row['known']), enumerable: true });
   return fact;
 }
