@@ -1262,8 +1262,15 @@ describe('Markdown URL vs local path routing and user variant', () => {
       </MemoryRouter>,
     );
     expect(tableProbe.container.querySelector('[data-markdown-fallback="pathological"]')).toBeNull();
-    expect(tableProbe.container.querySelector('table')).not.toBeNull();
-    expect(tableProbe.container.querySelectorAll('tbody tr')).toHaveLength(600);
+    const tableWrapper = tableProbe.container.querySelector<HTMLElement>('[data-streamdown="table-wrapper"]');
+    const tableEl = tableProbe.container.querySelector('table');
+    expect(tableEl).not.toBeNull();
+    expect(tableWrapper?.getAttribute('data-virtualized')).toBe('true');
+    expect(tableWrapper?.getAttribute('data-table-total-rows')).toBe('600');
+    expect(tableEl?.getAttribute('aria-rowcount')).toBe('601');
+    const mountedRows = tableProbe.container.querySelectorAll('tbody tr:not([data-table-spacer])');
+    expect(mountedRows.length).toBeGreaterThan(0);
+    expect(mountedRows.length).toBeLessThan(60);
 
     const manyLinks = Array.from(
       { length: 1_100 },

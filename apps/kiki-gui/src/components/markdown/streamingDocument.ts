@@ -33,6 +33,38 @@ export interface OpenFenceState {
   readonly length: number;
 }
 
+export type StreamingTableAlignment = 'left' | 'center' | 'right' | undefined;
+
+export interface StreamingTableRow {
+  /** Stable 0-based body row index. */
+  readonly index: number;
+  /** Verbatim line without trailing line break. */
+  readonly rawLine: string;
+  /** Raw Markdown cell contents normalized to the table's header column count. */
+  readonly cells: readonly string[];
+  readonly startOffset: number;
+  readonly endOffset: number;
+  /** True once a newline follows this row or the table has settled. */
+  readonly frozen: boolean;
+}
+
+export interface StreamingTableState {
+  /** LF-normalized header + delimiter lines with trailing newline, reused by incremental `marked` block lexing. */
+  readonly headerPrefix: string;
+  readonly headers: readonly string[];
+  readonly alignments: readonly StreamingTableAlignment[];
+  /** Stable frozen rows followed by at most one mutable trailing row while streaming. */
+  readonly rows: readonly StreamingTableRow[];
+  /** Document offset right after the last frozen body row's newline (or delimiter line's newline). */
+  readonly frozenBodyEndOffset: number;
+  /** Leading count of frozen rows in `rows`. */
+  readonly frozenRowCount: number;
+  /** Document offset right after the final table line (before trailing whitespace). */
+  readonly tableEndOffset: number;
+  /** True once a terminator followed this table or streaming settled. */
+  readonly closed: boolean;
+}
+
 export interface StreamingBlock {
   /** Stable key anchored to source offset (or `doc[:sig]` in whole-document mode). */
   readonly key: string;
@@ -48,6 +80,8 @@ export interface StreamingBlock {
   readonly hasMath: boolean;
   /** Present when an unclosed top-level code fence ends this trailing block. */
   readonly openFence?: OpenFenceState;
+  /** Present when this top-level block is a single GFM table supporting O(suffix) row freezing. */
+  readonly table?: StreamingTableState;
   readonly startOffset: number;
   readonly endOffset: number;
 }
@@ -977,6 +1011,135 @@ function sameOpenFence(a: OpenFenceState | undefined, b: OpenFenceState | undefi
   return a.char === b.char && a.length === b.length;
 }
 
+function hasTableBailoutSyntax(line: string): boolean {
+  return (
+    line.includes('[^') ||
+    line.includes('$$') ||
+    line.includes('\\[') ||
+    line.includes('\\begin{')
+  );
+}
+
+function extractLinePotentialRefLabels(line: string, into: Set<string>): void {
+  if (!line.includes('[')) return;
+  scanInlineSegmentsForRefLabels([{ kind: 'text', raw: line }], into);
+}
+
+/** Map a length in LF-normalized text back to the corresponding verbatim offset in `raw`. */
+export function verbatimLengthForNormalized(raw: string, normalizedLength: number): number {
+  if (normalizedLength <= 0) return 0;
+  let norm = 0;
+  let pos = 0;
+  const len = raw.length;
+  while (pos < len && norm < normalizedLength) {
+    if (raw.codePointAt(pos) === 13 /* \r */ && pos + 1 < len && raw.codePointAt(pos + 1) === 10 /* \n */) {
+      pos += 2;
+    } else {
+      pos += 1;
+    }
+    norm += 1;
+  }
+  return pos;
+}
+
+function readNextLineBounds(
+  text: string,
+  pos: number,
+  end: number,
+): { readonly contentEnd: number; readonly nextPos: number; readonly hasNewline: boolean } {
+  const nl = text.indexOf('\n', pos);
+  const hasNewline = nl !== -1 && nl < end;
+  const lineEnd = hasNewline ? nl : end;
+  const contentEnd = lineEnd > pos && text.codePointAt(lineEnd - 1) === 13 ? lineEnd - 1 : lineEnd;
+  return { contentEnd, nextPos: hasNewline ? nl + 1 : end, hasNewline };
+}
+
+/**
+ * Project a `marked` `Tokens.Table` AST node and its verbatim slice into a
+ * `StreamingTableState`, preserving exact source offsets without re-implementing
+ * GFM table cell/delimiter/interruption grammar.
+ */
+export function buildStreamingTableStateFromToken(
+  tableToken: Tokens.Table,
+  raw: string,
+  baseOffset: number,
+  streaming: boolean,
+  closed: boolean,
+): StreamingTableState | null {
+  const len = raw.length;
+  let pos = 0;
+
+  // Skip leading blank lines inside the slice.
+  while (pos < len) {
+    const line = readNextLineBounds(raw, pos, len);
+    if (raw.slice(pos, line.contentEnd).trim() !== '') break;
+    if (!line.hasNewline) return null;
+    pos = line.nextPos;
+  }
+  if (pos >= len) return null;
+
+  // Header line (line 1 of the marked table token).
+  const headerStart = pos;
+  const headerLine = readNextLineBounds(raw, pos, len);
+  if (!headerLine.hasNewline) return null;
+  pos = headerLine.nextPos;
+
+  // Delimiter line (line 2 of the marked table token).
+  if (pos >= len) return null;
+  const delimLine = readNextLineBounds(raw, pos, len);
+  if (streaming && !closed && !delimLine.hasNewline) return null;
+  const headerPrefix = `${raw.slice(headerStart, delimLine.contentEnd).replaceAll(/\r\n|\r/g, '\n')}\n`;
+  pos = delimLine.nextPos;
+
+  const headers = tableToken.header.map((cell) => cell.text);
+  const alignments: StreamingTableAlignment[] = tableToken.align.map((align) => align ?? undefined);
+  const rows: StreamingTableRow[] = [];
+  let frozenRowCount = 0;
+  let frozenBodyEndOffset = baseOffset + pos;
+  let tableEndOffset = baseOffset + delimLine.contentEnd;
+
+  for (let i = 0; i < tableToken.rows.length; i += 1) {
+    if (pos >= len) break;
+    const line = readNextLineBounds(raw, pos, len);
+    const rawLine = raw.slice(pos, line.contentEnd);
+    const rowFrozen = line.hasNewline || !streaming || closed;
+    rows.push({
+      index: i,
+      rawLine,
+      cells: tableToken.rows[i]!.map((cell) => cell.text),
+      startOffset: baseOffset + pos,
+      endOffset: baseOffset + line.contentEnd,
+      frozen: rowFrozen,
+    });
+    tableEndOffset = baseOffset + line.contentEnd;
+    if (rowFrozen) {
+      frozenRowCount = rows.length;
+      frozenBodyEndOffset = baseOffset + line.nextPos;
+    }
+    pos = line.nextPos;
+  }
+
+  let hasTrailingBlank = false;
+  while (pos < len) {
+    const line = readNextLineBounds(raw, pos, len);
+    if (raw.slice(pos, line.contentEnd).trim() === '' && (line.hasNewline || !streaming)) {
+      hasTrailingBlank = true;
+    }
+    pos = line.nextPos;
+  }
+
+  return {
+    headerPrefix,
+    headers,
+    alignments,
+    rows,
+    frozenBodyEndOffset,
+    frozenRowCount,
+    tableEndOffset,
+    closed: closed || !streaming || hasTrailingBlank,
+  };
+}
+
 function makeBlockFromTokens(
   groupTokens: readonly Token[],
   raw: string,
@@ -984,10 +1147,26 @@ function makeBlockFromTokens(
   endOffset: number,
   frozen: boolean,
   openFence?: OpenFenceState,
+  streaming = false,
+  isLast = false,
 ): StreamingBlock {
   const { hasCode, hasMath } = analyzeBlockCapabilities(groupTokens);
   const potentialRefLabels =
     openFence !== undefined ? [] : extractPotentialRefLabelsFromTokens(groupTokens);
+  let table: StreamingTableState | undefined;
+  if (openFence === undefined) {
+    const nonSpace = groupTokens.filter((token) => token.type !== 'space');
+    if (nonSpace.length === 1 && nonSpace[0]!.type === 'table') {
+      table =
+        buildStreamingTableStateFromToken(
+          nonSpace[0]! as Tokens.Table,
+          raw,
+          startOffset,
+          streaming && isLast,
+          frozen || !streaming || !isLast,
+        ) ?? undefined;
+    }
+  }
   return {
     key: `b-${startOffset}`,
     raw,
@@ -996,6 +1175,7 @@ function makeBlockFromTokens(
     hasCode: openFence !== undefined || hasCode,
     hasMath,
     openFence,
+    ...(table !== undefined ? { table } : {}),
     startOffset,
     endOffset,
   };
@@ -1212,7 +1392,7 @@ function partitionSuffix(
     ) {
       blocks.push(prevCandidate);
     } else {
-      blocks.push(makeBlockFromTokens(group.tokens, raw, startOffset, endOffset, frozen, openFence));
+      blocks.push(makeBlockFromTokens(group.tokens, raw, startOffset, endOffset, frozen, openFence, streaming, isLast));
     }
   }
 
@@ -1227,6 +1407,193 @@ function partitionSuffix(
     frozenEndOffset,
     frozenCount: existingBlocks.length + localFrozenCount,
     ...(frozenUnclosedDollarMeta !== undefined ? { frozenUnclosedDollarMeta } : {}),
+  };
+}
+
+function settleTrailingTableState(
+  previous: StreamingDocumentState,
+  tail: StreamingBlock,
+  lexTokensFn: LexMarkdownTokensFn | null | undefined,
+): StreamingDocumentState {
+  const settled = advanceStreamingTableBlock(previous, tail, previous.text, false, lexTokensFn);
+  if (settled !== null) return settled;
+  const table = tail.table!;
+  const settledRows =
+    table.frozenRowCount === table.rows.length
+      ? table.rows
+      : table.rows.map((row) => (row.frozen ? row : { ...row, frozen: true }));
+  const settledTable: StreamingTableState = {
+    ...table,
+    rows: settledRows,
+    frozenRowCount: settledRows.length,
+    frozenBodyEndOffset: tail.endOffset,
+    closed: true,
+  };
+  return {
+    ...previous,
+    blocks: [...previous.blocks.slice(0, -1), { ...tail, table: settledTable }],
+  };
+}
+
+/**
+ * O(suffix) incremental row freezer for a growing top-level GFM table.
+ * Feeds ONLY `table.headerPrefix + text.slice(table.frozenBodyEndOffset)` into
+ * `marked`'s `Lexer({ gfm: true }).blockTokens` so cell splitting, escaping,
+ * and block termination match `marked` 1:1 without re-lexing frozen rows.
+ */
+function advanceStreamingTableBlock(
+  previous: StreamingDocumentState,
+  tail: StreamingBlock,
+  text: string,
+  streaming: boolean,
+  lexTokensFn: LexMarkdownTokensFn | null | undefined,
+): StreamingDocumentState | null {
+  const table = tail.table;
+  if (table === undefined || table.closed) return null;
+
+  const blockLex = getStreamdownRuntime()?.lexBlockTokens ?? lexTokensFn;
+  if (blockLex === null || blockLex === undefined) return null;
+
+  const tailStart = table.frozenBodyEndOffset;
+  const tailRaw = text.slice(tailStart);
+  if (hasTableBailoutSyntax(tailRaw)) return null;
+
+  const probeTokens = blockLex(table.headerPrefix + tailRaw);
+  if (probeTokens.length === 0 || probeTokens[0]!.type !== 'table') return null;
+
+  const deltaTable = probeTokens[0]! as Tokens.Table;
+  const deltaBodyNormLen = Math.max(0, deltaTable.raw.length - table.headerPrefix.length);
+  const deltaBodyEnd = verbatimLengthForNormalized(tailRaw, deltaBodyNormLen);
+  const deltaBodyNorm = deltaTable.raw.slice(table.headerPrefix.length);
+  const deltaHasTrailingBlank = /(?:^|\n)[ \t]*\n/.test(deltaBodyNorm) && (
+    deltaBodyNorm.endsWith('\n\n') ||
+    /^[ \t]*\n/.test(deltaBodyNorm) ||
+    /\n[ \t]*\n[ \t]*$/.test(deltaBodyNorm)
+  );
+
+  const nextRows: StreamingTableRow[] =
+    table.frozenRowCount === table.rows.length
+      ? [...table.rows]
+      : table.rows.slice(0, table.frozenRowCount);
+
+  let frozenRowCount = table.frozenRowCount;
+  let frozenBodyEndOffset = tailStart;
+  let tableEndOffset = table.tableEndOffset;
+  let hasMath = tail.hasMath;
+  let refLabelsSet: Set<string> | null = null;
+
+  let pos = 0;
+  for (let i = 0; i < deltaTable.rows.length; i += 1) {
+    if (pos >= deltaBodyEnd) break;
+    const line = readNextLineBounds(tailRaw, pos, deltaBodyEnd);
+    const rawLine = tailRaw.slice(pos, line.contentEnd);
+    const rowFrozen = line.hasNewline || !streaming;
+    nextRows.push({
+      index: nextRows.length,
+      rawLine,
+      cells: deltaTable.rows[i]!.map((cell) => cell.text),
+      startOffset: tailStart + pos,
+      endOffset: tailStart + line.contentEnd,
+      frozen: rowFrozen,
+    });
+    tableEndOffset = tailStart + line.contentEnd;
+    if (rowFrozen) {
+      frozenRowCount = nextRows.length;
+      frozenBodyEndOffset = tailStart + line.nextPos;
+    }
+    if (!hasMath && hasMathSyntax(rawLine)) hasMath = true;
+    if (rawLine.includes('[')) {
+      refLabelsSet ??= new Set(tail.potentialRefLabels);
+      extractLinePotentialRefLabels(rawLine, refLabelsSet);
+    }
+    pos = line.nextPos;
+  }
+
+  const nextPotentialRefLabels = refLabelsSet === null ? tail.potentialRefLabels : [...refLabelsSet];
+  const hasRemainder = probeTokens.length > 1 || deltaBodyEnd < tailRaw.length;
+  const remainderStartsOnUnfinishedLine =
+    streaming &&
+    !deltaHasTrailingBlank &&
+    hasRemainder &&
+    tailRaw.indexOf('\n', deltaBodyEnd) === -1;
+
+  const shouldCloseTable =
+    (deltaHasTrailingBlank && (tailRaw.slice(pos, deltaBodyEnd).includes('\n') || !streaming)) ||
+    (hasRemainder && !remainderStartsOnUnfinishedLine);
+
+  if (shouldCloseTable) {
+    const closedAtOffset = tailStart + deltaBodyEnd;
+    if (previous.hasPendingRefDefAtEof) return null;
+    if (
+      previous.frozenUnclosedDollarMeta === undefined &&
+      previous.blocks.length - 1 > previous.frozenCount &&
+      previous.blocks.slice(previous.frozenCount, -1).some((block) => block.raw.includes('$$'))
+    ) {
+      return null;
+    }
+    const precedingBlocks = previous.blocks.slice(0, -1).map((block) =>
+      block.frozen ? block : { ...block, frozen: true },
+    );
+    const frozenTableBlock: StreamingBlock = {
+      ...tail,
+      raw: text.slice(tail.startOffset, closedAtOffset),
+      endOffset: closedAtOffset,
+      frozen: true,
+      hasMath,
+      potentialRefLabels: nextPotentialRefLabels,
+      table: {
+        ...table,
+        rows: nextRows,
+        frozenRowCount,
+        frozenBodyEndOffset: closedAtOffset,
+        tableEndOffset,
+        closed: true,
+      },
+    };
+    const nextFrozenBlocks = [...precedingBlocks, frozenTableBlock];
+    const nextFrozenRefDefMap = previous.refDefMap;
+    if (closedAtOffset >= text.length) {
+      return {
+        ...previous,
+        text,
+        blocks: nextFrozenBlocks,
+        frozenEndOffset: closedAtOffset,
+        frozenCount: nextFrozenBlocks.length,
+        frozenRefDefMap: nextFrozenRefDefMap,
+      };
+    }
+    return partitionSuffix(
+      text,
+      closedAtOffset,
+      streaming,
+      nextFrozenBlocks,
+      [],
+      nextFrozenRefDefMap,
+      lexTokensFn,
+      previous.frozenUnclosedDollarMeta,
+    );
+  }
+
+  const nextTable: StreamingTableState = {
+    ...table,
+    rows: nextRows,
+    frozenRowCount,
+    frozenBodyEndOffset,
+    tableEndOffset,
+    closed: !streaming,
+  };
+  const updatedTail: StreamingBlock = {
+    ...tail,
+    raw: text.slice(tail.startOffset),
+    endOffset: text.length,
+    hasMath,
+    potentialRefLabels: nextPotentialRefLabels,
+    table: nextTable,
+  };
+  return {
+    ...previous,
+    text,
+    blocks: [...previous.blocks.slice(0, -1), updatedTail],
   };
 }
 
@@ -1260,6 +1627,12 @@ export function projectStreamingDocument(
       : previous;
 
   if (effectivePrevious !== null && effectivePrevious.text === text) {
+    if (!streaming) {
+      const tail = effectivePrevious.blocks.at(-1);
+      if (tail !== undefined && !tail.frozen && tail.table !== undefined && !tail.table.closed && !effectivePrevious.hasPendingRefDefAtEof) {
+        return settleTrailingTableState(effectivePrevious, tail, lexTokensFn);
+      }
+    }
     if (!effectivePrevious.hasPendingRefDefAtEof || streaming) return effectivePrevious;
     return partitionSuffix(
       text,
@@ -1297,6 +1670,12 @@ export function projectStreamingDocument(
           blocks: [...effectivePrevious.blocks.slice(0, -1), updatedTail],
         };
       }
+    }
+
+    // O(suffix) fast path while appending rows to a top-level GFM table.
+    if (tail !== undefined && !tail.frozen && tail.table !== undefined && !tail.table.closed) {
+      const advanced = advanceStreamingTableBlock(effectivePrevious, tail, text, streaming, lexTokensFn);
+      if (advanced !== null) return advanced;
     }
 
     const pendingMeta = effectivePrevious.frozenUnclosedDollarMeta;

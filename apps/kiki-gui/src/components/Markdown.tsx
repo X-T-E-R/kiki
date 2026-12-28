@@ -7,7 +7,7 @@
  * Streamdown engine. Typography lives in `.kiki-md` (`index.css` + `markdown.css`).
  */
 
-import { memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode, type RefObject } from 'react';
+import { memo, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode, type RefObject } from 'react';
 import { Link } from 'react-router-dom';
 import type { Components, Streamdown } from 'streamdown';
 
@@ -37,7 +37,7 @@ import { KikiMarkdownTable, KikiTableDataCell, KikiTableHeaderCell } from './mar
 import { MarkdownFileImage } from './markdown/MarkdownFileImage';
 import { MarkdownOffsetProvider } from './markdown/markdownOffsetContext';
 import { rehypeImageGalleryParagraph, rehypeImageOffsets, remarkGfmAlerts, type GfmAlertKind } from './markdown/remarkAlerts';
-import { StreamingTailContext } from './markdown/tableViewContext';
+import { StreamingTailContext, TableSourceIdContext } from './markdown/tableViewContext';
 import { findMarkdownHeading, indexMarkdownHeadings, slugifyMarkdownHeading } from './markdown/headingNavigation';
 import { projectTextWithAnnotationMarks } from './markdown/annotationMarks';
 import {
@@ -70,7 +70,12 @@ import {
   projectStreamingDocument,
   resolveBlockRefDefinitions,
   type StreamingDocumentState,
+  type StreamingTableState,
 } from './markdown/streamingDocument';
+import {
+  VIRTUALIZED_TABLE_ROW_THRESHOLD,
+  VirtualizedMarkdownTable,
+} from './markdown/VirtualizedMarkdownTable';
 import { RenderErrorBoundary } from './RenderErrorBoundary';
 import './markdown/markdown.css';
 import { isOnKikiComputer } from './imageActions';
@@ -674,6 +679,8 @@ const StreamingMarkdownBlock = memo(function StreamingMarkdownBlock({
   raw,
   startOffset,
   endOffset,
+  table,
+  tableSourceId,
   refDefinitions,
   isMutableStreaming,
   isLiveTail,
@@ -689,6 +696,8 @@ const StreamingMarkdownBlock = memo(function StreamingMarkdownBlock({
   readonly raw: string;
   readonly startOffset: number;
   readonly endOffset: number;
+  readonly table: StreamingTableState | undefined;
+  readonly tableSourceId: string;
   readonly refDefinitions: string;
   readonly isMutableStreaming: boolean;
   readonly isLiveTail: boolean;
@@ -701,11 +710,11 @@ const StreamingMarkdownBlock = memo(function StreamingMarkdownBlock({
   readonly remarkPlugins: unknown[];
   readonly renderers: Components;
 }) {
-  const normalizedRaw = useMemo(() => normalizeMarkdownMath(raw), [raw]);
-  const content = refDefinitions === '' ? normalizedRaw : `${normalizedRaw}\n\n${refDefinitions}`;
-  const rehypePlugins = content.includes('<')
-    ? pluginLists.imageRehypePlugins
-    : pluginLists.imageRehypePluginsNoRaw;
+  const useVirtualizedTable = table !== undefined && table.rows.length >= VIRTUALIZED_TABLE_ROW_THRESHOLD;
+  const normalizedRaw = useMemo(
+    () => (useVirtualizedTable ? '' : normalizeMarkdownMath(raw)),
+    [raw, useVirtualizedTable],
+  );
   const blockPlugins = useMemo<StreamdownPluginConfig>(() => {
     const next: StreamdownPluginConfig = {};
     if (cjkPlugin !== undefined) next.cjk = cjkPlugin;
@@ -713,6 +722,68 @@ const StreamingMarkdownBlock = memo(function StreamingMarkdownBlock({
     if (mathPlugin !== undefined) next.math = mathPlugin;
     return next;
   }, [cjkPlugin, codePlugin, mathPlugin]);
+
+  const cellRemarkPlugins = useMemo(
+    () => (useVirtualizedTable
+      ? [
+          ...(runtime.cjk?.remarkPluginsBefore ?? []),
+          ...remarkPlugins,
+          ...(mathPlugin === undefined ? [] : [mathPlugin.remarkPlugin]),
+        ]
+      : remarkPlugins),
+    [useVirtualizedTable, runtime.cjk, remarkPlugins, mathPlugin],
+  );
+  const cellRehypePluginsRaw = useMemo(
+    () => (useVirtualizedTable
+      ? [
+          ...(pluginLists.imageRehypePlugins as unknown[]),
+          ...(mathPlugin === undefined ? [] : [mathPlugin.rehypePlugin]),
+        ]
+      : pluginLists.imageRehypePlugins),
+    [useVirtualizedTable, pluginLists.imageRehypePlugins, mathPlugin],
+  );
+  const cellRehypePluginsNoRaw = useMemo(
+    () => (useVirtualizedTable
+      ? [
+          ...(pluginLists.imageRehypePluginsNoRaw as unknown[]),
+          ...(mathPlugin === undefined ? [] : [mathPlugin.rehypePlugin]),
+        ]
+      : pluginLists.imageRehypePluginsNoRaw),
+    [useVirtualizedTable, pluginLists.imageRehypePluginsNoRaw, mathPlugin],
+  );
+
+  if (useVirtualizedTable) {
+    return (
+      <MarkdownOffsetProvider
+        baseOffset={startOffset}
+        sourceSpan={endOffset - startOffset}
+        normalizedLength={endOffset - startOffset}
+      >
+        <StreamingTailContext.Provider value={isLiveTail}>
+          <TableSourceIdContext.Provider value={tableSourceId}>
+            <div className={isMutableStreaming ? 'kiki-md-block kiki-md-block--mutable space-y-0' : 'kiki-md-block space-y-0'}>
+              <VirtualizedMarkdownTable
+                sourceId={tableSourceId}
+                table={table}
+                isLiveTail={isLiveTail}
+                refDefinitions={refDefinitions}
+                runtime={runtime}
+                remarkPlugins={cellRemarkPlugins}
+                rehypePluginsRaw={cellRehypePluginsRaw}
+                rehypePluginsNoRaw={cellRehypePluginsNoRaw}
+                renderers={renderers}
+              />
+            </div>
+          </TableSourceIdContext.Provider>
+        </StreamingTailContext.Provider>
+      </MarkdownOffsetProvider>
+    );
+  }
+
+  const content = refDefinitions === '' ? normalizedRaw : `${normalizedRaw}\n\n${refDefinitions}`;
+  const rehypePlugins = content.includes('<')
+    ? pluginLists.imageRehypePlugins
+    : pluginLists.imageRehypePluginsNoRaw;
 
   const streamdownKey = `${mathPlugin === undefined ? '0' : 'm'}:${refDefinitions}`;
 
@@ -723,35 +794,37 @@ const StreamingMarkdownBlock = memo(function StreamingMarkdownBlock({
       normalizedLength={normalizedRaw.length}
     >
       <StreamingTailContext.Provider value={isLiveTail}>
-        <StreamingCodeIncompleteContext.Provider value={isOpenFence}>
-          <runtime.Streamdown
-            key={streamdownKey}
-            mode="streaming"
-            parseIncompleteMarkdown={isLiveTail}
-            parseMarkdownIntoBlocksFn={singleStreamingBlock}
-            isAnimating={isLiveTail}
-            plugins={blockPlugins}
-            remarkPlugins={remarkPlugins as never}
-            rehypePlugins={rehypePlugins as never}
-            components={renderers}
-            // Streamdown's link safety defaults to ON and blocks any href it
-            // cannot open, drawing it as a greyed "Blocked URL" chip that is not a
-            // link at all. It is a click-time "open this external page?" prompt,
-            // not a security boundary: the URI sanitizer already ran (javascript:
-            // and data: never survive), and Kiki routes every external click
-            // through `openExternalUrl` and every in-app one through the router.
-            // Leaving it on also swallowed a bare `127.0.0.1:63474` that a GFM
-            // autolink had absorbed a trailing `**` into, so a bold preview URL
-            // read as literal markdown next to a broken bold marker. The real
-            // boundaries — the sanitizer and our own anchor — stay on.
-            linkSafety={LINK_SAFETY}
-            // kiki draws its own chrome; streamdown's built-in action rows stay off.
-            controls={CONTROLS}
-            className={isMutableStreaming ? 'kiki-md-block kiki-md-block--mutable space-y-0' : 'kiki-md-block space-y-0'}
-          >
-            {content}
-          </runtime.Streamdown>
-        </StreamingCodeIncompleteContext.Provider>
+        <TableSourceIdContext.Provider value={tableSourceId}>
+          <StreamingCodeIncompleteContext.Provider value={isOpenFence}>
+            <runtime.Streamdown
+              key={streamdownKey}
+              mode="streaming"
+              parseIncompleteMarkdown={isLiveTail}
+              parseMarkdownIntoBlocksFn={singleStreamingBlock}
+              isAnimating={isLiveTail}
+              plugins={blockPlugins}
+              remarkPlugins={remarkPlugins as never}
+              rehypePlugins={rehypePlugins as never}
+              components={renderers}
+              // Streamdown's link safety defaults to ON and blocks any href it
+              // cannot open, drawing it as a greyed "Blocked URL" chip that is not a
+              // link at all. It is a click-time "open this external page?" prompt,
+              // not a security boundary: the URI sanitizer already ran (javascript:
+              // and data: never survive), and Kiki routes every external click
+              // through `openExternalUrl` and every in-app one through the router.
+              // Leaving it on also swallowed a bare `127.0.0.1:63474` that a GFM
+              // autolink had absorbed a trailing `**` into, so a bold preview URL
+              // read as literal markdown next to a broken bold marker. The real
+              // boundaries — the sanitizer and our own anchor — stay on.
+              linkSafety={LINK_SAFETY}
+              // kiki draws its own chrome; streamdown's built-in action rows stay off.
+              controls={CONTROLS}
+              className={isMutableStreaming ? 'kiki-md-block kiki-md-block--mutable space-y-0' : 'kiki-md-block space-y-0'}
+            >
+              {content}
+            </runtime.Streamdown>
+          </StreamingCodeIncompleteContext.Provider>
+        </TableSourceIdContext.Provider>
       </StreamingTailContext.Provider>
     </MarkdownOffsetProvider>
   );
@@ -872,6 +945,8 @@ export const Markdown = memo(function Markdown({
   annotationTargets?: readonly TimelineAnnotation[];
 }) {
   const rootRef = useRef<HTMLDivElement>(null);
+  const instanceId = useId();
+  const tableOwnerPrefix = sourceBlockId ?? instanceId;
   const headingResultRef = useRef(onHeadingResult);
   headingResultRef.current = onHeadingResult;
   const effectivePreserveLineBreaks = preserveLineBreaks ?? variant === 'user';
@@ -1214,6 +1289,8 @@ export const Markdown = memo(function Markdown({
               raw={block.raw}
               startOffset={block.startOffset}
               endOffset={block.endOffset}
+              table={block.table}
+              tableSourceId={`${tableOwnerPrefix}:table:${block.startOffset}`}
               refDefinitions={resolveBlockRefDefinitions(block, streamDoc.refDefMap)}
               isMutableStreaming={isMutableStreaming}
               isLiveTail={isLiveTail}
@@ -1234,7 +1311,10 @@ export const Markdown = memo(function Markdown({
     rendered = (
       <StaticDocument
         key={staticDocumentKey}
+        tableOwnerPrefix={tableOwnerPrefix}
         initialRevealedChars={initialStaticRevealedChars}
+        rehypePluginsRaw={pluginLists.imageRehypePlugins}
+        rehypePluginsNoRaw={pluginLists.imageRehypePluginsNoRaw}
         mode="static"
         parseIncompleteMarkdown={false}
         parseMarkdownIntoBlocksFn={staticDocumentBlock}

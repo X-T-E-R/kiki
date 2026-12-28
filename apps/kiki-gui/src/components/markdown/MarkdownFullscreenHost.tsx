@@ -102,6 +102,7 @@ function TableFullscreenModal({
   const { t } = useI18n();
   const [mode, setMode] = useState<TableViewMode>(payload.initialMode);
   const [copiedFormat, setCopiedFormat] = useState<TableCopyFormat | null>(null);
+  const [modalBodyEl, setModalBodyEl] = useState<HTMLDivElement | null>(null);
   const tableRef = useRef<HTMLTableElement>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -117,7 +118,7 @@ function TableFullscreenModal({
   const handleCopy = (format: TableCopyFormat) => {
     const tableEl = tableRef.current;
     if (tableEl === null) return;
-    void copyTableToClipboard(tableEl, format)
+    void copyTableToClipboard(tableEl, format, payload.getFullTableData?.())
       .then(() => {
         setCopiedFormat(format);
         if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
@@ -135,7 +136,7 @@ function TableFullscreenModal({
     const tableEl = tableRef.current;
     if (tableEl === null) return;
     try {
-      downloadTableCsv(tableEl);
+      downloadTableCsv(tableEl, 'table.csv', payload.getFullTableData?.());
     } catch {
       pushToast({ tone: 'error', text: t('md.table.exportFailed') });
     }
@@ -250,12 +251,19 @@ function TableFullscreenModal({
       </header>
 
       <div
+        ref={setModalBodyEl}
         className="kiki-md kiki-md-table-modal-body flex-1 overflow-auto overscroll-contain"
         data-view={mode}
       >
         <TableViewContext.Provider value={viewContextValue}>
-          <table ref={tableRef} className="kiki-md-table-el kiki-md-table-el--modal">
-            {payload.children}
+          <table
+            ref={tableRef}
+            aria-rowcount={payload.rows + 1}
+            className="kiki-md-table-el kiki-md-table-el--modal"
+          >
+            {payload.renderTableContent !== undefined
+              ? payload.renderTableContent(modalBodyEl, mode)
+              : payload.children}
           </table>
         </TableViewContext.Provider>
       </div>

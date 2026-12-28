@@ -15,14 +15,14 @@ import { buildPromptContent } from '../composer/attachments';
 import { resolveSelectedEffort } from '../settings/agentSettings';
 import { resolveEffectiveModel } from '../settings/settings';
 import type { SessionEventFrame } from '../wire';
-import type { TranscriptEvent, TranscriptTurn } from '@kiki/transcript';
+import type { AgentTranscriptSnapshot, TranscriptEvent, TranscriptTurn } from '@kiki/transcript';
 
-import { assertSessionWritable, markInteractiveInputActive, RESYNC_PAUSED_ERROR, SessionController } from './sessionController';
+import { assertSessionWritable, markInteractiveInputActive, resetInteractiveInputActive, RESYNC_PAUSED_ERROR, SessionController } from './sessionController';
 import { effectiveSubagentStatus } from './grouping';
 import { mergeSessionQueueRows, resolveModelSwitchQueueIndex } from './modelSwitchQueue';
 import { turnContentOps } from './transcript/content';
-import { buildFloorEntries, queuedPromptPreviews, type SubagentBlock, type ToolBlock, type UserBlock } from './transcript';
-import { ASSISTANT_FRAME_ID, CHILD_AGENT_ID, emptySnapshot, FIXED_AT, opsEvent, resetEvent, spawnChildOps, userTurnSnapshot } from './__fixtures__/canonicalTranscript';
+import { buildFloorEntries, queuedPromptPreviews, type Block, type SubagentBlock, type ToolBlock, type UserBlock } from './transcript';
+import { appendOps, ASSISTANT_FRAME_ID, CHILD_AGENT_ID, emptySnapshot, FIXED_AT, opsEvent, resetEvent, spawnChildOps, userTurnSnapshot } from './__fixtures__/canonicalTranscript';
 import {
   TEST_SESSION as session,
   asTranscriptEvent,
@@ -2005,9 +2005,116 @@ describe('SessionController pipeline', () => {
         text,
       });
     } finally {
+      resetInteractiveInputActive();
       controller?.close();
       vi.unstubAllGlobals();
       vi.useRealTimers();
+    }
+  });
+
+  it('defers transcript.reset during active typing on browser scheduler and preserves causal reset->ops ordering', async () => {
+    vi.useFakeTimers();
+    const animationFrames = fakeAnimationFrames();
+    vi.stubGlobal('requestAnimationFrame', animationFrames.request);
+    vi.stubGlobal('cancelAnimationFrame', animationFrames.cancel);
+    vi.stubGlobal('document', {
+      visibilityState: 'visible',
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    });
+    let controller: SessionController | undefined;
+    try {
+      resetInteractiveInputActive();
+      const client = { snapshot: vi.fn(async () => snapshot()) };
+      controller = new SessionController({} as KikiClient, fakeView(client, {}), 'session_test');
+      await controller.open();
+      controller.handleTranscript(resetEvent('main', userTurnSnapshot({ assistantText: 'initial', streaming: true }), 1));
+      expect(controller.getState().blocks.find((b) => b.kind === 'assistant')).toMatchObject({ text: 'initial' });
+
+      const activeController = controller;
+      const notifications: string[] = [];
+      activeController.subscribe(() => {
+        const text = activeController.getState().blocks.find((b) => b.kind === 'assistant');
+        if (text?.kind === 'assistant') notifications.push(text.text);
+      });
+
+      // User starts typing/IME composition; a transcript.reset followed by offset-dependent append ops arrives.
+      markInteractiveInputActive(180);
+      controller.handleTranscript(resetEvent('main', userTurnSnapshot({ assistantText: 'reset-body', streaming: true }), 2));
+      controller.handleTranscript(opsEvent('main', appendOps(10, ' + delta'), 3));
+
+      // Must NOT synchronously commit inside handleTranscript while typing is active.
+      expect(notifications).toHaveLength(0);
+      expect(controller.getState().blocks.find((b) => b.kind === 'assistant')).toMatchObject({ text: 'initial' });
+
+      // Once typing pause expires, reset applies first and ops apply cleanly on top in strict order.
+      vi.advanceTimersByTime(220);
+      while (animationFrames.pending() > 0) animationFrames.flushOne();
+      expect(controller.getState().blocks.find((b) => b.kind === 'assistant')).toMatchObject({
+        text: 'reset-body + delta',
+      });
+    } finally {
+      resetInteractiveInputActive();
+      controller?.close();
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
+
+  it('avoids redundant state/forest publishes when a warm roster hint returns unchanged rows', async () => {
+    const row = {
+      id: 'child-unchanged', agent_id: 'child-unchanged', session_id: 'session_test', kind: 'subagent' as const,
+      parent_agent_id: 'main', description: 'Worker', status: 'running' as const,
+      activity_status: 'running' as const, status_source: 'runtime' as const, live: true, model: 'example/worker',
+    };
+    const counts = { total: 2, subagents: 1, active: 1, idle: 0, unknown: 0, completed: 0, failed: 0, cancelled: 0 };
+    const reads = vi.fn()
+      .mockResolvedValueOnce(snapshot({ as_of_seq: 10, subagents: [row], agent_counts: counts }))
+      .mockResolvedValueOnce(snapshot({ as_of_seq: 11, subagents: [{ ...row }], agent_counts: { ...counts } }))
+      .mockResolvedValueOnce(snapshot({
+        as_of_seq: 12,
+        subagents: [{ ...row, status: 'completed' as const, activity_status: 'completed' as const }],
+        agent_counts: { ...counts, active: 0, completed: 1 },
+      }));
+    const { scheduler, flushAll } = manualScheduler();
+    const controller = new SessionController({} as KikiClient, fakeView({ snapshot: reads }, {}), 'session_test', { scheduler });
+    try {
+      await controller.open();
+      controller.handleTranscript(resetEvent('main', emptySnapshot(), 1));
+      controller.flushFrames();
+      flushAll();
+
+      const beforeState = controller.getState();
+      const beforeRoster = beforeState.snapshotSubagents;
+      const onPublish = vi.fn();
+      controller.subscribe(onPublish);
+
+      // Warm hint returns structurally identical row & counts -> refreshRoster itself
+      // must NOT trigger a redundant state/forest publish or allocate a new roster array.
+      controller.handleSignal({
+        type: 'sessionCursorAdvanced',
+        cursor: { seq: 11, epoch: 'epoch-1' },
+        rosterAgentId: 'child-unchanged',
+        generation: 0,
+      });
+      const publishesAfterCursorAdvance = onPublish.mock.calls.length;
+      await waitFor(() => reads.mock.calls.length === 2);
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(controller.getState().snapshotSubagents).toBe(beforeRoster);
+      expect(onPublish.mock.calls.length).toBe(publishesAfterCursorAdvance);
+
+      // Subsequent hint with an actual status transition DOES publish cleanly.
+      controller.handleSignal({
+        type: 'sessionCursorAdvanced',
+        cursor: { seq: 12, epoch: 'epoch-1' },
+        rosterAgentId: 'child-unchanged',
+        generation: 0,
+      });
+      await waitFor(() => controller.getForest()?.byId['child-unchanged']?.status === 'completed');
+      expect(onPublish.mock.calls.length).toBeGreaterThan(publishesAfterCursorAdvance);
+    } finally {
+      controller.close();
     }
   });
 
@@ -7566,6 +7673,121 @@ it('fast-seeds a focused subagent or branch via high-priority HTTP page before d
     expect(fixture.controls.updateTranscriptCursor).toHaveBeenCalledWith('branch-1', { seq: 6, epoch: 'epoch-canonical' });
   } finally {
     controller.close();
+  }
+});
+
+it('cancels and ignores stale in-flight HTTP first-screen pages once a deferred WS reset arrives (16-item slice and active typing)', async () => {
+  for (const scenario of ['large-reset-16-items', 'active-typing-after-ready'] as const) {
+    const fixture = bootstrapViewFixture();
+    const olderTurn = userTurnSnapshot({ prompt: 'branch prompt', assistantText: 'older-http' }).items[0]!;
+    let resolvePage!: (value: Awaited<ReturnType<SessionViewChannel['transcriptPage']>>) => void;
+    let capturedSignal: AbortSignal | undefined;
+    let pageRequested = false;
+
+    vi.mocked(fixture.channel.transcriptPage).mockImplementation((_sessionId, _input, options) => {
+      pageRequested = true;
+      capturedSignal = options?.signal;
+      return new Promise((resolve) => {
+        resolvePage = resolve;
+      });
+    });
+
+    resetInteractiveInputActive();
+    const controller = new SessionController({} as KikiClient, fixture.view, 'session_test');
+    const opening = controller.open();
+    fixture.send({
+      type: 'transcript',
+      generation: 1,
+      event: resetEvent('main', userTurnSnapshot({ prompt: 'main', assistantText: 'main reply' }), 2, true),
+    });
+    fixture.send({ type: 'snapshot', generation: 1, snapshot: snapshot() });
+    await opening;
+
+    try {
+      controller.retainAgentView('branch-view', 'branch-1', 'delta');
+      controller.setFocusedAgent('branch-1');
+      await vi.waitFor(() => expect(pageRequested).toBe(true));
+
+      const baseSnap = userTurnSnapshot({ prompt: 'branch prompt', assistantText: 'ws-6', streaming: true });
+      const olderBaseTurn = userTurnSnapshot({ prompt: 'older prompt', assistantText: 'older body' }).items[0]!;
+      const wsSnapshot: AgentTranscriptSnapshot = scenario === 'large-reset-16-items'
+        ? {
+            ...baseSnap,
+            items: [
+              ...Array.from({ length: 15 }, (_, index) => ({
+                ...olderBaseTurn,
+                turnId: `t-older-${index}`,
+              })),
+              ...baseSnap.items,
+            ],
+          }
+        : baseSnap;
+
+      if (scenario === 'active-typing-after-ready') {
+        markInteractiveInputActive(160);
+      }
+
+      fixture.send({
+        type: 'transcript',
+        generation: 1,
+        event: resetEvent('branch-1', wsSnapshot, 6, true),
+      });
+      fixture.send({
+        type: 'transcript',
+        generation: 1,
+        event: opsEvent('branch-1', appendOps(4, '+delta-7'), 7),
+      });
+
+      // Authoritative WS reset must abort the in-flight HTTP first-screen seed immediately.
+      expect(capturedSignal?.aborted).toBe(true);
+
+      if (scenario === 'active-typing-after-ready') {
+        fixture.send({
+          type: 'ready',
+          generation: 1,
+          currentSessionCursor: { seq: 10, epoch: 'epoch-1' },
+          reconnected: false,
+        });
+        await new Promise((resolve) => setTimeout(resolve, 35));
+      }
+
+      // Stale HTTP page resolves late anyway (simulating transport ignoring abort).
+      resolvePage({
+        session_id: 'session_test',
+        agent_id: 'branch-1',
+        items: [olderTurn],
+        has_more: false,
+        tasks: [],
+        interactions: [],
+        attachments: [],
+        todos: [],
+        prompts: [],
+        meta: {},
+        agents: [],
+        pending_interactions: [],
+        cursor: { seq: 5, epoch: 'epoch-canonical' },
+        coverage: { kind: 'full', hasMoreOlder: false },
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+
+      resetInteractiveInputActive();
+      controller.flushFrames();
+
+      const branchState = controller.getAgentState('branch-1');
+      const assistantTexts = branchState.blocks
+        .filter((block): block is Extract<Block, { kind: 'assistant' }> => block.kind === 'assistant')
+        .map((block) => block.text);
+      expect(assistantTexts.at(-1)).toBe('ws-6+delta-7');
+      expect(assistantTexts).not.toContain('older-http');
+      const branchCursors = vi.mocked(fixture.controls.updateTranscriptCursor).mock.calls
+        .filter(([agentId]) => agentId === 'branch-1')
+        .map(([, cursor]) => cursor?.seq);
+      expect(branchCursors).toEqual([6, 7]);
+    } finally {
+      resetInteractiveInputActive();
+      controller.close();
+    }
   }
 });
 

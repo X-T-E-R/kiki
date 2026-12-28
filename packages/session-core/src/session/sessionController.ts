@@ -149,6 +149,14 @@ const REWRITE_RESET_TIMEOUT_MS = 10_000;
 const HIDDEN_FRAME_FLUSH_INTERVAL_MS = 1000;
 const VISIBLE_BURST_FLUSH_INTERVAL_MS = 32;
 const INTERACTIVE_TYPING_FLUSH_INTERVAL_MS = 250;
+const VISIBLE_FLUSH_BUDGET_MS = 10;
+const INTERACTIVE_FLUSH_BUDGET_MS = 4;
+const RESET_SLICE_ITEM_THRESHOLD = 16;
+
+function monotonicNowMs(): number {
+  const perf = (globalThis as { readonly performance?: { readonly now?: () => number } }).performance;
+  return typeof perf?.now === 'function' ? perf.now() : Date.now();
+}
 
 let interactiveInputUntilMs = 0;
 
@@ -160,6 +168,11 @@ let interactiveInputUntilMs = 0;
 export function markInteractiveInputActive(windowMs = 160): void {
   const until = Date.now() + Math.max(0, windowMs);
   if (until > interactiveInputUntilMs) interactiveInputUntilMs = until;
+}
+
+/** Clear any active interactive-typing yield window (used when a test restores real timers or on reset). */
+export function resetInteractiveInputActive(): void {
+  interactiveInputUntilMs = 0;
 }
 
 /** Remaining ms in the active interactive-typing yield window (0 when idle). */
@@ -218,6 +231,14 @@ interface PendingTranscriptBatch {
    * cursor must advance past them or a reconnect re-pulls the filtered tail.
    */
   throughSeq: number;
+}
+
+interface PendingTranscriptReset {
+  readonly snapshot: AgentTranscriptSnapshot;
+  readonly coverage: TranscriptCoverage;
+  readonly cursor: TranscriptCursor;
+  readonly grade: TranscriptGrade;
+  readonly read?: TranscriptRead;
 }
 
 interface ToolCountObservation {
@@ -579,6 +600,8 @@ export class SessionController {
   private readonly resyncIdleWaiters = new Set<() => void>();
   private rosterRefreshInFlight = false;
   private rosterRefreshDirty = false;
+  private rosterRefreshDeferTimer: ReturnType<typeof setTimeout> | null = null;
+  private rosterRefreshDeferStartAt = 0;
   private readonly pendingHintRosterAgents = new Set<string>();
   private rosterReadQueued = false;
   private rosterReadInFlight = false;
@@ -618,6 +641,7 @@ export class SessionController {
   private transcriptBaselineClock = 0;
   private readonly toolCountObservations = new Map<string, ToolCountObservation>();
   private readonly toolCountSpans = new Map<string, ToolCountSpan[]>();
+  private readonly pendingTranscriptResets = new Map<string, PendingTranscriptReset>();
   private readonly pendingTranscriptBatches = new Map<string, PendingTranscriptBatch>();
   private readonly pendingTranscriptAgents = new Set<string>();
   private readonly forestDirtyAgents = new Set<string>();
@@ -727,7 +751,7 @@ export class SessionController {
     } else {
       this.clearHiddenFrameTimer();
     }
-    if (this.pendingTranscriptAgents.size > 0 || this.pendingTranscriptBatches.size > 0) {
+    if (this.pendingTranscriptResets.size > 0 || this.pendingTranscriptAgents.size > 0 || this.pendingTranscriptBatches.size > 0) {
       this.scheduleFrameFlush();
     }
   };
@@ -1032,6 +1056,12 @@ export class SessionController {
     this.frameHandle = null;
   }
 
+  private clearRosterRefreshDeferTimer(): void {
+    if (this.rosterRefreshDeferTimer === null) return;
+    clearTimeout(this.rosterRefreshDeferTimer);
+    this.rosterRefreshDeferTimer = null;
+  }
+
   private clearHiddenFrameTimer(): void {
     if (this.hiddenFrameTimer === null) return;
     clearTimeout(this.hiddenFrameTimer);
@@ -1081,7 +1111,7 @@ export class SessionController {
         }
         this.typingDeferStartAt = 0;
         this.lastVisibleFlushAt = Date.now();
-        this.flushFrames();
+        this.flushScheduledFrames();
       }, remainingBurstCooldown);
       return;
     }
@@ -1089,14 +1119,51 @@ export class SessionController {
     this.frameHandle = this.scheduler.schedule(() => {
       this.frameHandle = null;
       if (this.usesBrowserScheduler) this.lastVisibleFlushAt = Date.now();
-      this.flushFrames();
+      if (this.usesBrowserScheduler) this.flushScheduledFrames();
+      else this.flushFrames();
     });
   }
 
-  /** Public test seam and fallback for environments without an actual rAF. */
-  flushFrames = (): void => {
+  private prioritizeAgentIds(agentIds: Iterable<string>): string[] {
+    const list = [...agentIds];
+    if (list.length <= 1) return list;
+    const focus = this.focusedAgentId ?? MAIN_AGENT_ID;
+    list.sort((a, b) => {
+      if (a === focus) return -1;
+      if (b === focus) return 1;
+      if (a === MAIN_AGENT_ID) return -1;
+      if (b === MAIN_AGENT_ID) return 1;
+      return 0;
+    });
+    return list;
+  }
+
+  private flushPendingTranscriptResets(deadlineMs?: number): boolean {
+    if (this.pendingTranscriptResets.size === 0) return true;
+    const ordered = this.prioritizeAgentIds(this.pendingTranscriptResets.keys());
+    for (let index = 0; index < ordered.length; index += 1) {
+      const agentId = ordered[index]!;
+      const pending = this.pendingTranscriptResets.get(agentId);
+      if (pending === undefined) continue;
+      this.pendingTranscriptResets.delete(agentId);
+      this.applyTranscriptReset(agentId, pending.snapshot, pending.coverage, pending.cursor, pending.grade, pending.read, true);
+      if (deadlineMs !== undefined && index + 1 < ordered.length && monotonicNowMs() >= deadlineMs) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private flushFramesWithinBudget(deadlineMs?: number): void {
     if (this.closed) return;
-    this.flushPendingTranscriptBatches();
+    if (!this.flushPendingTranscriptResets(deadlineMs)) {
+      this.scheduleFrameFlush();
+      return;
+    }
+    if (!this.flushPendingTranscriptBatches(deadlineMs)) {
+      this.scheduleFrameFlush();
+      return;
+    }
     if (this.pendingTranscriptAgents.size > 0) {
       const agents = [...this.pendingTranscriptAgents];
       this.pendingTranscriptAgents.clear();
@@ -1107,6 +1174,7 @@ export class SessionController {
         this.frameFlushForestChanged = false;
         this.frameFlushPublishedMain = false;
       }
+      let yieldedRemaining = false;
       try {
         // Project main last so a single batched forest publish sees every
         // subagent store update from this frame before notifying shell listeners.
@@ -1120,11 +1188,19 @@ export class SessionController {
         if (needForestPublish && this.publishForest()) {
           this.frameFlushForestChanged = true;
         }
-        for (const agentId of ordered) {
+        for (let index = 0; index < ordered.length; index += 1) {
+          const agentId = ordered[index]!;
           const store = this.timelines.get(agentId)?.store;
           if (store !== undefined) {
             if (agentId === MAIN_AGENT_ID) this.frameFlushPublishedMain = true;
             this.publishProjectedAgent(agentId, store);
+          }
+          if (deadlineMs !== undefined && index + 1 < ordered.length && monotonicNowMs() >= deadlineMs) {
+            for (let rest = index + 1; rest < ordered.length; rest += 1) {
+              this.pendingTranscriptAgents.add(ordered[rest]!);
+            }
+            yieldedRemaining = true;
+            break;
           }
         }
       } finally {
@@ -1139,7 +1215,20 @@ export class SessionController {
           else if (contentDirty) this.publishContentRevision();
         }
       }
+      if (yieldedRemaining) this.scheduleFrameFlush();
     }
+  }
+
+  private flushScheduledFrames(): void {
+    const budgetMs = interactiveInputRemainingMs() > 0
+      ? INTERACTIVE_FLUSH_BUDGET_MS
+      : VISIBLE_FLUSH_BUDGET_MS;
+    this.flushFramesWithinBudget(monotonicNowMs() + budgetMs);
+  }
+
+  /** Public test seam and fallback for environments without an actual rAF. */
+  flushFrames = (): void => {
+    this.flushFramesWithinBudget(undefined);
   };
 
   private async readSnapshot(rosterOnly = false): Promise<SessionSnapshotResponse> {
@@ -1171,7 +1260,7 @@ export class SessionController {
       this.transcriptGrades = this.requestedTranscriptGrades();
       for (const [id, grade] of Object.entries(this.transcriptGrades)) {
         if (id === '*' || id === MAIN_AGENT_ID || grade === undefined) continue;
-        if (GRADE_RANK[grade] >= GRADE_RANK.block && !this.transcriptPresentable(id)) {
+        if (GRADE_RANK[grade] >= GRADE_RANK.block && !this.transcriptPresentable(id) && !this.hasPendingTranscriptBaseline(id)) {
           void this.seedAgentFirstScreen(id);
         }
       }
@@ -1289,6 +1378,7 @@ export class SessionController {
     this.abortInFlightHistoryReads();
     this.clearResyncTimer();
     this.clearRosterLeaseTimer();
+    this.clearRosterRefreshDeferTimer();
     this.clearRewriteHold();
     this.hardResyncQueued = false;
     this.rewriteResyncQueued = false;
@@ -1298,6 +1388,7 @@ export class SessionController {
     // Batches that have not been applied yet are dropped together with their
     // cursors: roll back any agent with an unrecovered gap to its pre-gap
     // cursor so resume cannot advance past the missing span.
+    this.pendingTranscriptResets.clear();
     this.pendingTranscriptBatches.clear();
     for (const [agentId, replay] of this.catchupReplay) {
       this.timeline(agentId).cursor = replay.preGapCursor;
@@ -1480,9 +1571,11 @@ export class SessionController {
     this.visibilityDocument?.removeEventListener?.('visibilitychange', this.onVisibilityChange);
     this.clearResyncTimer();
     this.clearRosterLeaseTimer();
+    this.clearRosterRefreshDeferTimer();
     this.clearRewriteHold();
     this.cancelVisibleFrameFlush();
     this.clearHiddenFrameTimer();
+    this.pendingTranscriptResets.clear();
     this.pendingTranscriptBatches.clear();
     this.pendingTranscriptAgents.clear();
     for (const { agentId } of this.storeTimelines) this.bumpHistoryGeneration(agentId);
@@ -1588,14 +1681,38 @@ export class SessionController {
       }
       const appliedCursor = this.timelines.get(event.agent_id)?.cursor;
       const appliedGrade = this.timelines.get(event.agent_id)?.appliedGrade;
+      const pendingReset = this.pendingTranscriptResets.get(event.agent_id);
+      const effectiveCursor = pendingReset?.cursor ?? appliedCursor;
+      const effectiveGrade = pendingReset?.grade ?? appliedGrade;
       const pending = this.pendingTranscriptBatches.get(event.agent_id);
-      const seenThrough = Math.max(appliedCursor?.seq ?? -1, pending?.throughSeq ?? -1);
+      const seenThrough = Math.max(effectiveCursor?.seq ?? -1, pending?.throughSeq ?? -1);
       if (hold === undefined && !this.catchupByAgent.has(event.agent_id) &&
-          appliedCursor?.epoch !== undefined && event.cursor.epoch === appliedCursor.epoch &&
+          effectiveCursor?.epoch !== undefined && event.cursor.epoch === effectiveCursor.epoch &&
           (event.cursor.seq < seenThrough ||
-            (event.cursor.seq === seenThrough && appliedGrade !== undefined &&
-              GRADE_RANK[event.grade] <= GRADE_RANK[appliedGrade]))) {
+            (event.cursor.seq === seenThrough && effectiveGrade !== undefined &&
+              GRADE_RANK[event.grade] <= GRADE_RANK[effectiveGrade]))) {
         this.settleRefresh(event.agent_id);
+        return;
+      }
+      const shouldDeferReset =
+        this.usesBrowserScheduler &&
+        !this.isDocumentHidden() &&
+        (
+          interactiveInputRemainingMs() > 0 ||
+          this.pendingTranscriptResets.size > 0 ||
+          (event.agent_id !== MAIN_AGENT_ID && event.snapshot.items.length >= RESET_SLICE_ITEM_THRESHOLD)
+        );
+      if (shouldDeferReset) {
+        this.cancelFirstScreenSeed(event.agent_id);
+        this.pendingTranscriptBatches.delete(event.agent_id);
+        this.pendingTranscriptResets.set(event.agent_id, {
+          snapshot: event.snapshot,
+          coverage: event.coverage,
+          cursor: event.cursor,
+          grade: event.grade,
+          read: event.read,
+        });
+        this.scheduleFrameFlush();
         return;
       }
       this.applyTranscriptReset(event.agent_id, event.snapshot, event.coverage, event.cursor, event.grade, event.read);
@@ -1790,7 +1907,7 @@ export class SessionController {
       if (this.view.bootstrap !== undefined) {
         for (const [id, grade] of Object.entries(this.transcriptGrades)) {
           if (id === '*' || id === MAIN_AGENT_ID || grade === undefined) continue;
-          if (GRADE_RANK[grade] >= GRADE_RANK.block && !this.transcriptPresentable(id)) {
+          if (GRADE_RANK[grade] >= GRADE_RANK.block && !this.transcriptPresentable(id) && !this.hasPendingTranscriptBaseline(id)) {
             void this.seedAgentFirstScreen(id);
           }
         }
@@ -1811,7 +1928,7 @@ export class SessionController {
   }
 
   private async seedAgentFirstScreen(agentId: string): Promise<void> {
-    if (this.closed || this.isSuspended || this.firstScreenSeedControllers.has(agentId)) return;
+    if (this.closed || this.isSuspended || this.firstScreenSeedControllers.has(agentId) || this.hasPendingTranscriptBaseline(agentId)) return;
     if (typeof this.view.transcript?.page !== 'function') return;
     const controller = new AbortController();
     this.firstScreenSeedControllers.set(agentId, controller);
@@ -1820,7 +1937,7 @@ export class SessionController {
     let beforeItem: string | undefined;
     try {
       for (;;) {
-        if (this.closed || this.isSuspended || signal.aborted || this.hasTranscriptBaseline(agentId)) return;
+        if (this.closed || this.isSuspended || signal.aborted || this.hasTranscriptBaseline(agentId) || this.hasPendingTranscriptBaseline(agentId)) return;
         const requested = gradeFor(this.transcriptGrades, agentId);
         if (GRADE_RANK[requested] < GRADE_RANK.block) return;
         const page = await this.readPreparedContent(
@@ -1828,7 +1945,7 @@ export class SessionController {
           signal,
           'high',
         );
-        if (this.closed || this.isSuspended || signal.aborted || this.hasTranscriptBaseline(agentId)) return;
+        if (this.closed || this.isSuspended || signal.aborted || this.hasTranscriptBaseline(agentId) || this.hasPendingTranscriptBaseline(agentId)) return;
         const currentRequested = gradeFor(this.transcriptGrades, agentId);
         if (GRADE_RANK[currentRequested] < GRADE_RANK.block || page.agent_id !== agentId) return;
         const emptyPreparing = page.has_more && page.items.length === 0 &&
@@ -1842,7 +1959,7 @@ export class SessionController {
           continue;
         }
         const timeline = this.timeline(agentId);
-        if (timeline.paging > 0) return;
+        if (timeline.paging > 0 || this.pendingTranscriptResets.has(agentId)) return;
         this.pendingTranscriptBatches.delete(agentId);
         this.pendingTranscriptAgents.delete(agentId);
         this.catchupReplay.delete(agentId);
@@ -1907,7 +2024,7 @@ export class SessionController {
       if (!this.closed && !this.isSuspended && !signal.aborted) {
         if (isSessionLockedError(error)) {
           this.enterSessionLocked(error, 'Could not load session', !this.shell.loaded);
-        } else if (agentId !== MAIN_AGENT_ID && !this.hasTranscriptBaseline(agentId)) {
+        } else if (agentId !== MAIN_AGENT_ID && !this.hasTranscriptBaseline(agentId) && !this.hasPendingTranscriptBaseline(agentId)) {
           const currentView = this.viewOf(agentId);
           this.publishView(agentId, {
             ...currentView,
@@ -1937,6 +2054,11 @@ export class SessionController {
   private hasTranscriptBaseline(agentId: string): boolean {
     const applied = this.timelines.get(agentId)?.appliedGrade;
     return applied !== undefined && GRADE_RANK[applied] >= GRADE_RANK[gradeFor(this.transcriptGrades, agentId)];
+  }
+
+  private hasPendingTranscriptBaseline(agentId: string): boolean {
+    const pending = this.pendingTranscriptResets.get(agentId);
+    return pending !== undefined && GRADE_RANK[pending.grade] >= GRADE_RANK[gradeFor(this.transcriptGrades, agentId)];
   }
 
   /**
@@ -2301,14 +2423,30 @@ export class SessionController {
     const incoming = snapshot.subagents ?? [];
     const rows = new Map(incoming.map((row) => [snapshotSubagentAgentId(row), row]));
     const partial = snapshot.contentRefs?.some((ref) => ref.path[0] === 'subagents' && ref.kind === 'array') === true;
-    const stable = this.shell.snapshotSubagents.flatMap((old) => {
+    const prevRows = this.shell.snapshotSubagents;
+    let changed = false;
+    const stable: NonNullable<SessionSnapshotResponse['subagents']>[number][] = [];
+    for (const old of prevRows) {
       const id = snapshotSubagentAgentId(old);
       const next = rows.get(id);
       rows.delete(id);
-      return next === undefined ? partial ? [old] : [] : [next];
-    });
+      if (next === undefined) {
+        if (partial) {
+          stable.push(old);
+        } else {
+          changed = true;
+        }
+      } else if (old === next || transcriptValueEquals(old, next)) {
+        stable.push(old);
+      } else {
+        stable.push(next);
+        changed = true;
+      }
+    }
+    if (rows.size > 0) changed = true;
+    if (!changed) return prevRows;
     const merged = [...stable, ...rows.values()];
-    if (merged.length > this.shell.snapshotSubagents.length) this.rosterRevisionRefreshes = 0;
+    if (merged.length > prevRows.length) this.rosterRevisionRefreshes = 0;
     return merged;
   }
 
@@ -2339,6 +2477,36 @@ export class SessionController {
       this.rosterRefreshDirty = true;
       return;
     }
+    if (this.usesBrowserScheduler) {
+      const typingRemainingMs = interactiveInputRemainingMs();
+      if (typingRemainingMs > 0) {
+        const now = Date.now();
+        if (this.rosterRefreshDeferStartAt === 0) this.rosterRefreshDeferStartAt = now;
+        const deferredMs = now - this.rosterRefreshDeferStartAt;
+        const waitMs = Math.min(typingRemainingMs, Math.max(0, INTERACTIVE_TYPING_FLUSH_INTERVAL_MS - deferredMs));
+        if (waitMs > 0) {
+          const queued = this.rosterRefreshQueuedCursor;
+          if (queued === undefined || effectiveCursor.epoch !== queued.epoch || effectiveCursor.seq >= queued.seq) {
+            this.rosterRefreshQueuedCursor = effectiveCursor;
+          }
+          this.rosterRefreshDirty = true;
+          if (this.rosterRefreshDeferTimer === null) {
+            this.rosterRefreshDeferTimer = setTimeout(() => {
+              this.rosterRefreshDeferTimer = null;
+              const nextCursor = this.rosterRefreshQueuedCursor;
+              this.rosterRefreshQueuedCursor = undefined;
+              this.rosterRefreshDirty = false;
+              if (nextCursor !== undefined && !this.closed && !this.isSuspended && !this.resyncInFlight) {
+                void this.refreshRoster(nextCursor);
+              }
+            }, waitMs);
+          }
+          return;
+        }
+      }
+      this.rosterRefreshDeferStartAt = 0;
+    }
+    this.clearRosterRefreshDeferTimer();
     this.rosterRefreshInFlight = true;
     const hintedAgents = [...this.pendingHintRosterAgents];
     this.pendingHintRosterAgents.clear();
@@ -2368,24 +2536,45 @@ export class SessionController {
           contentRefs: [...(previous.contentRefs ?? []).filter((ref) => ref.path[0] !== 'subagents'),
             ...(roster.contentRefs ?? []).filter((ref) => ref.path[0] === 'subagents')],
         }) : roster;
-      this.setSessionView({
-        ...this.sessionView(),
-        snapshotSubagents: this.mergeRosterRows(roster),
-        agentCounts: snapshot.agent_counts,
-        contentRefs: stableContentRefs(this.viewOf(MAIN_AGENT_ID).contentRefs, [...collectTranscriptContentRefs(this.windowSnapshot(MAIN_AGENT_ID)), ...(this.latestSnapshot.contentRefs ?? [])]),
-      }, false);
+      const currentView = this.sessionView();
+      const mergedRoster = this.mergeRosterRows(roster);
+      const nextAgentCounts = transcriptValueEquals(currentView.agentCounts, snapshot.agent_counts)
+        ? currentView.agentCounts
+        : snapshot.agent_counts;
+      const nextContentRefs = stableContentRefs(this.viewOf(MAIN_AGENT_ID).contentRefs, [
+        ...collectTranscriptContentRefs(this.windowSnapshot(MAIN_AGENT_ID)),
+        ...(this.latestSnapshot.contentRefs ?? []),
+      ]);
       const returnedIds = new Set<string>();
+      let bindingsChanged = false;
       for (const row of roster.subagents ?? []) {
         const id = snapshotSubagentAgentId(row);
         returnedIds.add(id);
         const binding = this.timelines.get(id)?.store?.getMeta().agent;
         if (gradeFor(this.transcriptGrades, id) === 'off' && binding !== undefined && binding === bindings.get(id)) {
-          this.rosterTranscriptBindings.set(id, binding);
+          if (this.rosterTranscriptBindings.get(id) !== binding) {
+            this.rosterTranscriptBindings.set(id, binding);
+            bindingsChanged = true;
+          }
         }
       }
       this.retireRequestedRosterAgents();
-      this.publishForest();
-      this.publish(MAIN_AGENT_ID);
+      const viewChanged =
+        mergedRoster !== currentView.snapshotSubagents ||
+        nextAgentCounts !== currentView.agentCounts ||
+        nextContentRefs !== currentView.contentRefs;
+      if (viewChanged) {
+        this.setSessionView({
+          ...currentView,
+          snapshotSubagents: mergedRoster,
+          agentCounts: nextAgentCounts,
+          contentRefs: nextContentRefs,
+        }, false);
+      }
+      const forestChanged = viewChanged || bindingsChanged ? this.publishForest() : false;
+      if (viewChanged || forestChanged) {
+        this.publish(MAIN_AGENT_ID);
+      }
       hintsConsumed = true;
       if (hintedAgents.length > 0 && this.hasTruncatedRoster() && (this.view.subagents !== undefined || this.client.searchSubagents !== undefined)) {
         for (const agentId of hintedAgents) {
@@ -2610,6 +2799,7 @@ export class SessionController {
         return this.timelines.get(agentId)?.baselineSerial !== baselineAtStart.get(agentId) && this.hasTranscriptBaseline(agentId) &&
           (!rewrite || epoch !== undefined && epoch !== cursorsAtStart?.get(agentId)?.epoch);
       }));
+      for (const agentId of this.pendingTranscriptResets.keys()) if (affected(agentId) && !retainedReady.has(agentId)) this.pendingTranscriptResets.delete(agentId);
       for (const agentId of this.pendingTranscriptBatches.keys()) if (affected(agentId) && !retainedReady.has(agentId)) this.pendingTranscriptBatches.delete(agentId);
       for (const agentId of this.pendingTranscriptAgents) if (affected(agentId) && !retainedReady.has(agentId)) this.pendingTranscriptAgents.delete(agentId);
       // Other agents' readiness is published as one batch after main's, which
@@ -3432,9 +3622,11 @@ export class SessionController {
     cursor: TranscriptCursor,
     grade: TranscriptGrade,
     read?: TranscriptRead,
+    preservePendingBatches = false,
   ): void {
     this.cancelFirstScreenSeed(agentId);
-    this.pendingTranscriptBatches.delete(agentId);
+    this.pendingTranscriptResets.delete(agentId);
+    if (!preservePendingBatches) this.pendingTranscriptBatches.delete(agentId);
     this.pendingTranscriptAgents.delete(agentId);
     this.catchupReplay.delete(agentId);
     const store = this.ensureAgentTranscript(agentId);
@@ -4926,7 +5118,7 @@ export class SessionController {
     throughSeq: number,
   ): void {
     const pending = this.pendingTranscriptBatches.get(agentId);
-    const last = pending?.cursor ?? this.timelines.get(agentId)?.cursor;
+    const last = pending?.cursor ?? this.pendingTranscriptResets.get(agentId)?.cursor ?? this.timelines.get(agentId)?.cursor;
     if (last?.epoch !== undefined && cursor.epoch !== undefined && cursor.epoch !== last.epoch) {
       // The first op from a rewritten journal can precede its reset and notice.
       if (this.shell.resyncError?.retryable !== false && !this.rewriteTargets.has(agentId)) {
@@ -4950,13 +5142,32 @@ export class SessionController {
     this.scheduleFrameFlush();
   }
 
-  private flushPendingTranscriptBatches(): void {
-    if (this.pendingTranscriptBatches.size === 0) return;
-    const agentIds = [...this.pendingTranscriptBatches.keys()];
-    for (const agentId of agentIds) this.flushPendingTranscriptBatch(agentId);
+  private flushPendingTranscriptBatches(deadlineMs?: number): boolean {
+    if (this.pendingTranscriptBatches.size === 0) return true;
+    const agentIds = this.prioritizeAgentIds(this.pendingTranscriptBatches.keys());
+    for (let index = 0; index < agentIds.length; index += 1) {
+      this.flushPendingTranscriptBatch(agentIds[index]!);
+      if (deadlineMs !== undefined && index + 1 < agentIds.length && monotonicNowMs() >= deadlineMs) {
+        return false;
+      }
+    }
+    return true;
   }
 
   private flushPendingTranscriptBatch(agentId: string, startCatchUp = true): boolean {
+    const pendingReset = this.pendingTranscriptResets.get(agentId);
+    if (pendingReset !== undefined) {
+      this.pendingTranscriptResets.delete(agentId);
+      this.applyTranscriptReset(
+        agentId,
+        pendingReset.snapshot,
+        pendingReset.coverage,
+        pendingReset.cursor,
+        pendingReset.grade,
+        pendingReset.read,
+        true,
+      );
+    }
     const batch = this.pendingTranscriptBatches.get(agentId);
     if (batch === undefined) return true;
     this.pendingTranscriptBatches.delete(agentId);
@@ -5077,6 +5288,7 @@ export class SessionController {
     const timeline = this.timelines.get(agentId);
     if (timeline === undefined) return;
     this.cancelFirstScreenSeed(agentId);
+    this.pendingTranscriptResets.delete(agentId);
     this.pendingTranscriptBatches.delete(agentId);
     this.pendingTranscriptAgents.delete(agentId);
     this.catchupReplay.delete(agentId);
@@ -5090,7 +5302,7 @@ export class SessionController {
       this.viewHandle.updateTranscriptCursor(agentId, undefined);
       this.viewHandle.setTranscriptGrades(this.transcriptGrades);
     }
-    if (this.view.bootstrap !== undefined && !this.transcriptPresentable(agentId)) {
+    if (this.view.bootstrap !== undefined && !this.transcriptPresentable(agentId) && !this.hasPendingTranscriptBaseline(agentId)) {
       void this.seedAgentFirstScreen(agentId);
     }
   }
@@ -6161,7 +6373,7 @@ export class SessionController {
       if (error instanceof ApiError && error.code === API_CODES.PROMPT_NOT_FOUND) return { aborted: false };
       throw error;
     });
-    if (this.pendingTranscriptBatches.has(agentId) || this.pendingTranscriptAgents.has(agentId)) this.flushFrames();
+    if (this.pendingTranscriptResets.has(agentId) || this.pendingTranscriptBatches.has(agentId) || this.pendingTranscriptAgents.has(agentId)) this.flushFrames();
     this.clearPendingSteer(agentId, promptId);
     forgetUnconfirmedSubmission(this.submissionKey, promptId, agentId);
     const { queue, store } = this.timeline(agentId);
@@ -6238,7 +6450,7 @@ export class SessionController {
 
   async moveQueued(promptId: string, targetIndex: number, agentId = MAIN_AGENT_ID): Promise<void> {
     assertSessionWritable(this.shell);
-    if (this.pendingTranscriptBatches.has(agentId) || this.pendingTranscriptAgents.has(agentId)) this.flushFrames();
+    if (this.pendingTranscriptResets.has(agentId) || this.pendingTranscriptBatches.has(agentId) || this.pendingTranscriptAgents.has(agentId)) this.flushFrames();
     const { queue } = this.timeline(agentId);
     const write = queue.beginMove();
     const result = await this.client.movePrompt(this.sessionId, promptId, { target_index: targetIndex }, ...branchTarget(agentId));

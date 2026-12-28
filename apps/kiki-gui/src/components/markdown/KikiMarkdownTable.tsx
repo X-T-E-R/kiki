@@ -2,12 +2,14 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useId,
   useLayoutEffect,
   useMemo,
   useRef,
   useState,
   type ComponentProps,
   type CSSProperties,
+  type ReactNode,
 } from 'react';
 import { Menu } from '@base-ui/react/menu';
 
@@ -17,7 +19,9 @@ import { Icon } from '../icons';
 import { MarkdownFullscreenModal } from './MarkdownFullscreenHost';
 import {
   hasMarkdownFullscreenHost,
+  isMarkdownFullscreenTableOpen,
   openMarkdownFullscreen,
+  updateMarkdownFullscreenTable,
   type MarkdownFullscreenPayload,
 } from './markdownFullscreenStore';
 import {
@@ -25,17 +29,39 @@ import {
   downloadTableCsv,
   extractCleanCellText,
   resolveCellAlign,
+  type CleanTableData,
   type TableCopyFormat,
 } from './tableExport';
 import {
   StreamingTailContext,
+  TableSourceIdContext,
   TableViewContext,
   type TableViewMode,
 } from './tableViewContext';
 
-type TableProps = ComponentProps<'table'> & { node?: unknown };
+export type KikiMarkdownTableProps = ComponentProps<'table'> & {
+  node?: unknown;
+  /** Optional stable owner id shared across non-virtualized and virtualized renders of the same table. */
+  readonly sourceId?: string;
+  /** When true, applies bounded vertical scrolling + sticky header styling. */
+  readonly virtualized?: boolean;
+  /** Authoritative total body row count when the DOM body is virtualized. */
+  readonly totalRowCount?: number;
+  /** Authoritative column count when the DOM body is virtualized. */
+  readonly totalColCount?: number;
+  /** Authoritative header labels for Cards view & modal header without DOM rescans. */
+  readonly tableHeaders?: readonly string[];
+  /** Lossless full-table data extractor for Copy/Export/Fullscreen on virtualized tables. */
+  readonly getFullTableData?: () => CleanTableData;
+  /** Optional renderer that binds virtualized table rows to the inline scrollport. */
+  readonly renderTableContent?: (scrollContainer: HTMLDivElement | null, mode: TableViewMode) => ReactNode;
+  /** Optional renderer that binds virtualized table rows to the fullscreen modal scrollport. */
+  readonly renderFullscreenContent?: (scrollContainer: HTMLDivElement | null, mode: TableViewMode) => ReactNode;
+  /** Optional external scroll handler for auto-follow tracking in virtualized tables. */
+  readonly onScrollViewport?: (element: HTMLDivElement) => void;
+};
 type ThProps = ComponentProps<'th'> & { node?: unknown };
-type TdProps = ComponentProps<'td'> & { node?: unknown };
+type TdProps = ComponentProps<'td'> & { node?: unknown; readonly colIndex?: number };
 
 interface ScrollOverflowState {
   readonly hasOverflow: boolean;
@@ -75,6 +101,7 @@ const BREAKOUT_ENTER_HYSTERESIS_PX = 16;
 const BREAKOUT_EXIT_HYSTERESIS_PX = 8;
 const STICKY_COL1_MAX_PX = 180;
 const STICKY_COL1_MAX_RATIO = 0.38;
+const STREAMING_MEASURE_THROTTLE_MS = 150;
 
 const MENU_POPUP_CLASS =
   'z-[120] min-w-[148px] rounded-lg border border-hairline bg-panel p-1 shadow-[0_10px_28px_-12px_rgb(var(--kiki-shadow-ink)/0.28)] outline-none';
@@ -132,18 +159,19 @@ export function KikiTableDataCell({
   align,
   style,
   node: _node,
+  colIndex: explicitColIndex,
   ...props
 }: TdProps) {
   const { mode, headers } = useContext(TableViewContext);
   const tdRef = useRef<HTMLTableCellElement>(null);
-  const [colIndex, setColIndex] = useState(-1);
+  const [measuredColIndex, setMeasuredColIndex] = useState(-1);
   const dataAlign = resolveCellAlign(
     typeof style?.textAlign === 'string' ? style.textAlign : undefined,
     align,
   );
 
   useLayoutEffect(() => {
-    if (mode !== 'cards') return;
+    if (mode !== 'cards' || explicitColIndex !== undefined) return;
     const cell = tdRef.current;
     if (cell === null) return;
     const nextIndex =
@@ -152,10 +180,11 @@ export function KikiTableDataCell({
         : cell.parentElement === null
           ? -1
           : [...cell.parentElement.children].indexOf(cell);
-    setColIndex((prev) => (prev === nextIndex ? prev : nextIndex));
-  }, [mode, children]);
+    setMeasuredColIndex((prev) => (prev === nextIndex ? prev : nextIndex));
+  }, [mode, children, explicitColIndex]);
 
-  const cardLabel = mode === 'cards' && colIndex >= 0 ? (headers[colIndex] ?? '') : '';
+  const resolvedColIndex = explicitColIndex ?? measuredColIndex;
+  const cardLabel = mode === 'cards' && resolvedColIndex >= 0 ? (headers[resolvedColIndex] ?? '') : '';
 
   return (
     <td {...props} ref={tdRef} style={style} data-align={dataAlign}>
@@ -173,31 +202,80 @@ export function KikiTableDataCell({
   );
 }
 
-export function KikiMarkdownTable({ children, className, node: _node, ...props }: TableProps) {
+export function KikiMarkdownTable({
+  children,
+  className,
+  node: _node,
+  sourceId: explicitSourceId,
+  virtualized: explicitVirtualized = false,
+  totalRowCount,
+  totalColCount,
+  tableHeaders,
+  getFullTableData,
+  renderTableContent,
+  renderFullscreenContent,
+  onScrollViewport,
+  ...props
+}: KikiMarkdownTableProps) {
   const { t } = useI18n();
+  const contextSourceId = useContext(TableSourceIdContext);
+  const generatedSourceId = useId();
+  const sourceId = explicitSourceId ?? contextSourceId ?? generatedSourceId;
   const isLiveTail = useContext(StreamingTailContext);
   const wrapRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const [scrollContainerEl, setScrollContainerEl] = useState<HTMLDivElement | null>(null);
   const tableRef = useRef<HTMLTableElement>(null);
   const [overflow, setOverflow] = useState(NO_OVERFLOW);
   const [metrics, setMetrics] = useState(INITIAL_METRICS);
   const [breakout, setBreakout] = useState(false);
   const [mode, setMode] = useState<TableViewMode>('table');
-  const [cardHeaders, setCardHeaders] = useState(EMPTY_HEADERS);
+  const [cardHeaders, setCardHeaders] = useState<readonly string[]>(() => tableHeaders ?? EMPTY_HEADERS);
   const [menuMounted, setMenuMounted] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [copied, setCopied] = useState(false);
   const [fallbackModal, setFallbackModal] = useState<MarkdownFullscreenPayload | null>(null);
   const naturalWidthRef = useRef(0);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const metricsRef = useRef(metrics);
+  metricsRef.current = metrics;
+  const lastMeasureAtRef = useRef(0);
+  const measureRafRef = useRef<number | null>(null);
+  const measureTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const prevLiveTailRef = useRef(isLiveTail);
+
+  const isVirtualized = explicitVirtualized;
+  const authoritativeRowCount = totalRowCount;
+  const authoritativeColCount = totalColCount ?? tableHeaders?.length;
+  const authoritativeCountsRef = useRef({ rows: authoritativeRowCount, cols: authoritativeColCount });
+  authoritativeCountsRef.current = { rows: authoritativeRowCount, cols: authoritativeColCount };
+
+  const resolveFullTableData = useCallback((): CleanTableData | undefined => {
+    if (getFullTableData !== undefined) return getFullTableData();
+    return undefined;
+  }, [getFullTableData]);
+
+  const setScrollNode = useCallback((el: HTMLDivElement | null) => {
+    scrollRef.current = el;
+    setScrollContainerEl((prev) => (prev === el ? prev : el));
+  }, []);
+
+  useEffect(() => {
+    if (tableHeaders !== undefined) {
+      setCardHeaders((prev) => (sameStringArray(prev, tableHeaders) ? prev : tableHeaders));
+    }
+  }, [tableHeaders]);
 
   useEffect(() => () => {
     if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
+    if (measureRafRef.current !== null) cancelAnimationFrame(measureRafRef.current);
+    if (measureTimerRef.current !== null) clearTimeout(measureTimerRef.current);
   }, []);
 
   const measureScroll = useCallback(() => {
     const element = scrollRef.current;
     if (element === null) return;
+    onScrollViewport?.(element);
     const { scrollLeft, scrollWidth, clientWidth } = element;
     const hasOverflow = scrollWidth > clientWidth + EDGE_TOLERANCE_PX;
     const canScrollLeft = hasOverflow && scrollLeft > EDGE_TOLERANCE_PX;
@@ -209,13 +287,14 @@ export function KikiMarkdownTable({ children, className, node: _node, ...props }
         ? previous
         : { hasOverflow, canScrollLeft, canScrollRight },
     );
-  }, []);
+  }, [onScrollViewport]);
 
   const measureGeometry = useCallback(() => {
     const wrap = wrapRef.current;
     const scrollEl = scrollRef.current;
     const tableEl = tableRef.current;
     if (wrap === null || scrollEl === null || tableEl === null) return;
+    lastMeasureAtRef.current = performance.now();
 
     // Lane width comes from the prose parent, never the outer breakout wrapper,
     // so `<table>` (`width: max-content; min-width: min(100%, var(--kiki-md-lane-w))`)
@@ -225,9 +304,11 @@ export function KikiMarkdownTable({ children, className, node: _node, ...props }
     const paneHost = wrap.closest<HTMLElement>('[data-transcript-virtual-content]');
     const containerWidth = paneHost !== null ? Math.round(paneHost.clientWidth) : laneWidth;
 
-    const { headerCells, colCount, rowCount } = readTableStructure(tableEl);
-    if (mode === 'cards') {
-      const nextHeaders = headerCells.map((cell) => extractCleanCellText(cell));
+    const structure = readTableStructure(tableEl);
+    const colCount = authoritativeCountsRef.current.cols ?? structure.colCount;
+    const rowCount = authoritativeCountsRef.current.rows ?? structure.rowCount;
+    if (mode === 'cards' && tableHeaders === undefined) {
+      const nextHeaders = structure.headerCells.map((cell) => extractCleanCellText(cell));
       setCardHeaders((prev) => (sameStringArray(prev, nextHeaders) ? prev : nextHeaders));
     }
 
@@ -250,7 +331,7 @@ export function KikiMarkdownTable({ children, className, node: _node, ...props }
         : { hasOverflow, canScrollLeft, canScrollRight },
     );
 
-    const firstCell = headerCells[0];
+    const firstCell = structure.headerCells[0];
     const col1Width = firstCell !== undefined ? Math.ceil(firstCell.getBoundingClientRect().width) : 0;
     const stickyCol1 =
       mode === 'table' &&
@@ -288,27 +369,83 @@ export function KikiMarkdownTable({ children, className, node: _node, ...props }
         return naturalWidth > laneWidth - BREAKOUT_EXIT_HYSTERESIS_PX;
       });
     }
-  }, [isLiveTail, mode]);
+  }, [isLiveTail, mode, tableHeaders]);
 
+  const scheduleCoalescedMeasure = useCallback(() => {
+    if (measureRafRef.current !== null || measureTimerRef.current !== null) return;
+    if (isLiveTail) {
+      const elapsed = performance.now() - lastMeasureAtRef.current;
+      const wait = STREAMING_MEASURE_THROTTLE_MS - elapsed;
+      if (wait > 0) {
+        measureTimerRef.current = setTimeout(() => {
+          measureTimerRef.current = null;
+          measureRafRef.current = requestAnimationFrame(() => {
+            measureRafRef.current = null;
+            measureGeometry();
+          });
+        }, wait);
+        return;
+      }
+    }
+    measureRafRef.current = requestAnimationFrame(() => {
+      measureRafRef.current = null;
+      measureGeometry();
+    });
+  }, [isLiveTail, measureGeometry]);
+
+  // Mount-level & mode-change layout measurement + stable ResizeObserver that
+  // ignores height-only table growth once `showExpand` is already settled.
   useLayoutEffect(() => {
     measureGeometry();
     const wrap = wrapRef.current;
     const scrollElement = scrollRef.current;
     const tableElement = tableRef.current;
     if (wrap === null || scrollElement === null || typeof ResizeObserver === 'undefined') return;
-    const observer = new ResizeObserver(measureGeometry);
+    const lastWidths = new WeakMap<Element, number>();
+    const observer = new ResizeObserver((entries) => {
+      let widthChanged = false;
+      for (const entry of entries) {
+        const nextWidth = Math.round(entry.contentRect.width);
+        const prevWidth = lastWidths.get(entry.target);
+        if (prevWidth !== nextWidth) {
+          lastWidths.set(entry.target, nextWidth);
+          widthChanged = true;
+        }
+      }
+      if (!widthChanged && metricsRef.current.showExpand) return;
+      scheduleCoalescedMeasure();
+    });
     if (wrap.parentElement !== null) observer.observe(wrap.parentElement);
     const paneHost = wrap.closest<HTMLElement>('[data-transcript-virtual-content]');
     if (paneHost !== null && paneHost !== wrap.parentElement) observer.observe(paneHost);
     observer.observe(scrollElement);
     if (tableElement !== null) observer.observe(tableElement);
-    return () => { observer.disconnect(); };
-  }, [measureGeometry, children]);
+    return () => {
+      observer.disconnect();
+      if (measureRafRef.current !== null) {
+        cancelAnimationFrame(measureRafRef.current);
+        measureRafRef.current = null;
+      }
+      if (measureTimerRef.current !== null) {
+        clearTimeout(measureTimerRef.current);
+        measureTimerRef.current = null;
+      }
+    };
+  }, [measureGeometry, scheduleCoalescedMeasure]);
+
+  // Settle geometry once when a live streaming tail finishes.
+  useEffect(() => {
+    const wasLive = prevLiveTailRef.current;
+    prevLiveTailRef.current = isLiveTail;
+    if (wasLive && !isLiveTail) {
+      scheduleCoalescedMeasure();
+    }
+  }, [isLiveTail, scheduleCoalescedMeasure]);
 
   const handleCopy = (format: TableCopyFormat) => {
     const tableEl = tableRef.current;
     if (tableEl === null) return;
-    void copyTableToClipboard(tableEl, format)
+    void copyTableToClipboard(tableEl, format, resolveFullTableData())
       .then(() => {
         setCopied(true);
         if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
@@ -326,23 +463,54 @@ export function KikiMarkdownTable({ children, className, node: _node, ...props }
     const tableEl = tableRef.current;
     if (tableEl === null) return;
     try {
-      downloadTableCsv(tableEl);
+      downloadTableCsv(tableEl, 'table.csv', resolveFullTableData());
     } catch {
       pushToast({ tone: 'error', text: t('md.table.exportFailed') });
     }
   };
 
-  const handleExpand = () => {
+  const buildModalSnapshot = useCallback(() => {
     const tableEl = tableRef.current;
     const structure = tableEl !== null ? readTableStructure(tableEl) : null;
-    const headers = structure !== null ? structure.headerCells.map((cell) => extractCleanCellText(cell)) : [];
+    const headers =
+      tableHeaders !== undefined
+        ? [...tableHeaders]
+        : structure !== null
+          ? structure.headerCells.map((cell) => extractCleanCellText(cell))
+          : [];
+    return {
+      children,
+      rows: authoritativeRowCount ?? structure?.rowCount ?? 0,
+      cols: authoritativeColCount ?? structure?.colCount ?? 0,
+      headers,
+      getFullTableData,
+      renderTableContent: renderFullscreenContent,
+    };
+  }, [authoritativeColCount, authoritativeRowCount, children, getFullTableData, renderFullscreenContent, tableHeaders]);
+
+  // Keep an already-open fullscreen modal synchronized with a live streaming table
+  // (including when a small Streamdown table grows past the virtualization threshold)
+  // so title row count, aria-rowcount, body rows, and Copy/CSV export always match.
+  useEffect(() => {
+    const hasHost = hasMarkdownFullscreenHost();
+    if (hasHost) {
+      if (!isMarkdownFullscreenTableOpen(sourceId)) return;
+      updateMarkdownFullscreenTable(sourceId, buildModalSnapshot());
+      return;
+    }
+    setFallbackModal((prev) =>
+      prev !== null && prev.kind === 'table' && prev.sourceId === sourceId
+        ? { ...prev, ...buildModalSnapshot() }
+        : prev,
+    );
+  }, [buildModalSnapshot, sourceId]);
+
+  const handleExpand = () => {
     const payload: MarkdownFullscreenPayload = {
       kind: 'table',
-      children,
-      rows: structure?.rowCount ?? 0,
-      cols: structure?.colCount ?? 0,
-      headers,
+      sourceId,
       initialMode: mode,
+      ...buildModalSnapshot(),
     };
     if (hasMarkdownFullscreenHost()) {
       openMarkdownFullscreen(payload);
@@ -352,8 +520,8 @@ export function KikiMarkdownTable({ children, className, node: _node, ...props }
   };
 
   const canToggleCards = mode === 'cards' || metrics.canToggleCards;
-  const showExpand = metrics.showExpand || breakout;
-  const isCompactTable = metrics.isCompactTable && mode !== 'cards';
+  const showExpand = metrics.showExpand || breakout || isVirtualized;
+  const isCompactTable = metrics.isCompactTable && mode !== 'cards' && !isVirtualized;
 
   const wrapStyle = useMemo(() => {
     const next: Record<string, string> = {};
@@ -369,10 +537,17 @@ export function KikiMarkdownTable({ children, className, node: _node, ...props }
     [mode, cardHeaders],
   );
 
+  const renderedTableBody =
+    renderTableContent !== undefined
+      ? renderTableContent(scrollContainerEl, mode)
+      : children;
+
   return (
     <div
       ref={wrapRef}
       data-streamdown="table-wrapper"
+      data-virtualized={isVirtualized ? 'true' : undefined}
+      data-table-total-rows={authoritativeRowCount !== undefined ? String(authoritativeRowCount) : undefined}
       data-breakout={breakout ? 'true' : undefined}
       data-view={mode}
       data-menu-open={menuOpen ? 'true' : undefined}
@@ -385,9 +560,10 @@ export function KikiMarkdownTable({ children, className, node: _node, ...props }
       className="kiki-md-table-wrap kiki-md-breakout"
     >
       <div
-        ref={scrollRef}
+        ref={setScrollNode}
+        data-virtual-table-scroll={isVirtualized ? 'true' : undefined}
         data-base-ui-swipe-ignore="x"
-        tabIndex={overflow.hasOverflow ? 0 : undefined}
+        tabIndex={overflow.hasOverflow || isVirtualized ? 0 : undefined}
         onScroll={measureScroll}
         className="kiki-md-table-scroll"
       >
@@ -395,10 +571,11 @@ export function KikiMarkdownTable({ children, className, node: _node, ...props }
           <table
             {...props}
             ref={tableRef}
+            aria-rowcount={authoritativeRowCount !== undefined ? authoritativeRowCount + 1 : props['aria-rowcount']}
             data-streamdown="table"
             className={['kiki-md-table-el', className].filter(Boolean).join(' ')}
           >
-            {children}
+            {renderedTableBody}
           </table>
         </TableViewContext.Provider>
       </div>
@@ -411,6 +588,11 @@ export function KikiMarkdownTable({ children, className, node: _node, ...props }
         data-source-ignore="true"
         className="kiki-md-table-actions"
       >
+        {isVirtualized && authoritativeRowCount !== undefined && authoritativeColCount !== undefined ? (
+          <span className="mr-auto font-sans text-[11px] text-ink-faint tabular-nums">
+            {authoritativeRowCount.toLocaleString()} × {authoritativeColCount}
+          </span>
+        ) : null}
         <div className="kiki-md-table-action-group">
           <button
             type="button"

@@ -1,7 +1,9 @@
+import { LRUCache } from 'lru-cache';
 import type { TableData } from 'streamdown';
 
 import { copyTextToClipboard } from '../../lib/clipboard';
 import { getStreamdownRuntime } from './streamdown-runtime';
+import type { StreamingTableState } from './streamingDocument';
 
 export type TableColumnAlign = 'left' | 'center' | 'right' | undefined;
 
@@ -120,6 +122,7 @@ export function extractCleanTableData(tableEl: HTMLTableElement): CleanTableData
   }
 
   for (const row of fallbackBodyRows) {
+    if (row.hasAttribute('data-table-spacer')) continue;
     const cells = [...row.querySelectorAll<HTMLTableCellElement>('td, th')];
     const values: string[] = [];
     for (let index = 0; index < cells.length; index += 1) {
@@ -136,8 +139,23 @@ export function extractCleanTableData(tableEl: HTMLTableElement): CleanTableData
   return { headers, rows, alignments };
 }
 
-function flattenForDelimited(data: CleanTableData): TableData {
-  const normalize = (value: string) => value.replaceAll(/\n+/g, ' ').trim();
+const CSV_FORMULA_TRIGGER_RE = /^[\t\r]*[=+\-@]|^[\t\r]/;
+
+function sanitizeCsvCell(value: string): string {
+  return CSV_FORMULA_TRIGGER_RE.test(value) ? `'${value}` : value;
+}
+
+function prepareForCsv(data: CleanTableData): TableData {
+  const normalize = (value: string) =>
+    sanitizeCsvCell(value.replaceAll(/\r\n?/g, '\n').trim());
+  return {
+    headers: data.headers.map(normalize),
+    rows: data.rows.map((row) => row.map(normalize)),
+  };
+}
+
+function flattenForTsv(data: CleanTableData): TableData {
+  const normalize = (value: string) => value.replaceAll(/\r?\n+/g, ' ').trim();
   return {
     headers: data.headers.map(normalize),
     rows: data.rows.map((row) => row.map(normalize)),
@@ -145,11 +163,11 @@ function flattenForDelimited(data: CleanTableData): TableData {
 }
 
 export function formatTableCsv(data: CleanTableData): string {
-  return `${UTF8_BOM}${getStreamdownRuntime()!.tableDataToCSV(flattenForDelimited(data))}`;
+  return `${UTF8_BOM}${getStreamdownRuntime()!.tableDataToCSV(prepareForCsv(data))}`;
 }
 
 export function formatTableTsv(data: CleanTableData): string {
-  return getStreamdownRuntime()!.tableDataToTSV(flattenForDelimited(data));
+  return getStreamdownRuntime()!.tableDataToTSV(flattenForTsv(data));
 }
 
 function escapeMarkdownCell(value: string): string {
@@ -193,6 +211,7 @@ export function extractSanitizedTableHtml(tableEl: HTMLTableElement): string {
     if (section === null) return;
     const targetSection = doc.createElement(tagName);
     for (const row of section.querySelectorAll('tr')) {
+      if (row.hasAttribute('data-table-spacer')) continue;
       const tr = doc.createElement('tr');
       for (const cell of row.querySelectorAll<HTMLTableCellElement>('th, td')) {
         const cleanCell = doc.createElement(cell.tagName.toLowerCase());
@@ -217,11 +236,126 @@ export function extractSanitizedTableHtml(tableEl: HTMLTableElement): string {
   return cleanTable.outerHTML;
 }
 
-export async function copyTableToClipboard(
-  tableEl: HTMLTableElement,
+const CELL_MARKDOWN_OR_HTML_RE = /[*_~`[\]\\<&]/;
+const extractedCellTextCache = new LRUCache<string, string>({ max: 1024 });
+
+function normalizeExtractedCellText(raw: string): string {
+  return raw
+    .replaceAll(/\r\n?/g, '\n')
+    .split('\n')
+    .map((line) => line.replaceAll(/[ \t]+/g, ' ').trim())
+    .join('\n')
+    .trim();
+}
+
+/**
+ * Decode an HTML fragment parsed by `marked.parseInline` using an inert
+ * `<template>` (zero script execution, zero network fetches, full HTML5
+ * named/numeric/hex entity decoding, preserving `<br>` as `\n` and `<img>` alt).
+ */
+function htmlFragmentToPlainText(html: string): string {
+  if (typeof document === 'undefined') {
+    return html.replaceAll(/<br\s*\/?>/gi, '\n').replaceAll(/<[^>]+>/g, '');
+  }
+  const template = document.createElement('template');
+  template.innerHTML = html;
+  const fragment = template.content;
+  for (const br of fragment.querySelectorAll('br')) {
+    br.replaceWith(document.createTextNode('\n'));
+  }
+  for (const img of fragment.querySelectorAll('img')) {
+    img.replaceWith(document.createTextNode(img.getAttribute('alt') ?? ''));
+  }
+  return fragment.textContent ?? '';
+}
+
+/**
+ * Extract clean plain text from a single raw Markdown table cell using
+ * `marked.parseInline` + inert `<template>` HTML decoding (matches DOM
+ * `extractCleanCellText` semantics for entities, codespans, `<br>`, and links).
+ */
+export function extractCleanMarkdownCellText(
+  cellMarkdown: string,
+  parseInlineHtml?: (markdown: string) => string,
+): string {
+  const trimmed = cellMarkdown.trim();
+  if (trimmed === '') return '';
+  if (!CELL_MARKDOWN_OR_HTML_RE.test(trimmed)) {
+    return normalizeExtractedCellText(trimmed);
+  }
+  const runtimeParseInline = getStreamdownRuntime()?.parseInlineHtml;
+  const parser = parseInlineHtml ?? runtimeParseInline;
+  if (parser === undefined) {
+    return normalizeExtractedCellText(trimmed.replaceAll(/<br\s*\/?>/gi, '\n'));
+  }
+  const useSharedCache = parseInlineHtml === undefined || parseInlineHtml === runtimeParseInline;
+  if (useSharedCache) {
+    const cached = extractedCellTextCache.get(trimmed);
+    if (cached !== undefined) return cached;
+  }
+  const extracted = normalizeExtractedCellText(htmlFragmentToPlainText(parser(trimmed)));
+  if (useSharedCache) {
+    extractedCellTextCache.set(trimmed, extracted);
+  }
+  return extracted;
+}
+
+/**
+ * Extract 100% of headers, alignments, and body rows from an incremental
+ * `StreamingTableState`, regardless of how many rows are currently mounted in DOM.
+ */
+export function extractCleanTableDataFromMarkdownTable(
+  table: StreamingTableState,
+  parseInlineHtml?: (markdown: string) => string,
+): CleanTableData {
+  const parser = parseInlineHtml ?? getStreamdownRuntime()?.parseInlineHtml;
+  const headers = table.headers.map((cell) => extractCleanMarkdownCellText(cell, parser));
+  const alignments = [...table.alignments];
+  const rows = table.rows.map((row) =>
+    row.cells.map((cell) => extractCleanMarkdownCellText(cell, parser)),
+  );
+  return { headers, rows, alignments };
+}
+
+function escapeHtmlText(value: string): string {
+  return value
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;');
+}
+
+export function formatSanitizedTableHtml(data: CleanTableData): string {
+  const colCount = Math.max(data.headers.length, ...data.rows.map((row) => row.length));
+  const alignAttr = (index: number) => {
+    const align = data.alignments[index];
+    return align !== undefined ? ` style="text-align: ${align};"` : '';
+  };
+  const parts: string[] = ['<table>'];
+  if (data.headers.length > 0) {
+    parts.push('<thead><tr>');
+    for (let i = 0; i < colCount; i += 1) {
+      parts.push(`<th${alignAttr(i)}>${escapeHtmlText(data.headers[i] ?? '')}</th>`);
+    }
+    parts.push('</tr></thead>');
+  }
+  parts.push('<tbody>');
+  for (const row of data.rows) {
+    parts.push('<tr>');
+    for (let i = 0; i < colCount; i += 1) {
+      parts.push(`<td${alignAttr(i)}>${escapeHtmlText(row[i] ?? '')}</td>`);
+    }
+    parts.push('</tr>');
+  }
+  parts.push('</tbody></table>');
+  return parts.join('');
+}
+
+export async function copyTableDataToClipboard(
+  data: CleanTableData,
   format: TableCopyFormat,
+  htmlOverride?: string,
 ): Promise<void> {
-  const data = extractCleanTableData(tableEl);
   const plain =
     format === 'csv'
       ? formatTableCsv(data)
@@ -237,7 +371,7 @@ export async function copyTableToClipboard(
     typeof ClipboardItem !== 'undefined'
   ) {
     try {
-      const html = extractSanitizedTableHtml(tableEl);
+      const html = htmlOverride ?? formatSanitizedTableHtml(data);
       await navigator.clipboard.write([
         new ClipboardItem({
           'text/plain': new Blob([plain], { type: 'text/plain' }),
@@ -253,8 +387,21 @@ export async function copyTableToClipboard(
   await copyTextToClipboard(plain);
 }
 
-export function downloadTableCsv(tableEl: HTMLTableElement, filename = 'table.csv'): void {
+export async function copyTableToClipboard(
+  tableEl: HTMLTableElement,
+  format: TableCopyFormat,
+  dataOverride?: CleanTableData,
+): Promise<void> {
+  if (dataOverride !== undefined) {
+    await copyTableDataToClipboard(dataOverride, format);
+    return;
+  }
   const data = extractCleanTableData(tableEl);
+  const html = format === 'markdown' ? extractSanitizedTableHtml(tableEl) : undefined;
+  await copyTableDataToClipboard(data, format, html);
+}
+
+export function downloadTableCsvData(data: CleanTableData, filename = 'table.csv'): void {
   const csv = formatTableCsv(data);
   const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
   const url = URL.createObjectURL(blob);
@@ -269,4 +416,13 @@ export function downloadTableCsv(tableEl: HTMLTableElement, filename = 'table.cs
     link.remove();
     window.setTimeout(() => { URL.revokeObjectURL(url); }, 1000);
   }
+}
+
+export function downloadTableCsv(
+  tableEl: HTMLTableElement,
+  filename = 'table.csv',
+  dataOverride?: CleanTableData,
+): void {
+  const data = dataOverride ?? extractCleanTableData(tableEl);
+  downloadTableCsvData(data, filename);
 }
