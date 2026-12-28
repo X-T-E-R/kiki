@@ -7,7 +7,7 @@
  * Streamdown engine. Typography lives in `.kiki-md` (`index.css` + `markdown.css`).
  */
 
-import { memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode, type RefObject } from 'react';
+import { memo, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode, type RefObject } from 'react';
 import { Link } from 'react-router-dom';
 import type { Components, Streamdown } from 'streamdown';
 
@@ -37,7 +37,7 @@ import { KikiMarkdownTable, KikiTableDataCell, KikiTableHeaderCell } from './mar
 import { MarkdownFileImage } from './markdown/MarkdownFileImage';
 import { MarkdownOffsetProvider } from './markdown/markdownOffsetContext';
 import { rehypeImageGalleryParagraph, rehypeImageOffsets, remarkGfmAlerts, type GfmAlertKind } from './markdown/remarkAlerts';
-import { StreamingTailContext } from './markdown/tableViewContext';
+import { StreamingTailContext, TableSourceIdContext } from './markdown/tableViewContext';
 import { findMarkdownHeading, indexMarkdownHeadings, slugifyMarkdownHeading } from './markdown/headingNavigation';
 import { projectTextWithAnnotationMarks } from './markdown/annotationMarks';
 import {
@@ -680,6 +680,7 @@ const StreamingMarkdownBlock = memo(function StreamingMarkdownBlock({
   startOffset,
   endOffset,
   table,
+  tableSourceId,
   refDefinitions,
   isMutableStreaming,
   isLiveTail,
@@ -696,6 +697,7 @@ const StreamingMarkdownBlock = memo(function StreamingMarkdownBlock({
   readonly startOffset: number;
   readonly endOffset: number;
   readonly table: StreamingTableState | undefined;
+  readonly tableSourceId: string;
   readonly refDefinitions: string;
   readonly isMutableStreaming: boolean;
   readonly isLiveTail: boolean;
@@ -758,18 +760,21 @@ const StreamingMarkdownBlock = memo(function StreamingMarkdownBlock({
         normalizedLength={endOffset - startOffset}
       >
         <StreamingTailContext.Provider value={isLiveTail}>
-          <div className={isMutableStreaming ? 'kiki-md-block kiki-md-block--mutable space-y-0' : 'kiki-md-block space-y-0'}>
-            <VirtualizedMarkdownTable
-              table={table}
-              isLiveTail={isLiveTail}
-              refDefinitions={refDefinitions}
-              runtime={runtime}
-              remarkPlugins={cellRemarkPlugins}
-              rehypePluginsRaw={cellRehypePluginsRaw}
-              rehypePluginsNoRaw={cellRehypePluginsNoRaw}
-              renderers={renderers}
-            />
-          </div>
+          <TableSourceIdContext.Provider value={tableSourceId}>
+            <div className={isMutableStreaming ? 'kiki-md-block kiki-md-block--mutable space-y-0' : 'kiki-md-block space-y-0'}>
+              <VirtualizedMarkdownTable
+                sourceId={tableSourceId}
+                table={table}
+                isLiveTail={isLiveTail}
+                refDefinitions={refDefinitions}
+                runtime={runtime}
+                remarkPlugins={cellRemarkPlugins}
+                rehypePluginsRaw={cellRehypePluginsRaw}
+                rehypePluginsNoRaw={cellRehypePluginsNoRaw}
+                renderers={renderers}
+              />
+            </div>
+          </TableSourceIdContext.Provider>
         </StreamingTailContext.Provider>
       </MarkdownOffsetProvider>
     );
@@ -789,35 +794,37 @@ const StreamingMarkdownBlock = memo(function StreamingMarkdownBlock({
       normalizedLength={normalizedRaw.length}
     >
       <StreamingTailContext.Provider value={isLiveTail}>
-        <StreamingCodeIncompleteContext.Provider value={isOpenFence}>
-          <runtime.Streamdown
-            key={streamdownKey}
-            mode="streaming"
-            parseIncompleteMarkdown={isLiveTail}
-            parseMarkdownIntoBlocksFn={singleStreamingBlock}
-            isAnimating={isLiveTail}
-            plugins={blockPlugins}
-            remarkPlugins={remarkPlugins as never}
-            rehypePlugins={rehypePlugins as never}
-            components={renderers}
-            // Streamdown's link safety defaults to ON and blocks any href it
-            // cannot open, drawing it as a greyed "Blocked URL" chip that is not a
-            // link at all. It is a click-time "open this external page?" prompt,
-            // not a security boundary: the URI sanitizer already ran (javascript:
-            // and data: never survive), and Kiki routes every external click
-            // through `openExternalUrl` and every in-app one through the router.
-            // Leaving it on also swallowed a bare `127.0.0.1:63474` that a GFM
-            // autolink had absorbed a trailing `**` into, so a bold preview URL
-            // read as literal markdown next to a broken bold marker. The real
-            // boundaries — the sanitizer and our own anchor — stay on.
-            linkSafety={LINK_SAFETY}
-            // kiki draws its own chrome; streamdown's built-in action rows stay off.
-            controls={CONTROLS}
-            className={isMutableStreaming ? 'kiki-md-block kiki-md-block--mutable space-y-0' : 'kiki-md-block space-y-0'}
-          >
-            {content}
-          </runtime.Streamdown>
-        </StreamingCodeIncompleteContext.Provider>
+        <TableSourceIdContext.Provider value={tableSourceId}>
+          <StreamingCodeIncompleteContext.Provider value={isOpenFence}>
+            <runtime.Streamdown
+              key={streamdownKey}
+              mode="streaming"
+              parseIncompleteMarkdown={isLiveTail}
+              parseMarkdownIntoBlocksFn={singleStreamingBlock}
+              isAnimating={isLiveTail}
+              plugins={blockPlugins}
+              remarkPlugins={remarkPlugins as never}
+              rehypePlugins={rehypePlugins as never}
+              components={renderers}
+              // Streamdown's link safety defaults to ON and blocks any href it
+              // cannot open, drawing it as a greyed "Blocked URL" chip that is not a
+              // link at all. It is a click-time "open this external page?" prompt,
+              // not a security boundary: the URI sanitizer already ran (javascript:
+              // and data: never survive), and Kiki routes every external click
+              // through `openExternalUrl` and every in-app one through the router.
+              // Leaving it on also swallowed a bare `127.0.0.1:63474` that a GFM
+              // autolink had absorbed a trailing `**` into, so a bold preview URL
+              // read as literal markdown next to a broken bold marker. The real
+              // boundaries — the sanitizer and our own anchor — stay on.
+              linkSafety={LINK_SAFETY}
+              // kiki draws its own chrome; streamdown's built-in action rows stay off.
+              controls={CONTROLS}
+              className={isMutableStreaming ? 'kiki-md-block kiki-md-block--mutable space-y-0' : 'kiki-md-block space-y-0'}
+            >
+              {content}
+            </runtime.Streamdown>
+          </StreamingCodeIncompleteContext.Provider>
+        </TableSourceIdContext.Provider>
       </StreamingTailContext.Provider>
     </MarkdownOffsetProvider>
   );
@@ -938,6 +945,8 @@ export const Markdown = memo(function Markdown({
   annotationTargets?: readonly TimelineAnnotation[];
 }) {
   const rootRef = useRef<HTMLDivElement>(null);
+  const instanceId = useId();
+  const tableOwnerPrefix = sourceBlockId ?? instanceId;
   const headingResultRef = useRef(onHeadingResult);
   headingResultRef.current = onHeadingResult;
   const effectivePreserveLineBreaks = preserveLineBreaks ?? variant === 'user';
@@ -1281,6 +1290,7 @@ export const Markdown = memo(function Markdown({
               startOffset={block.startOffset}
               endOffset={block.endOffset}
               table={block.table}
+              tableSourceId={`${tableOwnerPrefix}:table:${block.startOffset}`}
               refDefinitions={resolveBlockRefDefinitions(block, streamDoc.refDefMap)}
               isMutableStreaming={isMutableStreaming}
               isLiveTail={isLiveTail}
@@ -1301,6 +1311,7 @@ export const Markdown = memo(function Markdown({
     rendered = (
       <StaticDocument
         key={staticDocumentKey}
+        tableOwnerPrefix={tableOwnerPrefix}
         initialRevealedChars={initialStaticRevealedChars}
         rehypePluginsRaw={pluginLists.imageRehypePlugins}
         rehypePluginsNoRaw={pluginLists.imageRehypePluginsNoRaw}

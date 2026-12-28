@@ -27,7 +27,6 @@ export interface LoadedStreamdownRuntime {
   readonly tableDataToTSV: StreamdownModule['tableDataToTSV'];
   readonly lexMarkdownTokens: (markdown: string) => TokensList;
   readonly lexBlockTokens: (markdown: string) => Token[];
-  readonly lexInlineTokens: (markdown: string) => Token[];
   readonly parseInlineHtml: (markdown: string) => string;
   readonly cjk: CjkModule['cjk'];
 }
@@ -144,7 +143,6 @@ export function ensureStreamdownRuntime(): Promise<LoadedStreamdownRuntime | nul
         lexMarkdownTokens: (markdown: string) => markedMod.Lexer.lex(markdown, { gfm: true }),
         lexBlockTokens: (markdown: string) =>
           new markedMod.Lexer({ gfm: true }).blockTokens(markdown.replaceAll(/\r\n|\r/g, '\n')),
-        lexInlineTokens: (markdown: string) => markedMod.Lexer.lexInline(markdown, { gfm: true }),
         parseInlineHtml: (markdown: string) => markedMod.marked.parseInline(markdown, { gfm: true }) as string,
         cjk: normalizeCjkPlugin(cjkMod.cjk),
       };

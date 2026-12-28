@@ -283,17 +283,18 @@ export function extractCleanMarkdownCellText(
   if (!CELL_MARKDOWN_OR_HTML_RE.test(trimmed)) {
     return normalizeExtractedCellText(trimmed);
   }
-  const useDefaultParser = parseInlineHtml === undefined;
-  if (useDefaultParser) {
-    const cached = extractedCellTextCache.get(trimmed);
-    if (cached !== undefined) return cached;
-  }
-  const parser = parseInlineHtml ?? getStreamdownRuntime()?.parseInlineHtml;
+  const runtimeParseInline = getStreamdownRuntime()?.parseInlineHtml;
+  const parser = parseInlineHtml ?? runtimeParseInline;
   if (parser === undefined) {
     return normalizeExtractedCellText(trimmed.replaceAll(/<br\s*\/?>/gi, '\n'));
   }
+  const useSharedCache = parseInlineHtml === undefined || parseInlineHtml === runtimeParseInline;
+  if (useSharedCache) {
+    const cached = extractedCellTextCache.get(trimmed);
+    if (cached !== undefined) return cached;
+  }
   const extracted = normalizeExtractedCellText(htmlFragmentToPlainText(parser(trimmed)));
-  if (useDefaultParser) {
+  if (useSharedCache) {
     extractedCellTextCache.set(trimmed, extracted);
   }
   return extracted;

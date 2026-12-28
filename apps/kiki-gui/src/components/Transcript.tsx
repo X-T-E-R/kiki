@@ -5966,7 +5966,24 @@ const TranscriptBody = memo(function TranscriptBody({
         range = rowRanges.length === 0 ? undefined : rowRanges[Math.min(Math.max(0, targetOcc), rowRanges.length - 1)];
       }
     } else {
-      range = own.length === 0 ? undefined : own[Math.min(current.match.occurrence, own.length - 1)];
+      let adjustedOccurrence = current.match.occurrence;
+      if (scope !== null && own.length > 0) {
+        const virtualTables = scope.querySelectorAll<HTMLElement>('[data-virtual-table-scroll]');
+        if (virtualTables.length > 0) {
+          for (const vTable of virtualTables) {
+            const detail = { pattern: current.pattern, count: -1 };
+            vTable.dispatchEvent(new CustomEvent('kiki:count-table-matches', { detail }));
+            if (detail.count < 0) continue;
+            const domMatchesInTable = own.filter((r) => vTable.contains(r.startContainer)).length;
+            if (adjustedOccurrence >= detail.count) {
+              adjustedOccurrence -= detail.count - domMatchesInTable;
+            } else {
+              break;
+            }
+          }
+        }
+      }
+      range = own.length === 0 ? undefined : own[Math.min(Math.max(0, adjustedOccurrence), own.length - 1)];
     }
     const others = findItems.filter((item) => !item.toolOutput || findIncludeToolOutput).flatMap((item) => rangesForItem(findScope({ item, occurrence: 0, start: 0 }), item)).filter((candidate) =>
       range === undefined ||

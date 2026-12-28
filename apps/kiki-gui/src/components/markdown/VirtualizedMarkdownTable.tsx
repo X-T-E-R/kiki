@@ -31,6 +31,8 @@ const CARDS_ROW_GAP_PX = 8;
 const VIRTUAL_OVERSCAN = 8;
 const TAIL_FOLLOW_RELEASE_PX = 48;
 const TAIL_FOLLOW_REENGAGE_PX = 24;
+const USER_SCROLL_INTENT_MS = 650;
+const MODE_ANCHOR_SETTLE_FRAMES = 4;
 const DEFAULT_VIRTUAL_RECT = { width: 720, height: 520 } as const;
 
 /**
@@ -64,23 +66,6 @@ function getRowEstimatedCanonicalLength(
   return len;
 }
 
-function measureDomCanonicalLength(rowEl: HTMLTableRowElement): number {
-  let raw = '';
-  const visit = (node: Node): void => {
-    for (let child = node.firstChild; child !== null; child = child.nextSibling) {
-      if (child.nodeType === 3) {
-        raw += child.textContent ?? '';
-      } else if (child.nodeType === 1) {
-        const el = child as Element;
-        if (el.hasAttribute('data-source-ignore')) continue;
-        visit(el);
-      }
-    }
-  };
-  visit(rowEl);
-  return canonicalSelectionText(raw).length;
-}
-
 function countRegexMatches(text: string, pattern: RegExp): number {
   const re = new RegExp(pattern.source, pattern.flags.includes('g') ? pattern.flags : `${pattern.flags}g`);
   let count = 0;
@@ -91,20 +76,72 @@ function countRegexMatches(text: string, pattern: RegExp): number {
   return count;
 }
 
+function countTableMatches(
+  table: StreamingTableState,
+  pattern: RegExp,
+  parseInlineHtml: (markdown: string) => string,
+): number {
+  const headerText = table.headers
+    .map((header) => extractCleanMarkdownCellText(header, parseInlineHtml))
+    .join(' ');
+  let total = countRegexMatches(headerText, pattern);
+  for (let i = 0; i < table.rows.length; i += 1) {
+    total += countRegexMatches(getRowPlainText(table.rows[i]!, parseInlineHtml), pattern);
+  }
+  return total;
+}
+
 function countMatchesBeforeElement(root: HTMLElement | null, stopAt: Element, pattern: RegExp): number {
   if (root === null) return 0;
   let total = 0;
-  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
-  let node: Node | null;
-  while ((node = walker.nextNode()) !== null) {
-    const rel = stopAt.compareDocumentPosition(node);
-    if ((rel & Node.DOCUMENT_POSITION_PRECEDING) === 0) break;
-    const parent = node.parentElement;
-    if (parent?.closest('[data-activity-toggle], [data-source-ignore="true"]') !== null) continue;
-    const text = node.textContent ?? '';
-    if (text !== '') total += countRegexMatches(text, pattern);
-  }
+  let reached = false;
+  const visit = (node: Node): void => {
+    if (reached) return;
+    if (node === stopAt) {
+      reached = true;
+      return;
+    }
+    if (node.nodeType === 3) {
+      const text = node.textContent ?? '';
+      if (text !== '') total += countRegexMatches(text, pattern);
+      return;
+    }
+    if (node.nodeType !== 1) return;
+    const el = node as Element;
+    if (el.matches('[data-activity-toggle], [data-source-ignore="true"]')) return;
+    if (el.hasAttribute('data-virtual-table-scroll')) {
+      const detail = { pattern, count: -1 };
+      el.dispatchEvent(new CustomEvent('kiki:count-table-matches', { detail }));
+      if (detail.count >= 0) {
+        total += detail.count;
+        return;
+      }
+    }
+    for (let child = el.firstChild; child !== null && !reached; child = child.nextSibling) {
+      visit(child);
+    }
+  };
+  visit(root);
   return total;
+}
+
+function readTopVisibleRowIndex(
+  scrollContainer: HTMLDivElement,
+  stickyHeaderHeight: number,
+): number | null {
+  const containerRect = scrollContainer.getBoundingClientRect();
+  const viewportTop = containerRect.top + stickyHeaderHeight;
+  const rows = scrollContainer.querySelectorAll<HTMLTableRowElement>('tbody tr[data-index]');
+  let partialFallback: number | null = null;
+  for (const row of rows) {
+    const rect = row.getBoundingClientRect();
+    if (rect.bottom <= viewportTop + 1) continue;
+    const index = Number(row.dataset['index']);
+    if (!Number.isInteger(index) || index < 0) continue;
+    if (rect.top >= viewportTop - 2) return index;
+    if (partialFallback === null) partialFallback = index;
+  }
+  return partialFallback;
 }
 
 export interface TableCellPluginChain {
@@ -156,22 +193,15 @@ const VirtualizedTableRow = memo(function VirtualizedTableRow({
   row,
   alignments,
   ctx,
-  onMountRow,
+  measureElement,
 }: {
   readonly row: StreamingTableRow;
   readonly alignments: readonly StreamingTableAlignment[];
   readonly ctx: TableCellPluginChain;
-  readonly onMountRow: (index: number, el: HTMLTableRowElement | null) => void;
+  readonly measureElement: (el: HTMLTableRowElement | null) => void;
 }) {
-  const rowRef = useCallback(
-    (el: HTMLTableRowElement | null) => {
-      onMountRow(row.index, el);
-    },
-    [onMountRow, row.index],
-  );
-
   return (
-    <tr ref={rowRef} data-index={row.index} aria-rowindex={row.index + 2}>
+    <tr ref={measureElement} data-index={row.index} aria-rowindex={row.index + 2}>
       {row.cells.map((cell, colIndex) => (
         <KikiTableDataCell key={colIndex} align={alignments[colIndex]} colIndex={colIndex}>
           <InlineCellContent cell={cell} isMutable={!row.frozen} ctx={ctx} />
@@ -187,6 +217,11 @@ interface RevealTableMatchDetail {
   readonly blockRoot?: HTMLElement | null;
 }
 
+interface CountTableMatchesDetail {
+  readonly pattern: RegExp;
+  count: number;
+}
+
 function VirtualizedTableBody({
   table,
   scrollContainer,
@@ -195,6 +230,8 @@ function VirtualizedTableBody({
   ctx,
   followingTailRef,
   lastScrollTopRef,
+  userScrollIntentUntilRef,
+  pointerDownOnScrollRef,
 }: {
   readonly table: StreamingTableState;
   readonly scrollContainer: HTMLDivElement | null;
@@ -203,6 +240,8 @@ function VirtualizedTableBody({
   readonly ctx: TableCellPluginChain;
   readonly followingTailRef?: { current: boolean };
   readonly lastScrollTopRef?: { current: number };
+  readonly userScrollIntentUntilRef?: { current: number };
+  readonly pointerDownOnScrollRef?: { current: boolean };
 }) {
   const theadRowRef = useRef<HTMLTableRowElement>(null);
   const colCount = table.headers.length;
@@ -210,10 +249,15 @@ function VirtualizedTableBody({
   const colMinWidthsRef = useRef<number[]>([]);
   const [colMinWidths, setColMinWidths] = useState<readonly number[]>([]);
   const scrollTailRafRef = useRef<number | null>(null);
+  const modeAlignRafRef = useRef<number | null>(null);
   const prevRowCountRef = useRef(rowCount);
+  const prevTotalSizeRef = useRef(0);
   const wasLiveTailRef = useRef(isLiveTail);
   const prevModeRef = useRef<TableViewMode>(mode);
-  const measuredCanonicalRef = useRef<Map<number, number>>(new Map());
+  const modeRef = useRef<TableViewMode>(mode);
+  modeRef.current = mode;
+  const topVisibleRowIndexRef = useRef(0);
+  const aligningModeRef = useRef(false);
   const tableRef = useRef(table);
   tableRef.current = table;
 
@@ -247,32 +291,146 @@ function VirtualizedTableBody({
     },
   });
 
-  const handleMountRow = useCallback(
-    (index: number, el: HTMLTableRowElement | null) => {
-      virtualizer.measureElement(el);
-      if (el !== null) {
-        measuredCanonicalRef.current.set(index, measureDomCanonicalLength(el));
+  // Track the top-most visible row index continuously before any mode switch, and
+  // record explicit user scroll gestures (wheel/touch/pointer/keyboard) so TanStack's
+  // programmatic `measureElement` scrollTop corrections never pause live tail-following.
+  useEffect(() => {
+    if (scrollContainer === null) return;
+    const captureTopRow = () => {
+      if (aligningModeRef.current) return;
+      const stickyHeight =
+        modeRef.current === 'table' ? (theadRowRef.current?.getBoundingClientRect().height ?? 0) : 0;
+      const visibleIndex = readTopVisibleRowIndex(scrollContainer, stickyHeight);
+      if (visibleIndex !== null) {
+        topVisibleRowIndexRef.current = visibleIndex;
       }
-    },
-    [virtualizer],
-  );
+    };
+    const markUserIntent = (durationMs = USER_SCROLL_INTENT_MS) => {
+      if (aligningModeRef.current) {
+        aligningModeRef.current = false;
+        if (modeAlignRafRef.current !== null) {
+          cancelAnimationFrame(modeAlignRafRef.current);
+          modeAlignRafRef.current = null;
+        }
+      }
+      if (userScrollIntentUntilRef !== undefined) {
+        userScrollIntentUntilRef.current = Math.max(
+          userScrollIntentUntilRef.current,
+          performance.now() + durationMs,
+        );
+      }
+    };
+    const onWheel = (event: WheelEvent) => {
+      if (event.deltaY !== 0 && aligningModeRef.current) {
+        aligningModeRef.current = false;
+        if (modeAlignRafRef.current !== null) {
+          cancelAnimationFrame(modeAlignRafRef.current);
+          modeAlignRafRef.current = null;
+        }
+      }
+      if (event.deltaY < 0) markUserIntent();
+    };
+    const onTouch = () => {
+      markUserIntent(800);
+    };
+    const onPointerDown = () => {
+      if (pointerDownOnScrollRef !== undefined) pointerDownOnScrollRef.current = true;
+      markUserIntent(1200);
+    };
+    const onPointerRelease = () => {
+      if (pointerDownOnScrollRef !== undefined) pointerDownOnScrollRef.current = false;
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (
+        event.key === 'ArrowUp' ||
+        event.key === 'PageUp' ||
+        event.key === 'Home' ||
+        (event.key === ' ' && event.shiftKey)
+      ) {
+        markUserIntent();
+      }
+    };
 
-  // Invalidate cached row measurements and preserve reading position when switching Table <-> Cards.
+    captureTopRow();
+    scrollContainer.addEventListener('scroll', captureTopRow, { passive: true });
+    scrollContainer.addEventListener('wheel', onWheel, { passive: true });
+    scrollContainer.addEventListener('touchstart', onTouch, { passive: true });
+    scrollContainer.addEventListener('touchmove', onTouch, { passive: true });
+    scrollContainer.addEventListener('pointerdown', onPointerDown, { passive: true });
+    scrollContainer.addEventListener('keydown', onKeyDown, { passive: true });
+    window.addEventListener('pointerup', onPointerRelease, { passive: true });
+    window.addEventListener('pointercancel', onPointerRelease, { passive: true });
+    return () => {
+      scrollContainer.removeEventListener('scroll', captureTopRow);
+      scrollContainer.removeEventListener('wheel', onWheel);
+      scrollContainer.removeEventListener('touchstart', onTouch);
+      scrollContainer.removeEventListener('touchmove', onTouch);
+      scrollContainer.removeEventListener('pointerdown', onPointerDown);
+      scrollContainer.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('pointerup', onPointerRelease);
+      window.removeEventListener('pointercancel', onPointerRelease);
+      if (pointerDownOnScrollRef !== undefined) pointerDownOnScrollRef.current = false;
+    };
+  }, [scrollContainer, userScrollIntentUntilRef, pointerDownOnScrollRef]);
+
+  // Invalidate cached row measurements and preserve the pre-switch reading row when toggling Table <-> Cards.
   useLayoutEffect(() => {
-    if (prevModeRef.current === mode) return;
+    if (prevModeRef.current === mode) {
+      if (!aligningModeRef.current && scrollContainer !== null) {
+        const stickyHeight = mode === 'table' ? (theadRowRef.current?.getBoundingClientRect().height ?? 0) : 0;
+        const visibleIndex = readTopVisibleRowIndex(scrollContainer, stickyHeight);
+        if (visibleIndex !== null) {
+          topVisibleRowIndexRef.current = visibleIndex;
+        }
+      }
+      return;
+    }
     prevModeRef.current = mode;
-    const scrollTop = scrollContainer?.scrollTop ?? 0;
-    const currentItems = virtualizer.getVirtualItems();
-    const anchorItem = currentItems.find((item) => item.end > scrollTop) ?? currentItems[0];
-    const anchorIndex = anchorItem?.index ?? 0;
+    if (modeAlignRafRef.current !== null) {
+      cancelAnimationFrame(modeAlignRafRef.current);
+      modeAlignRafRef.current = null;
+    }
+    const anchorIndex = Math.min(Math.max(0, topVisibleRowIndexRef.current), Math.max(0, rowCount - 1));
     virtualizer.measure();
-    if (scrollContainer !== null && anchorIndex > 0) {
-      virtualizer.scrollToIndex(anchorIndex, { align: 'start' });
+    if (scrollContainer === null || anchorIndex <= 0) {
+      aligningModeRef.current = false;
+      topVisibleRowIndexRef.current = 0;
+      return;
+    }
+
+    aligningModeRef.current = true;
+    virtualizer.scrollToIndex(anchorIndex, { align: 'start' });
+    if (lastScrollTopRef !== undefined) {
+      lastScrollTopRef.current = scrollContainer.scrollTop;
+    }
+
+    let framesLeft = MODE_ANCHOR_SETTLE_FRAMES;
+    const settleAnchor = () => {
+      modeAlignRafRef.current = null;
+      const targetRow = scrollContainer.querySelector<HTMLTableRowElement>(`tbody tr[data-index="${anchorIndex}"]`);
+      if (targetRow === null) {
+        virtualizer.scrollToIndex(anchorIndex, { align: 'start' });
+      } else {
+        const stickyHeight = mode === 'table' ? (theadRowRef.current?.getBoundingClientRect().height ?? 0) : 0;
+        const targetTop = scrollContainer.getBoundingClientRect().top + stickyHeight;
+        const delta = Math.round(targetRow.getBoundingClientRect().top - targetTop);
+        if (Math.abs(delta) > 1) {
+          scrollContainer.scrollTop += delta;
+        }
+      }
       if (lastScrollTopRef !== undefined) {
         lastScrollTopRef.current = scrollContainer.scrollTop;
       }
-    }
-  }, [mode, scrollContainer, virtualizer, lastScrollTopRef]);
+      framesLeft -= 1;
+      if (framesLeft > 0) {
+        modeAlignRafRef.current = requestAnimationFrame(settleAnchor);
+      } else {
+        aligningModeRef.current = false;
+        topVisibleRowIndexRef.current = anchorIndex;
+      }
+    };
+    modeAlignRafRef.current = requestAnimationFrame(settleAnchor);
+  }, [mode, rowCount, scrollContainer, virtualizer, lastScrollTopRef]);
 
   // Latch monotonically non-shrinking column min-widths after initial layout so
   // scrolling through virtualized rows avoids column-width jitter.
@@ -297,12 +455,16 @@ function VirtualizedTableBody({
     }
   }, [colCount, mode, scrollContainer]);
 
+  const virtualItems = virtualizer.getVirtualItems();
+  const totalSize = virtualizer.getTotalSize();
+
   // Auto-follow the latest rows while streaming (and on the final settling batch)
   // when the user has not explicitly scrolled upward.
   useEffect(() => {
-    const grew = rowCount > prevRowCountRef.current;
+    const grew = rowCount > prevRowCountRef.current || totalSize > prevTotalSizeRef.current;
     const activeOrSettlingTail = isLiveTail || wasLiveTailRef.current;
     prevRowCountRef.current = rowCount;
+    prevTotalSizeRef.current = totalSize;
     wasLiveTailRef.current = isLiveTail;
     if (!grew || !activeOrSettlingTail || scrollContainer === null || followingTailRef?.current !== true) return;
     if (scrollTailRafRef.current !== null) return;
@@ -315,15 +477,20 @@ function VirtualizedTableBody({
         }
       }
     });
-  }, [rowCount, isLiveTail, scrollContainer, followingTailRef, lastScrollTopRef]);
+  }, [rowCount, totalSize, isLiveTail, scrollContainer, followingTailRef, lastScrollTopRef]);
 
   useEffect(() => () => {
     if (scrollTailRafRef.current !== null) cancelAnimationFrame(scrollTailRafRef.current);
+    if (modeAlignRafRef.current !== null) cancelAnimationFrame(modeAlignRafRef.current);
   }, []);
 
-  // Wire Ctrl+F find-in-transcript reveal to scroll and mount matching unmounted rows.
+  // Wire Ctrl+F find-in-transcript reveal and full-table match counting across multiple tables.
   useEffect(() => {
     if (scrollContainer === null) return;
+    const countMatches = (event: Event) => {
+      const detail = (event as CustomEvent<CountTableMatchesDetail>).detail;
+      detail.count = countTableMatches(tableRef.current, detail.pattern, ctx.runtime.parseInlineHtml);
+    };
     const reveal = (event: Event) => {
       const { pattern, occurrence, blockRoot = null } = (event as CustomEvent<RevealTableMatchDetail>).detail;
       const currentTable = tableRef.current;
@@ -353,32 +520,30 @@ function VirtualizedTableBody({
       delete scrollContainer.dataset['findTargetRow'];
       delete scrollContainer.dataset['findTargetOcc'];
     };
+    scrollContainer.addEventListener('kiki:count-table-matches', countMatches);
     scrollContainer.addEventListener('kiki:reveal-table-match', reveal);
     return () => {
+      scrollContainer.removeEventListener('kiki:count-table-matches', countMatches);
       scrollContainer.removeEventListener('kiki:reveal-table-match', reveal);
     };
   }, [scrollContainer, virtualizer, ctx.runtime]);
 
-  const virtualItems = virtualizer.getVirtualItems();
-  const totalSize = virtualizer.getTotalSize();
   const rawTopPad = virtualItems.length > 0 ? virtualItems[0]!.start : 0;
   const rawBottomPad = virtualItems.length > 0 ? Math.max(0, totalSize - virtualItems.at(-1)!.end) : 0;
   const topPad = mode === 'cards' && rawTopPad > 0 ? Math.max(0, rawTopPad - CARDS_ROW_GAP_PX) : rawTopPad;
   const bottomPad = mode === 'cards' && rawBottomPad > 0 ? Math.max(0, rawBottomPad - CARDS_ROW_GAP_PX) : rawBottomPad;
 
-  // Canonical character-count compensation for unmounted rows so Selection/Annotation
-  // source anchors stay invariant as the virtual window scrolls.
+  // Deterministic, mount-history-independent canonical character-count compensation for
+  // unmounted rows so Selection/Annotation source anchors never drift based on scroll history.
   const firstVisibleIndex = virtualItems.length > 0 ? virtualItems[0]!.index : 0;
   const lastVisibleIndex = virtualItems.length > 0 ? virtualItems.at(-1)!.index : -1;
   let omittedTopChars = 0;
   for (let i = 0; i < firstVisibleIndex; i += 1) {
-    const measured = measuredCanonicalRef.current.get(i);
-    omittedTopChars += measured ?? getRowEstimatedCanonicalLength(table.rows[i]!, ctx.runtime.parseInlineHtml);
+    omittedTopChars += getRowEstimatedCanonicalLength(table.rows[i]!, ctx.runtime.parseInlineHtml);
   }
   let omittedBottomChars = 0;
   for (let i = lastVisibleIndex + 1; i < rowCount; i += 1) {
-    const measured = measuredCanonicalRef.current.get(i);
-    omittedBottomChars += measured ?? getRowEstimatedCanonicalLength(table.rows[i]!, ctx.runtime.parseInlineHtml);
+    omittedBottomChars += getRowEstimatedCanonicalLength(table.rows[i]!, ctx.runtime.parseInlineHtml);
   }
 
   return (
@@ -418,7 +583,7 @@ function VirtualizedTableBody({
               row={row}
               alignments={table.alignments}
               ctx={ctx}
-              onMountRow={handleMountRow}
+              measureElement={virtualizer.measureElement}
             />
           );
         })}
@@ -437,6 +602,7 @@ function VirtualizedTableBody({
 }
 
 export interface VirtualizedMarkdownTableProps {
+  readonly sourceId?: string;
   readonly table: StreamingTableState;
   readonly isLiveTail: boolean;
   readonly refDefinitions: string;
@@ -448,6 +614,7 @@ export interface VirtualizedMarkdownTableProps {
 }
 
 export const VirtualizedMarkdownTable = memo(function VirtualizedMarkdownTable({
+  sourceId,
   table,
   isLiveTail,
   refDefinitions,
@@ -459,6 +626,8 @@ export const VirtualizedMarkdownTable = memo(function VirtualizedMarkdownTable({
 }: VirtualizedMarkdownTableProps) {
   const followingTailRef = useRef(isLiveTail);
   const lastScrollTopRef = useRef(0);
+  const userScrollIntentUntilRef = useRef(0);
+  const pointerDownOnScrollRef = useRef(false);
 
   const inlineRenderers = useMemo<Components>(() => ({
     ...renderers,
@@ -492,7 +661,9 @@ export const VirtualizedMarkdownTable = memo(function VirtualizedMarkdownTable({
     const scrolledUp = scrollTop < lastScrollTopRef.current - 4;
     lastScrollTopRef.current = scrollTop;
     const distanceFromBottom = el.scrollHeight - scrollTop - el.clientHeight;
-    if (scrolledUp && distanceFromBottom > TAIL_FOLLOW_RELEASE_PX) {
+    const hasUserScrollIntent =
+      pointerDownOnScrollRef.current || performance.now() <= userScrollIntentUntilRef.current;
+    if (hasUserScrollIntent && scrolledUp && distanceFromBottom > TAIL_FOLLOW_RELEASE_PX) {
       followingTailRef.current = false;
     } else if (distanceFromBottom <= TAIL_FOLLOW_REENGAGE_PX) {
       followingTailRef.current = true;
@@ -509,6 +680,8 @@ export const VirtualizedMarkdownTable = memo(function VirtualizedMarkdownTable({
         ctx={cellCtx}
         followingTailRef={followingTailRef}
         lastScrollTopRef={lastScrollTopRef}
+        userScrollIntentUntilRef={userScrollIntentUntilRef}
+        pointerDownOnScrollRef={pointerDownOnScrollRef}
       />
     ),
     [table, isLiveTail, cellCtx],
@@ -529,6 +702,7 @@ export const VirtualizedMarkdownTable = memo(function VirtualizedMarkdownTable({
 
   return (
     <KikiMarkdownTable
+      sourceId={sourceId}
       virtualized
       totalRowCount={table.rows.length}
       totalColCount={table.headers.length}

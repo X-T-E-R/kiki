@@ -671,4 +671,143 @@ describe('Incremental streaming large GFM tables, virtualization & lossless expo
       });
     }
   });
+
+  it('hits shared LRUCache on production runtime.parseInlineHtml calls across repeated rich cells (AS2-LRU)', () => {
+    const runtime = getStreamdownRuntime()!;
+    const spy = vi.spyOn(runtime, 'parseInlineHtml');
+    try {
+      const uniqueCell = '**lru-unique-cell-marker** `code-hit`';
+      const md = [
+        '| Col | Value |',
+        '| :--- | :--- |',
+        ...Array.from({ length: 50 }, (_, i) => `| r-${i + 1} | ${uniqueCell} |`),
+      ].join('\n');
+      const state = projectStreamingDocument(null, md, false);
+      const table = state.blocks.find((b) => b.table !== undefined)!.table!;
+      const extracted = extractCleanTableDataFromMarkdownTable(table, runtime.parseInlineHtml);
+      expect(extracted.rows).toHaveLength(50);
+      expect(extracted.rows[0]?.[1]).toBe('lru-unique-cell-marker code-hit');
+      expect(extracted.rows[49]?.[1]).toBe('lru-unique-cell-marker code-hit');
+      // 50 identical rich cells must hit LRUCache 49 times and invoke parseInlineHtml only once.
+      expect(spy).toHaveBeenCalledTimes(1);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('keeps an open fullscreen modal synced when a streaming table grows from 15 rows across the 40-row virtualization threshold to 160 rows (D1)', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    const originalClipboard = navigator.clipboard;
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    });
+
+    try {
+      const makeRows = (count: number) =>
+        [
+          '| Row | Label | Val | Notes |',
+          '| :--- | :--- | ---: | :--- |',
+          ...Array.from({ length: count }, (_, i) => `| ${i + 1} | record-${i + 1} | ${i % 4} | ok-${i + 1} |`),
+        ].join('\n');
+
+      const { root, container } = makeRoot();
+      await act(async () => {
+        flushSync(() => {
+          root.render(
+            <MemoryRouter>
+              <I18nProvider>
+                <Markdown text={makeRows(15)} streaming sourceBlockId="msg-d1-cross" />
+                <MarkdownFullscreenHost />
+              </I18nProvider>
+            </MemoryRouter>,
+          );
+        });
+      });
+
+      // Below 40 rows: ordinary Streamdown KikiMarkdownTable, NOT virtualized yet.
+      expect(container.querySelector('[data-virtualized="true"]')).toBeNull();
+      const expandBtn = container.querySelector<HTMLButtonElement>('[data-table-expand]')!;
+      expect(expandBtn).not.toBeNull();
+      await act(async () => { expandBtn.click(); });
+
+      const modal = document.body.querySelector('.kiki-md-table-modal')!;
+      expect(modal).not.toBeNull();
+      expect(modal.textContent).toContain('15 rows × 4 cols');
+      expect(modal.querySelector('table')?.getAttribute('aria-rowcount')).toBe('16');
+
+      // Grow to 30 rows (still non-virtualized) -> modal updates live.
+      await act(async () => {
+        flushSync(() => {
+          root.render(
+            <MemoryRouter>
+              <I18nProvider>
+                <Markdown text={makeRows(30)} streaming sourceBlockId="msg-d1-cross" />
+                <MarkdownFullscreenHost />
+              </I18nProvider>
+            </MemoryRouter>,
+          );
+        });
+      });
+      expect(modal.textContent).toContain('30 rows × 4 cols');
+      expect(modal.querySelector('table')?.getAttribute('aria-rowcount')).toBe('31');
+
+      // Cross 40 rows to 160 rows and settle (streaming=false) -> seamless handoff to VirtualizedMarkdownTable.
+      await act(async () => {
+        flushSync(() => {
+          root.render(
+            <MemoryRouter>
+              <I18nProvider>
+                <Markdown text={makeRows(160)} streaming={false} sourceBlockId="msg-d1-cross" />
+                <MarkdownFullscreenHost />
+              </I18nProvider>
+            </MemoryRouter>,
+          );
+        });
+      });
+
+      expect(container.querySelector('[data-virtualized="true"]')).not.toBeNull();
+      expect(modal.textContent).toContain('160 rows × 4 cols');
+      expect(modal.querySelector('table')?.getAttribute('aria-rowcount')).toBe('161');
+    } finally {
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: originalClipboard,
+      });
+    }
+  });
+
+  it('targets exact rows across two 180-row virtualized tables in the same message via full-table match counts (F1-b)', async () => {
+    const makeTable = (prefix: string) =>
+      [
+        '| Row | Label | Notes |',
+        '| :--- | :--- | :--- |',
+        ...Array.from({ length: 180 }, (_, i) => {
+          const n = i + 1;
+          const note = n === 15 || n === 114 ? `repeatKey ${prefix}${n}` : `${prefix}-${n}`;
+          return `| ${n} | ${prefix}-label-${n} | ${note} |`;
+        }),
+      ].join('\n');
+    const md = `${makeTable('A')}\n\nBreak\n\n${makeTable('B')}`;
+    const container = await renderMd(<Markdown text={md} mode="static" />);
+    const tables = [...container.querySelectorAll<HTMLElement>('[data-virtual-table-scroll]')];
+    expect(tables).toHaveLength(2);
+
+    const dispatchReveal = (occurrence: number) => {
+      for (const el of tables) {
+        el.dispatchEvent(
+          new CustomEvent('kiki:reveal-table-match', {
+            detail: { pattern: /repeatKey/gi, occurrence, blockRoot: container },
+          }),
+        );
+      }
+      return tables.map((el) => el.dataset['findTargetRow'] ?? null);
+    };
+
+    // 0 -> A15 (index 14), 1 -> A114 (index 113), 2 -> B15 (index 14), 3 -> B114 (index 113)
+    expect(dispatchReveal(0)).toEqual(['14', null]);
+    expect(dispatchReveal(1)).toEqual(['113', null]);
+    expect(dispatchReveal(2)).toEqual([null, '14']);
+    expect(dispatchReveal(3)).toEqual([null, '113']);
+  });
 });

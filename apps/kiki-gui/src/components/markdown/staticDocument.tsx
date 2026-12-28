@@ -196,11 +196,13 @@ function preservedSegmentCount(
  * also keep loading when a minimized window pauses animation frames. */
 export function StaticDocument({
   children = '',
+  tableOwnerPrefix,
   initialRevealedChars = 0,
   rehypePluginsRaw,
   rehypePluginsNoRaw,
   ...props
 }: ComponentProps<typeof Streamdown> & {
+  readonly tableOwnerPrefix?: string;
   readonly initialRevealedChars?: number;
   readonly rehypePluginsRaw?: unknown[];
   readonly rehypePluginsNoRaw?: unknown[];
@@ -271,6 +273,7 @@ export function StaticDocument({
     if (only.table !== null) {
       return (
         <VirtualizedMarkdownTable
+          sourceId={tableOwnerPrefix !== undefined ? `${tableOwnerPrefix}:table:${only.baseOffset}` : undefined}
           table={only.table}
           isLiveTail={false}
           refDefinitions={plan.refDefinitions}
@@ -293,6 +296,7 @@ export function StaticDocument({
       <MarkdownOffsetProvider key={`${segment.baseOffset}:${sourceTextVersion(segment.raw)}`} baseOffset={segment.baseOffset}>
         {segment.table !== null ? (
           <VirtualizedMarkdownTable
+            sourceId={tableOwnerPrefix !== undefined ? `${tableOwnerPrefix}:table:${segment.baseOffset}` : undefined}
             table={segment.table}
             isLiveTail={false}
             refDefinitions={plan.refDefinitions}

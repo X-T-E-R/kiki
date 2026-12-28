@@ -49,6 +49,10 @@ export function openMarkdownFullscreen(payload: MarkdownFullscreenPayload): void
   emit();
 }
 
+export function isMarkdownFullscreenTableOpen(sourceId: string): boolean {
+  return activePayload !== null && activePayload.kind === 'table' && activePayload.sourceId === sourceId;
+}
+
 export function updateMarkdownFullscreenTable(
   sourceId: string,
   next: Omit<Extract<MarkdownFullscreenPayload, { kind: 'table' }>, 'kind' | 'sourceId' | 'initialMode'>,

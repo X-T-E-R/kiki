@@ -19,6 +19,7 @@ import { Icon } from '../icons';
 import { MarkdownFullscreenModal } from './MarkdownFullscreenHost';
 import {
   hasMarkdownFullscreenHost,
+  isMarkdownFullscreenTableOpen,
   openMarkdownFullscreen,
   updateMarkdownFullscreenTable,
   type MarkdownFullscreenPayload,
@@ -33,12 +34,15 @@ import {
 } from './tableExport';
 import {
   StreamingTailContext,
+  TableSourceIdContext,
   TableViewContext,
   type TableViewMode,
 } from './tableViewContext';
 
 export type KikiMarkdownTableProps = ComponentProps<'table'> & {
   node?: unknown;
+  /** Optional stable owner id shared across non-virtualized and virtualized renders of the same table. */
+  readonly sourceId?: string;
   /** When true, applies bounded vertical scrolling + sticky header styling. */
   readonly virtualized?: boolean;
   /** Authoritative total body row count when the DOM body is virtualized. */
@@ -202,6 +206,7 @@ export function KikiMarkdownTable({
   children,
   className,
   node: _node,
+  sourceId: explicitSourceId,
   virtualized: explicitVirtualized = false,
   totalRowCount,
   totalColCount,
@@ -213,7 +218,9 @@ export function KikiMarkdownTable({
   ...props
 }: KikiMarkdownTableProps) {
   const { t } = useI18n();
-  const sourceId = useId();
+  const contextSourceId = useContext(TableSourceIdContext);
+  const generatedSourceId = useId();
+  const sourceId = explicitSourceId ?? contextSourceId ?? generatedSourceId;
   const isLiveTail = useContext(StreamingTailContext);
   const wrapRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -476,26 +483,27 @@ export function KikiMarkdownTable({
       rows: authoritativeRowCount ?? structure?.rowCount ?? 0,
       cols: authoritativeColCount ?? structure?.colCount ?? 0,
       headers,
-      ...(getFullTableData !== undefined ? { getFullTableData } : {}),
-      ...(renderFullscreenContent !== undefined ? { renderTableContent: renderFullscreenContent } : {}),
+      getFullTableData,
+      renderTableContent: renderFullscreenContent,
     };
   }, [authoritativeColCount, authoritativeRowCount, children, getFullTableData, renderFullscreenContent, tableHeaders]);
 
   // Keep an already-open fullscreen modal synchronized with a live streaming table
+  // (including when a small Streamdown table grows past the virtualization threshold)
   // so title row count, aria-rowcount, body rows, and Copy/CSV export always match.
   useEffect(() => {
-    if (!isVirtualized) return;
-    const next = buildModalSnapshot();
-    if (hasMarkdownFullscreenHost()) {
-      updateMarkdownFullscreenTable(sourceId, next);
-    } else {
-      setFallbackModal((prev) =>
-        prev !== null && prev.kind === 'table' && prev.sourceId === sourceId
-          ? { ...prev, ...next }
-          : prev,
-      );
+    const hasHost = hasMarkdownFullscreenHost();
+    if (hasHost) {
+      if (!isMarkdownFullscreenTableOpen(sourceId)) return;
+      updateMarkdownFullscreenTable(sourceId, buildModalSnapshot());
+      return;
     }
-  }, [buildModalSnapshot, isVirtualized, sourceId]);
+    setFallbackModal((prev) =>
+      prev !== null && prev.kind === 'table' && prev.sourceId === sourceId
+        ? { ...prev, ...buildModalSnapshot() }
+        : prev,
+    );
+  }, [buildModalSnapshot, sourceId]);
 
   const handleExpand = () => {
     const payload: MarkdownFullscreenPayload = {
