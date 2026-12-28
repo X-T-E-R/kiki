@@ -298,6 +298,33 @@ async function openMessageHistory(
 ): Promise<ReadMessageHistory> {
   signal?.throwIfAborted();
   const manager = core.accessor.get(ISessionManager);
+  if (manager.tryAcquireLive !== undefined || manager.acquireLive !== undefined) {
+    const lease =
+      manager.tryAcquireLive?.(sessionId, 'messages-read') ??
+      (manager.acquireLive !== undefined ? await manager.acquireLive(sessionId, 'messages-read') : undefined);
+    if (lease !== undefined) {
+      try {
+        signal?.throwIfAborted();
+        const agent = lease.handle.accessor.get(IAgentLifecycleService).get('main');
+        if (agent !== undefined) {
+          const entry = await refreshMessageHistoryCache(core, agent, sessionId, summary.createdAt, signal);
+          return {
+            createdAt: summary.createdAt,
+            messages: entry.messages,
+            createdAtMs: entry.createdAtMs,
+            explicitIndexes: entry.explicitIndexes,
+            hydrate: (messages) => rehydrate(agent, messages),
+            dispose: async () => { await lease.dispose(); },
+          };
+        }
+        await lease.dispose();
+      } catch (error) {
+        await lease.dispose();
+        throw error;
+      }
+    }
+    return loadColdMessageHistory(core, sessionId, summary, signal);
+  }
   const live = manager.get(sessionId);
   if (live !== undefined) {
     const agent = live.accessor.get(IAgentLifecycleService).get('main');

@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { FileStorageService } from '../../agent-core-v2/src/persistence/backends/node-fs/fileStorageService';
-import { IAppendLogStore, IFileSystemStorageService, IAtomicDocumentStore, IModelService, ISessionIndex, ISessionManager, IWorkspaceService, type AgentMeta, type Scope } from '@kiki/agent-core-v2';
+import { IAppendLogStore, IFileSystemStorageService, IAtomicDocumentStore, IModelAliasService, IModelService, ISessionIndex, ISessionManager, IWorkspaceService, type AgentMeta, type Scope } from '@kiki/agent-core-v2';
 import { sessionSnapshotResponseSchema, type SnapshotSubagent } from '@kiki/protocol';
 import { assembleBrowseSnapshot } from '../src/routes/snapshot';
 import { sessionAgentCounts } from '../src/routes/sessionAgentCounts';
@@ -25,7 +25,7 @@ describe('session agent metadata counts', () => {
     };
     const meta = { id: 'fixture-session', createdAt: 1, updatedAt: 2, archived: false, agents };
     const readMetadata = vi.fn(async (_scope: string, key: string) => key === 'state.json' ? meta : undefined);
-    const manager = { get: vi.fn(() => undefined), acquire: vi.fn() };
+    const manager = { get: vi.fn(() => undefined), acquire: vi.fn(), isEphemeral: vi.fn(() => false) };
     const bindingReads: string[] = [];
     const home = await mkdtemp(join(tmpdir(), 'roster-counts-'));
     onTestFinished(() => rm(home, { recursive: true, force: true }));
@@ -36,6 +36,7 @@ describe('session agent metadata counts', () => {
       [IFileSystemStorageService, storage],
       [IAppendLogStore, { read: async function* (scope: string) { bindingReads.push(scope); yield* []; } }],
       [IModelService, { ready: Promise.resolve(), resolveId: (id: string) => id }],
+      [IModelAliasService, { resolvePrimary: () => undefined }],
       [ISessionManager, manager], [ISessionIndex, { get: async () => ({ ...meta, workspaceId: 'wd_fixture_000000000000' }) }],
       [IAtomicDocumentStore, { get: readMetadata }], [IWorkspaceService, { get: async () => ({ root: 'C:/fixture' }) }],
     ]);

@@ -2587,7 +2587,9 @@ describe('cold session snapshot', () => {
     const page = await pageResponse.json() as { code: number; data: { items: unknown[]; has_more: boolean; next_offset: number } };
     expect(page.code).toBe(0);
     expect(page.data).toMatchObject({ items: [expect.any(Object)], has_more: true, next_offset: 1 });
-    expect(reads.mock.calls.filter(([, key]) => key.endsWith('.json') && key !== 'state.json')).toHaveLength(1);
+    expect(reads.mock.calls.filter(([, key]) => key.endsWith('.json') && key !== 'state.json')).toHaveLength(
+      taskId < otherId ? 0 : 1,
+    );
     expect(spies.acquire).not.toHaveBeenCalled();
     expect(spies.resume).not.toHaveBeenCalled();
     expect(getLiveSessionById(server!.core.accessor, sessionId)).toBeUndefined();

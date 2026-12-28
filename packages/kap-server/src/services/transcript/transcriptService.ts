@@ -6640,7 +6640,12 @@ export class TranscriptService {
     sessionId: string,
     signal?: AbortSignal,
   ): Promise<{ readonly workspaceId: string; readonly sessionDir: string; readonly sessionScope: string; readonly ephemeral: boolean } | undefined> {
-    const live = getLiveSessionById(this.deps.core.accessor, sessionId);
+    let live: ReturnType<typeof getLiveSessionById>;
+    try {
+      live = getLiveSessionById(this.deps.core.accessor, sessionId);
+    } catch {
+      live = undefined;
+    }
     if (live !== undefined) {
       const ctx = live.accessor.get(ISessionContext);
       if (ctx !== undefined) {
@@ -7511,7 +7516,7 @@ export class TranscriptService {
     }
     if (
       snapshot === undefined ||
-      !this.completeColdReplays.has(snapshot) ||
+      (!this.completeColdReplays.has(snapshot) && !snapshotToolCallCountKnown(snapshot)) ||
       this.live.get(sessionId) !== entry
     ) {
       const failureSignature = await this.historyFailureSignature(sessionId, agentId);

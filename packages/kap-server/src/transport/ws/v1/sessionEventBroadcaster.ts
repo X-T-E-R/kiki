@@ -3072,7 +3072,38 @@ export class SessionEventBroadcaster {
           }
         }
       }
-      if (!hasDeltaRecipient) return;
+      if (!hasDeltaRecipient) {
+        if (
+          agentId === MAIN_AGENT_ID &&
+          (event.type === 'assistant.delta' || event.type === 'thinking.delta')
+        ) {
+          const raw = event as {
+            readonly turnId?: unknown;
+            readonly step?: unknown;
+            readonly stepId?: unknown;
+            readonly delta?: unknown;
+          };
+          if (typeof raw.turnId === 'number' && typeof raw.delta === 'string') {
+            const trackerEvent: Event = {
+              type: event.type,
+              agentId,
+              sessionId,
+              turnId: raw.turnId,
+              step: typeof raw.step === 'number' ? raw.step : undefined,
+              stepId: typeof raw.stepId === 'string' ? raw.stepId : undefined,
+              delta: raw.delta,
+            };
+            this.enqueueStateTask(
+              state,
+              () => {
+                state.tracker.apply(state.sessionId, trackerEvent);
+              },
+              event.type,
+            );
+          }
+        }
+        return;
+      }
     }
 
     let wireEvent: Event;
