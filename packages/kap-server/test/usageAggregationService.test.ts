@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { mkdtempSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
@@ -9,7 +10,7 @@ import { SqliteQueryStore } from '@kiki/agent-core-v2/persistence/backends/sqlit
 import { SqliteUsageReadModel } from '@kiki/agent-core-v2/persistence/backends/sqlite/sqliteUsageReadModel';
 import { InMemoryStorageService } from '@kiki/agent-core-v2/persistence/backends/memory/inMemoryStorageService';
 import { UsageFactStore } from '@kiki/agent-core-v2/app/usageFacts/usageFactStore';
-import type { UsageFact } from '@kiki/agent-core-v2/agent/usage/usageFact';
+import { normalizeUsageFact, type UsageFact } from '@kiki/agent-core-v2/agent/usage/usageFact';
 import type { UsageReadModelSession } from '@kiki/agent-core-v2/persistence/interface/usageReadModel';
 import { stubBootstrap } from '../../agent-core-v2/test/app/bootstrap/stubs';
 import { stubLog } from '../../agent-core-v2/test/_base/log/stubs';
@@ -267,6 +268,7 @@ function fixture(
   ix.set(IUsageReadModel, new SyncDescriptor(SqliteUsageReadModel));
   ix.set(IAppendLogStore, new SyncDescriptor(AppendLogStore));
   ix.set(IUsageFactStore, new SyncDescriptor(UsageFactStore));
+  const documents = ix.get(IAtomicDocumentStore);
   const model = ix.get(IUsageReadModel);
   const logs = ix.get(IAppendLogStore);
   const facts = ix.get(IUsageFactStore);
@@ -370,6 +372,7 @@ function fixture(
         if (identifier === ISessionIndexMirror) return sessionIndexMirror;
         if (identifier === ISessionIndex) return index;
         if (identifier === IFileSystemStorageService) return storage;
+        if (identifier === IAtomicDocumentStore) return documents;
         if (identifier === IRetainedUsageService) return retainedUsage;
         if (identifier === IModelPricingService) return pricing;
         if (identifier === IUsageReadModel) return model;
@@ -2806,5 +2809,180 @@ describe('SQLite Usage history source lifecycle', () => {
     } finally {
       explicit.dispose();
     }
+  });
+
+  it('repairs pre-existing unattached wire sources from index and state.json while skipping private and unbacked sessions', async () => {
+    const indexed = summary('s-indexed', 'w');
+    const coldOnly = summary('s-cold-only', 'w');
+    const sessions = [indexed];
+    const indexedScope = 'sessions/w/s-indexed/agents/sub-1';
+    const coldScope = 'sessions/w/s-cold-only/agents/sub-2';
+    const privScope = 'sessions/w/s-priv/agents/main';
+    const missingScope = 'sessions/w/s-missing/agents/main';
+    const coldRecord: WireRecord = { ...usageRecord(20, 1), usage: { inputOther: 1, output: 7, inputCacheRead: 1, inputCacheCreation: 1 } };
+    const f = fixture(sessions, { [indexedScope]: [usageRecord(10, 1)], [coldScope]: [coldRecord] }, Date.now);
+    const documents = f.core.accessor.get(IAtomicDocumentStore);
+    await documents.set('sessions/w/s-cold-only', 'state.json', { id: 's-cold-only', createdAt: 1, updatedAt: 20, archived: false, private: false });
+    await documents.set('sessions/w/s-priv', 'state.json', { id: 's-priv', createdAt: 1, updatedAt: 20, archived: false, private: true });
+    f.setAgentIds(['main', 'sub-1', 'sub-2']);
+
+    const seedUnattached = async (target: string, time: number, output: number): Promise<void> => {
+      await f.model.apply({
+        source: target,
+        progress: { batchStart: 0, offset: 60, ordinal: 1 },
+        records: [{
+          time,
+          model: 'priced-model',
+          usage: { inputOther: 1, output, inputCacheRead: 1, inputCacheCreation: 1 },
+          usageKnown: true,
+        }],
+        publish: {
+          start: 0,
+          checkpoint: { generation: 'legacy', offset: 60, size: 60, mtimeMs: 1, boundaryHash: '', valid: true },
+          journalSize: 60,
+        },
+      });
+    };
+    await seedUnattached(indexedScope, 10, 1);
+    await seedUnattached(coldScope, 20, 7);
+    await seedUnattached(privScope, 30, 50);
+    await seedUnattached(missingScope, 40, 99);
+
+    const beforeRepair = await f.model.query({
+      granularity: 'day', dimension: 'model', models: [], providers: [], profiles: [], agentIds: [], workspaceIds: [],
+      includeArchived: false, timezoneOffsetMinutes: 0, pageSize: 25, quotes: [], drilldownSessionLimit: 10, drilldownTurnLimit: 10,
+    });
+    expect(beforeRepair.total.usage.output).toBe(0);
+    expect(beforeRepair.incompleteSessions).toBe(4);
+
+    const repaired = await query(f.service);
+    expect(repaired.summary.tokens.output).toBe(8);
+    expect(repaired.reliability.incomplete_sessions).toBe(1);
+    expect(await f.model.isPrivateSession('w', 's-priv')).toBe(true);
+    expect(await f.model.source(privScope)).toBeUndefined();
+
+    sessions.push(coldOnly);
+    const afterRestart = await query(f.restart());
+    expect(afterRestart.summary.tokens.output).toBe(8);
+    expect(afterRestart.reliability.incomplete_sessions).toBe(1);
+  });
+
+  it('advances hotspot agent cursor monotonically across dirty bumps without starving sibling sessions', async () => {
+    const changes = new Emitter<UsageSourceChange>();
+    const hot = summary('s-hot', 'w');
+    const other1 = summary('s-other-1', 'w');
+    const other2 = summary('s-other-2', 'w');
+    const hotAgents = ['main', ...Array.from({ length: 11 }, (_, index) => `sub-${index + 1}`)];
+    const wires: Record<string, readonly WireRecord[]> = {
+      [scope('w', 's-other-1')]: [usageRecord(100, 1)],
+      [scope('w', 's-other-2')]: [usageRecord(200, 1)],
+    };
+    for (let index = 0; index < hotAgents.length; index += 1) {
+      wires[`sessions/w/s-hot/agents/${hotAgents[index]}`] = [usageRecord(10 + index, 1)];
+    }
+    const f = fixture(
+      [hot, other1, other2],
+      wires,
+      Date.now,
+      { sourceScanLimit: 4 },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      { ready: true, onDidChange: changes.event },
+    );
+    f.setAgentIds(hotAgents);
+    try {
+      const pass1 = await query(f.service);
+      expect(pass1.reliability.complete).toBe(false);
+      const inv1 = Reflect.get(f.service, 'inventory') as { current?: { nextAgent: number; summary: SessionSummary } } | undefined;
+      expect(inv1?.current?.summary.id).toBe('s-hot');
+      expect(inv1?.current?.nextAgent).toBe(4);
+
+      changes.fire({ kind: 'agent', sessionKey: 'w\0s-hot', agentId: 'main' });
+      const pass2 = await query(f.service);
+      expect(pass2.reliability.complete).toBe(false);
+      const inv2 = Reflect.get(f.service, 'inventory') as { current?: { nextAgent: number; summary: SessionSummary } } | undefined;
+      expect(inv2?.current?.summary.id).toBe('s-hot');
+      expect(inv2?.current?.nextAgent).toBe(8);
+
+      changes.fire({ kind: 'agent', sessionKey: 'w\0s-hot', agentId: 'main' });
+      let current = pass2;
+      for (let step = 0; !current.reliability.complete && step < 10; step += 1) {
+        current = await query(f.service);
+      }
+      expect(current.reliability).toMatchObject({ complete: true, incomplete_sessions: 0 });
+      expect(current.summary.session_count).toBe(3);
+      expect(current.summary.tokens.output).toBe(14);
+    } finally {
+      f.service.dispose();
+      changes.dispose();
+    }
+  });
+
+  it('recovers Sample D checkpoint gaps from wire tail without duplicating Sample E replayed batches', async () => {
+    const s = summary('s-gap', 'w');
+    const wireScope = 'sessions/w/s-gap/agents/main';
+    const r1 = usageRecord(10, 1);
+    const r2 = usageRecord(20, 2);
+    const r3 = usageRecord(30, 3);
+    const f = fixture([s], { [wireScope]: [r1, r2, r3] }, Date.now);
+    const storage = f.core.accessor.get(IFileSystemStorageService);
+    const logs = f.core.accessor.get(IAppendLogStore);
+    const generation = await logs.generation(wireScope, 'wire.jsonl');
+    const mtimeMs = await storage.mtime(wireScope, 'wire.jsonl') ?? 1;
+    const line1 = `${JSON.stringify(r1)}\n`;
+    const line2 = `${JSON.stringify(r2)}\n`;
+    const line3 = `${JSON.stringify(r3)}\n`;
+    const off1 = Buffer.byteLength(line1);
+    const off2 = off1 + Buffer.byteLength(line2);
+    const off3 = off2 + Buffer.byteLength(line3);
+    const boundary = (raw: string): string => createHash('sha256').update(Buffer.from(raw).subarray(-4096)).digest('base64url');
+
+    const directory = `cache/usage-facts-v1/${createHash('sha256').update(wireScope).digest('hex')}`;
+    const batches = [
+      {
+        version: 1,
+        start: 0,
+        checkpoint: { generation, offset: off1, size: off1, mtimeMs, boundaryHash: boundary(line1), valid: true },
+        records: [normalizeUsageFact(r1, 'main')!],
+      },
+      {
+        version: 1,
+        start: off2,
+        checkpoint: { generation, offset: off3, size: off3, mtimeMs, boundaryHash: boundary(line1 + line2 + line3), valid: true },
+        records: [normalizeUsageFact(r3, 'main')!],
+      },
+      {
+        version: 1,
+        start: 0,
+        checkpoint: { generation, offset: off1, size: off1, mtimeMs, boundaryHash: boundary(line1), valid: true },
+        records: [normalizeUsageFact(r1, 'main')!],
+      },
+    ];
+    await storage.write(directory, 'facts.jsonl', Buffer.from(batches.map((row) => JSON.stringify(row)).join('\n') + '\n'));
+    await f.facts.summary(wireScope);
+
+    const gappedHead = await f.model.source(wireScope);
+    expect(gappedHead).toBeDefined();
+    expect(gappedHead!.checkpoint?.offset).toBe(off1);
+    expect(gappedHead!.journalOffset).toBeLessThan(gappedHead!.journalSize);
+
+    f.readOffsets.length = 0;
+    const recovered = await query(f.service);
+    expect(recovered.reliability).toMatchObject({ complete: true, incomplete_sessions: 0 });
+    expect(recovered.summary.tokens.output).toBe(3);
+    expect(recovered.summary.request_count).toBe(3);
+    expect(f.readOffsets).toContain(off1);
+    const repairedHead = await f.model.source(wireScope);
+    expect(repairedHead!.journalOffset).toBe(repairedHead!.journalSize);
+
+    f.reads.clear();
+    const afterRestart = await query(f.restart());
+    expect(afterRestart.reliability).toMatchObject({ complete: true, incomplete_sessions: 0 });
+    expect(afterRestart.summary.tokens.output).toBe(3);
+    expect(afterRestart.summary.request_count).toBe(3);
+    expect(f.reads.size).toBe(0);
   });
 });

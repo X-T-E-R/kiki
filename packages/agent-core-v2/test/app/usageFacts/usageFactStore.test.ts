@@ -578,4 +578,77 @@ describe('UsageFactStore', () => {
     const retained = Reflect.get(facts, 'retainedLogs') as Map<string, unknown>;
     expect(retained.size).toBeLessThanOrEqual(64);
   });
+
+  it('attaches subagent wire projections immediately when session state.json exists while honoring private and archived flags', async () => {
+    const documents = ix.get(IAtomicDocumentStore);
+    const subScope = 'sessions/example/live-sub/agents/agent-7';
+    await documents.set('sessions/example/live-sub', 'state.json', { id: 'live-sub', createdAt: 1, updatedAt: 10, archived: false, private: false, agents: {} });
+    logs.append(subScope, KEY, { ...fact(10), usageScope: 'turn', executorId: 'native' });
+    await logs.flush(subScope, KEY);
+    await facts.summary(subScope);
+
+    expect(await model.source(subScope)).toMatchObject({ workspaceId: 'example', sessionId: 'live-sub', kind: 'wire' });
+    const visible = await model.query({ ...query, includeArchived: false });
+    expect(visible.total.usage).toEqual({ inputOther: 1, output: 2, inputCacheRead: 3, inputCacheCreation: 4 });
+    expect(visible.incompleteSessions).toBe(0);
+
+    const archivedScope = 'sessions/example/arch-sub/agents/agent-8';
+    await documents.set('sessions/example/arch-sub', 'state.json', { id: 'arch-sub', createdAt: 1, updatedAt: 10, archived: true, private: false, agents: {} });
+    logs.append(archivedScope, KEY, fact(20));
+    await logs.flush(archivedScope, KEY);
+    await facts.summary(archivedScope);
+    expect((await model.query({ ...query, includeArchived: false })).total.usage.output).toBe(2);
+    expect((await model.query({ ...query, includeArchived: true })).total.usage.output).toBe(4);
+
+    const privScope = 'sessions/example/priv-sub/agents/agent-9';
+    await documents.set('sessions/example/priv-sub', 'state.json', { id: 'priv-sub', createdAt: 1, updatedAt: 10, archived: false, private: true, agents: {} });
+    logs.append(privScope, KEY, fact(30));
+    await logs.flush(privScope, KEY);
+    await facts.summary(privScope);
+    expect((await model.query({ ...query, includeArchived: true })).total.usage.output).toBe(4);
+    expect((await model.query({ ...query, includeArchived: true })).incompleteSessions).toBe(0);
+  });
+
+  it('freezes journal_offset on Sample D checkpoint gap, deduplicates Sample E replay, and recovers cleanly across restart and rebuild', async () => {
+    const documents = ix.get(IAtomicDocumentStore);
+    await documents.set('sessions/example/session', 'state.json', { id: 'session', createdAt: 1, updatedAt: 10, archived: false, private: false, agents: {} });
+    const f1 = normalizeUsageFact(fact(1), 'main')!;
+    const f2 = normalizeUsageFact(fact(2), 'main')!;
+    const f3 = normalizeUsageFact(fact(3), 'main')!;
+    const batch1 = { version: 1, start: 0, checkpoint: checkpoint(100), records: [f1] };
+    const sampleDGap = { version: 1, start: 250, checkpoint: checkpoint(400), records: [f3] };
+    const sampleEReplay = { version: 1, start: 50, checkpoint: checkpoint(100), records: [f1] };
+    const raw = [batch1, sampleDGap, sampleEReplay].map((row) => JSON.stringify(row)).join('\n') + '\n';
+    await storage.write(DIRECTORY, 'facts.jsonl', Buffer.from(raw));
+
+    const beforeRecovery = await facts.read(SCOPE);
+    expect(beforeRecovery.records.map((row) => row.time)).toEqual([1]);
+    expect(beforeRecovery.checkpoint?.offset).toBe(100);
+    const gappedHead = await model.source(SCOPE);
+    expect(gappedHead).toBeDefined();
+    expect(gappedHead!.journalOffset).toBeLessThan(gappedHead!.journalSize);
+    expect((await model.query(query)).incompleteSessions).toBe(1);
+
+    await facts.commit(SCOPE, 100, checkpoint(400), [f2, f3]);
+    const afterRecovery = await facts.read(SCOPE);
+    expect(afterRecovery.records.map((row) => row.time)).toEqual([1, 2, 3]);
+    expect(afterRecovery.checkpoint?.offset).toBe(400);
+    const recoveredHead = await model.source(SCOPE);
+    expect(recoveredHead!.journalOffset).toBe(recoveredHead!.journalSize);
+    expect((await model.query(query)).incompleteSessions).toBe(0);
+
+    await close();
+    open();
+    const afterRestart = await facts.read(SCOPE);
+    expect(afterRestart.records.map((row) => row.time)).toEqual([1, 2, 3]);
+    expect((await model.query(query)).total.usage.output).toBe(6);
+
+    await close();
+    await rm(join(home, 'cache', 'usage-read-model-v2'), { recursive: true, force: true });
+    open();
+    const afterRebuild = await facts.read(SCOPE);
+    expect(afterRebuild.records.map((row) => row.time)).toEqual([1, 2, 3]);
+    expect((await model.query(query)).total.usage.output).toBe(6);
+    expect((await model.query(query)).incompleteSessions).toBe(0);
+  });
 });

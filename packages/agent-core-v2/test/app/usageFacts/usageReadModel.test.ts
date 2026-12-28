@@ -861,4 +861,204 @@ describe('Usage source read model', () => {
       await Promise.all([writer.close(), reader?.close()]);
     }
   });
+
+  it('attaches wire sources without catalog while keeping private, archived, and deleted constraints intact', async () => {
+    const subScope = 'sessions/example/sub-sess/agents/agent-1';
+    const subFact = {
+      time: 100,
+      model: 'example',
+      modelAlias: 'alias',
+      agentId: 'agent-1',
+      sourceAgentId: 'agent-1',
+      usageScope: 'turn' as const,
+      executorId: 'native',
+      usageKnown: true,
+      usage: usage(40, 15),
+    };
+    await model.apply({
+      source: subScope,
+      progress: { batchStart: 0, offset: 50, ordinal: 1 },
+      records: [subFact],
+      publish: {
+        start: 0,
+        checkpoint: { generation: 'g1', offset: 50, size: 50, mtimeMs: 1, boundaryHash: 'b1', valid: true },
+        journalSize: 50,
+        kind: 'wire',
+        workspaceId: 'example',
+        sessionId: 'sub-sess',
+        session: { id: 'sub-sess', workspaceId: 'example', createdAt: 1, updatedAt: 100, archived: false, deleted: false },
+      },
+    });
+    const head = await model.source(subScope);
+    expect(head).toMatchObject({ workspaceId: 'example', sessionId: 'sub-sess', kind: 'wire', present: true });
+    const stored = await model.read(subScope, undefined, 0, 10);
+    expect(stored.records[0]).toMatchObject({ usageScope: 'turn', executorId: 'native' });
+
+    const visible = await model.query({ ...query, includeArchived: false });
+    expect(visible.total.usage).toEqual(usage(40, 15));
+    expect(visible.incompleteSessions).toBe(0);
+
+    const privScope = 'sessions/example/priv-sess/agents/main';
+    await model.setSessionPrivacy('example', 'priv-sess', true);
+    await model.apply({
+      source: privScope,
+      progress: { batchStart: 0, offset: 50, ordinal: 1 },
+      records: [subFact],
+      publish: {
+        start: 0,
+        checkpoint: { generation: 'gp', offset: 50, size: 50, mtimeMs: 1, boundaryHash: 'bp', valid: true },
+        journalSize: 50,
+        kind: 'wire',
+        workspaceId: 'example',
+        sessionId: 'priv-sess',
+        session: { id: 'priv-sess', workspaceId: 'example', createdAt: 1, updatedAt: 100, archived: false, deleted: false },
+      },
+    });
+    expect(await model.source(privScope)).toBeUndefined();
+
+    const archivedScope = 'sessions/example/arch-sess/agents/main';
+    await model.apply({
+      source: archivedScope,
+      progress: { batchStart: 0, offset: 50, ordinal: 1 },
+      records: [{ ...subFact, usage: usage(7, 3) }],
+      publish: {
+        start: 0,
+        checkpoint: { generation: 'ga', offset: 50, size: 50, mtimeMs: 1, boundaryHash: 'ba', valid: true },
+        journalSize: 50,
+        kind: 'wire',
+        workspaceId: 'example',
+        sessionId: 'arch-sess',
+        session: { id: 'arch-sess', workspaceId: 'example', createdAt: 1, updatedAt: 100, archived: true, deleted: false },
+      },
+    });
+
+    const deletedScope = 'sessions/example/del-sess/agents/main';
+    await model.catalog(
+      [{ id: 'del-sess', workspaceId: 'example', createdAt: 1, updatedAt: 100, archived: false, deleted: true }],
+      [],
+      false,
+    );
+    await model.apply({
+      source: deletedScope,
+      progress: { batchStart: 0, offset: 50, ordinal: 1 },
+      records: [{ ...subFact, usage: usage(99, 99) }],
+      publish: {
+        start: 0,
+        checkpoint: { generation: 'gd', offset: 50, size: 50, mtimeMs: 1, boundaryHash: 'bd', valid: true },
+        journalSize: 50,
+        kind: 'wire',
+        workspaceId: 'example',
+        sessionId: 'del-sess',
+        session: { id: 'del-sess', workspaceId: 'example', createdAt: 1, updatedAt: 100, archived: false, deleted: false },
+      },
+    });
+
+    const withoutArchived = await model.query({ ...query, includeArchived: false });
+    expect(withoutArchived.total.usage).toEqual(usage(40, 15));
+    expect(withoutArchived.incompleteSessions).toBe(0);
+    const withArchived = await model.query({ ...query, includeArchived: true });
+    expect(withArchived.total.usage).toEqual(usage(47, 18));
+    expect(withArchived.incompleteSessions).toBe(0);
+  });
+
+  it('freezes journal_offset on checkpoint gaps, deduplicates replayed batches, and reports honest incompleteSessions', async () => {
+    const scope = 'sessions/example/gapped-sess/agents/main';
+    const session = { id: 'gapped-sess', workspaceId: 'example', createdAt: 1, updatedAt: 100, archived: false, deleted: false };
+    const unattachedScope = 'sessions/example/unattached-sess/agents/sub';
+    const mkFact = (time: number, inputOther: number) => ({
+      time,
+      model: 'example',
+      modelAlias: 'alias',
+      agentId: 'main',
+      sourceAgentId: 'main',
+      usageKnown: true,
+      usage: usage(inputOther, 0),
+    });
+
+    await model.apply({
+      source: unattachedScope,
+      progress: { batchStart: 0, offset: 40, ordinal: 1 },
+      records: [mkFact(10, 5)],
+      publish: {
+        start: 0,
+        checkpoint: { generation: 'gu', offset: 40, size: 40, mtimeMs: 1, boundaryHash: 'bu', valid: true },
+        journalSize: 40,
+      },
+    });
+    expect((await model.query(query)).incompleteSessions).toBe(1);
+    expect((await model.query({ ...query, excludedSources: [unattachedScope] })).incompleteSessions).toBe(0);
+
+    await model.apply({
+      source: scope,
+      progress: { batchStart: 0, offset: 100, ordinal: 1 },
+      records: [mkFact(100, 10)],
+      publish: {
+        start: 0,
+        checkpoint: { generation: 'g1', offset: 100, size: 100, mtimeMs: 1, boundaryHash: 'b1', valid: true },
+        journalSize: 100,
+        kind: 'wire',
+        workspaceId: 'example',
+        sessionId: 'gapped-sess',
+        session,
+      },
+    });
+    await model.apply({
+      source: scope,
+      progress: { batchStart: 100, offset: 220, ordinal: 1 },
+      records: [mkFact(200, 50)],
+      publish: {
+        start: 200,
+        checkpoint: { generation: 'g1', offset: 300, size: 300, mtimeMs: 2, boundaryHash: 'b3', valid: true },
+        journalSize: 220,
+        kind: 'wire',
+        workspaceId: 'example',
+        sessionId: 'gapped-sess',
+        session,
+      },
+    });
+
+    const afterGap = await model.source(scope);
+    expect(afterGap).toMatchObject({ journalOffset: 100, journalSize: 220, ordinal: 1 });
+    expect(afterGap?.checkpoint?.offset).toBe(100);
+    const gapQuery = await model.query({ ...query, excludedSources: [unattachedScope] });
+    expect(gapQuery.total.usage).toEqual(usage(10, 0));
+    expect(gapQuery.incompleteSessions).toBe(1);
+
+    await model.apply({
+      source: scope,
+      progress: { batchStart: 220, offset: 300, ordinal: 1 },
+      records: [mkFact(100, 10)],
+      publish: {
+        start: 50,
+        checkpoint: { generation: 'g1', offset: 100, size: 100, mtimeMs: 1, boundaryHash: 'b1', valid: true },
+        journalSize: 300,
+        kind: 'wire',
+        workspaceId: 'example',
+        sessionId: 'gapped-sess',
+        session,
+      },
+    });
+    expect((await model.source(scope))?.ordinal).toBe(1);
+
+    await model.apply({
+      source: scope,
+      progress: { batchStart: 300, offset: 480, ordinal: 2 },
+      records: [mkFact(150, 20), mkFact(200, 50)],
+      publish: {
+        start: 100,
+        checkpoint: { generation: 'g1', offset: 300, size: 300, mtimeMs: 2, boundaryHash: 'b3', valid: true },
+        journalSize: 480,
+        kind: 'wire',
+        workspaceId: 'example',
+        sessionId: 'gapped-sess',
+        session,
+      },
+    });
+    const recovered = await model.source(scope);
+    expect(recovered).toMatchObject({ journalOffset: 480, journalSize: 480, ordinal: 3 });
+    expect(recovered?.checkpoint?.offset).toBe(300);
+    const finalQuery = await model.query({ ...query, excludedSources: [unattachedScope] });
+    expect(finalQuery.total.usage).toEqual(usage(80, 0));
+    expect(finalQuery.incompleteSessions).toBe(0);
+  });
 });

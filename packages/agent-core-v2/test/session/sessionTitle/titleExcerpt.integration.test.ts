@@ -7,6 +7,7 @@ import { ILogService } from '#/_base/log/log';
 import { IAgentContextMemoryService } from '#/agent/contextMemory/contextMemory';
 import { IConfigService } from '#/app/config/config';
 import { IEventService } from '#/app/event/event';
+import { IRetainedUsageService } from '#/app/retainedUsage/retainedUsage';
 import { IFlagService } from '#/app/flag/flag';
 import { IModelCatalog } from '#/kosong/model/catalog';
 import { IAgentLifecycleService } from '#/session/agentLifecycle/agentLifecycle';
@@ -51,6 +52,7 @@ describe('title excerpts over the real context memory', () => {
         reg.defineInstance(IEventService, ctx.get(IEventService));
         reg.defineInstance(IFlagService, ctx.get(IFlagService));
         reg.defineInstance(IModelCatalog, ctx.modelResolver);
+        reg.definePartialInstance(IRetainedUsageService, { recordOperation: async () => undefined });
         reg.definePartialInstance(IAgentLifecycleService, {
           get: () => ({ id: 'main', kind: LifecycleScope.Agent, accessor: { get: id => ctx.get(id) }, dispose: () => {} }),
           onDidCreate: () => ({ dispose: () => {} }),

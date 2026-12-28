@@ -10,6 +10,10 @@ export interface UsageSourceHead {
   readonly journalSize: number;
   readonly ordinal: number;
   readonly revision: number;
+  readonly workspaceId?: string;
+  readonly sessionId?: string;
+  readonly present?: boolean;
+  readonly kind?: string;
 }
 
 export interface UsageImportProgress {
@@ -25,7 +29,16 @@ export interface UsageSourcePage {
   readonly progress: UsageImportProgress;
   readonly records: readonly UsageFact[];
   readonly reset?: boolean;
-  readonly publish?: { readonly start: number; readonly checkpoint: UsageFactCheckpoint; readonly journalSize: number; readonly source?: string; readonly session?: UsageReadModelSession; readonly kind?: 'operation' };
+  readonly publish?: {
+    readonly start: number;
+    readonly checkpoint: UsageFactCheckpoint;
+    readonly journalSize: number;
+    readonly source?: string;
+    readonly session?: UsageReadModelSession;
+    readonly kind?: 'wire' | 'operation';
+    readonly workspaceId?: string;
+    readonly sessionId?: string;
+  };
   readonly continuation?: UsageImportProgress;
 }
 

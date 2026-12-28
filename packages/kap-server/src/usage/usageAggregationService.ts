@@ -16,6 +16,8 @@ import {
   IUsageReadModel,
   type UsageReadModelAggregate,
   type UsageReadModelQuote,
+  type UsageReadModelSession,
+  type UsageSourceHead,
   IAppendLogStore,
   IAtomicDocumentStore,
   IBootstrapService,
@@ -313,6 +315,7 @@ export class UsageAggregationService {
         this.progressDirtyAgents.clear();
         this.progressFullDirtySessions.clear();
       } else if (typeof key === 'string') {
+        this.dirtySessions.delete(key);
         this.dirtySessions.set(key, this.replayEpoch);
         if (typeof change === 'object' && change.kind === 'agent') {
           this.invalidateSessionAccountingAgent(key, change.agentId);
@@ -614,7 +617,7 @@ export class UsageAggregationService {
     const snapshots = await model.summaries(sources.map(({ source }) => source), signal);
     const candidates = sources.filter(({ source }) => {
       const head = snapshots[source]?.head;
-      return head?.checkpoint?.valid === true && head.pendingCheckpoint === undefined;
+      return head?.checkpoint?.valid === true && head.pendingCheckpoint === undefined && head.journalOffset >= head.journalSize;
     });
     for (let offset = 0; offset < candidates.length; offset += 32) {
       if (offset > 0) await yieldToEventLoop(undefined, { signal });
@@ -1131,8 +1134,8 @@ export class UsageAggregationService {
       if (imported.readComplete === false) return false;
       const head = await model.source(source.source, signal);
       let checkpoint = head?.pendingCheckpoint ?? head?.checkpoint;
-      if (!options.verifyBoundary && checkpoint?.generation === source.generation && checkpoint.offset === source.size && checkpoint.size === source.size && checkpoint.mtimeMs === source.mtimeMs) {
-        if (checkpoint.valid && head?.pendingCheckpoint === undefined) this.verifiedSources.set(source.source, sourceIdentity(source));
+      if (!options.verifyBoundary && head?.pendingCheckpoint === undefined && (head?.journalOffset ?? 0) >= (head?.journalSize ?? 0) && checkpoint?.generation === source.generation && checkpoint.offset === source.size && checkpoint.size === source.size && checkpoint.mtimeMs === source.mtimeMs) {
+        if (checkpoint.valid) this.verifiedSources.set(source.source, sourceIdentity(source));
         return true;
       }
       if (checkpoint !== undefined && (checkpoint.generation !== source.generation || checkpoint.offset > source.size || checkpoint.offset === source.size && checkpoint.mtimeMs !== source.mtimeMs || checkpoint.offset > 0 && await this.boundaryHash(storage, source.source, checkpoint.offset, signal) !== checkpoint.boundaryHash)) checkpoint = undefined;
@@ -1361,7 +1364,7 @@ export class UsageAggregationService {
           const { source, head } = heads[index]!;
           const metadata = await this.sourceMetadata.get(source);
           const checkpoint = head.checkpoint;
-          if (metadata !== undefined && checkpoint?.valid && head.pendingCheckpoint === undefined && checkpoint.generation === metadata.generation && checkpoint.offset === metadata.size && checkpoint.size === metadata.size && checkpoint.mtimeMs === metadata.mtimeMs) this.verifiedSources.set(source, sourceIdentity(metadata));
+          if (metadata !== undefined && checkpoint?.valid && head.pendingCheckpoint === undefined && head.journalOffset >= head.journalSize && checkpoint.generation === metadata.generation && checkpoint.offset === metadata.size && checkpoint.size === metadata.size && checkpoint.mtimeMs === metadata.mtimeMs) this.verifiedSources.set(source, sourceIdentity(metadata));
         }
         if (generation === this.progressFullGeneration) {
           for (const key of this.progressDirtySessions) {
@@ -1427,7 +1430,7 @@ export class UsageAggregationService {
         for (const metadata of refreshedSources) {
           const head = snapshots[metadata.source]?.head;
           const checkpoint = head?.checkpoint;
-          if (checkpoint?.valid && head?.pendingCheckpoint === undefined && checkpoint.generation === metadata.generation && checkpoint.offset === metadata.size && checkpoint.size === metadata.size && checkpoint.mtimeMs === metadata.mtimeMs) {
+          if (checkpoint?.valid && head !== undefined && head.pendingCheckpoint === undefined && head.journalOffset >= head.journalSize && checkpoint.generation === metadata.generation && checkpoint.offset === metadata.size && checkpoint.size === metadata.size && checkpoint.mtimeMs === metadata.mtimeMs) {
             this.verifiedSources.set(metadata.source, sourceIdentity(metadata));
           }
         }
@@ -1472,6 +1475,95 @@ export class UsageAggregationService {
     return { verified_sources, total_sources, read_bytes, total_bytes };
   }
 
+  private async repairUnattachedAndGappedSources(
+    allSources: readonly { readonly source: string; readonly head: UsageSourceHead }[],
+    signal: AbortSignal,
+  ): Promise<readonly { readonly summary: SessionSummary; readonly sources: readonly { readonly source: string; readonly workspaceId: string; readonly sessionId: string }[] }[]> {
+    const unattachedBySession = new Map<string, { workspaceId: string; sessionId: string; sources: { source: string; workspaceId: string; sessionId: string }[] }>();
+    for (const row of allSources) {
+      if (row.head.present === false || (row.head.kind ?? 'wire') !== 'wire') continue;
+      const parsed = parseWireAgentSource(row.source);
+      if (parsed === undefined) continue;
+      const key = `${parsed.workspaceId}\0${parsed.sessionId}`;
+      if (row.head.journalOffset < row.head.journalSize) {
+        this.dirtySessions.set(key, this.dirtySessions.get(key) ?? this.replayEpoch);
+        if (!this.fullDirtySessions.has(key)) {
+          let bucket = this.dirtyAgents.get(key);
+          if (bucket === undefined) {
+            bucket = new Set();
+            this.dirtyAgents.set(key, bucket);
+          }
+          bucket.add(parsed.agentId);
+        }
+      }
+      if (row.head.workspaceId === undefined || row.head.sessionId === undefined) {
+        let entry = unattachedBySession.get(key);
+        if (entry === undefined) {
+          entry = { workspaceId: parsed.workspaceId, sessionId: parsed.sessionId, sources: [] };
+          unattachedBySession.set(key, entry);
+        }
+        entry.sources.push({ source: row.source, workspaceId: parsed.workspaceId, sessionId: parsed.sessionId });
+      }
+    }
+    if (unattachedBySession.size === 0) return [];
+    const index = this.core.accessor.get(ISessionIndex);
+    const model = this.core.accessor.get(IUsageReadModel);
+    const catalogSessions: UsageReadModelSession[] = [];
+    const catalogSources: { source: string; workspaceId: string; sessionId: string }[] = [];
+    const unindexedRepaired: { summary: SessionSummary; sources: { source: string; workspaceId: string; sessionId: string }[] }[] = [];
+    for (const entry of unattachedBySession.values()) {
+      signal.throwIfAborted();
+      let summary: SessionSummary | undefined;
+      try {
+        summary = await waitForSource(index.get(entry.sessionId, entry.workspaceId, signal), signal);
+      } catch (error) {
+        if (isError2(error) && error.code === ErrorCodes.SESSION_INDEX_BUILDING) summary = undefined;
+        else throw error;
+      }
+      if (summary !== undefined) {
+        if (summary.private === true) {
+          await waitForSource(model.setSessionPrivacy(summary.workspaceId, summary.id, true), signal);
+          continue;
+        }
+        catalogSessions.push({ ...summary, deleted: false });
+        catalogSources.push(...entry.sources);
+        continue;
+      }
+      const documents = this.core.accessor.get(IAtomicDocumentStore);
+      const meta = await waitForSource(readSessionMetadataResult(documents, 'sessions', entry.workspaceId, entry.sessionId), signal);
+      if (meta.kind !== 'found') continue;
+      if (meta.meta['private'] === true) {
+        await waitForSource(model.setSessionPrivacy(entry.workspaceId, entry.sessionId, true), signal);
+        continue;
+      }
+      const coldSummary: SessionSummary = {
+        id: entry.sessionId,
+        workspaceId: entry.workspaceId,
+        title: typeof meta.meta['title'] === 'string' && meta.meta['title'].length > 0 ? meta.meta['title'] : undefined,
+        createdAt: typeof meta.meta['createdAt'] === 'number' && Number.isFinite(meta.meta['createdAt']) ? meta.meta['createdAt'] : 0,
+        updatedAt: typeof meta.meta['updatedAt'] === 'number' && Number.isFinite(meta.meta['updatedAt']) ? meta.meta['updatedAt'] : 0,
+        archived: meta.meta['archived'] === true,
+      };
+      catalogSessions.push({ ...coldSummary, deleted: false });
+      catalogSources.push(...entry.sources);
+      unindexedRepaired.push({ summary: coldSummary, sources: entry.sources });
+    }
+    if (catalogSessions.length === 0 && catalogSources.length === 0) return [];
+    const batchLimit = resolveCatalogBatchSources();
+    if (catalogSources.length <= batchLimit) {
+      await waitForSource(model.catalog(catalogSessions, catalogSources), signal);
+      return unindexedRepaired;
+    }
+    for (let start = 0; start < catalogSources.length; start += batchLimit) {
+      if (start > 0) await yieldToEventLoop(undefined, { signal });
+      await waitForSource(
+        model.catalog(start === 0 ? catalogSessions : [], catalogSources.slice(start, start + batchLimit)),
+        signal,
+      );
+    }
+    return unindexedRepaired;
+  }
+
   private startReadModelPreparation(full = false, startAt?: number): Promise<void> {
     if (this.modelPreparing !== undefined) return this.modelPreparing;
     const epoch = this.replayEpoch;
@@ -1492,7 +1584,9 @@ export class UsageAggregationService {
       const model = this.core.accessor.get(IUsageReadModel);
       if (this.inventory === undefined) {
         const verifyAll = full || this.verifiedInventoryRevision !== this.inventoryRevision || !this.sourceChanges?.ready || this.now() - this.modelVerifiedAt >= SOURCE_RECHECK_MS || rangeStart < this.modelRangeStart;
-        const heads = new Map(verifyAll ? (await waitForSource(model.sources(signal), signal)).map((row) => [row.source, row.head]) : []);
+        const allSources = verifyAll ? await waitForSource(model.sources(signal), signal) : [];
+        const unindexedRepaired = verifyAll ? await this.repairUnattachedAndGappedSources(allSources, signal) : [];
+        const heads = new Map(allSources.map((row) => [row.source, row.head]));
         if (verifyAll) {
           if (full || this.verifiedInventoryRevision >= 0 && (!this.sourceChanges?.ready || this.now() - this.modelVerifiedAt >= SOURCE_RECHECK_MS)) {
             this.agentInventories.clear();
@@ -1507,13 +1601,29 @@ export class UsageAggregationService {
           this.modelExcludedSources.clear();
           this.modelRangeStart = rangeStart;
         }
+        const summaries = verifyAll ? new Map<string, SessionSummary>() : new Map(this.knownSessions);
+        const sources = verifyAll ? new Map<string, { source: string; workspaceId: string; sessionId: string }>() : new Map(this.knownSources);
+        const sourcesBySession = verifyAll ? new Map<string, Set<string>>() : cloneSessionSourceIndex(this.knownSourcesBySession);
+        for (const entry of unindexedRepaired) {
+          const key = sessionKey(entry.summary);
+          summaries.set(key, entry.summary);
+          let bucket = sourcesBySession.get(key);
+          if (bucket === undefined) {
+            bucket = new Set();
+            sourcesBySession.set(key, bucket);
+          }
+          for (const item of entry.sources) {
+            sources.set(item.source, { source: item.source, workspaceId: item.workspaceId, sessionId: item.sessionId });
+            bucket.add(item.source);
+          }
+        }
         this.inventory = {
           full: verifyAll,
           revision: this.inventoryRevision,
           startAt: this.modelRangeStart,
-          summaries: verifyAll ? new Map() : new Map(this.knownSessions),
-          sources: verifyAll ? new Map() : new Map(this.knownSources),
-          sourcesBySession: verifyAll ? new Map() : cloneSessionSourceIndex(this.knownSourcesBySession),
+          summaries,
+          sources,
+          sourcesBySession,
           dirtyKeys: [...this.dirtySessions.keys()],
           prepared: new Map(),
           heads,
@@ -1526,7 +1636,7 @@ export class UsageAggregationService {
       const inventory = this.inventory;
       if (inventory.current !== undefined && inventory.current.version !== this.dirtySessions.get(sessionKey(inventory.current.summary))) {
         inventory.prepared.delete(sessionKey(inventory.current.summary));
-        inventory.current = undefined;
+        inventory.current.pending = undefined;
       }
       let scannedSessions = 0;
       let recoverySources = 0;
@@ -1684,7 +1794,7 @@ export class UsageAggregationService {
             current.pending = await waitForSource(Promise.all(current.sources.slice(current.nextAgent, current.nextAgent + count).map(async ({ source }, offset) => {
               const [metadata, head] = await Promise.all([this.metadataOf(source, current.agents[current.nextAgent + offset]!, currentKey), inventory.full ? inventory.heads.get(source) : model.source(source, signal)]);
               const checkpoint = head?.checkpoint;
-              return { ...metadata, aligned: !full && head?.pendingCheckpoint === undefined && checkpoint?.generation === metadata.generation && checkpoint.offset === metadata.size && checkpoint.size === metadata.size && checkpoint.mtimeMs === metadata.mtimeMs };
+              return { ...metadata, aligned: !full && head?.pendingCheckpoint === undefined && (head?.journalOffset ?? 0) >= (head?.journalSize ?? 0) && checkpoint?.generation === metadata.generation && checkpoint.offset === metadata.size && checkpoint.size === metadata.size && checkpoint.mtimeMs === metadata.mtimeMs };
             })), signal);
           }
           const source = current.pending[0]!;
@@ -1956,15 +2066,20 @@ function sessionKey(summary: Pick<SessionSummary, 'id' | 'workspaceId'>): string
   return `${summary.workspaceId}\0${summary.id}`;
 }
 
-function sessionKeyFromAgentSource(source: string): string | undefined {
+function parseWireAgentSource(source: string): { readonly workspaceId: string; readonly sessionId: string; readonly agentId: string } | undefined {
   if (!source.startsWith('sessions/')) return undefined;
-  const agentsMarker = '/agents/';
-  const agentsIndex = source.indexOf(agentsMarker, 'sessions/'.length);
-  if (agentsIndex < 0) return undefined;
-  const body = source.slice('sessions/'.length, agentsIndex);
-  const slash = body.indexOf('/');
-  if (slash <= 0 || slash >= body.length - 1) return undefined;
-  return `${body.slice(0, slash)}\0${body.slice(slash + 1)}`;
+  const parts = source.split('/');
+  if (parts.length !== 5 || parts[0] !== 'sessions' || parts[3] !== 'agents') return undefined;
+  const workspaceId = parts[1]!;
+  const sessionId = parts[2]!;
+  const agentId = parts[4]!;
+  if (workspaceId.length === 0 || sessionId.length === 0 || agentId.length === 0) return undefined;
+  return { workspaceId, sessionId, agentId };
+}
+
+function sessionKeyFromAgentSource(source: string): string | undefined {
+  const parsed = parseWireAgentSource(source);
+  return parsed === undefined ? undefined : `${parsed.workspaceId}\0${parsed.sessionId}`;
 }
 
 function prioritizeMainAgentIds(agentIds: readonly string[]): string[] {

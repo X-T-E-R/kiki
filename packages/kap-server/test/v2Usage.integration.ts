@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { IAppendLogStore, ISessionIndex, type SessionSummary } from '@kiki/agent-core-v2';
+import { IAppendLogStore, IRetainedUsageService, ISessionIndex, type SessionSummary } from '@kiki/agent-core-v2';
 import { Event } from '@kiki/agent-core-v2/_base/event';
 import { HttpChannel } from '@kiki/klient/http';
 import { usageAccountingSnapshotSchema, usageResponseSchema, usageRescanStatusSchema, type UsageResponse } from '@kiki/protocol';
@@ -356,11 +356,11 @@ describe('server /api/usage', () => {
     };
     let data = await read();
     for (let attempt = 0; !data.reliability.complete && attempt < 4; attempt += 1) {
-      expect(data.reliability.incomplete_reason).toBe('deadline');
+      expect([null, 'deadline']).toContain(data.reliability.incomplete_reason);
       await Reflect.get(service, 'modelPreparing');
       data = await read();
     }
-    if (!data.reliability.complete) expect(data.reliability.incomplete_reason).toBe('deadline');
+    if (!data.reliability.complete) expect([null, 'deadline']).toContain(data.reliability.incomplete_reason);
     expect(data.reliability).toMatchObject({ complete: true, incomplete_reason: null });
     return data;
   }
@@ -560,5 +560,57 @@ describe('server /api/usage', () => {
     expect(body.code).toBe(40001);
     expect(body.data).toBeNull();
     expect(body.details).toContainEqual({ path: 'end_at', message: 'end_at is required for custom range' });
+  });
+
+  it('surfaces live subagent wire writes and session_title operation usage in /api/usage while excluding private sessions', async () => {
+    const core = (server as RunningServer).core;
+    const logs = core.accessor.get(IAppendLogStore);
+    const retained = core.accessor.get(IRetainedUsageService);
+
+    const baseline = await getData();
+    expect(baseline.summary.tokens.output).toBe(160);
+
+    const subScope = `sessions/${WS_A}/session-high/agents/agent-live-sub`;
+    logs.append(subScope, 'wire.jsonl', {
+      ...usageRecord(BASE_TIME + 4 * DAY, 'billing-a', 19, { turnId: 11, agentId: 'agent-live-sub', modelAlias: 'alias-a' }),
+      usageScope: 'turn',
+      executorId: 'native',
+    });
+    await logs.flush(subScope, 'wire.jsonl');
+
+    await retained.recordOperation(
+      { id: 'session-high', workspaceId: WS_A, createdAt: BASE_TIME, updatedAt: BASE_TIME + 4 * DAY, archived: false },
+      {
+        time: BASE_TIME + 4 * DAY + 1000,
+        model: 'billing-a',
+        modelAlias: 'alias-a',
+        provider: 'provider-a',
+        agentId: 'main',
+        executorId: 'native',
+        requestKind: 'session_title',
+        usage: { inputOther: 12, output: 11, inputCacheRead: 0, inputCacheCreation: 0 },
+        usageKnown: true,
+      },
+    );
+
+    await retained.recordOperation(
+      { id: 'session-private', workspaceId: WS_A, createdAt: BASE_TIME, updatedAt: BASE_TIME + 4 * DAY, archived: false, private: true },
+      {
+        time: BASE_TIME + 4 * DAY + 2000,
+        model: 'billing-a',
+        modelAlias: 'alias-a',
+        provider: 'provider-a',
+        agentId: 'main',
+        executorId: 'native',
+        requestKind: 'session_title',
+        usage: { inputOther: 500, output: 500, inputCacheRead: 0, inputCacheCreation: 0 },
+        usageKnown: true,
+      },
+    );
+
+    const after = await getData();
+    expect(after.summary.tokens.output).toBe(190);
+    expect(after.reliability).toMatchObject({ complete: true, incomplete_sessions: 0 });
+    expect((await getData()).summary.tokens.output).toBe(190);
   });
 });

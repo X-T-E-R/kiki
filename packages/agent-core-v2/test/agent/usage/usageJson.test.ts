@@ -209,4 +209,38 @@ describe('usage wire framing', () => {
     expect(new UsageWireFramer(0).consume(nonUsage, allowance, Infinity).rawCount).toBe(1);
     expect(new UsageWireFramer(0).consume(nonUsage, other, Infinity).stop).toBe('record_budget');
   });
+
+  it('preserves usageScope, executorId, and requestKind across normalizeUsageFact and UsageJsonStream', () => {
+    const raw = {
+      ...usage,
+      usageScope: 'turn' as const,
+      executorId: 'native',
+      requestKind: 'session_title',
+    };
+    const normalized = normalizeUsageFact(raw, 'agent-sub');
+    expect(normalized).toMatchObject({
+      usageScope: 'turn',
+      executorId: 'native',
+      requestKind: 'session_title',
+      sourceAgentId: 'agent-sub',
+    });
+    expect(normalizeUsageFact({ ...usage, requestKind: '' })?.requestKind).toBeUndefined();
+
+    const parsed: Record<string, unknown>[] = [];
+    const stream = new UsageJsonStream({ reset: () => { parsed.length = 0; }, record: (row) => { parsed.push(row); } });
+    const line = JSON.stringify({
+      version: 1,
+      start: 0,
+      checkpoint: { generation: 'g1', offset: 120, size: 120, mtimeMs: 1, boundaryHash: 'h', valid: true },
+      records: [normalized],
+    });
+    for (let i = 0; i < line.length; i += 7) stream.write(line.slice(i, i + 7));
+    stream.finishBatch();
+    expect(parsed).toHaveLength(1);
+    expect(parsed[0]).toMatchObject({
+      usageScope: 'turn',
+      executorId: 'native',
+      requestKind: 'session_title',
+    });
+  });
 });

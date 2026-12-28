@@ -17,6 +17,7 @@ import { DEFAULT_SESSION_TITLE_PROMPT } from '#/session/sessionTitle/defaultProm
 import { stubBootstrap } from '../../app/bootstrap/stubs';
 import { IFlagService } from '#/app/flag/flag';
 import { IEventService } from '#/app/event/event';
+import { IRetainedUsageService, type OperationUsageRecord, type OperationUsageSession } from '#/app/retainedUsage/retainedUsage';
 import { EventBusService } from '#/app/event/eventBusService';
 import { IEventBus } from '#/app/event/eventBus';
 import type { Event2 } from '#/app/event/event2';
@@ -128,6 +129,8 @@ describe('SessionTitleService', () => {
   let responseScript: ((attempt: number, signal?: AbortSignal) => AsyncIterable<ModelRequestEvent>) | undefined;
   let fetchMock: ReturnType<typeof vi.fn>;
   let tokenMock: ReturnType<typeof vi.fn<() => Promise<string>>>;
+  let recordedOperations: { session: OperationUsageSession; record: OperationUsageRecord }[];
+  let sessionPrivate: boolean;
 
   beforeEach(() => {
     titlePrompts = ['hello']; turnExcerpt = {}; digestExcerpt = { recentUsers: [] };
@@ -137,6 +140,7 @@ describe('SessionTitleService', () => {
     nextTurnId = 0; beforeReply = undefined; retryConfig = undefined; responseScript = undefined;
     metadata = new FakeSessionMetadata();
     fetchMock = vi.fn(); tokenMock = vi.fn(async () => 'test-token');
+    recordedOperations = []; sessionPrivate = false;
     vi.stubGlobal('fetch', fetchMock);
     disposables = new DisposableStore();
     created = disposables.add(new Emitter<IAgentScopeHandle>());
@@ -150,6 +154,7 @@ describe('SessionTitleService', () => {
       additionalServices: (reg) => {
         reg.defineInstance(ISessionContext, makeSessionContext({
           sessionId: SESSION_ID, workspaceId: 'ws-1', sessionDir: '/tmp/sess-1', sessionScope: 'sessions/sess-1', cwd: '/tmp',
+          isPrivate: () => sessionPrivate,
         }));
         reg.defineInstance(ISessionMetadata, metadata);
         reg.definePartialInstance(IAgentLifecycleService, { get: () => main, onDidCreate: created.event, onDidDispose: removed.event });
@@ -175,6 +180,12 @@ describe('SessionTitleService', () => {
             return requester;
           },
         });
+        reg.definePartialInstance(IRetainedUsageService, {
+          recordOperation: async (session, record) => {
+            if (session.private === true) return;
+            recordedOperations.push({ session, record });
+          },
+        });
         reg.define(ISessionTitleService, SessionTitleService);
       },
     });
@@ -191,6 +202,7 @@ describe('SessionTitleService', () => {
         titleRequests.push({
           params, text: input.messages.flatMap((message) => message.content).map((part) => part.type === 'text' ? part.text : '').join(''),
         });
+        params?.onRequestAttempt?.();
         if (responseScript !== undefined) return responseScript(titleRequests.length, _signal);
         return (async function* (): AsyncGenerator<ModelRequestEvent> {
           await beforeReply?.();
@@ -231,6 +243,7 @@ describe('SessionTitleService', () => {
         reg.defineInstance(IEventService, ix.get(IEventService));
         reg.defineInstance(IFlagService, ix.get(IFlagService));
         reg.defineInstance(IModelCatalog, ix.get(IModelCatalog));
+        reg.defineInstance(IRetainedUsageService, ix.get(IRetainedUsageService));
         reg.define(ISessionTitleService, SessionTitleService);
       },
     });
@@ -546,5 +559,84 @@ describe('SessionTitleService', () => {
   it('does not turn lastPrompt slash metadata or empty input into a model request', async () => {
     titlePrompts = []; await metadata.update({ lastPrompt: '/compact' });
     await expect(ix.get(ISessionTitleService).generateTitle()).resolves.toBeUndefined(); expect(titleRequests).toHaveLength(0);
+    expect(recordedOperations).toHaveLength(0);
+  });
+
+  it('records session_title operation usage on success, retry, usage-bearing failure, unknown failure, and skips private or unattempted requests', async () => {
+    const sampleUsage = { inputOther: 120, output: 14, inputCacheRead: 30, inputCacheCreation: 5 };
+    const retryUsage = { inputOther: 90, output: 8, inputCacheRead: 0, inputCacheCreation: 0 };
+    responseScript = () => (async function* (): AsyncGenerator<ModelRequestEvent> {
+      yield { type: 'usage', usage: sampleUsage };
+      yield { type: 'finish', message: { role: 'assistant', content: [{ type: 'text', text: '标题一' }], toolCalls: [] } };
+    })();
+    await expect(ix.get(ISessionTitleService).generateTitle({ force: true })).resolves.toBe('标题一');
+    expect(recordedOperations).toHaveLength(1);
+    expect(recordedOperations[0]!.session).toMatchObject({ id: SESSION_ID, workspaceId: 'ws-1' });
+    expect(recordedOperations[0]!.record).toMatchObject({
+      model: 'title-model',
+      modelAlias: 'title-model',
+      provider: 'example-provider',
+      agentId: MAIN_AGENT_ID,
+      executorId: 'native',
+      requestKind: 'session_title',
+      usage: sampleUsage,
+      usageKnown: true,
+    });
+
+    recordedOperations.length = 0;
+    let retryAttempt = 0;
+    retryConfig = { maxAttempts: 2, policies: [{ match: 'APIConnectionError', backoff: 1, retry: true }] };
+    responseScript = () => (async function* (): AsyncGenerator<ModelRequestEvent> {
+      retryAttempt += 1;
+      if (retryAttempt === 1) {
+        yield { type: 'usage', usage: retryUsage };
+        throw new APIConnectionError('transient disconnect');
+      }
+      yield { type: 'usage', usage: sampleUsage };
+      yield { type: 'finish', message: { role: 'assistant', content: [{ type: 'text', text: '重试标题' }], toolCalls: [] } };
+    })();
+    await expect(ix.get(ISessionTitleService).generateTitle({ force: true })).resolves.toBe('重试标题');
+    expect(recordedOperations).toHaveLength(2);
+    expect(recordedOperations[0]!.record).toMatchObject({ requestKind: 'session_title', usage: retryUsage, usageKnown: true });
+    expect(recordedOperations[1]!.record).toMatchObject({ requestKind: 'session_title', usage: sampleUsage, usageKnown: true });
+
+    recordedOperations.length = 0;
+    retryConfig = { maxAttempts: 1, policies: [{ match: '.*', backoff: 0, retry: false }] };
+    responseScript = () => (async function* (): AsyncGenerator<ModelRequestEvent> {
+      yield { type: 'usage', usage: retryUsage };
+      throw new APIStatusError(500, 'upstream boom');
+    })();
+    await expect(ix.get(ISessionTitleService).generateTitle({ force: true })).rejects.toThrow(/upstream boom/);
+    expect(recordedOperations).toHaveLength(1);
+    expect(recordedOperations[0]!.record).toMatchObject({ requestKind: 'session_title', usage: retryUsage, usageKnown: true });
+
+    recordedOperations.length = 0;
+    responseScript = () => failedStream(new APIConnectionError('socket hang up'));
+    await expect(ix.get(ISessionTitleService).generateTitle({ force: true })).rejects.toThrow(/socket hang up/);
+    expect(recordedOperations).toHaveLength(1);
+    expect(recordedOperations[0]!.record).toMatchObject({
+      requestKind: 'session_title',
+      usage: { inputOther: 0, output: 0, inputCacheRead: 0, inputCacheCreation: 0 },
+      usageKnown: false,
+    });
+
+    recordedOperations.length = 0;
+    titleModelAlias = 'missing-model';
+    await expect(ix.get(ISessionTitleService).generateTitle({ force: true })).rejects.toThrow(/Unknown model/);
+    expect(recordedOperations).toHaveLength(0);
+
+    titleModelAlias = 'title-model';
+    sessionPrivate = true;
+    responseScript = () => (async function* (): AsyncGenerator<ModelRequestEvent> {
+      yield { type: 'usage', usage: sampleUsage };
+      yield { type: 'finish', message: { role: 'assistant', content: [{ type: 'text', text: '私有标题' }], toolCalls: [] } };
+    })();
+    await expect(ix.get(ISessionTitleService).generateTitle({ force: true })).resolves.toBe('私有标题');
+    expect(recordedOperations).toHaveLength(0);
+
+    sessionPrivate = false;
+    await metadata.setTitle('手动标题');
+    await expect(ix.get(ISessionTitleService).generateTitle()).resolves.toBeUndefined();
+    expect(recordedOperations).toHaveLength(0);
   });
 });

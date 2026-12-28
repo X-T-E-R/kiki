@@ -1,6 +1,6 @@
 import type { WireRecord } from '#/wire/record';
 
-const stringRun = /(?:[^"\\\u0000-\u001f]+|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4})){1,256}/y;
+const stringRun = /(?:[^"\\\u0000-\u001F]+|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4})){1,256}/y;
 const numberToken = /-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?/y;
 
 /** Validates the whole JSON value without materializing large non-usage bodies. Byte input validates ASCII syntax before decoding a matching usage record as UTF-8. Duplicate keys follow JSON.parse's last-key-wins rule. */
@@ -20,7 +20,7 @@ export function parseUsageJson(input: string | Uint8Array): WireRecord | undefin
   const fail = (): never => { throw new SyntaxError('Invalid usage source JSON'); };
   const whitespace = (): void => {
     while (position < text.length) {
-      const code = text.charCodeAt(position);
+      const code = text.codePointAt(position);
       if (code !== 32 && code !== 9 && code !== 10 && code !== 13) break;
       position++;
     }
@@ -100,11 +100,11 @@ export function parseUsageJson(input: string | Uint8Array): WireRecord | undefin
   return rootObject && usageType ? JSON.parse(bytes === undefined ? text : bytes.toString('utf8')) as WireRecord : undefined;
 }
 
-const usageFields = new Set(['type', 'time', 'model', 'usage', 'usageKnown', 'turnId', 'agentId', 'parentAgentId', 'provider', 'modelAlias', 'profileName', 'upstreamModelId', 'sourceAgentId', 'invalid']);
+const usageFields = new Set(['type', 'time', 'model', 'usage', 'usageKnown', 'turnId', 'agentId', 'parentAgentId', 'provider', 'modelAlias', 'profileName', 'upstreamModelId', 'sourceAgentId', 'invalid', 'usageScope', 'executorId', 'requestKind']);
 const tokenFields = new Set(['inputOther', 'output', 'inputCacheRead', 'inputCacheCreation']);
 const batchFields = new Set(['version', 'start', 'checkpoint', 'records']);
 const checkpointFields = new Set(['generation', 'offset', 'size', 'mtimeMs', 'boundaryHash', 'valid']);
-const stringFields = new Set(['type', 'model', 'agentId', 'parentAgentId', 'provider', 'modelAlias', 'profileName', 'upstreamModelId', 'sourceAgentId', 'generation', 'boundaryHash']);
+const stringFields = new Set(['type', 'model', 'agentId', 'parentAgentId', 'provider', 'modelAlias', 'profileName', 'upstreamModelId', 'sourceAgentId', 'usageScope', 'executorId', 'requestKind', 'generation', 'boundaryHash']);
 const plainStringRun = /[^"\\\u0000-\u001F]+/y;
 const digitRun = /[0-9]+/y;
 
@@ -168,7 +168,7 @@ export class UsageJsonStream {
           this.unicode += char;
           this.unicodeLeft--;
           position++;
-          if (this.unicodeLeft === 0) { this.addString(String.fromCharCode(Number.parseInt(this.unicode, 16))); this.unicode = ''; }
+          if (this.unicodeLeft === 0) { this.addString(String.fromCodePoint(Number.parseInt(this.unicode, 16))); this.unicode = ''; }
         } else if (this.escape) {
           this.escape = false;
           position++;

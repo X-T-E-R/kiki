@@ -16,6 +16,7 @@ import { TurnPrompt, TurnEnded, turnKey } from '#/agent/loop/turnOps';
 import { IAgentStateService } from '#/agent/state/agentState';
 import { LifecycleScope } from '#/app/scopes';
 import { IConfigService } from '#/app/config/config';
+import { IRetainedUsageService, type OperationUsageSession } from '#/app/retainedUsage/retainedUsage';
 import { RETRY_SECTION, type RetryConfig } from '#/agent/stepRetry/configSection';
 import { requestModelWithRetry } from '#/agent/stepRetry/modelRequestRetry';
 import { IFlagService } from '#/app/flag/flag';
@@ -23,7 +24,10 @@ import { IEventService } from '#/app/event/event';
 import { IEventBus } from '#/app/event/eventBus';
 import { IAgentLifecycleService, MAIN_AGENT_ID } from '#/session/agentLifecycle/agentLifecycle';
 import { SessionErrors } from '#/session/errors';
+import { readGenerateFailureUsage } from '#/kosong/contract/generate';
+import { emptyUsage, type TokenUsage } from '#/kosong/contract/usage';
 import { IModelCatalog } from '#/kosong/model/catalog';
+import type { ModelRequester } from '#/kosong/model/modelRequester';
 import { ISessionContext } from '#/session/sessionContext/sessionContext';
 import { ISessionMetadata } from '#/session/sessionMetadata/sessionMetadata';
 import { SessionMetaUpdated } from '#/session/sessionMetadata/sessionMetaEvents';
@@ -60,6 +64,7 @@ export class SessionTitleService extends Disposable implements ISessionTitleServ
     @ILogService private readonly log: ILogService,
     @IConfigService private readonly config: IConfigService,
     @IModelCatalog private readonly modelCatalog: IModelCatalog,
+    @IRetainedUsageService private readonly retainedUsage: IRetainedUsageService,
     @ref(IModelAliasService) private readonly modelAliases?: LiveRef<IModelAliasService>,
   ) {
     super();
@@ -160,7 +165,15 @@ export class SessionTitleService extends Disposable implements ISessionTitleServ
       ? titleSection('previous_generated_title', promptMetadataTextFromText(current.title ?? ''), MAX_GENERATED_TITLE_LENGTH)
       : undefined;
     const expected = { title: current.title, titleKind: current.titleKind };
-    const title = await this.requestModelTitle(joinTitleSections([chatContent, previousTitle])!, alias);
+    const operationSession: OperationUsageSession = {
+      id: this.ctx.sessionId,
+      workspaceId: this.ctx.workspaceId,
+      createdAt: current.createdAt,
+      updatedAt: current.updatedAt,
+      archived: current.archived,
+      private: this.ctx.isPrivate?.() === true || current.private === true ? true : undefined,
+    };
+    const title = await this.requestModelTitle(joinTitleSections([chatContent, previousTitle])!, alias, operationSession);
     this.requestController.signal.throwIfAborted();
     const applied = await this.metadata.setGeneratedTitleIfUncustomized(title, { force, expected });
     if (!applied) return undefined;
@@ -175,21 +188,87 @@ export class SessionTitleService extends Disposable implements ISessionTitleServ
     return title;
   }
 
-  private async requestModelTitle(chatContent: string, alias: string): Promise<string> {
+  private async requestModelTitle(chatContent: string, alias: string, session: OperationUsageSession): Promise<string> {
     const collected: string[] = [];
     let finishReason: string | undefined;
     try {
       const resolvedAlias = this.modelAliases?.current?.resolvePrimary(alias);
       const concreteModel = resolvedAlias !== undefined ? resolvedAlias.concreteModel : alias;
       const requester = this.modelCatalog.getRequester(concreteModel);
-      for await (const event of requestModelWithRetry(requester, {
+      const modelName = requester.model.name ?? requester.model.id;
+      const providerName = requester.model.providerName;
+      const recordAttempt = async (recorded: TokenUsage | undefined): Promise<void> => {
+        try {
+          await this.retainedUsage.recordOperation(session, {
+            time: Date.now(),
+            model: modelName,
+            agentId: MAIN_AGENT_ID,
+            provider: providerName,
+            modelAlias: alias,
+            executorId: 'native',
+            requestKind: 'session_title',
+            usage: recorded ?? emptyUsage(),
+            usageKnown: recorded !== undefined,
+          });
+        } catch (recordError) {
+          this.log.warn(`session title usage recording failed: ${toErrorMessage(recordError)}`);
+        }
+      };
+      let onAttempt: (() => void) | undefined;
+      const trackedRequester: ModelRequester = {
+        model: requester.model,
+        request: (input, signal, params) => (async function* () {
+          let attempted = false;
+          let usage: TokenUsage | undefined;
+          onAttempt = () => { attempted = true; };
+          const flushAttempt = async (): Promise<void> => {
+            if (!attempted) return;
+            const recorded = usage;
+            usage = undefined;
+            attempted = false;
+            await recordAttempt(recorded);
+          };
+          try {
+            for await (const event of requester.request(input, signal, params)) {
+              if (event.type === 'usage') {
+                usage = event.usage;
+                attempted = true;
+              } else if (event.type === 'attempt.discarded') {
+                await flushAttempt();
+              } else if (event.type === 'finish') {
+                attempted = true;
+              }
+              yield event;
+            }
+            await flushAttempt();
+          } catch (error) {
+            const failureUsage = readGenerateFailureUsage(error);
+            if (failureUsage !== undefined) {
+              usage = failureUsage;
+              attempted = true;
+            }
+            await flushAttempt();
+            throw error;
+          } finally {
+            onAttempt = undefined;
+          }
+        })(),
+      };
+      for await (const event of requestModelWithRetry(trackedRequester, {
         systemPrompt: resolveSessionTitlePrompt(this.config),
         tools: [],
         messages: [{ role: 'user', content: [{ type: 'text', text: chatContent }], toolCalls: [] }],
-      }, this.requestController.signal, { attribution: {
-        logicalRequestId: crypto.randomUUID(), sessionId: this.ctx.sessionId,
-        agentId: MAIN_AGENT_ID, purpose: 'session_title', waitBudget: { waitedMs: 0 },
-      } }, () => this.config.get<RetryConfig | undefined>(RETRY_SECTION))) {
+      }, this.requestController.signal, {
+        onRequestAttempt: () => { onAttempt?.(); },
+        attribution: {
+          logicalRequestId: crypto.randomUUID(), sessionId: this.ctx.sessionId,
+          agentId: MAIN_AGENT_ID, purpose: 'session_title', waitBudget: { waitedMs: 0 },
+        },
+      }, () => this.config.get<RetryConfig | undefined>(RETRY_SECTION))) {
+        if (event.type === 'attempt.discarded') {
+          collected.length = 0;
+          continue;
+        }
         if (event.type !== 'finish') continue;
         finishReason = event.rawFinishReason ?? event.providerFinishReason;
         for (const part of event.message.content) {
