@@ -153,19 +153,27 @@ export class RetainedUsageService implements IRetainedUsageService {
   private operationWriter?: OperationWriter;
   private deletedPrivacy: ReadonlyMap<string, Pick<SessionSummary, 'id' | 'workspaceId'>> | undefined;
 
+  private operationPendingCount = 0;
+
   get operationWritesPending(): boolean {
-    return this.operationQueue.length > 0 || (this.operationWriter?.appended.length ?? 0) > 0;
+    return this.operationPendingCount > 0 || this.operationQueue.length > 0 || (this.operationWriter?.appended.length ?? 0) > 0;
   }
 
-  async recordOperation(session: OperationUsageSession, record: OperationUsageRecord): Promise<void> {
-    if (session.private === true || await this.isPrivateSession(session.workspaceId, session.id)) return;
-    this.operationQueue.push(operationUsageSchema.parse({ version: 1, session, record }));
+  recordOperation(session: OperationUsageSession, record: OperationUsageRecord): Promise<void> {
+    if (session.private === true) return Promise.resolve();
+    const entry = operationUsageSchema.parse({ version: 1, session, record });
+    this.operationPendingCount++;
     return this.runOperationWrite(async () => {
-      if (this.operationQueue.length === 0 && this.operationWriter === undefined) return;
-      try { await this.withOperationWriter(3000, undefined, async () => {}); }
-      catch (error) {
-        if (!(error instanceof StorageError)) throw error;
-        this.log.warn('operation usage awaiting persistence recovery', { sessionId: session.id, agentId: record.agentId, error: error.code });
+      try {
+        if (await this.isPrivateSession(session.workspaceId, session.id)) return;
+        this.operationQueue.push(entry);
+        try { await this.withOperationWriter(3000, undefined, async () => {}); }
+        catch (error) {
+          if (!(error instanceof StorageError)) throw error;
+          this.log.warn('operation usage awaiting persistence recovery', { sessionId: session.id, agentId: record.agentId, error: error.code });
+        }
+      } finally {
+        this.operationPendingCount--;
       }
     });
   }
@@ -331,7 +339,7 @@ export class RetainedUsageService implements IRetainedUsageService {
       const value = parsed.success && !await this.isPrivateSession(parsed.data.session.workspaceId, parsed.data.session.id) ? parsed.data : undefined;
       const target = value === undefined ? undefined : operationUsageSource(value.session.workspaceId, value.session.id);
       const previous = target === undefined ? undefined : (await this.model.source(target, query.signal))?.checkpoint;
-      if (!await this.model.apply({ source, expected, progress, records: value === undefined ? [] : [value.record], reset: true,
+      if (!await this.model.apply({ source, expected, progress, records: value === undefined ? [] : [{ ...value.record, usageScope: 'session' }], reset: true,
         publish: value === undefined ? undefined : { source: target, kind: 'operation', session: { ...value.session, deleted: false }, start: previous?.generation === generation ? previous.offset : 0,
           checkpoint: { generation, offset, size: offset, mtimeMs, boundaryHash: '', valid: true }, journalSize: size },
         continuation: { ...progress, ordinal: 0 },
@@ -766,7 +774,7 @@ export class RetainedUsageService implements IRetainedUsageService {
         const parsed = operationUsageSchema.safeParse(raw);
         if (!parsed.success) operationDamaged = true;
         else if (!await this.isPrivateSession(parsed.data.session.workspaceId, parsed.data.session.id)) {
-          yield { kind: 'operation', session: parsed.data.session, record: parsed.data.record, position };
+          yield { kind: 'operation', session: parsed.data.session, record: { ...parsed.data.record, usageScope: 'session' }, position };
         }
       }
     }

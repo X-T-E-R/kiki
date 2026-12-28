@@ -23,6 +23,7 @@ import { IFlagService } from '#/app/flag/flag';
 import { IEventService } from '#/app/event/event';
 import { IEventBus } from '#/app/event/eventBus';
 import { IAgentLifecycleService, MAIN_AGENT_ID } from '#/session/agentLifecycle/agentLifecycle';
+import { IAgentUsageService } from '#/agent/usage/usage';
 import { SessionErrors } from '#/session/errors';
 import { readGenerateFailureUsage } from '#/kosong/contract/generate';
 import { emptyUsage, type TokenUsage } from '#/kosong/contract/usage';
@@ -197,9 +198,27 @@ export class SessionTitleService extends Disposable implements ISessionTitleServ
       const requester = this.modelCatalog.getRequester(concreteModel);
       const modelName = requester.model.name ?? requester.model.id;
       const providerName = requester.model.providerName;
-      const recordAttempt = async (recorded: TokenUsage | undefined): Promise<void> => {
+      const recordAttempt = (recorded: TokenUsage | undefined): void => {
+        if (session.private === true) return;
+        const usage = recorded ?? emptyUsage();
+        const usageKnown = recorded !== undefined;
+        if (this.ctx.ephemeral === true) {
+          const main = this.agentLifecycle.get(MAIN_AGENT_ID);
+          if (main === undefined) return;
+          try {
+            main.accessor.get(IAgentUsageService).record(
+              modelName,
+              usage,
+              { type: 'operation', requestKind: 'session_title' },
+              { provider: providerName, modelAlias: alias, executorId: 'native', usageKnown },
+            );
+          } catch (recordError) {
+            this.log.warn(`ephemeral session title usage recording failed: ${toErrorMessage(recordError)}`);
+          }
+          return;
+        }
         try {
-          await this.retainedUsage.recordOperation(session, {
+          void this.retainedUsage.recordOperation(session, {
             time: Date.now(),
             model: modelName,
             agentId: MAIN_AGENT_ID,
@@ -207,8 +226,10 @@ export class SessionTitleService extends Disposable implements ISessionTitleServ
             modelAlias: alias,
             executorId: 'native',
             requestKind: 'session_title',
-            usage: recorded ?? emptyUsage(),
-            usageKnown: recorded !== undefined,
+            usage,
+            usageKnown,
+          }).catch((recordError: unknown) => {
+            this.log.warn(`session title usage recording failed: ${toErrorMessage(recordError)}`);
           });
         } catch (recordError) {
           this.log.warn(`session title usage recording failed: ${toErrorMessage(recordError)}`);
@@ -221,12 +242,12 @@ export class SessionTitleService extends Disposable implements ISessionTitleServ
           let attempted = false;
           let usage: TokenUsage | undefined;
           onAttempt = () => { attempted = true; };
-          const flushAttempt = async (): Promise<void> => {
+          const flushAttempt = (): void => {
             if (!attempted) return;
             const recorded = usage;
             usage = undefined;
             attempted = false;
-            await recordAttempt(recorded);
+            recordAttempt(recorded);
           };
           try {
             for await (const event of requester.request(input, signal, params)) {
@@ -234,20 +255,20 @@ export class SessionTitleService extends Disposable implements ISessionTitleServ
                 usage = event.usage;
                 attempted = true;
               } else if (event.type === 'attempt.discarded') {
-                await flushAttempt();
+                flushAttempt();
               } else if (event.type === 'finish') {
                 attempted = true;
               }
               yield event;
             }
-            await flushAttempt();
+            flushAttempt();
           } catch (error) {
             const failureUsage = readGenerateFailureUsage(error);
             if (failureUsage !== undefined) {
               usage = failureUsage;
               attempted = true;
             }
-            await flushAttempt();
+            flushAttempt();
             throw error;
           } finally {
             onAttempt = undefined;

@@ -651,4 +651,56 @@ describe('UsageFactStore', () => {
     expect((await model.query(query)).total.usage.output).toBe(6);
     expect((await model.query(query)).incompleteSessions).toBe(0);
   });
+
+  it('re-absorbs bridged tail batches after a 0-record prefix recovery and keeps journal_offset frozen when a second gap remains', async () => {
+    const documents = ix.get(IAtomicDocumentStore);
+    await documents.set('sessions/example/session', 'state.json', { id: 'session', createdAt: 1, updatedAt: 10, archived: false, private: false, agents: {} });
+    const f1 = normalizeUsageFact(fact(1), 'main')!;
+    const f2 = normalizeUsageFact(fact(2), 'main')!;
+
+    await facts.commit(SCOPE, 0, checkpoint(145), [f1]);
+    await facts.commit(SCOPE, 174, checkpoint(319), [f2]);
+    const gapped = await model.source(SCOPE);
+    expect(gapped?.checkpoint?.offset).toBe(145);
+    expect(gapped!.journalOffset).toBeLessThan(gapped!.journalSize);
+
+    await facts.commit(SCOPE, 145, checkpoint(174), []);
+    const bridged = await facts.read(SCOPE);
+    expect(bridged.records.map((row) => row.time)).toEqual([1, 2]);
+    expect(bridged.checkpoint?.offset).toBe(319);
+    const bridgedHead = await model.source(SCOPE);
+    expect(bridgedHead!.journalOffset).toBe(bridgedHead!.journalSize);
+    expect((await model.query(query)).incompleteSessions).toBe(0);
+
+    const secondScope = 'sessions/example/session-r103-still-gapped/agents/main';
+    await documents.set('sessions/example/session-r103-still-gapped', 'state.json', { id: 'session-r103-still-gapped', createdAt: 1, updatedAt: 10, archived: false, private: false, agents: {} });
+    await facts.commit(secondScope, 0, checkpoint(145), [f1]);
+    await facts.commit(secondScope, 200, checkpoint(319), [f2]);
+    const revBefore = (await model.query(query)).revision;
+    await facts.commit(secondScope, 145, checkpoint(174), []);
+    const stillGapped = await model.source(secondScope);
+    expect(stillGapped?.checkpoint?.offset).toBe(174);
+    expect(stillGapped!.journalOffset).toBeLessThan(stillGapped!.journalSize);
+    const afterPartial = await model.query(query);
+    expect(afterPartial.revision).not.toBe(revBefore);
+    expect(afterPartial.incompleteSessions).toBe(1);
+  });
+
+  it('round-trips wire usageScope, executorId, and requestKind through facts journal and SQLite across restart', async () => {
+    const documents = ix.get(IAtomicDocumentStore);
+    const rkScope = 'sessions/example/rk-wire/agents/main';
+    await documents.set('sessions/example/rk-wire', 'state.json', { id: 'rk-wire', createdAt: 1, updatedAt: 10, archived: false, private: false, agents: {} });
+    logs.append(rkScope, KEY, { ...fact(55), usageScope: 'session', executorId: 'native', requestKind: 'memory_advice' });
+    await logs.flush(rkScope, KEY);
+
+    const immediate = await facts.read(rkScope);
+    expect(immediate.records).toHaveLength(1);
+    expect(immediate.records[0]).toMatchObject({ usageScope: 'session', executorId: 'native', requestKind: 'memory_advice' });
+
+    await close();
+    open();
+    const afterRestart = await model.read(rkScope, undefined, 0, 10);
+    expect(afterRestart.records).toHaveLength(1);
+    expect(afterRestart.records[0]).toMatchObject({ usageScope: 'session', executorId: 'native', requestKind: 'memory_advice' });
+  });
 });

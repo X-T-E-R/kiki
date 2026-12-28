@@ -146,3 +146,4 @@ export interface IUsageReadModel {
 }
 
 export const IUsageReadModel = createDecorator<IUsageReadModel>('usageReadModel');
+export { parseWireAgentScope, type WireAgentScopeOwner } from '#/agent/usage/wireAgentScope';

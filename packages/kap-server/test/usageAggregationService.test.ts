@@ -2861,10 +2861,120 @@ describe('SQLite Usage history source lifecycle', () => {
     expect(await f.model.isPrivateSession('w', 's-priv')).toBe(true);
     expect(await f.model.source(privScope)).toBeUndefined();
 
-    sessions.push(coldOnly);
+    const secondPass = await query(f.service);
+    expect(secondPass.summary.tokens.output).toBe(8);
+    expect(secondPass.reliability.incomplete_sessions).toBe(1);
+
     const afterRestart = await query(f.restart());
     expect(afterRestart.summary.tokens.output).toBe(8);
     expect(afterRestart.reliability.incomplete_sessions).toBe(1);
+
+    const afterSecondRestart = await query(f.restart());
+    expect(afterSecondRestart.summary.tokens.output).toBe(8);
+    expect(afterSecondRestart.reliability.incomplete_sessions).toBe(1);
+  });
+
+  it('recovers old Sample D wire gaps on the first pass when a session stays absent from ISessionIndex, and keeps corrupted state.json incomplete', async () => {
+    const wireScope = 'sessions/w/s-cold-gap/agents/main';
+    const r1 = usageRecord(10, 1);
+    const r2 = usageRecord(20, 2);
+    const r3 = usageRecord(30, 3);
+    const f = fixture([], { [wireScope]: [r1, r2, r3] }, Date.now);
+    const storage = f.core.accessor.get(IFileSystemStorageService);
+    const documents = f.core.accessor.get(IAtomicDocumentStore);
+    const logs = f.core.accessor.get(IAppendLogStore);
+    await documents.set('sessions/w/s-cold-gap', 'state.json', { id: 's-cold-gap', createdAt: 1, updatedAt: 30, archived: false, private: false });
+    const generation = await logs.generation(wireScope, 'wire.jsonl');
+    const mtimeMs = await storage.mtime(wireScope, 'wire.jsonl') ?? 1;
+    const line1 = `${JSON.stringify(r1)}\n`;
+    const line2 = `${JSON.stringify(r2)}\n`;
+    const line3 = `${JSON.stringify(r3)}\n`;
+    const off1 = Buffer.byteLength(line1);
+    const off2 = off1 + Buffer.byteLength(line2);
+    const off3 = off2 + Buffer.byteLength(line3);
+    const boundary = (raw: string): string => createHash('sha256').update(Buffer.from(raw).subarray(-4096)).digest('base64url');
+
+    await f.model.apply({
+      source: wireScope,
+      progress: { batchStart: 0, offset: off1, ordinal: 1 },
+      records: [normalizeUsageFact(r1, 'main')!],
+      publish: {
+        start: 0,
+        checkpoint: { generation, offset: off1, size: off1, mtimeMs, boundaryHash: boundary(line1), valid: true },
+        journalSize: off1,
+      },
+    });
+    await f.model.apply({
+      source: wireScope,
+      progress: { batchStart: off1, offset: off3, ordinal: 1 },
+      records: [normalizeUsageFact(r3, 'main')!],
+      publish: {
+        start: off2,
+        checkpoint: { generation, offset: off3, size: off3, mtimeMs, boundaryHash: boundary(line1 + line2 + line3), valid: true },
+        journalSize: off3,
+      },
+    });
+
+    f.reads.clear();
+    const first = await query(f.service);
+    expect(first.reliability).toMatchObject({ complete: true, incomplete_sessions: 0 });
+    expect(first.summary.tokens.output).toBe(3);
+    expect(first.summary.request_count).toBe(3);
+    expect(f.reads.get(wireScope) ?? 0).toBeGreaterThan(0);
+
+    f.reads.clear();
+    const second = await query(f.restart());
+    expect(second.reliability).toMatchObject({ complete: true, incomplete_sessions: 0 });
+    expect(second.summary.tokens.output).toBe(3);
+    expect(second.summary.request_count).toBe(3);
+    expect(f.reads.size).toBe(0);
+
+    const corruptScope = 'sessions/w/s-corrupt-meta/agents/main';
+    await storage.write('sessions/w/s-corrupt-meta', 'state.json', Buffer.from('{bad-json'));
+    await f.model.apply({
+      source: corruptScope,
+      progress: { batchStart: 0, offset: 50, ordinal: 1 },
+      records: [normalizeUsageFact(r1, 'main')!],
+      publish: {
+        start: 0,
+        checkpoint: { generation: 'gc', offset: 50, size: 50, mtimeMs: 1, boundaryHash: '', valid: true },
+        journalSize: 50,
+      },
+    });
+    const withCorrupt = await query(f.restart());
+    expect(withCorrupt.reliability.complete).toBe(false);
+    expect(withCorrupt.reliability.incomplete_reason).not.toBeNull();
+  });
+
+  it('retires obsolete unattached wire sources owned by deleted retained sessions when state.json is gone', async () => {
+    const staleWire = 'sessions/w/s-del-retained/agents/main';
+    const f = fixture([], {}, Date.now);
+    await f.model.apply({
+      source: staleWire,
+      progress: { batchStart: 0, offset: 60, ordinal: 1 },
+      records: [normalizeUsageFact(usageRecord(10, 1), 'main')!],
+      publish: {
+        start: 0,
+        checkpoint: { generation: 'gw', offset: 60, size: 60, mtimeMs: 1, boundaryHash: '', valid: true },
+        journalSize: 60,
+      },
+    });
+    await f.model.apply({
+      source: 'retained-ledger:deleted-sessions-v1.jsonl',
+      progress: { batchStart: 0, offset: 90, ordinal: 1 },
+      records: [normalizeUsageFact(usageRecord(10, 1), 'main')!],
+      publish: {
+        source: 'retained:w\0s-del-retained',
+        start: 0,
+        checkpoint: { generation: 'gr', offset: 90, size: 90, mtimeMs: 2, boundaryHash: '', valid: true },
+        journalSize: 90,
+        session: { id: 's-del-retained', workspaceId: 'w', createdAt: 1, updatedAt: 10, archived: false, deleted: true },
+      },
+    });
+    const res = await query(f.service);
+    expect(res.reliability).toMatchObject({ complete: true, incomplete_sessions: 0 });
+    expect(res.summary.tokens.output).toBe(1);
+    expect((await f.model.source(staleWire))?.present).toBe(false);
   });
 
   it('advances hotspot agent cursor monotonically across dirty bumps without starving sibling sessions', async () => {
@@ -2984,5 +3094,46 @@ describe('SQLite Usage history source lifecycle', () => {
     expect(afterRestart.summary.tokens.output).toBe(3);
     expect(afterRestart.summary.request_count).toBe(3);
     expect(f.reads.size).toBe(0);
+  });
+
+  it('does not prematurely unfreeze a newer tail gap when stale-snapshot synchronizeSource commits an empty continuation', async () => {
+    const s = summary('s-r103', 'w');
+    const wireScope = 'sessions/w/s-r103/agents/main';
+    const r1 = usageRecord(10, 1);
+    const nonUsage: WireRecord = { type: 'step.begin', time: 15 };
+    const r2 = usageRecord(20, 2);
+    const r3 = usageRecord(30, 3);
+    const f = fixture([s], { [wireScope]: [r1, nonUsage, r2, r3] }, Date.now);
+    const storage = f.core.accessor.get(IFileSystemStorageService);
+    const logs = f.core.accessor.get(IAppendLogStore);
+    const generation = await logs.generation(wireScope, 'wire.jsonl');
+    const mtimeMs = await storage.mtime(wireScope, 'wire.jsonl') ?? 1;
+    const l1 = `${JSON.stringify(r1)}\n`;
+    const l2 = `${JSON.stringify(nonUsage)}\n`;
+    const l3 = `${JSON.stringify(r2)}\n`;
+    const l4 = `${JSON.stringify(r3)}\n`;
+    const off1 = Buffer.byteLength(l1);
+    const off2 = off1 + Buffer.byteLength(l2);
+    const off3 = off2 + Buffer.byteLength(l3);
+    const off4 = off3 + Buffer.byteLength(l4);
+    const boundary = (raw: string): string => createHash('sha256').update(Buffer.from(raw).subarray(-4096)).digest('base64url');
+
+    await f.facts.commit(wireScope, 0, { generation, offset: off1, size: off1, mtimeMs, boundaryHash: boundary(l1), valid: true }, [normalizeUsageFact(r1, 'main')!]);
+    await f.facts.commit(wireScope, off3, { generation, offset: off4, size: off4, mtimeMs, boundaryHash: boundary(l1 + l2 + l3 + l4), valid: true }, [normalizeUsageFact(r3, 'main')!]);
+
+    const syncSource = Reflect.get(f.service, 'synchronizeSource') as (
+      source: { source: string; agentId: string; generation: string; size: number; mtimeMs: number },
+      signal: AbortSignal,
+    ) => Promise<boolean>;
+    await syncSource.call(f.service, { source: wireScope, agentId: 'main', generation, size: off2, mtimeMs }, new AbortController().signal);
+
+    const midHead = await f.model.source(wireScope);
+    expect(midHead?.checkpoint?.offset).toBe(off2);
+    expect(midHead!.journalOffset).toBeLessThan(midHead!.journalSize);
+
+    const finalRes = await query(f.service);
+    expect(finalRes.reliability).toMatchObject({ complete: true, incomplete_sessions: 0 });
+    expect(finalRes.summary.tokens.output).toBe(3);
+    expect(finalRes.summary.request_count).toBe(3);
   });
 });

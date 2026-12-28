@@ -28,6 +28,7 @@ import {
   ISessionIndex,
   IWorkspaceService,
   agentScopeOf,
+  parseWireAgentScope,
   sessionScopeOf,
   workspacePersistenceScope,
   IMPORTED_USAGE_SESSION_ID_PREFIX,
@@ -173,6 +174,10 @@ interface UsageInventory {
   readonly dirtyKeys: readonly string[];
   readonly prepared: Map<string, { agents: readonly string[]; version?: number }>;
   readonly heads: Map<string, Awaited<ReturnType<IUsageReadModel['source']>>>;
+  readonly wireOwners: readonly { readonly workspaceId: string; readonly sessionId: string }[];
+  readonly prefetchedUnindexed: Map<string, SessionSummary>;
+  unindexedChecked: boolean;
+  hadMetadataError: boolean;
   needsFullCatalogSync: boolean;
   page: readonly SessionSummary[];
   nextSession: number;
@@ -1157,7 +1162,12 @@ export class UsageAggregationService {
         await facts.commit(source.source, committedOffset, { generation: source.generation, offset: end, size: source.size, mtimeMs: source.mtimeMs, boundaryHash: await this.boundaryHash(storage, source.source, end, publicationSignal), valid: (checkpoint?.valid ?? true) && valid }, records.slice(committedFacts));
         committedOffset = end;
         committedFacts = records.length;
-        if (end === source.size && (checkpoint?.valid ?? true) && valid) this.verifiedSources.set(source.source, identity);
+        if (end === source.size && (checkpoint?.valid ?? true) && valid) {
+          const latestHead = await model.source(source.source, publicationSignal);
+          if (latestHead !== undefined && latestHead.pendingCheckpoint === undefined && latestHead.journalOffset >= latestHead.journalSize && latestHead.checkpoint?.generation === source.generation && latestHead.checkpoint.offset === source.size && latestHead.checkpoint.size === source.size && latestHead.checkpoint.mtimeMs === source.mtimeMs) {
+            this.verifiedSources.set(source.source, identity);
+          }
+        }
       };
       try {
         if (source.size === 0) { await publish(0, [], true); return true; }
@@ -1475,16 +1485,57 @@ export class UsageAggregationService {
     return { verified_sources, total_sources, read_bytes, total_bytes };
   }
 
+  private async resolveSessionSummary(
+    workspaceId: string,
+    sessionId: string,
+    signal: AbortSignal,
+  ): Promise<{ readonly kind: 'found'; readonly summary: SessionSummary } | { readonly kind: 'missing' } | { readonly kind: 'error'; readonly error: unknown }> {
+    const index = this.core.accessor.get(ISessionIndex);
+    let indexed: SessionSummary | undefined;
+    try {
+      indexed = await waitForSource(index.get(sessionId, workspaceId, signal), signal);
+    } catch (error) {
+      if (isError2(error) && error.code === ErrorCodes.SESSION_INDEX_BUILDING) indexed = undefined;
+      else throw error;
+    }
+    if (indexed !== undefined) return { kind: 'found', summary: indexed };
+    const documents = this.core.accessor.get(IAtomicDocumentStore);
+    const storage = this.core.accessor.get(IFileSystemStorageService);
+    const log = this.core.accessor.get(ILogService);
+    const meta = await waitForSource(readSessionMetadataResult(documents, 'sessions', workspaceId, sessionId, log, storage), signal);
+    if (meta.kind === 'missing') return { kind: 'missing' };
+    if (meta.kind === 'error') {
+      log.warn('Failed to read cold session metadata for usage reconciliation', { workspaceId, sessionId, error: String(meta.error) });
+      return { kind: 'error', error: meta.error };
+    }
+    const summary: SessionSummary = {
+      id: sessionId,
+      workspaceId,
+      title: typeof meta.meta['title'] === 'string' && meta.meta['title'].length > 0 ? meta.meta['title'] : undefined,
+      createdAt: typeof meta.meta['createdAt'] === 'number' && Number.isFinite(meta.meta['createdAt']) ? meta.meta['createdAt'] : 0,
+      updatedAt: typeof meta.meta['updatedAt'] === 'number' && Number.isFinite(meta.meta['updatedAt']) ? meta.meta['updatedAt'] : 0,
+      archived: meta.meta['archived'] === true,
+      ...(meta.meta['private'] === true ? { private: true } : {}),
+    };
+    return { kind: 'found', summary };
+  }
+
   private async repairUnattachedAndGappedSources(
     allSources: readonly { readonly source: string; readonly head: UsageSourceHead }[],
     signal: AbortSignal,
-  ): Promise<readonly { readonly summary: SessionSummary; readonly sources: readonly { readonly source: string; readonly workspaceId: string; readonly sessionId: string }[] }[]> {
+  ): Promise<{
+    readonly wireOwners: readonly { readonly workspaceId: string; readonly sessionId: string }[];
+    readonly prefetchedUnindexed: Map<string, SessionSummary>;
+    readonly hadMetadataError: boolean;
+  }> {
+    const wireOwnerMap = new Map<string, { readonly workspaceId: string; readonly sessionId: string }>();
     const unattachedBySession = new Map<string, { workspaceId: string; sessionId: string; sources: { source: string; workspaceId: string; sessionId: string }[] }>();
     for (const row of allSources) {
       if (row.head.present === false || (row.head.kind ?? 'wire') !== 'wire') continue;
-      const parsed = parseWireAgentSource(row.source);
+      const parsed = parseWireAgentScope(row.source);
       if (parsed === undefined) continue;
       const key = `${parsed.workspaceId}\0${parsed.sessionId}`;
+      if (!wireOwnerMap.has(key)) wireOwnerMap.set(key, { workspaceId: parsed.workspaceId, sessionId: parsed.sessionId });
       if (row.head.journalOffset < row.head.journalSize) {
         this.dirtySessions.set(key, this.dirtySessions.get(key) ?? this.replayEpoch);
         if (!this.fullDirtySessions.has(key)) {
@@ -1505,54 +1556,34 @@ export class UsageAggregationService {
         entry.sources.push({ source: row.source, workspaceId: parsed.workspaceId, sessionId: parsed.sessionId });
       }
     }
-    if (unattachedBySession.size === 0) return [];
-    const index = this.core.accessor.get(ISessionIndex);
+    const wireOwners = [...wireOwnerMap.values()];
+    const prefetchedUnindexed = new Map<string, SessionSummary>();
+    let hadMetadataError = false;
+    if (unattachedBySession.size === 0) return { wireOwners, prefetchedUnindexed, hadMetadataError };
     const model = this.core.accessor.get(IUsageReadModel);
     const catalogSessions: UsageReadModelSession[] = [];
     const catalogSources: { source: string; workspaceId: string; sessionId: string }[] = [];
-    const unindexedRepaired: { summary: SessionSummary; sources: { source: string; workspaceId: string; sessionId: string }[] }[] = [];
     for (const entry of unattachedBySession.values()) {
       signal.throwIfAborted();
-      let summary: SessionSummary | undefined;
-      try {
-        summary = await waitForSource(index.get(entry.sessionId, entry.workspaceId, signal), signal);
-      } catch (error) {
-        if (isError2(error) && error.code === ErrorCodes.SESSION_INDEX_BUILDING) summary = undefined;
-        else throw error;
-      }
-      if (summary !== undefined) {
-        if (summary.private === true) {
-          await waitForSource(model.setSessionPrivacy(summary.workspaceId, summary.id, true), signal);
-          continue;
-        }
-        catalogSessions.push({ ...summary, deleted: false });
-        catalogSources.push(...entry.sources);
+      const resolved = await this.resolveSessionSummary(entry.workspaceId, entry.sessionId, signal);
+      if (resolved.kind === 'error') {
+        hadMetadataError = true;
         continue;
       }
-      const documents = this.core.accessor.get(IAtomicDocumentStore);
-      const meta = await waitForSource(readSessionMetadataResult(documents, 'sessions', entry.workspaceId, entry.sessionId), signal);
-      if (meta.kind !== 'found') continue;
-      if (meta.meta['private'] === true) {
-        await waitForSource(model.setSessionPrivacy(entry.workspaceId, entry.sessionId, true), signal);
+      if (resolved.kind !== 'found') continue;
+      if (resolved.summary.private === true) {
+        await waitForSource(model.setSessionPrivacy(resolved.summary.workspaceId, resolved.summary.id, true), signal);
         continue;
       }
-      const coldSummary: SessionSummary = {
-        id: entry.sessionId,
-        workspaceId: entry.workspaceId,
-        title: typeof meta.meta['title'] === 'string' && meta.meta['title'].length > 0 ? meta.meta['title'] : undefined,
-        createdAt: typeof meta.meta['createdAt'] === 'number' && Number.isFinite(meta.meta['createdAt']) ? meta.meta['createdAt'] : 0,
-        updatedAt: typeof meta.meta['updatedAt'] === 'number' && Number.isFinite(meta.meta['updatedAt']) ? meta.meta['updatedAt'] : 0,
-        archived: meta.meta['archived'] === true,
-      };
-      catalogSessions.push({ ...coldSummary, deleted: false });
+      catalogSessions.push({ ...resolved.summary, deleted: false });
       catalogSources.push(...entry.sources);
-      unindexedRepaired.push({ summary: coldSummary, sources: entry.sources });
+      prefetchedUnindexed.set(sessionKey(resolved.summary), resolved.summary);
     }
-    if (catalogSessions.length === 0 && catalogSources.length === 0) return [];
+    if (catalogSessions.length === 0 && catalogSources.length === 0) return { wireOwners, prefetchedUnindexed, hadMetadataError };
     const batchLimit = resolveCatalogBatchSources();
     if (catalogSources.length <= batchLimit) {
       await waitForSource(model.catalog(catalogSessions, catalogSources), signal);
-      return unindexedRepaired;
+      return { wireOwners, prefetchedUnindexed, hadMetadataError };
     }
     for (let start = 0; start < catalogSources.length; start += batchLimit) {
       if (start > 0) await yieldToEventLoop(undefined, { signal });
@@ -1561,7 +1592,7 @@ export class UsageAggregationService {
         signal,
       );
     }
-    return unindexedRepaired;
+    return { wireOwners, prefetchedUnindexed, hadMetadataError };
   }
 
   private startReadModelPreparation(full = false, startAt?: number): Promise<void> {
@@ -1585,7 +1616,9 @@ export class UsageAggregationService {
       if (this.inventory === undefined) {
         const verifyAll = full || this.verifiedInventoryRevision !== this.inventoryRevision || !this.sourceChanges?.ready || this.now() - this.modelVerifiedAt >= SOURCE_RECHECK_MS || rangeStart < this.modelRangeStart;
         const allSources = verifyAll ? await waitForSource(model.sources(signal), signal) : [];
-        const unindexedRepaired = verifyAll ? await this.repairUnattachedAndGappedSources(allSources, signal) : [];
+        const repaired = verifyAll
+          ? await this.repairUnattachedAndGappedSources(allSources, signal)
+          : { wireOwners: [], prefetchedUnindexed: new Map<string, SessionSummary>(), hadMetadataError: false };
         const heads = new Map(allSources.map((row) => [row.source, row.head]));
         if (verifyAll) {
           if (full || this.verifiedInventoryRevision >= 0 && (!this.sourceChanges?.ready || this.now() - this.modelVerifiedAt >= SOURCE_RECHECK_MS)) {
@@ -1604,19 +1637,6 @@ export class UsageAggregationService {
         const summaries = verifyAll ? new Map<string, SessionSummary>() : new Map(this.knownSessions);
         const sources = verifyAll ? new Map<string, { source: string; workspaceId: string; sessionId: string }>() : new Map(this.knownSources);
         const sourcesBySession = verifyAll ? new Map<string, Set<string>>() : cloneSessionSourceIndex(this.knownSourcesBySession);
-        for (const entry of unindexedRepaired) {
-          const key = sessionKey(entry.summary);
-          summaries.set(key, entry.summary);
-          let bucket = sourcesBySession.get(key);
-          if (bucket === undefined) {
-            bucket = new Set();
-            sourcesBySession.set(key, bucket);
-          }
-          for (const item of entry.sources) {
-            sources.set(item.source, { source: item.source, workspaceId: item.workspaceId, sessionId: item.sessionId });
-            bucket.add(item.source);
-          }
-        }
         this.inventory = {
           full: verifyAll,
           revision: this.inventoryRevision,
@@ -1627,6 +1647,10 @@ export class UsageAggregationService {
           dirtyKeys: [...this.dirtySessions.keys()],
           prepared: new Map(),
           heads,
+          wireOwners: repaired.wireOwners,
+          prefetchedUnindexed: repaired.prefetchedUnindexed,
+          unindexedChecked: !verifyAll,
+          hadMetadataError: repaired.hadMetadataError,
           needsFullCatalogSync: verifyAll,
           page: [],
           nextSession: 0,
@@ -1647,77 +1671,131 @@ export class UsageAggregationService {
         if (factBudget.remainingRecords <= 0 || recoveryBudget.remainingRecords <= 0 || !full && recoverySources >= this.limits.sourceScanLimit) { this.modelIncompleteReason = 'record_budget'; return true; }
         return false;
       };
+      const catalogInventoryPage = async (items: readonly SessionSummary[]): Promise<void> => {
+        const catalogBatchLimit = resolveCatalogBatchSources();
+        const prepared: Array<{
+          readonly key: string;
+          readonly summary: SessionSummary;
+          readonly agents: readonly string[];
+          readonly version: number | undefined;
+          readonly sources: { source: string; workspaceId: string; sessionId: string }[];
+        }> = [];
+        let batchSourceCount = 0;
+        for (let offset = 0; offset < items.length; offset += 32) {
+          const slice = items.slice(offset, offset + 32);
+          const chunk = await waitForSource(Promise.all(slice.map(async (summary) => {
+            const key = sessionKey(summary);
+            const version = this.dirtySessions.get(key);
+            const session = sessionScopeOf(workspacePersistenceScope('sessions', summary.workspaceId), summary.id);
+            const agents = summary.private === true ? [] : await this.agentsOf(summary);
+            return { key, summary, agents, version, sources: agents.map((agentId) => ({ source: agentScopeOf(session, agentId), workspaceId: summary.workspaceId, sessionId: summary.id })) };
+          })), signal);
+          for (const item of chunk) {
+            prepared.push(item);
+            batchSourceCount += item.sources.length;
+            if (batchSourceCount >= catalogBatchLimit) break;
+          }
+          if (batchSourceCount >= catalogBatchLimit) break;
+          if (batchSourceCount >= 512 && offset + 32 < items.length) await yieldToEventLoop(undefined, { signal });
+        }
+        const catalogSessions = prepared.map((item) => ({ ...item.summary, deleted: false }));
+        const catalogSources = prepared.flatMap((item) => item.sources);
+        if (catalogSources.length <= catalogBatchLimit) {
+          await waitForSource(model.catalog(catalogSessions, catalogSources), signal);
+        } else {
+          for (let start = 0; start < catalogSources.length; start += catalogBatchLimit) {
+            if (start > 0) await yieldToEventLoop(undefined, { signal });
+            await waitForSource(
+              model.catalog(start === 0 ? catalogSessions : [], catalogSources.slice(start, start + catalogBatchLimit)),
+              signal,
+            );
+          }
+        }
+        for (const item of prepared) {
+          inventory.prepared.set(item.key, { agents: item.agents, version: item.version });
+          inventory.summaries.set(item.key, item.summary);
+          replaceSessionInventorySources(inventory, item.key, item.sources);
+        }
+        inventory.page = items;
+        inventory.nextSession = 0;
+        if (full) this.rescan = { ...this.rescan, total_sessions: inventory.summaries.size };
+      };
       while (true) {
         if (inventory.current === undefined) {
-          const done = inventory.full ? inventory.nextSession >= inventory.page.length && inventory.exhausted : inventory.nextSession >= inventory.dirtyKeys.length;
+          if (inventory.full && inventory.nextSession >= inventory.page.length && inventory.exhausted && !inventory.unindexedChecked && !inventory.wireOwners.some((owner) => !inventory.summaries.has(`${owner.workspaceId}\0${owner.sessionId}`))) {
+            inventory.unindexedChecked = true;
+          }
+          const done = inventory.full ? inventory.nextSession >= inventory.page.length && inventory.exhausted && inventory.unindexedChecked : inventory.nextSession >= inventory.dirtyKeys.length;
           if (done) break;
           if (stop()) return;
           if (!full && scannedSessions >= this.limits.sessionScanLimit) { this.modelIncompleteReason = 'session_cap'; return; }
           if (inventory.full && inventory.nextSession >= inventory.page.length) {
-            let page: Awaited<ReturnType<ISessionIndex['listRecent']>>;
-            try {
-              page = await waitForSource(index.listRecent({ includeArchived: true, limit: Math.min(INDEX_PAGE_SIZE, full ? INDEX_PAGE_SIZE : this.limits.sessionScanLimit), before: inventory.before }), signal);
-            } catch (error) {
-              if (isError2(error) && error.code === ErrorCodes.SESSION_INDEX_BUILDING) {
-                this.modelIncompleteReason = 'deadline';
-                return;
+            if (!inventory.exhausted) {
+              let page: Awaited<ReturnType<ISessionIndex['listRecent']>>;
+              try {
+                page = await waitForSource(index.listRecent({ includeArchived: true, limit: Math.min(INDEX_PAGE_SIZE, full ? INDEX_PAGE_SIZE : this.limits.sessionScanLimit), before: inventory.before }), signal);
+              } catch (error) {
+                if (isError2(error) && error.code === ErrorCodes.SESSION_INDEX_BUILDING) {
+                  this.modelIncompleteReason = 'deadline';
+                  return;
+                }
+                throw error;
               }
-              throw error;
+              await catalogInventoryPage(page.items);
+              inventory.before = page.nextCursor;
+              inventory.exhausted = page.nextCursor === undefined;
+              continue;
             }
-            const catalogBatchLimit = resolveCatalogBatchSources();
-            const prepared: Array<{
-              readonly key: string;
-              readonly summary: SessionSummary;
-              readonly agents: readonly string[];
-              readonly version: number | undefined;
-              readonly sources: { source: string; workspaceId: string; sessionId: string }[];
-            }> = [];
-            let batchSourceCount = 0;
-            for (let offset = 0; offset < page.items.length; offset += 32) {
-              const slice = page.items.slice(offset, offset + 32);
-              const chunk = await waitForSource(Promise.all(slice.map(async (summary) => {
-                const key = sessionKey(summary);
-                const version = this.dirtySessions.get(key);
-                const session = sessionScopeOf(workspacePersistenceScope('sessions', summary.workspaceId), summary.id);
-                const agents = summary.private === true ? [] : await this.agentsOf(summary);
-                return { key, summary, agents, version, sources: agents.map((agentId) => ({ source: agentScopeOf(session, agentId), workspaceId: summary.workspaceId, sessionId: summary.id })) };
-              })), signal);
-              for (const item of chunk) {
-                prepared.push(item);
-                batchSourceCount += item.sources.length;
-                if (batchSourceCount >= catalogBatchLimit) break;
+            if (!inventory.unindexedChecked) {
+              inventory.unindexedChecked = true;
+              const unindexedItems: SessionSummary[] = [];
+              for (const owner of inventory.wireOwners) {
+                signal.throwIfAborted();
+                const ownerKey = `${owner.workspaceId}\0${owner.sessionId}`;
+                if (inventory.summaries.has(ownerKey)) continue;
+                const prefetched = inventory.prefetchedUnindexed.get(ownerKey);
+                if (prefetched !== undefined) {
+                  unindexedItems.push(prefetched);
+                  continue;
+                }
+                const resolved = await this.resolveSessionSummary(owner.workspaceId, owner.sessionId, signal);
+                if (resolved.kind === 'error') {
+                  inventory.hadMetadataError = true;
+                  continue;
+                }
+                if (resolved.kind !== 'found') continue;
+                if (resolved.summary.private === true) {
+                  await waitForSource(model.setSessionPrivacy(owner.workspaceId, owner.sessionId, true), signal);
+                  continue;
+                }
+                unindexedItems.push(resolved.summary);
               }
-              if (batchSourceCount >= catalogBatchLimit) break;
-              if (batchSourceCount >= 512 && offset + 32 < page.items.length) await yieldToEventLoop(undefined, { signal });
+              if (unindexedItems.length > 0) await catalogInventoryPage(unindexedItems);
+              continue;
             }
-            const catalogSessions = prepared.map((item) => ({ ...item.summary, deleted: false }));
-            const catalogSources = prepared.flatMap((item) => item.sources);
-            if (catalogSources.length <= catalogBatchLimit) {
-              await waitForSource(model.catalog(catalogSessions, catalogSources), signal);
-            } else {
-              for (let start = 0; start < catalogSources.length; start += catalogBatchLimit) {
-                if (start > 0) await yieldToEventLoop(undefined, { signal });
-                await waitForSource(
-                  model.catalog(start === 0 ? catalogSessions : [], catalogSources.slice(start, start + catalogBatchLimit)),
-                  signal,
-                );
-              }
-            }
-            for (const item of prepared) {
-              inventory.prepared.set(item.key, { agents: item.agents, version: item.version });
-              inventory.summaries.set(item.key, item.summary);
-              replaceSessionInventorySources(inventory, item.key, item.sources);
-            }
-            inventory.page = page.items;
-            inventory.nextSession = 0;
-            inventory.before = page.nextCursor;
-            inventory.exhausted = page.nextCursor === undefined;
-            if (full) this.rescan = { ...this.rescan, total_sessions: inventory.summaries.size };
-            continue;
           }
           const dirtyKey = inventory.full ? undefined : inventory.dirtyKeys[inventory.nextSession];
           const version = dirtyKey === undefined ? undefined : this.dirtySessions.get(dirtyKey);
-          const summary = inventory.full ? inventory.page[inventory.nextSession] : await waitForSource(index.get(dirtyKey!.split('\0')[1]!), signal);
+          let summary: SessionSummary | undefined;
+          if (inventory.full) {
+            summary = inventory.page[inventory.nextSession];
+          } else {
+            const [workspaceId, sessionId] = dirtyKey!.split('\0') as [string, string];
+            const resolved = await this.resolveSessionSummary(workspaceId, sessionId, signal);
+            if (resolved.kind === 'error') {
+              inventory.hadMetadataError = true;
+              inventory.nextSession++;
+              scannedSessions++;
+              continue;
+            }
+            if (resolved.kind === 'found') {
+              if (resolved.summary.private === true) {
+                await waitForSource(model.setSessionPrivacy(workspaceId, sessionId, true), signal);
+              } else {
+                summary = resolved.summary;
+              }
+            }
+          }
           if (summary === undefined) {
             inventory.needsFullCatalogSync = true;
             inventory.summaries.delete(dirtyKey!);
@@ -1786,6 +1864,7 @@ export class UsageAggregationService {
         const current = inventory.current;
         const currentKey = sessionKey(current.summary);
         let batchProcessed = 0;
+        let sessionStillGapped = false;
         while (current.nextAgent < current.agents.length) {
           if (stop()) return;
           if (current.pending === undefined || current.pending.length === 0) {
@@ -1807,11 +1886,27 @@ export class UsageAggregationService {
               this.markPreparationRecovery();
               recoverySources++;
               if (!await this.synchronizeSource(source, signal, { factBudget, recoveryBudget, deadlineAt, background: true, onScannedRecord: full ? () => { this.rescan = { ...this.rescan, scanned_records: this.rescan.scanned_records + 1 }; } : undefined })) { this.modelIncompleteReason = this.now() >= deadlineAt ? 'deadline' : 'record_budget'; return; }
+              const latestHead = await model.source(source.source, signal);
+              if (latestHead !== undefined && latestHead.journalOffset < latestHead.journalSize) {
+                sessionStillGapped = true;
+                this.dirtySessions.set(currentKey, ++this.replayEpoch);
+                if (!this.fullDirtySessions.has(currentKey)) {
+                  let bucket = this.dirtyAgents.get(currentKey);
+                  if (bucket === undefined) {
+                    bucket = new Set();
+                    this.dirtyAgents.set(currentKey, bucket);
+                  }
+                  bucket.add(source.agentId);
+                }
+              }
             }
-            if (full && (await model.source(source.source, signal))?.checkpoint?.valid !== true) {
-              fullScannedSessions.add(currentKey);
-              this.rescan = { ...this.rescan, scanned_sessions: fullScannedSessions.size };
-              throw new Error(`Usage checkpoint is incomplete for session ${current.summary.id}`);
+            if (full) {
+              const latestHead = await model.source(source.source, signal);
+              if (latestHead?.checkpoint?.valid !== true || latestHead.journalOffset < latestHead.journalSize) {
+                fullScannedSessions.add(currentKey);
+                this.rescan = { ...this.rescan, scanned_sessions: fullScannedSessions.size };
+                throw new Error(`Usage checkpoint is incomplete for session ${current.summary.id}`);
+              }
             }
           }
           current.pending.shift();
@@ -1819,7 +1914,7 @@ export class UsageAggregationService {
           batchProcessed++;
         }
         const key = currentKey;
-        if (this.dirtySessions.get(key) === current.version) {
+        if (!sessionStillGapped && this.dirtySessions.get(key) === current.version) {
           this.dirtySessions.delete(key);
           this.dirtyAgents.delete(key);
           this.fullDirtySessions.delete(key);
@@ -1829,6 +1924,12 @@ export class UsageAggregationService {
         scannedSessions++;
         if (full) { fullScannedSessions.add(key); this.rescan = { ...this.rescan, scanned_sessions: fullScannedSessions.size }; }
         await yieldToEventLoop(undefined, { signal });
+      }
+      if (inventory.hadMetadataError) {
+        this.inventory = undefined;
+        this.modelReady = false;
+        this.modelIncompleteReason = 'deadline';
+        return;
       }
       if (inventory.full || inventory.needsFullCatalogSync) {
         await model.catalog([...inventory.summaries.values()].map((summary) => ({ ...summary, deleted: false })), [...inventory.sources.values()], true);
@@ -2066,19 +2167,8 @@ function sessionKey(summary: Pick<SessionSummary, 'id' | 'workspaceId'>): string
   return `${summary.workspaceId}\0${summary.id}`;
 }
 
-function parseWireAgentSource(source: string): { readonly workspaceId: string; readonly sessionId: string; readonly agentId: string } | undefined {
-  if (!source.startsWith('sessions/')) return undefined;
-  const parts = source.split('/');
-  if (parts.length !== 5 || parts[0] !== 'sessions' || parts[3] !== 'agents') return undefined;
-  const workspaceId = parts[1]!;
-  const sessionId = parts[2]!;
-  const agentId = parts[4]!;
-  if (workspaceId.length === 0 || sessionId.length === 0 || agentId.length === 0) return undefined;
-  return { workspaceId, sessionId, agentId };
-}
-
 function sessionKeyFromAgentSource(source: string): string | undefined {
-  const parsed = parseWireAgentSource(source);
+  const parsed = parseWireAgentScope(source);
   return parsed === undefined ? undefined : `${parsed.workspaceId}\0${parsed.sessionId}`;
 }
 

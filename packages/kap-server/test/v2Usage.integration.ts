@@ -2,8 +2,43 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { IAppendLogStore, IRetainedUsageService, ISessionIndex, type SessionSummary } from '@kiki/agent-core-v2';
+import {
+  DisposableStore,
+  IAppendLogStore,
+  ILogService,
+  IRetainedUsageService,
+  ISessionIndex,
+  LifecycleScope,
+  MAIN_AGENT_ID,
+  SessionTitleService,
+  type SessionSummary,
+} from '@kiki/agent-core-v2';
+import { createServices, type TestInstantiationService } from '@kiki/agent-core-v2/_base/di/test';
+import type { IAgentScopeHandle } from '@kiki/agent-core-v2/_base/di/scope';
 import { Event } from '@kiki/agent-core-v2/_base/event';
+import { AgentUsageService } from '@kiki/agent-core-v2/agent/usage/usageService';
+import { IAgentUsageService } from '@kiki/agent-core-v2/agent/usage/usage';
+import { IAgentProfileService } from '@kiki/agent-core-v2/agent/profile/profile';
+import { IAgentScopeContext, makeAgentScopeContext } from '@kiki/agent-core-v2/agent/scopeContext/scopeContext';
+import { IAgentStateService } from '@kiki/agent-core-v2/agent/state/agentState';
+import { IEventDispatcher } from '@kiki/agent-core-v2/state/eventDispatcher';
+import { AGENT_WIRE_RECORD_KEY } from '@kiki/agent-core-v2/wire/record';
+import { ISessionContext, makeSessionContext } from '@kiki/agent-core-v2/session/sessionContext/sessionContext';
+import { ISessionMetadata, type SessionMeta } from '@kiki/agent-core-v2/session/sessionMetadata/sessionMetadata';
+import { IAgentLifecycleService } from '@kiki/agent-core-v2/session/agentLifecycle/agentLifecycle';
+import { IEventService } from '@kiki/agent-core-v2/app/event/event';
+import { IEventBus } from '@kiki/agent-core-v2/app/event/eventBus';
+import { EventBusService } from '@kiki/agent-core-v2/app/event/eventBusService';
+import { IAgentPromptService } from '@kiki/agent-core-v2/agent/prompt/prompt';
+import { IFlagService } from '@kiki/agent-core-v2/app/flag/flag';
+import { IConfigService } from '@kiki/agent-core-v2/app/config/config';
+import { SESSION_TITLE_SECTION } from '@kiki/agent-core-v2/session/sessionTitle/configSection';
+import { IModelCatalog } from '@kiki/agent-core-v2/kosong/model/catalog';
+import type { ModelRequestEvent, ModelRequester } from '@kiki/agent-core-v2/kosong/model/modelRequester';
+import { IProviderService } from '@kiki/agent-core-v2/kosong/provider/provider';
+import { IOAuthService } from '@kiki/agent-core-v2/app/auth/auth';
+import { IAgentTitlePromptSource } from '@kiki/agent-core-v2/session/sessionTitle/agentTitlePromptSource';
+import { ISessionTitleService } from '@kiki/agent-core-v2/session/sessionTitle/sessionTitle';
 import { HttpChannel } from '@kiki/klient/http';
 import { usageAccountingSnapshotSchema, usageResponseSchema, usageRescanStatusSchema, type UsageResponse } from '@kiki/protocol';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -562,10 +597,11 @@ describe('server /api/usage', () => {
     expect(body.details).toContainEqual({ path: 'end_at', message: 'end_at is required for custom range' });
   });
 
-  it('surfaces live subagent wire writes and session_title operation usage in /api/usage while excluding private sessions', async () => {
+  it('surfaces live subagent wire writes and real SessionTitleService.generateTitle usage in /api/usage while isolating private and ephemeral titles from opt-out exports', async () => {
     const core = (server as RunningServer).core;
     const logs = core.accessor.get(IAppendLogStore);
     const retained = core.accessor.get(IRetainedUsageService);
+    const log = core.accessor.get(ILogService);
 
     const baseline = await getData();
     expect(baseline.summary.tokens.output).toBe(160);
@@ -578,39 +614,141 @@ describe('server /api/usage', () => {
     });
     await logs.flush(subScope, 'wire.jsonl');
 
-    await retained.recordOperation(
-      { id: 'session-high', workspaceId: WS_A, createdAt: BASE_TIME, updatedAt: BASE_TIME + 4 * DAY, archived: false },
-      {
-        time: BASE_TIME + 4 * DAY + 1000,
-        model: 'billing-a',
-        modelAlias: 'alias-a',
-        provider: 'provider-a',
-        agentId: 'main',
-        executorId: 'native',
-        requestKind: 'session_title',
-        usage: { inputOther: 12, output: 11, inputCacheRead: 0, inputCacheCreation: 0 },
-        usageKnown: true,
-      },
-    );
+    const runTitle = async (opts: { sessionId: string; output: number; isPrivate?: boolean; ephemeral?: boolean }): Promise<void> => {
+      const sessionScope = opts.ephemeral ? `ephemeral/${WS_A}/${opts.sessionId}` : `sessions/${WS_A}/${opts.sessionId}`;
+      const wireScope = `${sessionScope}/agents/${MAIN_AGENT_ID}`;
+      const ctx = makeSessionContext({
+        sessionId: opts.sessionId,
+        workspaceId: WS_A,
+        sessionDir: join(home!, sessionScope),
+        sessionScope,
+        cwd: home!,
+        ephemeral: opts.ephemeral === true,
+        isPrivate: () => opts.isPrivate === true,
+      });
+      let meta: SessionMeta = { id: opts.sessionId, createdAt: BASE_TIME, updatedAt: BASE_TIME + 4 * DAY, archived: false };
+      const metadata: ISessionMetadata = {
+        _serviceBrand: undefined,
+        ready: Promise.resolve(),
+        onDidChangeMetadata: () => ({ dispose: () => {} }),
+        read: async () => meta,
+        drain: async () => {},
+        snapshot: () => meta,
+        getAgentExecutor: async () => 'native',
+        usage: () => meta.usage,
+        recordUsage: () => {},
+        update: async (patch) => { meta = { ...meta, ...patch }; },
+        setTitle: async (title) => { meta = { ...meta, title, titleKind: 'custom' }; },
+        setGeneratedTitleIfUncustomized: async (title) => { meta = { ...meta, title, titleKind: 'generated' }; return true; },
+        setArchived: async (archived) => { meta = { ...meta, archived }; },
+        registerAgent: async () => {},
+        updateAgent: async () => {},
+      };
+      const localDisposables = new DisposableStore();
+      let localIx!: TestInstantiationService;
+      const mainAgent: IAgentScopeHandle = {
+        id: MAIN_AGENT_ID,
+        kind: LifecycleScope.Agent,
+        accessor: { get: (id) => localIx.get(id) },
+        dispose: () => undefined,
+      };
+      localIx = createServices(localDisposables, {
+        additionalServices: (reg) => {
+          reg.defineInstance(ILogService, log);
+          reg.defineInstance(ISessionContext, ctx);
+          reg.defineInstance(ISessionMetadata, metadata);
+          reg.defineInstance(IAgentScopeContext, makeAgentScopeContext({ agentId: MAIN_AGENT_ID, agentScope: wireScope }));
+          reg.defineInstance(IAppendLogStore, logs);
+          reg.defineInstance(IRetainedUsageService, retained);
+          reg.definePartialInstance(IAgentLifecycleService, {
+            get: () => mainAgent,
+            onDidCreate: () => ({ dispose: () => {} }),
+            onDidDispose: () => ({ dispose: () => {} }),
+          });
+          const stateValues = new Map<string, unknown>([['turn', { nextTurnId: 1 }]]);
+          reg.definePartialInstance(IAgentStateService, {
+            contributeState: () => ({ dispose: () => {} }),
+            get: ((key: { name: string }) => stateValues.get(key.name)) as IAgentStateService['get'],
+            set: ((key: { name: string }, value: unknown) => { stateValues.set(key.name, value); }) as IAgentStateService['set'],
+          });
+          reg.definePartialInstance(IAgentProfileService, {
+            data: () => ({ profileName: 'default', modelAlias: 'alias-a', executorId: 'native' }) as ReturnType<IAgentProfileService['data']>,
+          });
+          reg.definePartialInstance(IEventDispatcher, {
+            dispatch: async () => undefined,
+            dispatchDurably: async (event) => {
+              logs.append(wireScope, AGENT_WIRE_RECORD_KEY, {
+                ...event.serialize(),
+                time: BASE_TIME + 4 * DAY + 1000,
+              });
+            },
+          });
+          reg.definePartialInstance(IEventService, { publish: () => {} });
+          reg.define(IEventBus, EventBusService);
+          reg.definePartialInstance(IAgentPromptService, { list: () => ({ active: undefined, pending: [] }) });
+          reg.definePartialInstance(IFlagService, { enabled: () => true });
+          reg.definePartialInstance(IConfigService, {
+            get: ((key: string) => key === SESSION_TITLE_SECTION ? { model: 'alias-a' } : undefined) as IConfigService['get'],
+          });
+          reg.definePartialInstance(IModelCatalog, {
+            getRequester: () => ({
+              model: { id: 'billing-a', providerName: 'provider-a' } as ModelRequester['model'],
+              request: (_input, _signal, params) => {
+                params?.onRequestAttempt?.();
+                return (async function* (): AsyncGenerator<ModelRequestEvent> {
+                  yield { type: 'usage', usage: { inputOther: 12, output: opts.output, inputCacheRead: 0, inputCacheCreation: 0 } };
+                  yield { type: 'finish', message: { role: 'assistant', content: [{ type: 'text', text: `Title-${opts.sessionId}` }], toolCalls: [] } };
+                })();
+              },
+            }),
+          });
+          reg.definePartialInstance(IProviderService, { get: () => ({ type: 'kimi', oauth: { storage: 'file', key: 'test-only' } }) });
+          reg.definePartialInstance(IOAuthService, { resolveTokenProvider: () => ({ getAccessToken: async () => 'tok' }) });
+          reg.defineInstance(IAgentTitlePromptSource, {
+            _serviceBrand: undefined,
+            firstUserPrompts: async () => ['hello world'],
+            firstTurnExcerpt: async () => ({ user: 'hello world', assistant: 'reply' }),
+            digestExcerpt: async () => ({ recentUsers: [] }),
+          });
+          reg.define(IAgentUsageService, AgentUsageService);
+          reg.define(ISessionTitleService, SessionTitleService);
+        },
+      });
+      try {
+        await expect(localIx.get(ISessionTitleService).generateTitle({ force: true })).resolves.toBe(`Title-${opts.sessionId}`);
+        if (opts.ephemeral) await logs.flush(wireScope, 'wire.jsonl');
+      } finally {
+        await localDisposables.dispose();
+      }
+    };
 
-    await retained.recordOperation(
-      { id: 'session-private', workspaceId: WS_A, createdAt: BASE_TIME, updatedAt: BASE_TIME + 4 * DAY, archived: false, private: true },
-      {
-        time: BASE_TIME + 4 * DAY + 2000,
-        model: 'billing-a',
-        modelAlias: 'alias-a',
-        provider: 'provider-a',
-        agentId: 'main',
-        executorId: 'native',
-        requestKind: 'session_title',
-        usage: { inputOther: 500, output: 500, inputCacheRead: 0, inputCacheCreation: 0 },
-        usageKnown: true,
-      },
-    );
+    await runTitle({ sessionId: 'session-high', output: 11 });
+    await runTitle({ sessionId: 'session-private', output: 500, isPrivate: true });
+    await runTitle({ sessionId: 'session-ephemeral', output: 777, ephemeral: true });
+    await vi.waitFor(() => expect(retained.operationWritesPending).toBe(false), { timeout: 5000 });
 
-    const after = await getData();
-    expect(after.summary.tokens.output).toBe(190);
-    expect(after.reliability).toMatchObject({ complete: true, incomplete_sessions: 0 });
+    const beforeRetain = await getData();
+    expect(beforeRetain.summary.tokens.output).toBe(190);
+    expect(beforeRetain.reliability).toMatchObject({ complete: true, incomplete_sessions: 0 });
     expect((await getData()).summary.tokens.output).toBe(190);
+
+    await retained.retainEphemeralUsage!(`ephemeral/${WS_A}/session-ephemeral`, WS_A);
+
+    const aggregation = usageRuntime(core).service;
+    const exportedOptOutOutputs: number[] = [];
+    await aggregation.readExportSources(async (source) => {
+      for (const record of source.records) exportedOptOutOutputs.push(record.usage.output);
+    }, false);
+    expect(exportedOptOutOutputs).not.toContain(500);
+    expect(exportedOptOutOutputs).not.toContain(777);
+    expect(exportedOptOutOutputs).toContain(11);
+
+    const exportedOptInOutputs: number[] = [];
+    await aggregation.readExportSources(async (source) => {
+      for (const record of source.records) exportedOptInOutputs.push(record.usage.output);
+    }, true);
+    expect(exportedOptInOutputs).not.toContain(500);
+    expect(exportedOptInOutputs).toContain(777);
+    expect(exportedOptInOutputs).toContain(11);
   });
 });

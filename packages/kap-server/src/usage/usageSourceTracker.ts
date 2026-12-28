@@ -15,6 +15,7 @@ import {
   OPERATION_USAGE_KEY,
   IMPORTED_USAGE_DIR,
   IMPORTED_USAGE_INDEX_KEY,
+  parseWireAgentScope,
   type Scope,
 } from '@kiki/agent-core-v2';
 import { onUnexpectedError } from '@kiki/agent-core-v2/_base/errors/unexpectedError';
@@ -88,9 +89,9 @@ export class UsageSourceTracker extends Disposable implements UsageSourceChanges
         return;
       }
       if (key !== AGENT_WIRE_RECORD_KEY) return;
-      const parts = scope.split('/');
-      if (parts.length === 5 && parts[0] === 'sessions' && parts[3] === 'agents') {
-        invalidate({ kind: 'agent', sessionKey: `${parts[1]}\0${parts[2]}`, agentId: parts[4]! });
+      const owner = parseWireAgentScope(scope);
+      if (owner !== undefined) {
+        invalidate({ kind: 'agent', sessionKey: `${owner.workspaceId}\0${owner.sessionId}`, agentId: owner.agentId });
       }
     }));
     const watchLedger = storage.watch?.bind(storage);
