@@ -1729,6 +1729,322 @@ function isPidAlive(pid: number): boolean {
 }
 
 const HAS_POSIX_SH = spawnSync('sh', ['-c', 'true'], { stdio: 'ignore' }).status === 0;
+const HAS_POSIX_PROC = HAS_POSIX_SH
+  && spawnSync('sh', ['-c', 'test -r "/proc/$$/stat"'], { stdio: 'ignore' }).status === 0;
+
+function unwrapShCScript(command: string): string {
+  const prefix = 'sh -c ';
+  if (!command.startsWith(prefix)) {
+    throw new Error(`Expected command starting with ${JSON.stringify(prefix)}: ${command}`);
+  }
+  let i = prefix.length;
+  let result = '';
+  while (i < command.length && command[i] !== ' ') {
+    if (command[i] === "'") {
+      i += 1;
+      while (i < command.length && command[i] !== "'") {
+        result += command[i];
+        i += 1;
+      }
+      if (command[i] !== "'") {
+        throw new Error(`Unterminated single-quoted sh -c argument in: ${command}`);
+      }
+      i += 1;
+      continue;
+    }
+    if (command[i] === '"') {
+      i += 1;
+      while (i < command.length && command[i] !== '"') {
+        if (command[i] === '\\' && i + 1 < command.length) {
+          result += command[i + 1];
+          i += 2;
+          continue;
+        }
+        result += command[i];
+        i += 1;
+      }
+      if (command[i] !== '"') {
+        throw new Error(`Unterminated double-quoted sh -c argument in: ${command}`);
+      }
+      i += 1;
+      continue;
+    }
+    if (command[i] === '\\' && i + 1 < command.length) {
+      result += command[i + 1];
+      i += 2;
+      continue;
+    }
+    result += command[i];
+    i += 1;
+  }
+  return result;
+}
+
+function assertBash42PosixScriptInvariants(script: string, label: string): { comsubs: string[] } {
+  const comsubs: string[] = [];
+  let inSingle = false;
+  let inDouble = false;
+  let unquoted = '';
+
+  const scanParamExpansion = (start: number): number => {
+    let i = start + 2;
+    let depth = 1;
+    let pSingle = false;
+    let pDouble = false;
+    while (i < script.length && depth > 0) {
+      const ch = script[i]!;
+      if (pSingle) {
+        if (ch === "'") pSingle = false;
+        i += 1;
+        continue;
+      }
+      if (ch === '\\' && i + 1 < script.length) {
+        i += 2;
+        continue;
+      }
+      if (pDouble) {
+        if (ch === '"') pDouble = false;
+        i += 1;
+        continue;
+      }
+      if (ch === "'") {
+        pSingle = true;
+      } else if (ch === '"') {
+        pDouble = true;
+      } else if (ch === '$' && script[i + 1] === '{') {
+        depth += 1;
+        i += 2;
+        continue;
+      } else if (ch === '}') {
+        depth -= 1;
+      } else if (ch === ')') {
+        throw new Error(`${label}: unquoted ')' inside parameter expansion: ${script.slice(start, i + 1)}`);
+      }
+      i += 1;
+    }
+    if (depth !== 0) {
+      throw new Error(`${label}: unterminated parameter expansion at offset ${start}`);
+    }
+    return i;
+  };
+
+  const scanArithmeticExpansion = (start: number): number => {
+    let i = start + 3;
+    let parenDepth = 0;
+    while (i < script.length) {
+      const ch = script[i]!;
+      if (ch === '(') {
+        parenDepth += 1;
+      } else if (ch === ')') {
+        if (parenDepth === 0 && script[i + 1] === ')') {
+          return i + 2;
+        }
+        parenDepth -= 1;
+      }
+      i += 1;
+    }
+    throw new Error(`${label}: unterminated arithmetic expansion at offset ${start}`);
+  };
+
+  const scanCommandSubstitution = (start: number): number => {
+    let i = start + 2;
+    let cSingle = false;
+    let cDouble = false;
+    let bodyUnquoted = '';
+    while (i < script.length) {
+      const ch = script[i]!;
+      if (cSingle) {
+        if (ch === "'") cSingle = false;
+        i += 1;
+        continue;
+      }
+      if (ch === '\\' && i + 1 < script.length) {
+        i += 2;
+        continue;
+      }
+      if (cDouble) {
+        if (ch === '"') {
+          cDouble = false;
+          i += 1;
+          continue;
+        }
+        if (ch === '$' && script[i + 1] === '{') {
+          i = scanParamExpansion(i);
+          continue;
+        }
+        if (ch === '$' && script[i + 1] === '(' && script[i + 2] === '(') {
+          i = scanArithmeticExpansion(i);
+          continue;
+        }
+        if (ch === '$' && script[i + 1] === '(') {
+          i = scanCommandSubstitution(i);
+          continue;
+        }
+        i += 1;
+        continue;
+      }
+      if (ch === "'") {
+        cSingle = true;
+        i += 1;
+        continue;
+      }
+      if (ch === '"') {
+        cDouble = true;
+        i += 1;
+        continue;
+      }
+      if (ch === '$' && script[i + 1] === '{') {
+        i = scanParamExpansion(i);
+        continue;
+      }
+      if (ch === '$' && script[i + 1] === '(' && script[i + 2] === '(') {
+        i = scanArithmeticExpansion(i);
+        continue;
+      }
+      if (ch === '$' && script[i + 1] === '(') {
+        i = scanCommandSubstitution(i);
+        continue;
+      }
+      if (ch === ')') {
+        const body = script.slice(start + 2, i);
+        if (/\bcase\b/.test(bodyUnquoted)) {
+          throw new Error(`${label}: command substitution must not contain 'case': $(${body})`);
+        }
+        comsubs.push(body);
+        return i + 1;
+      }
+      bodyUnquoted += ch;
+      i += 1;
+    }
+    throw new Error(`${label}: unterminated command substitution at offset ${start}`);
+  };
+
+  let i = 0;
+  while (i < script.length) {
+    const ch = script[i]!;
+    if (inSingle) {
+      if (ch === "'") inSingle = false;
+      i += 1;
+      continue;
+    }
+    if (ch === '\\' && i + 1 < script.length) {
+      i += 2;
+      continue;
+    }
+    if (inDouble) {
+      if (ch === '"') {
+        inDouble = false;
+        i += 1;
+        continue;
+      }
+      if (ch === '$' && script[i + 1] === '{') {
+        i = scanParamExpansion(i);
+        continue;
+      }
+      if (ch === '$' && script[i + 1] === '(' && script[i + 2] === '(') {
+        i = scanArithmeticExpansion(i);
+        continue;
+      }
+      if (ch === '$' && script[i + 1] === '(') {
+        i = scanCommandSubstitution(i);
+        continue;
+      }
+      i += 1;
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      i += 1;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      i += 1;
+      continue;
+    }
+    if (ch === '$' && script[i + 1] === '{') {
+      i = scanParamExpansion(i);
+      continue;
+    }
+    if (ch === '$' && script[i + 1] === '(' && script[i + 2] === '(') {
+      i = scanArithmeticExpansion(i);
+      continue;
+    }
+    if (ch === '$' && script[i + 1] === '(') {
+      i = scanCommandSubstitution(i);
+      continue;
+    }
+    unquoted += ch;
+    i += 1;
+  }
+
+  expect(unquoted, `${label}: bare empty case arm ';;' without ':'`).not.toMatch(/\)\s*;;/);
+  return { comsubs };
+}
+
+describe('POSIX SSH process-tree script Bash 4.2 / POSIX sh compatibility invariants', () => {
+  it('avoids Bash < 4.3 parse_comsub hazards (case or unquoted ")" inside $(...)/${...}) and bare empty case arms across wrap, TERM, and KILL scripts', () => {
+    const token = createProcessTreeToken();
+    const cases: Array<{ label: string; command: string; expectProcHelper: boolean }> = [
+      {
+        label: 'wrapPosixTrackedCommand',
+        command: wrapPosixTrackedCommand('printf "ok\\n"', token),
+        expectProcHelper: false,
+      },
+      {
+        label: 'buildPosixKillCommand(TERM)',
+        command: buildPosixKillCommand(token, 'TERM'),
+        expectProcHelper: true,
+      },
+      {
+        label: 'buildPosixKillCommand(KILL)',
+        command: buildPosixKillCommand(token, 'KILL'),
+        expectProcHelper: true,
+      },
+      {
+        label: 'buildPosixKillCommand(KILL, remembered)',
+        command: buildPosixKillCommand(token, 'KILL', {
+          wrapperPid: 1234,
+          pgid: 1234,
+          descendants: [5678, 9012],
+        }),
+        expectProcHelper: true,
+      },
+    ];
+
+    for (const { label, command, expectProcHelper } of cases) {
+      const script = unwrapShCScript(command);
+      const { comsubs } = assertBash42PosixScriptInvariants(script, label);
+      expect(comsubs.length, `${label}: expected command substitutions to be scanned`).toBeGreaterThan(0);
+
+      if (expectProcHelper) {
+        expect(script).toContain('read_proc_pairs() {');
+        expect(comsubs).toContain('read_proc_pairs');
+      } else {
+        const setsidMarker = 'setsid sh -c ';
+        const setsidIdx = script.indexOf(setsidMarker);
+        expect(setsidIdx).toBeGreaterThan(-1);
+        const setsidInner = unwrapShCScript(script.slice(setsidIdx + 'setsid '.length));
+        const nested = assertBash42PosixScriptInvariants(setsidInner, `${label} (setsidInner)`);
+        expect(nested.comsubs.length).toBeGreaterThan(0);
+      }
+
+      if (HAS_POSIX_SH) {
+        const outerCheck = spawnSync('sh', ['-n', '-c', command], { encoding: 'utf8' });
+        expect(outerCheck.status, `${label} outer sh -n stderr: ${outerCheck.stderr}`).toBe(0);
+        expect(outerCheck.stderr).toBe('');
+
+        const innerCheck = spawnSync('sh', ['-n', '-c', script], { encoding: 'utf8' });
+        expect(innerCheck.status, `${label} inner sh -n stderr: ${innerCheck.stderr}`).toBe(0);
+        expect(innerCheck.stderr).toBe('');
+      }
+    }
+
+    expect(() => assertBash42PosixScriptInvariants('pairs=$(case "$pid" in ""|*[!0-9]*) continue ;; esac)', 'neg-comsub-case')).toThrow(/must not contain 'case'/);
+    expect(() => assertBash42PosixScriptInvariants('r=${l##*)}', 'neg-unquoted-param-paren')).toThrow(/unquoted '\)'/);
+    expect(() => assertBash42PosixScriptInvariants('case "$x" in a) ;; *) : ;; esac', 'neg-empty-arm')).toThrow();
+  }, 15_000);
+});
 
 describe.skipIf(!HAS_POSIX_SH)('POSIX SSH process-tree wrapper & killer (real sh)', () => {
   let tempDir = '';
@@ -2054,6 +2370,114 @@ describe.skipIf(!HAS_POSIX_SH)('POSIX SSH process-tree wrapper & killer (real sh
       if (sibling.exitCode === null) sibling.kill('SIGKILL');
     }
   }, 20_000);
+
+  it.skipIf(!HAS_POSIX_PROC)('falls back to read_proc_pairs (/proc/[0-9]*/stat) when ps fails and kills the SIGTERM-ignoring descendant tree without harming a sibling', async () => {
+    const targetToken = createProcessTreeToken();
+    const siblingToken = createProcessTreeToken();
+    const fakeBin = join(tempDir, 'no-ps-bin');
+    await mkdir(fakeBin, { recursive: true });
+    const fakePs = join(fakeBin, 'ps');
+    const psLogFile = join(tempDir, 'ps-calls.log');
+    const childPidFile = join(tempDir, 'proc-child.pid');
+    const grandchildPidFile = join(tempDir, 'proc-grandchild.pid');
+    const toPosixPath = (p: string): string =>
+      process.platform === 'win32'
+        ? p.replaceAll('\\', '/').replace(/^([A-Za-z]):\//, (_m, d: string) => `/${d.toLowerCase()}/`)
+        : p;
+    const isPosixPidAlive = (pid: number): boolean =>
+      spawnSync('sh', ['-c', `kill -0 ${String(pid)}`], { stdio: 'ignore' }).status === 0;
+
+    const psLogPosix = toPosixPath(psLogFile);
+    const childPidPosix = toPosixPath(childPidFile);
+    const grandchildPidPosix = toPosixPath(grandchildPidFile);
+
+    await writeFile(
+      fakePs,
+      `#!/bin/sh\nprintf "%s\\n" "$*" >> ${shellQuote(psLogPosix)}\nexit 1\n`,
+      'utf8',
+    );
+    await chmod(fakePs, 0o755);
+
+    const grandchildCmd = `trap "" TERM; printf "%s\\n" "$$" > ${shellQuote(grandchildPidPosix)}; sleep 60 & wait`;
+    const childCmd = `trap "" TERM; printf "%s\\n" "$$" > ${shellQuote(childPidPosix)}; sh -c ${shellQuote(grandchildCmd)} & wait`;
+    const targetWrapped = wrapPosixTrackedCommand(`sh -c ${shellQuote(childCmd)}`, targetToken);
+    const siblingWrapped = wrapPosixTrackedCommand('sleep 1; printf "proc-sibling-safe\\n"', siblingToken);
+
+    const env = { ...process.env, TMPDIR: tempDir };
+    const target = spawn('sh', ['-c', targetWrapped], { env });
+    const sibling = spawn('sh', ['-c', siblingWrapped], { env });
+    target.stdin.end();
+    sibling.stdin.end();
+    const siblingOut = streamToBuffer(sibling.stdout);
+    const siblingExit = new Promise<number | null>((resolve) => sibling.once('close', resolve));
+
+    let childPid = -1;
+    let grandchildPid = -1;
+    try {
+      await vi.waitFor(() => {
+        expect(existsSync(childPidFile)).toBe(true);
+        expect(existsSync(grandchildPidFile)).toBe(true);
+      }, { timeout: 10_000, interval: 25 });
+
+      childPid = Number(readFileSync(childPidFile, 'utf8').trim());
+      grandchildPid = Number(readFileSync(grandchildPidFile, 'utf8').trim());
+      expect(isPosixPidAlive(childPid)).toBe(true);
+      expect(isPosixPidAlive(grandchildPid)).toBe(true);
+
+      const killerEnv = {
+        ...env,
+        PATH: `${toPosixPath(fakeBin)}:${process.env['PATH'] ?? ''}`,
+      };
+      const termKiller = spawn('sh', ['-c', buildPosixKillCommand(targetToken, 'TERM')], { env: killerEnv });
+      termKiller.stdin.end();
+      const [termOut, termErr, termCode] = await Promise.all([
+        streamToBuffer(termKiller.stdout),
+        streamToBuffer(termKiller.stderr),
+        new Promise<number | null>((resolve) => termKiller.once('close', resolve)),
+      ]);
+      expect(termCode, `TERM stderr: ${termErr.toString('utf8')}`).toBe(0);
+      expect(termErr.toString('utf8')).toBe('');
+
+      const psCalls = readFileSync(psLogFile, 'utf8');
+      expect(psCalls).toContain('-eo pid=,ppid=');
+      expect(psCalls).toContain('-o pid,ppid');
+      expect(psCalls).toContain('-ef');
+
+      const remembered = parsePosixRememberedTree(termOut.toString('utf8'));
+      expect(remembered).toBeDefined();
+      expect(remembered?.descendants).toContain(grandchildPid);
+
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      expect(isPosixPidAlive(grandchildPid)).toBe(true);
+
+      const hardKiller = spawn('sh', ['-c', buildPosixKillCommand(targetToken, 'KILL', remembered)], { env: killerEnv });
+      hardKiller.stdin.end();
+      const [hardErr, hardCode] = await Promise.all([
+        streamToBuffer(hardKiller.stderr),
+        new Promise<number | null>((resolve) => hardKiller.once('close', resolve)),
+      ]);
+      expect(hardCode, `KILL stderr: ${hardErr.toString('utf8')}`).toBe(0);
+      expect(hardErr.toString('utf8')).toBe('');
+
+      await vi.waitFor(() => {
+        expect(isPosixPidAlive(childPid)).toBe(false);
+        expect(isPosixPidAlive(grandchildPid)).toBe(false);
+      }, { timeout: 10_000, interval: 100 });
+      expect(existsSync(join(tempDir, `.kiki-ssh-${targetToken}`))).toBe(false);
+
+      expect(await siblingExit).toBe(0);
+      expect((await siblingOut).toString('utf8')).toBe('proc-sibling-safe\n');
+    } finally {
+      if (grandchildPid > 0 && isPosixPidAlive(grandchildPid)) {
+        spawnSync('sh', ['-c', `kill -KILL ${String(grandchildPid)}`], { stdio: 'ignore' });
+      }
+      if (childPid > 0 && isPosixPidAlive(childPid)) {
+        spawnSync('sh', ['-c', `kill -KILL ${String(childPid)}`], { stdio: 'ignore' });
+      }
+      if (target.exitCode === null) target.kill('SIGKILL');
+      if (sibling.exitCode === null) sibling.kill('SIGKILL');
+    }
+  }, 30_000);
 });
 
 const HAS_WSL_SHM = process.platform === 'win32'
