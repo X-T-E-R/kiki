@@ -1,14 +1,24 @@
 import { useEffect, useMemo, useState, type ComponentProps } from 'react';
-import type { Streamdown } from 'streamdown';
+import type { Components, Streamdown } from 'streamdown';
 import { sourceTextVersion } from '@kiki/session-core/composer';
 
 import { getStreamdownRuntime, useStreamdownRuntime } from './streamdown-runtime';
 import { isPathologicalMarkdown } from './markdownSafety';
 import { MarkdownOffsetProvider } from './markdownOffsetContext';
+import { parseStandaloneGfmTable, type StreamingTableState } from './streamingDocument';
+import { VIRTUALIZED_TABLE_ROW_THRESHOLD, VirtualizedMarkdownTable } from './VirtualizedMarkdownTable';
 
 const SEGMENT_TARGET = 2000;
 const LARGE_DOCUMENT = 16_000;
+const LARGE_TABLE_MIN_CHARS = 1024;
 const REFERENCE_DEFINITION = /\]:/;
+
+function parseLargeStaticTable(segment: string, baseOffset: number): StreamingTableState | null {
+  if (segment.length < LARGE_TABLE_MIN_CHARS || !segment.includes('|')) return null;
+  const parsed = parseStandaloneGfmTable(segment, baseOffset, false, true);
+  if (parsed === null || parsed.rows.length < VIRTUALIZED_TABLE_ROW_THRESHOLD) return null;
+  return parsed;
+}
 
 /** Keep document-scoped syntax on the single-parser path, as in Transcript's
  * settled-prefix cache. Streamdown supplies the boundaries for fences, lists,
@@ -78,8 +88,12 @@ function preservedSegmentCount(
 export function StaticDocument({
   children = '',
   initialRevealedChars = 0,
+  enableUserTokens = false,
   ...props
-}: ComponentProps<typeof Streamdown> & { readonly initialRevealedChars?: number }) {
+}: ComponentProps<typeof Streamdown> & {
+  readonly initialRevealedChars?: number;
+  readonly enableUserTokens?: boolean;
+}) {
   const pathological = useMemo(() => isPathologicalMarkdown(children), [children]);
   const runtime = useStreamdownRuntime(!pathological);
   const segments = useMemo(
@@ -95,6 +109,10 @@ export function StaticDocument({
     }
     return offsets;
   }, [segments]);
+  const segmentTables = useMemo(
+    () => segments.map((segment, index) => parseLargeStaticTable(segment, segmentOffsets[index] ?? 0)),
+    [segments, segmentOffsets],
+  );
   const [progress, setProgress] = useState(() => ({
     segments,
     count: segmentCountForChars(segments, initialRevealedChars),
@@ -119,14 +137,46 @@ export function StaticDocument({
     return <p className="whitespace-pre-wrap break-words">{children}</p>;
   }
   const StreamdownView = runtime.Streamdown;
+  const remarkPlugins = Array.isArray(props.remarkPlugins) ? (props.remarkPlugins as unknown[]) : [];
+  const rehypePlugins = Array.isArray(props.rehypePlugins) ? (props.rehypePlugins as unknown[]) : [];
+  const renderers = (props.components ?? {}) as Components;
   if (segments.length === 1) {
+    const singleTable = segmentTables[0] ?? null;
+    if (singleTable !== null) {
+      return (
+        <VirtualizedMarkdownTable
+          table={singleTable}
+          isLiveTail={false}
+          refDefinitions=""
+          enableUserTokens={enableUserTokens}
+          runtime={runtime}
+          remarkPlugins={remarkPlugins}
+          rehypePlugins={rehypePlugins}
+          renderers={renderers}
+        />
+      );
+    }
     return <StreamdownView key={sourceTextVersion(children)} {...props}>{children}</StreamdownView>;
   }
   return <div aria-busy={count < segments.length}>{segments.slice(0, count).map((segment, index) => {
     const baseOffset = segmentOffsets[index] ?? 0;
+    const segmentTable = segmentTables[index] ?? null;
     return (
       <MarkdownOffsetProvider key={`${baseOffset}:${sourceTextVersion(segment)}`} baseOffset={baseOffset}>
-        <StreamdownView {...props}>{segment}</StreamdownView>
+        {segmentTable !== null ? (
+          <VirtualizedMarkdownTable
+            table={segmentTable}
+            isLiveTail={false}
+            refDefinitions=""
+            enableUserTokens={enableUserTokens}
+            runtime={runtime}
+            remarkPlugins={remarkPlugins}
+            rehypePlugins={rehypePlugins}
+            renderers={renderers}
+          />
+        ) : (
+          <StreamdownView {...props}>{segment}</StreamdownView>
+        )}
       </MarkdownOffsetProvider>
     );
   })}</div>;

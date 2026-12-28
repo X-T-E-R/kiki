@@ -33,6 +33,36 @@ export interface OpenFenceState {
   readonly length: number;
 }
 
+export type StreamingTableAlignment = 'left' | 'center' | 'right' | undefined;
+
+export interface StreamingTableRow {
+  /** Stable 0-based body row index. */
+  readonly index: number;
+  /** Verbatim line without trailing line break. */
+  readonly rawLine: string;
+  /** Raw Markdown cell contents normalized to the table's header column count. */
+  readonly cells: readonly string[];
+  readonly startOffset: number;
+  readonly endOffset: number;
+  /** True once a newline follows this row or the table has settled. */
+  readonly frozen: boolean;
+}
+
+export interface StreamingTableState {
+  readonly headers: readonly string[];
+  readonly alignments: readonly StreamingTableAlignment[];
+  /** Stable frozen rows followed by at most one mutable trailing row while streaming. */
+  readonly rows: readonly StreamingTableRow[];
+  /** Document offset right after the last frozen body row's newline (or delimiter line's newline). */
+  readonly frozenBodyEndOffset: number;
+  /** Leading count of frozen rows in `rows`. */
+  readonly frozenRowCount: number;
+  /** Document offset right after the final table line (before trailing whitespace). */
+  readonly tableEndOffset: number;
+  /** True once a terminator followed this table or streaming settled. */
+  readonly closed: boolean;
+}
+
 export interface StreamingBlock {
   /** Stable key anchored to source offset (or `doc[:sig]` in whole-document mode). */
   readonly key: string;
@@ -48,6 +78,8 @@ export interface StreamingBlock {
   readonly hasMath: boolean;
   /** Present when an unclosed top-level code fence ends this trailing block. */
   readonly openFence?: OpenFenceState;
+  /** Present when this top-level block is a single GFM table supporting O(suffix) row freezing. */
+  readonly table?: StreamingTableState;
   readonly startOffset: number;
   readonly endOffset: number;
 }
@@ -92,6 +124,9 @@ type OpenMathState =
   | { readonly kind: 'env'; readonly envName: string; depth: number };
 
 const MUTABLE_BLOCK_HOLDBACK = 2;
+const TABLE_DELIMITER_CELL_RE = /^:?-{1,}:?$/;
+const TABLE_BLOCK_INTERRUPT_RE =
+  /^ {0,3}(?:`{3,}|~{3,}|#{1,6}(?:[ \t]|$)|>|(?:[*+-]|\d{1,9}[.)])[ \t]|(?:[-*_][ \t]*){3,}$|<|\[[^\]]+\]:|\$\$|\\\[)/;
 const TOPLEVEL_FENCE_OPEN_RE = /^ {0,3}(`{3,}|~{3,})/;
 const TOPLEVEL_FENCE_CLOSE_RE = /^ {0,3}(`{3,}|~{3,})[ \t]*$/;
 const MATH_LANG_RE = /^math(?:\s|$)/i;
@@ -977,6 +1012,189 @@ function sameOpenFence(a: OpenFenceState | undefined, b: OpenFenceState | undefi
   return a.char === b.char && a.length === b.length;
 }
 
+/** Split a single GFM table row into raw cell Markdown strings per GFM §4.10. */
+export function splitGfmTableCells(line: string, expectedCols?: number): string[] {
+  const trimmed = line.trim();
+  if (trimmed === '') {
+    return expectedCols === undefined ? [] : Array.from({ length: expectedCols }, () => '');
+  }
+  let start = 0;
+  let end = trimmed.length;
+  if (trimmed.codePointAt(start) === 124 /* | */) start += 1;
+  if (end > start && trimmed.codePointAt(end - 1) === 124 /* | */) {
+    let slashes = 0;
+    for (let k = end - 2; k >= start && trimmed.codePointAt(k) === 92; k -= 1) slashes += 1;
+    if (slashes % 2 === 0) end -= 1;
+  }
+  const cells: string[] = [];
+  let current = '';
+  for (let i = start; i < end; i += 1) {
+    const code = trimmed.codePointAt(i)!;
+    if (code === 92 /* \ */ && i + 1 < end) {
+      const nextCode = trimmed.codePointAt(i + 1)!;
+      if (nextCode === 124 /* | */) {
+        current += '|';
+        i += 1;
+        continue;
+      }
+      if (nextCode === 92 /* \ */) {
+        current += '\\\\';
+        i += 1;
+        continue;
+      }
+    }
+    if (code === 124 /* | */) {
+      cells.push(current.trim());
+      current = '';
+      continue;
+    }
+    current += trimmed[i]!;
+  }
+  cells.push(current.trim());
+  if (expectedCols !== undefined) {
+    if (cells.length > expectedCols) cells.length = expectedCols;
+    while (cells.length < expectedCols) cells.push('');
+  }
+  return cells;
+}
+
+function parseGfmDelimiterRow(line: string, expectedCols: number): StreamingTableAlignment[] | null {
+  if (expectedCols <= 0 || !line.includes('-')) return null;
+  const cells = splitGfmTableCells(line);
+  if (cells.length !== expectedCols) return null;
+  const alignments: StreamingTableAlignment[] = [];
+  for (const cell of cells) {
+    if (!TABLE_DELIMITER_CELL_RE.test(cell)) return null;
+    const left = cell.startsWith(':');
+    const right = cell.endsWith(':');
+    alignments.push(left && right ? 'center' : right ? 'right' : left ? 'left' : undefined);
+  }
+  return alignments;
+}
+
+function isTableInterruptingLine(line: string): boolean {
+  return TABLE_BLOCK_INTERRUPT_RE.test(line);
+}
+
+function hasTableBailoutSyntax(line: string): boolean {
+  return (
+    line.includes('[^') ||
+    line.includes('$$') ||
+    line.includes('\\[') ||
+    line.includes('\\begin{')
+  );
+}
+
+function extractLinePotentialRefLabels(line: string, into: Set<string>): void {
+  if (!line.includes('[')) return;
+  scanInlineSegmentsForRefLabels([{ kind: 'text', raw: line }], into);
+}
+
+/**
+ * Parse a standalone top-level GFM table slice into an incremental
+ * `StreamingTableState`. Returns `null` if the slice contains multiple blocks,
+ * non-table trailing text, or constructs requiring full `marked` parsing.
+ */
+export function parseStandaloneGfmTable(
+  raw: string,
+  baseOffset: number,
+  streaming: boolean,
+  closed: boolean,
+): StreamingTableState | null {
+  const len = raw.length;
+  let pos = 0;
+
+  // Skip leading blank lines.
+  while (pos < len) {
+    const nl = raw.indexOf('\n', pos);
+    const lineEnd = nl === -1 ? len : nl;
+    const contentEnd = lineEnd > pos && raw.codePointAt(lineEnd - 1) === 13 ? lineEnd - 1 : lineEnd;
+    if (raw.slice(pos, contentEnd).trim() !== '') break;
+    if (nl === -1) return null;
+    pos = nl + 1;
+  }
+  if (pos >= len) return null;
+
+  // Header line (must be followed by a delimiter line).
+  const headerNl = raw.indexOf('\n', pos);
+  if (headerNl === -1) return null;
+  const headerContentEnd = headerNl > pos && raw.codePointAt(headerNl - 1) === 13 ? headerNl - 1 : headerNl;
+  const headerLine = raw.slice(pos, headerContentEnd);
+  if (!headerLine.includes('|') || hasTableBailoutSyntax(headerLine)) return null;
+  const headers = splitGfmTableCells(headerLine);
+  if (headers.length === 0) return null;
+
+  // Delimiter line (must be newline-terminated while streaming so partial delimiter lines stay mutable).
+  const delimStart = headerNl + 1;
+  if (delimStart >= len) return null;
+  const delimNl = raw.indexOf('\n', delimStart);
+  if (streaming && delimNl === -1) return null;
+  const delimLineEnd = delimNl === -1 ? len : delimNl;
+  const delimContentEnd = delimLineEnd > delimStart && raw.codePointAt(delimLineEnd - 1) === 13 ? delimLineEnd - 1 : delimLineEnd;
+  const delimLine = raw.slice(delimStart, delimContentEnd);
+  if (hasTableBailoutSyntax(delimLine)) return null;
+  const alignments = parseGfmDelimiterRow(delimLine, headers.length);
+  if (alignments === null) return null;
+
+  const colCount = headers.length;
+  const rows: StreamingTableRow[] = [];
+  let frozenRowCount = 0;
+  let frozenBodyEndOffset = baseOffset + (delimNl === -1 ? delimLineEnd : delimNl + 1);
+  let tableEndOffset = baseOffset + delimContentEnd;
+  let sawTrailingBlank = false;
+  let effectiveClosed = closed || !streaming;
+
+  pos = delimNl === -1 ? len : delimNl + 1;
+  while (pos < len) {
+    const nl = raw.indexOf('\n', pos);
+    const hasNewline = nl !== -1;
+    const lineEnd = hasNewline ? nl : len;
+    const contentEnd = lineEnd > pos && raw.codePointAt(lineEnd - 1) === 13 ? lineEnd - 1 : lineEnd;
+    const line = raw.slice(pos, contentEnd);
+    const absStart = baseOffset + pos;
+    const absEnd = baseOffset + contentEnd;
+
+    if (line.trim() === '') {
+      if (hasNewline || !streaming) {
+        sawTrailingBlank = true;
+        effectiveClosed = true;
+      }
+      pos = hasNewline ? nl + 1 : len;
+      continue;
+    }
+
+    if (sawTrailingBlank || isTableInterruptingLine(line) || hasTableBailoutSyntax(line)) {
+      return null;
+    }
+
+    const rowFrozen = hasNewline || !streaming || closed;
+    rows.push({
+      index: rows.length,
+      rawLine: line,
+      cells: splitGfmTableCells(line, colCount),
+      startOffset: absStart,
+      endOffset: absEnd,
+      frozen: rowFrozen,
+    });
+    tableEndOffset = absEnd;
+    if (rowFrozen) {
+      frozenRowCount = rows.length;
+      frozenBodyEndOffset = baseOffset + (hasNewline ? nl + 1 : lineEnd);
+    }
+    pos = hasNewline ? nl + 1 : len;
+  }
+
+  return {
+    headers,
+    alignments,
+    rows,
+    frozenBodyEndOffset,
+    frozenRowCount,
+    tableEndOffset,
+    closed: effectiveClosed,
+  };
+}
+
 function makeBlockFromTokens(
   groupTokens: readonly Token[],
   raw: string,
@@ -984,10 +1202,19 @@ function makeBlockFromTokens(
   endOffset: number,
   frozen: boolean,
   openFence?: OpenFenceState,
+  streaming = false,
+  isLast = false,
 ): StreamingBlock {
   const { hasCode, hasMath } = analyzeBlockCapabilities(groupTokens);
   const potentialRefLabels =
     openFence !== undefined ? [] : extractPotentialRefLabelsFromTokens(groupTokens);
+  let table: StreamingTableState | undefined;
+  if (openFence === undefined) {
+    const nonSpace = groupTokens.filter((token) => token.type !== 'space');
+    if (nonSpace.length === 1 && nonSpace[0]!.type === 'table') {
+      table = parseStandaloneGfmTable(raw, startOffset, streaming && isLast, frozen || !streaming || !isLast) ?? undefined;
+    }
+  }
   return {
     key: `b-${startOffset}`,
     raw,
@@ -996,6 +1223,7 @@ function makeBlockFromTokens(
     hasCode: openFence !== undefined || hasCode,
     hasMath,
     openFence,
+    ...(table !== undefined ? { table } : {}),
     startOffset,
     endOffset,
   };
@@ -1212,7 +1440,7 @@ function partitionSuffix(
     ) {
       blocks.push(prevCandidate);
     } else {
-      blocks.push(makeBlockFromTokens(group.tokens, raw, startOffset, endOffset, frozen, openFence));
+      blocks.push(makeBlockFromTokens(group.tokens, raw, startOffset, endOffset, frozen, openFence, streaming, isLast));
     }
   }
 
@@ -1227,6 +1455,206 @@ function partitionSuffix(
     frozenEndOffset,
     frozenCount: existingBlocks.length + localFrozenCount,
     ...(frozenUnclosedDollarMeta !== undefined ? { frozenUnclosedDollarMeta } : {}),
+  };
+}
+
+function settleTrailingTableState(
+  previous: StreamingDocumentState,
+  tail: StreamingBlock,
+): StreamingDocumentState {
+  const table = tail.table!;
+  const settledRows =
+    table.frozenRowCount === table.rows.length
+      ? table.rows
+      : table.rows.map((row) => (row.frozen ? row : { ...row, frozen: true }));
+  const settledTable: StreamingTableState = {
+    ...table,
+    rows: settledRows,
+    frozenRowCount: settledRows.length,
+    frozenBodyEndOffset: tail.endOffset,
+    closed: true,
+  };
+  const updatedTail: StreamingBlock = {
+    ...tail,
+    table: settledTable,
+  };
+  return {
+    ...previous,
+    blocks: [...previous.blocks.slice(0, -1), updatedTail],
+  };
+}
+
+/**
+ * O(suffix) incremental row freezer for a growing top-level GFM table.
+ * Scans only newly arrived bytes after `table.frozenBodyEndOffset` instead of
+ * re-lexing the entire table with `marked`.
+ */
+function advanceStreamingTableBlock(
+  previous: StreamingDocumentState,
+  tail: StreamingBlock,
+  text: string,
+  streaming: boolean,
+  lexTokensFn: LexMarkdownTokensFn | null | undefined,
+): StreamingDocumentState | null {
+  const table = tail.table;
+  if (table === undefined || table.closed) return null;
+
+  const colCount = table.headers.length;
+  const nextRows: StreamingTableRow[] =
+    table.frozenRowCount === table.rows.length
+      ? [...table.rows]
+      : table.rows.slice(0, table.frozenRowCount);
+
+  let frozenRowCount = table.frozenRowCount;
+  let frozenBodyEndOffset = table.frozenBodyEndOffset;
+  let tableEndOffset = table.tableEndOffset;
+  let hasMath = tail.hasMath;
+  let refLabelsSet: Set<string> | null = null;
+  let closedAtOffset: number | null = null;
+
+  let pos = table.frozenBodyEndOffset;
+  const len = text.length;
+
+  while (pos < len) {
+    const nl = text.indexOf('\n', pos);
+    const hasNewline = nl !== -1;
+    const lineEnd = hasNewline ? nl : len;
+    const contentEnd = lineEnd > pos && text.codePointAt(lineEnd - 1) === 13 ? lineEnd - 1 : lineEnd;
+    const line = text.slice(pos, contentEnd);
+
+    if (hasNewline) {
+      if (line.trim() === '' || isTableInterruptingLine(line)) {
+        closedAtOffset = pos;
+        break;
+      }
+      if (hasTableBailoutSyntax(line)) {
+        return null;
+      }
+      nextRows.push({
+        index: nextRows.length,
+        rawLine: line,
+        cells: splitGfmTableCells(line, colCount),
+        startOffset: pos,
+        endOffset: contentEnd,
+        frozen: true,
+      });
+      frozenRowCount = nextRows.length;
+      frozenBodyEndOffset = nl + 1;
+      tableEndOffset = contentEnd;
+      if (!hasMath && hasMathSyntax(line)) hasMath = true;
+      if (line.includes('[')) {
+        refLabelsSet ??= new Set(tail.potentialRefLabels);
+        extractLinePotentialRefLabels(line, refLabelsSet);
+      }
+      pos = nl + 1;
+      continue;
+    }
+
+    // Trailing partial line without newline at EOF.
+    if (line === '') break;
+    if (hasTableBailoutSyntax(line)) return null;
+    if (isTableInterruptingLine(line)) {
+      if (!streaming) {
+        closedAtOffset = pos;
+        break;
+      }
+      // A line starting a block construct right after a newline terminates the table immediately.
+      closedAtOffset = pos;
+      break;
+    }
+    if (line.trim() === '') {
+      if (!streaming) closedAtOffset = pos;
+      break;
+    }
+
+    const rowFrozen = !streaming;
+    nextRows.push({
+      index: nextRows.length,
+      rawLine: line,
+      cells: splitGfmTableCells(line, colCount),
+      startOffset: pos,
+      endOffset: contentEnd,
+      frozen: rowFrozen,
+    });
+    tableEndOffset = contentEnd;
+    if (rowFrozen) {
+      frozenRowCount = nextRows.length;
+      frozenBodyEndOffset = contentEnd;
+    }
+    if (!hasMath && hasMathSyntax(line)) hasMath = true;
+    if (line.includes('[')) {
+      refLabelsSet ??= new Set(tail.potentialRefLabels);
+      extractLinePotentialRefLabels(line, refLabelsSet);
+    }
+    break;
+  }
+
+  const nextPotentialRefLabels = refLabelsSet === null ? tail.potentialRefLabels : [...refLabelsSet];
+
+  if (closedAtOffset !== null) {
+    // The table cleanly ended at `closedAtOffset`: freeze it and any preceding
+    // mutable sibling without re-lexing the table, then partition only the remainder.
+    if (previous.hasPendingRefDefAtEof) return null;
+    if (
+      previous.frozenUnclosedDollarMeta === undefined &&
+      previous.blocks.length - 1 > previous.frozenCount &&
+      previous.blocks.slice(previous.frozenCount, -1).some((block) => block.raw.includes('$$'))
+    ) {
+      return null;
+    }
+    const precedingBlocks = previous.blocks.slice(0, -1).map((block) =>
+      block.frozen ? block : { ...block, frozen: true },
+    );
+    const frozenTableBlock: StreamingBlock = {
+      ...tail,
+      raw: text.slice(tail.startOffset, closedAtOffset),
+      endOffset: closedAtOffset,
+      frozen: true,
+      hasMath,
+      potentialRefLabels: nextPotentialRefLabels,
+      table: {
+        ...table,
+        rows: nextRows,
+        frozenRowCount,
+        frozenBodyEndOffset: closedAtOffset,
+        tableEndOffset,
+        closed: true,
+      },
+    };
+    const nextFrozenBlocks = [...precedingBlocks, frozenTableBlock];
+    const nextFrozenRefDefMap = previous.refDefMap;
+    return partitionSuffix(
+      text,
+      closedAtOffset,
+      streaming,
+      nextFrozenBlocks,
+      [],
+      nextFrozenRefDefMap,
+      lexTokensFn,
+      previous.frozenUnclosedDollarMeta,
+    );
+  }
+
+  const nextTable: StreamingTableState = {
+    ...table,
+    rows: nextRows,
+    frozenRowCount,
+    frozenBodyEndOffset,
+    tableEndOffset,
+    closed: !streaming,
+  };
+  const updatedTail: StreamingBlock = {
+    ...tail,
+    raw: text.slice(tail.startOffset),
+    endOffset: len,
+    hasMath,
+    potentialRefLabels: nextPotentialRefLabels,
+    table: nextTable,
+  };
+  return {
+    ...previous,
+    text,
+    blocks: [...previous.blocks.slice(0, -1), updatedTail],
   };
 }
 
@@ -1260,6 +1688,12 @@ export function projectStreamingDocument(
       : previous;
 
   if (effectivePrevious !== null && effectivePrevious.text === text) {
+    if (!streaming) {
+      const tail = effectivePrevious.blocks.at(-1);
+      if (tail !== undefined && !tail.frozen && tail.table !== undefined && !tail.table.closed && !effectivePrevious.hasPendingRefDefAtEof) {
+        return settleTrailingTableState(effectivePrevious, tail);
+      }
+    }
     if (!effectivePrevious.hasPendingRefDefAtEof || streaming) return effectivePrevious;
     return partitionSuffix(
       text,
@@ -1297,6 +1731,12 @@ export function projectStreamingDocument(
           blocks: [...effectivePrevious.blocks.slice(0, -1), updatedTail],
         };
       }
+    }
+
+    // O(suffix) fast path while appending rows to a top-level GFM table.
+    if (tail !== undefined && !tail.frozen && tail.table !== undefined && !tail.table.closed) {
+      const advanced = advanceStreamingTableBlock(effectivePrevious, tail, text, streaming, lexTokensFn);
+      if (advanced !== null) return advanced;
     }
 
     const pendingMeta = effectivePrevious.frozenUnclosedDollarMeta;

@@ -1,7 +1,9 @@
+import type { Token, Tokens } from 'marked';
 import type { TableData } from 'streamdown';
 
 import { copyTextToClipboard } from '../../lib/clipboard';
 import { getStreamdownRuntime } from './streamdown-runtime';
+import type { StreamingTableState } from './streamingDocument';
 
 export type TableColumnAlign = 'left' | 'center' | 'right' | undefined;
 
@@ -217,11 +219,149 @@ export function extractSanitizedTableHtml(tableEl: HTMLTableElement): string {
   return cleanTable.outerHTML;
 }
 
-export async function copyTableToClipboard(
-  tableEl: HTMLTableElement,
+const SIMPLE_MARKDOWN_CELL_RE = /[*_~`[\]\\<&]/;
+
+function decodeBasicHtmlEntities(value: string): string {
+  if (!value.includes('&')) return value;
+  return value
+    .replaceAll('&amp;', '&')
+    .replaceAll('&lt;', '<')
+    .replaceAll('&gt;', '>')
+    .replaceAll('&quot;', '"')
+    .replaceAll('&#39;', "'")
+    .replaceAll('&#x27;', "'")
+    .replaceAll('&nbsp;', ' ');
+}
+
+function inlineTokensToPlainText(tokens: readonly Token[]): string {
+  let out = '';
+  for (const token of tokens) {
+    switch (token.type) {
+      case 'br':
+        out += '\n';
+        break;
+      case 'html': {
+        const raw = token.raw.trim();
+        if (/^<br\s*\/?>$/i.test(raw)) out += '\n';
+        break;
+      }
+      case 'codespan':
+        out += decodeBasicHtmlEntities((token as Tokens.Codespan).text);
+        break;
+      case 'escape':
+        out += (token as Tokens.Escape).text;
+        break;
+      case 'image':
+        out += (token as Tokens.Image).text ?? '';
+        break;
+      case 'text': {
+        const textTok = token as Tokens.Text;
+        if (Array.isArray(textTok.tokens) && textTok.tokens.length > 0) {
+          out += inlineTokensToPlainText(textTok.tokens);
+        } else {
+          out += decodeBasicHtmlEntities(textTok.text);
+        }
+        break;
+      }
+      default: {
+        const withChildren = token as { readonly tokens?: readonly Token[]; readonly text?: string };
+        if (Array.isArray(withChildren.tokens) && withChildren.tokens.length > 0) {
+          out += inlineTokensToPlainText(withChildren.tokens);
+        } else if (typeof withChildren.text === 'string') {
+          out += decodeBasicHtmlEntities(withChildren.text);
+        }
+        break;
+      }
+    }
+  }
+  return out;
+}
+
+function normalizeExtractedCellText(raw: string): string {
+  return raw
+    .replaceAll(/\r\n?/g, '\n')
+    .split('\n')
+    .map((line) => line.replaceAll(/[ \t]+/g, ' ').trim())
+    .join('\n')
+    .trim();
+}
+
+/**
+ * Extract clean plain text from a single raw Markdown table cell without
+ * mounting DOM nodes (matches `extractCleanCellText` formatting rules).
+ */
+export function extractCleanMarkdownCellText(
+  cellMarkdown: string,
+  lexInline?: (markdown: string) => Token[],
+): string {
+  const trimmed = cellMarkdown.trim();
+  if (trimmed === '') return '';
+  if (!SIMPLE_MARKDOWN_CELL_RE.test(trimmed)) {
+    return normalizeExtractedCellText(trimmed);
+  }
+  const lexer = lexInline ?? getStreamdownRuntime()?.lexInlineTokens;
+  if (lexer === undefined) {
+    return normalizeExtractedCellText(trimmed.replaceAll(/<br\s*\/?>/gi, '\n'));
+  }
+  return normalizeExtractedCellText(inlineTokensToPlainText(lexer(trimmed)));
+}
+
+/**
+ * Extract 100% of headers, alignments, and body rows from an incremental
+ * `StreamingTableState`, regardless of how many rows are currently mounted in DOM.
+ */
+export function extractCleanTableDataFromMarkdownTable(
+  table: StreamingTableState,
+  lexInline?: (markdown: string) => Token[],
+): CleanTableData {
+  const lexer = lexInline ?? getStreamdownRuntime()?.lexInlineTokens;
+  const headers = table.headers.map((cell) => extractCleanMarkdownCellText(cell, lexer));
+  const alignments = [...table.alignments];
+  const rows = table.rows.map((row) =>
+    row.cells.map((cell) => extractCleanMarkdownCellText(cell, lexer)),
+  );
+  return { headers, rows, alignments };
+}
+
+function escapeHtmlText(value: string): string {
+  return value
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;');
+}
+
+export function formatSanitizedTableHtml(data: CleanTableData): string {
+  const colCount = Math.max(data.headers.length, ...data.rows.map((row) => row.length));
+  const alignAttr = (index: number) => {
+    const align = data.alignments[index];
+    return align !== undefined ? ` style="text-align: ${align};"` : '';
+  };
+  const parts: string[] = ['<table>'];
+  if (data.headers.length > 0) {
+    parts.push('<thead><tr>');
+    for (let i = 0; i < colCount; i += 1) {
+      parts.push(`<th${alignAttr(i)}>${escapeHtmlText(data.headers[i] ?? '')}</th>`);
+    }
+    parts.push('</tr></thead>');
+  }
+  parts.push('<tbody>');
+  for (const row of data.rows) {
+    parts.push('<tr>');
+    for (let i = 0; i < colCount; i += 1) {
+      parts.push(`<td${alignAttr(i)}>${escapeHtmlText(row[i] ?? '')}</td>`);
+    }
+    parts.push('</tr>');
+  }
+  parts.push('</tbody></table>');
+  return parts.join('');
+}
+
+export async function copyTableDataToClipboard(
+  data: CleanTableData,
   format: TableCopyFormat,
+  htmlOverride?: string,
 ): Promise<void> {
-  const data = extractCleanTableData(tableEl);
   const plain =
     format === 'csv'
       ? formatTableCsv(data)
@@ -237,7 +377,7 @@ export async function copyTableToClipboard(
     typeof ClipboardItem !== 'undefined'
   ) {
     try {
-      const html = extractSanitizedTableHtml(tableEl);
+      const html = htmlOverride ?? formatSanitizedTableHtml(data);
       await navigator.clipboard.write([
         new ClipboardItem({
           'text/plain': new Blob([plain], { type: 'text/plain' }),
@@ -253,8 +393,21 @@ export async function copyTableToClipboard(
   await copyTextToClipboard(plain);
 }
 
-export function downloadTableCsv(tableEl: HTMLTableElement, filename = 'table.csv'): void {
+export async function copyTableToClipboard(
+  tableEl: HTMLTableElement,
+  format: TableCopyFormat,
+  dataOverride?: CleanTableData,
+): Promise<void> {
+  if (dataOverride !== undefined) {
+    await copyTableDataToClipboard(dataOverride, format);
+    return;
+  }
   const data = extractCleanTableData(tableEl);
+  const html = format === 'markdown' ? extractSanitizedTableHtml(tableEl) : undefined;
+  await copyTableDataToClipboard(data, format, html);
+}
+
+export function downloadTableCsvData(data: CleanTableData, filename = 'table.csv'): void {
   const csv = formatTableCsv(data);
   const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
   const url = URL.createObjectURL(blob);
@@ -269,4 +422,13 @@ export function downloadTableCsv(tableEl: HTMLTableElement, filename = 'table.cs
     link.remove();
     window.setTimeout(() => { URL.revokeObjectURL(url); }, 1000);
   }
+}
+
+export function downloadTableCsv(
+  tableEl: HTMLTableElement,
+  filename = 'table.csv',
+  dataOverride?: CleanTableData,
+): void {
+  const data = dataOverride ?? extractCleanTableData(tableEl);
+  downloadTableCsvData(data, filename);
 }

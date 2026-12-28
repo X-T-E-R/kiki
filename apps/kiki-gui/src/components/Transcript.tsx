@@ -131,6 +131,7 @@ import {
   groupHasError,
   groupHasRunning,
   groupSummary,
+  interactiveInputRemainingMs,
   isCrossThreadUserBlock,
   isMediaTool,
   isRoomUserBlock,
@@ -337,37 +338,82 @@ const InboundCommRow = lazyComponent(() => import('./timeline/TimelineCommRow').
 const MessageInboundCommRow = lazyComponent(() => import('./timeline/TimelineCommRow').then((m) => m.MessageInboundCommRow));
 const MessageOutboundToolCommRow = lazyComponent(() => import('./timeline/TimelineCommRow').then((m) => m.MessageOutboundToolCommRow));
 
-let coreTimelineRowModulesPreloaded = false;
-function preloadCoreTimelineRowModules(): void {
-  if (coreTimelineRowModulesPreloaded) return;
-  coreTimelineRowModulesPreloaded = true;
-  void SubagentGroupRow.preload();
-  void SubagentEndedRow.preload();
-  void SubagentCard.preload();
-  void SubagentEventRow.preload();
-  void ShellMessage.preload();
-  void SystemReminderMessage.preload();
-  void PlainSystemMessage.preload();
-  void SkillMessage.preload();
-  void Notice.preload();
-  void ToolCard.preload();
-  void ExecutorNoteRow.preload();
-  void TurnExecutionBadge.preload();
-  void InboundCommRow.preload();
-  void MessageInboundCommRow.preload();
-  void MessageOutboundToolCommRow.preload();
-  void ExternalTextRow.preload();
-  void KikiHookRow.preload();
-  void BridgedOriginRow.preload();
-  void ModelSwitchNotice.preload();
-  void TimelineErrorCallout.preload();
-  void PeerThreadSource.preload();
-  void MessageRow.preload();
-  void SpeakerHead.preload();
-  void ActivitySummaryRow.preload();
-  void HandoffRow.preload();
-  void OutcomeLine.preload();
-  void PresenceLine.preload();
+const CORE_TIMELINE_PRELOAD_BATCHES: readonly (readonly { preload(): Promise<unknown> }[])[] = [
+  [ToolCard, SubagentGroupRow, SubagentEndedRow],
+  [SubagentCard, SubagentEventRow, ShellMessage, SystemReminderMessage, PlainSystemMessage, SkillMessage, Notice],
+  [MessageRow, SpeakerHead, ActivitySummaryRow, HandoffRow, OutcomeLine, PresenceLine],
+  [InboundCommRow, MessageInboundCommRow, MessageOutboundToolCommRow, ExecutorNoteRow, TurnExecutionBadge],
+  [ModelSwitchNotice, TimelineErrorCallout, ExternalTextRow, KikiHookRow, BridgedOriginRow, PeerThreadSource],
+];
+let nextTimelinePreloadBatch = 0;
+
+/**
+ * Warm lazy timeline row chunks strictly off the critical first-paint path:
+ * wait until after first paint, yield while the user is actively typing/IME,
+ * and dispatch one small chunk batch per idle slice.
+ */
+function scheduleCoreTimelineRowPreload(): () => void {
+  if (nextTimelinePreloadBatch >= CORE_TIMELINE_PRELOAD_BATCHES.length) return () => {};
+  let cancelled = false;
+  let rafId: number | null = null;
+  let idleId: number | null = null;
+  let timerId: ReturnType<typeof setTimeout> | null = null;
+
+  const scheduleNext = (delayMs: number): void => {
+    if (cancelled || nextTimelinePreloadBatch >= CORE_TIMELINE_PRELOAD_BATCHES.length) return;
+    if (delayMs > 0) {
+      timerId = setTimeout(() => {
+        timerId = null;
+        scheduleNext(0);
+      }, delayMs);
+      return;
+    }
+    const runBatch = (): void => {
+      if (cancelled || nextTimelinePreloadBatch >= CORE_TIMELINE_PRELOAD_BATCHES.length) return;
+      const typingMs = interactiveInputRemainingMs();
+      if (typingMs > 0) {
+        scheduleNext(Math.min(typingMs + 40, 260));
+        return;
+      }
+      const batch = CORE_TIMELINE_PRELOAD_BATCHES[nextTimelinePreloadBatch]!;
+      nextTimelinePreloadBatch += 1;
+      for (const component of batch) void component.preload();
+      if (nextTimelinePreloadBatch < CORE_TIMELINE_PRELOAD_BATCHES.length) {
+        scheduleNext(80);
+      }
+    };
+    const ric = (globalThis as {
+      readonly requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+    }).requestIdleCallback;
+    if (typeof ric === 'function') {
+      idleId = ric(() => {
+        idleId = null;
+        runBatch();
+      }, { timeout: 1500 });
+    } else {
+      timerId = setTimeout(() => {
+        timerId = null;
+        runBatch();
+      }, 120);
+    }
+  };
+
+  if (typeof requestAnimationFrame === 'function') {
+    rafId = requestAnimationFrame(() => {
+      rafId = null;
+      scheduleNext(200);
+    });
+  } else {
+    scheduleNext(200);
+  }
+
+  return () => {
+    cancelled = true;
+    if (rafId !== null && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(rafId);
+    const cic = (globalThis as { readonly cancelIdleCallback?: (id: number) => void }).cancelIdleCallback;
+    if (idleId !== null && typeof cic === 'function') cic(idleId);
+    if (timerId !== null) clearTimeout(timerId);
+  };
 }
 
 if (import.meta.env.MODE === 'test') {
@@ -4571,9 +4617,7 @@ const TranscriptBody = memo(function TranscriptBody({
       virtualizer.options.onChange?.(virtualizer, false);
     }
   }, [virtualizer]);
-  useEffect(() => {
-    preloadCoreTimelineRowModules();
-  }, []);
+  useEffect(() => scheduleCoreTimelineRowPreload(), []);
   useEffect(() => {
     activeTranscriptMedia.updateVisibleRange(virtualizer.range);
   }, [activeTranscriptMedia.updateVisibleRange, virtualizer.range?.startIndex, virtualizer.range?.endIndex]);

@@ -23,10 +23,14 @@ import {
 } from './mermaidView';
 import {
   extractCleanTableData,
+  extractCleanTableDataFromMarkdownTable,
   formatTableCsv,
   formatTableMarkdown,
   formatTableTsv,
 } from './tableExport';
+import { projectStreamingDocument } from './streamingDocument';
+import { isPathologicalMarkdown } from './markdownSafety';
+import { getStreamdownRuntime } from './streamdown-runtime';
 
 const roots: Root[] = [];
 const containers: HTMLDivElement[] = [];
@@ -334,5 +338,162 @@ describe('KikiMathDisplay oscillation-free intrinsic breakout', () => {
     } finally {
       globalThis.ResizeObserver = OriginalRO;
     }
+  });
+});
+
+describe('Incremental streaming large GFM tables, virtualization & lossless export', () => {
+  it('freezes completed table rows in O(suffix) without re-lexing the growing table and closes cleanly on trailing prose', () => {
+    const runtime = getStreamdownRuntime()!;
+    const lexSpy = vi.fn((md: string) => runtime.lexMarkdownTokens(md));
+    const header = '| Column | Result | Status |\n| :--- | :---: | ---: |\n';
+    const body = Array.from({ length: 240 }, (_, i) => `| **row-${i + 1}** | \`sample-${i + 1}\` | ${i + 1} |\n`).join('');
+    const full = `${header}${body}\nTrailing summary paragraph.`;
+
+    let state = null;
+    let firstFrozenRowRef: unknown = null;
+    for (let cursor = 512; cursor < full.length; cursor += 512) {
+      state = projectStreamingDocument(state, full.slice(0, cursor), true, lexSpy);
+      const tableBlock = state.blocks.find((b) => b.table !== undefined);
+      if (tableBlock?.table !== undefined && tableBlock.table.frozenRowCount > 0) {
+        if (firstFrozenRowRef === null) {
+          firstFrozenRowRef = tableBlock.table.rows[0];
+        } else {
+          // Frozen row identity is preserved across every subsequent delta.
+          expect(tableBlock.table.rows[0]).toBe(firstFrozenRowRef);
+        }
+      }
+    }
+    state = projectStreamingDocument(state, full, false, lexSpy);
+
+    // Growing a 240-row table in 512-char chunks must NOT re-lex the table on every chunk.
+    expect(lexSpy.mock.calls.length).toBeLessThanOrEqual(4);
+    expect(state.blocks.length).toBeGreaterThanOrEqual(2);
+    const tableBlock = state.blocks[0]!;
+    expect(tableBlock.frozen).toBe(true);
+    expect(tableBlock.table?.closed).toBe(true);
+    expect(tableBlock.table?.rows).toHaveLength(240);
+    expect(tableBlock.table?.alignments).toEqual(['left', 'center', 'right']);
+    expect(state.blocks.at(-1)?.raw).toContain('Trailing summary paragraph.');
+
+    // Lossless full-table extraction preserves all 240 rows, inline text, and alignments.
+    const clean = extractCleanTableDataFromMarkdownTable(tableBlock.table!, runtime.lexInlineTokens);
+    expect(clean.headers).toEqual(['Column', 'Result', 'Status']);
+    expect(clean.alignments).toEqual(['left', 'center', 'right']);
+    expect(clean.rows).toHaveLength(240);
+    expect(clean.rows[0]).toEqual(['row-1', 'sample-1', '1']);
+    expect(clean.rows[239]).toEqual(['row-240', 'sample-240', '240']);
+    const mdOut = formatTableMarkdown(clean);
+    expect(mdOut).toContain('| row-1 | sample-1 | 1 |');
+    expect(mdOut).toContain('| row-240 | sample-240 | 240 |');
+    const csvOut = formatTableCsv(clean);
+    expect(csvOut.startsWith('\uFEFF')).toBe(true);
+    expect(csvOut).toContain('row-240,sample-240,240');
+  });
+
+  it('virtualizes large tables in DOM while copying all rows losslessly and avoiding ResizeObserver churn', async () => {
+    let roConstructions = 0;
+    class CountingRO {
+      constructor() { roConstructions += 1; }
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    }
+    vi.stubGlobal('ResizeObserver', CountingRO);
+
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    const originalClipboard = navigator.clipboard;
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    });
+
+    try {
+      const header = '| ID | Label | Value |\n| :--- | :--- | ---: |\n';
+      const makeRows = (count: number) =>
+        header + Array.from({ length: count }, (_, i) => `| ${i + 1} | **item-${i + 1}** \`code-${i + 1}\` | ${i * 10} |\n`).join('');
+
+      const { root, container } = makeRoot();
+      await act(async () => {
+        flushSync(() => {
+          root.render(
+            <MemoryRouter>
+              <I18nProvider>
+                <Markdown text={makeRows(80)} streaming />
+                <MarkdownFullscreenHost />
+              </I18nProvider>
+            </MemoryRouter>,
+          );
+        });
+      });
+
+      const wrapper = container.querySelector<HTMLElement>('[data-streamdown="table-wrapper"]')!;
+      expect(wrapper).not.toBeNull();
+      expect(wrapper.getAttribute('data-virtualized')).toBe('true');
+      expect(wrapper.getAttribute('data-table-total-rows')).toBe('80');
+      const initialRoCount = roConstructions;
+
+      // Stream 220 more rows across updates: ResizeObserver must NOT be recreated per delta.
+      for (const nextCount of [140, 220, 300]) {
+        await act(async () => {
+          flushSync(() => {
+            root.render(
+              <MemoryRouter>
+                <I18nProvider>
+                  <Markdown text={makeRows(nextCount)} streaming />
+                  <MarkdownFullscreenHost />
+                </I18nProvider>
+              </MemoryRouter>,
+            );
+          });
+        });
+      }
+      expect(roConstructions).toBe(initialRoCount);
+      expect(wrapper.getAttribute('data-table-total-rows')).toBe('300');
+      const mountedDataRows = container.querySelectorAll('tbody tr:not([data-table-spacer])');
+      expect(mountedDataRows.length).toBeGreaterThan(0);
+      expect(mountedDataRows.length).toBeLessThan(60);
+      // Rich inline formatting renders inside mounted virtual cells.
+      expect(container.querySelector('tbody strong')?.textContent).toContain('item-');
+      expect(container.querySelector('tbody code')?.textContent).toContain('code-');
+
+      // Clicking Copy exports all 300 rows (including row 300 outside the mounted window).
+      const copyBtn = container.querySelector<HTMLButtonElement>('[data-table-copy]')!;
+      await act(async () => { copyBtn.click(); });
+      expect(writeText).toHaveBeenCalledTimes(1);
+      const copiedMarkdown = writeText.mock.calls[0]![0] as string;
+      expect(copiedMarkdown).toContain('| 1 | item-1 code-1 | 0 |');
+      expect(copiedMarkdown).toContain('| 300 | item-300 code-300 | 2990 |');
+
+      // Fullscreen modal reports all 300 rows and keeps DOM virtualized too.
+      const expandBtn = container.querySelector<HTMLButtonElement>('[data-table-expand]')!;
+      await act(async () => { expandBtn.click(); });
+      const modal = document.body.querySelector('.kiki-md-table-modal')!;
+      expect(modal).not.toBeNull();
+      expect(modal.textContent).toContain('300 rows × 3 cols');
+      const modalMountedRows = modal.querySelectorAll('tbody tr:not([data-table-spacer])');
+      expect(modalMountedRows.length).toBeLessThan(60);
+    } finally {
+      vi.unstubAllGlobals();
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: originalClipboard,
+      });
+    }
+  });
+
+  it('keeps >128 KB legitimate GFM tables on the virtualized path while still flagging unclosed pipe storms as pathological', () => {
+    const validLargeTable = [
+      '| Row ID | Metric Label | Status Value | Notes |',
+      '| ---: | :--- | :---: | :--- |',
+      ...Array.from(
+        { length: 2_000 },
+        (_, i) => `| row-${String(i + 1).padStart(4, '0')} | **diagnostic-${i + 1}** | \`sample-${i % 97}\` | Pipe \\| escaped & CJK 指标校验 ${i + 1} |`,
+      ),
+    ].join('\n');
+    expect(validLargeTable.length).toBeGreaterThan(128 * 1024);
+    expect(isPathologicalMarkdown(validLargeTable)).toBe(false);
+
+    const unclosedPipeStorm = '| x | y \n'.repeat(25_000);
+    expect(isPathologicalMarkdown(unclosedPipeStorm)).toBe(true);
   });
 });

@@ -70,7 +70,12 @@ import {
   projectStreamingDocument,
   resolveBlockRefDefinitions,
   type StreamingDocumentState,
+  type StreamingTableState,
 } from './markdown/streamingDocument';
+import {
+  VIRTUALIZED_TABLE_ROW_THRESHOLD,
+  VirtualizedMarkdownTable,
+} from './markdown/VirtualizedMarkdownTable';
 import { RenderErrorBoundary } from './RenderErrorBoundary';
 import './markdown/markdown.css';
 import { isOnKikiComputer } from './imageActions';
@@ -674,7 +679,9 @@ const StreamingMarkdownBlock = memo(function StreamingMarkdownBlock({
   raw,
   startOffset,
   endOffset,
+  table,
   refDefinitions,
+  enableUserTokens,
   isMutableStreaming,
   isLiveTail,
   isOpenFence,
@@ -689,7 +696,9 @@ const StreamingMarkdownBlock = memo(function StreamingMarkdownBlock({
   readonly raw: string;
   readonly startOffset: number;
   readonly endOffset: number;
+  readonly table: StreamingTableState | undefined;
   readonly refDefinitions: string;
+  readonly enableUserTokens: boolean;
   readonly isMutableStreaming: boolean;
   readonly isLiveTail: boolean;
   readonly isOpenFence: boolean;
@@ -701,11 +710,11 @@ const StreamingMarkdownBlock = memo(function StreamingMarkdownBlock({
   readonly remarkPlugins: unknown[];
   readonly renderers: Components;
 }) {
-  const normalizedRaw = useMemo(() => normalizeMarkdownMath(raw), [raw]);
-  const content = refDefinitions === '' ? normalizedRaw : `${normalizedRaw}\n\n${refDefinitions}`;
-  const rehypePlugins = content.includes('<')
-    ? pluginLists.imageRehypePlugins
-    : pluginLists.imageRehypePluginsNoRaw;
+  const useVirtualizedTable = table !== undefined && table.rows.length >= VIRTUALIZED_TABLE_ROW_THRESHOLD;
+  const normalizedRaw = useMemo(
+    () => (useVirtualizedTable ? '' : normalizeMarkdownMath(raw)),
+    [raw, useVirtualizedTable],
+  );
   const blockPlugins = useMemo<StreamdownPluginConfig>(() => {
     const next: StreamdownPluginConfig = {};
     if (cjkPlugin !== undefined) next.cjk = cjkPlugin;
@@ -713,6 +722,56 @@ const StreamingMarkdownBlock = memo(function StreamingMarkdownBlock({
     if (mathPlugin !== undefined) next.math = mathPlugin;
     return next;
   }, [cjkPlugin, codePlugin, mathPlugin]);
+
+  const cellRemarkPlugins = useMemo(
+    () => (useVirtualizedTable
+      ? [
+          ...(runtime.cjk?.remarkPluginsBefore ?? []),
+          ...remarkPlugins,
+          ...(mathPlugin === undefined ? [] : [mathPlugin.remarkPlugin]),
+        ]
+      : remarkPlugins),
+    [useVirtualizedTable, runtime.cjk, remarkPlugins, mathPlugin],
+  );
+  const cellRehypePlugins = useMemo(
+    () => (useVirtualizedTable
+      ? [
+          ...(pluginLists.imageRehypePlugins as unknown[]),
+          ...(mathPlugin === undefined ? [] : [mathPlugin.rehypePlugin]),
+        ]
+      : pluginLists.imageRehypePluginsNoRaw),
+    [useVirtualizedTable, pluginLists.imageRehypePlugins, pluginLists.imageRehypePluginsNoRaw, mathPlugin],
+  );
+
+  if (useVirtualizedTable) {
+    return (
+      <MarkdownOffsetProvider
+        baseOffset={startOffset}
+        sourceSpan={endOffset - startOffset}
+        normalizedLength={endOffset - startOffset}
+      >
+        <StreamingTailContext.Provider value={isLiveTail}>
+          <div className={isMutableStreaming ? 'kiki-md-block kiki-md-block--mutable space-y-0' : 'kiki-md-block space-y-0'}>
+            <VirtualizedMarkdownTable
+              table={table}
+              isLiveTail={isLiveTail}
+              refDefinitions={refDefinitions}
+              enableUserTokens={enableUserTokens}
+              runtime={runtime}
+              remarkPlugins={cellRemarkPlugins}
+              rehypePlugins={cellRehypePlugins}
+              renderers={renderers}
+            />
+          </div>
+        </StreamingTailContext.Provider>
+      </MarkdownOffsetProvider>
+    );
+  }
+
+  const content = refDefinitions === '' ? normalizedRaw : `${normalizedRaw}\n\n${refDefinitions}`;
+  const rehypePlugins = content.includes('<')
+    ? pluginLists.imageRehypePlugins
+    : pluginLists.imageRehypePluginsNoRaw;
 
   const streamdownKey = `${mathPlugin === undefined ? '0' : 'm'}:${refDefinitions}`;
 
@@ -1214,7 +1273,9 @@ export const Markdown = memo(function Markdown({
               raw={block.raw}
               startOffset={block.startOffset}
               endOffset={block.endOffset}
+              table={block.table}
               refDefinitions={resolveBlockRefDefinitions(block, streamDoc.refDefMap)}
+              enableUserTokens={enableUserTokens}
               isMutableStreaming={isMutableStreaming}
               isLiveTail={isLiveTail}
               isOpenFence={isOpenFence}
@@ -1235,6 +1296,7 @@ export const Markdown = memo(function Markdown({
       <StaticDocument
         key={staticDocumentKey}
         initialRevealedChars={initialStaticRevealedChars}
+        enableUserTokens={enableUserTokens}
         mode="static"
         parseIncompleteMarkdown={false}
         parseMarkdownIntoBlocksFn={staticDocumentBlock}

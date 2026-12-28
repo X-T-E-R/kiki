@@ -17,7 +17,7 @@ import { resolveEffectiveModel } from '../settings/settings';
 import type { SessionEventFrame } from '../wire';
 import type { TranscriptEvent, TranscriptTurn } from '@kiki/transcript';
 
-import { assertSessionWritable, markInteractiveInputActive, RESYNC_PAUSED_ERROR, SessionController } from './sessionController';
+import { assertSessionWritable, markInteractiveInputActive, resetInteractiveInputActive, RESYNC_PAUSED_ERROR, SessionController } from './sessionController';
 import { effectiveSubagentStatus } from './grouping';
 import { mergeSessionQueueRows, resolveModelSwitchQueueIndex } from './modelSwitchQueue';
 import { turnContentOps } from './transcript/content';
@@ -2005,9 +2005,121 @@ describe('SessionController pipeline', () => {
         text,
       });
     } finally {
+      resetInteractiveInputActive();
       controller?.close();
       vi.unstubAllGlobals();
       vi.useRealTimers();
+    }
+  });
+
+  it('defers transcript.reset during active typing on browser scheduler and preserves causal reset->ops ordering', async () => {
+    vi.useFakeTimers();
+    const animationFrames = fakeAnimationFrames();
+    vi.stubGlobal('requestAnimationFrame', animationFrames.request);
+    vi.stubGlobal('cancelAnimationFrame', animationFrames.cancel);
+    vi.stubGlobal('document', {
+      visibilityState: 'visible',
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    });
+    let controller: SessionController | undefined;
+    try {
+      resetInteractiveInputActive();
+      const client = { snapshot: vi.fn(async () => snapshot()) };
+      controller = new SessionController({} as KikiClient, fakeView(client, {}), 'session_test');
+      await controller.open();
+      controller.handleTranscript(resetEvent('main', userTurnSnapshot({ assistantText: 'initial', streaming: true }), 1));
+      expect(controller.getState().blocks.find((b) => b.kind === 'assistant')).toMatchObject({ text: 'initial' });
+
+      const activeController = controller;
+      const notifications: string[] = [];
+      activeController.subscribe(() => {
+        const text = activeController.getState().blocks.find((b) => b.kind === 'assistant');
+        if (text?.kind === 'assistant') notifications.push(text.text);
+      });
+
+      // User starts typing/IME composition; a transcript.reset followed by ops arrives.
+      markInteractiveInputActive(180);
+      controller.handleTranscript(resetEvent('main', userTurnSnapshot({ assistantText: 'reset-body', streaming: true }), 2));
+      controller.handleTranscript(opsEvent('main', [{
+        op: 'frame.upsert',
+        turnId: 't-canonical-1',
+        stepId: 's-canonical-1',
+        frame: { kind: 'text', frameId: ASSISTANT_FRAME_ID, role: 'assistant', text: 'reset-body + delta' },
+      }], 3));
+
+      // Must NOT synchronously commit inside handleTranscript while typing is active.
+      expect(notifications).toHaveLength(0);
+      expect(controller.getState().blocks.find((b) => b.kind === 'assistant')).toMatchObject({ text: 'initial' });
+
+      // Once typing pause expires, reset applies first and ops apply cleanly on top in strict order.
+      vi.advanceTimersByTime(220);
+      while (animationFrames.pending() > 0) animationFrames.flushOne();
+      expect(controller.getState().blocks.find((b) => b.kind === 'assistant')).toMatchObject({
+        text: 'reset-body + delta',
+      });
+    } finally {
+      resetInteractiveInputActive();
+      controller?.close();
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
+
+  it('avoids redundant state/forest publishes when a warm roster hint returns unchanged rows', async () => {
+    const row = {
+      id: 'child-unchanged', agent_id: 'child-unchanged', session_id: 'session_test', kind: 'subagent' as const,
+      parent_agent_id: 'main', description: 'Worker', status: 'running' as const,
+      activity_status: 'running' as const, status_source: 'runtime' as const, live: true, model: 'example/worker',
+    };
+    const counts = { total: 2, subagents: 1, active: 1, idle: 0, unknown: 0, completed: 0, failed: 0, cancelled: 0 };
+    const reads = vi.fn()
+      .mockResolvedValueOnce(snapshot({ as_of_seq: 10, subagents: [row], agent_counts: counts }))
+      .mockResolvedValueOnce(snapshot({ as_of_seq: 11, subagents: [{ ...row }], agent_counts: { ...counts } }))
+      .mockResolvedValueOnce(snapshot({
+        as_of_seq: 12,
+        subagents: [{ ...row, status: 'completed' as const, activity_status: 'completed' as const }],
+        agent_counts: { ...counts, active: 0, completed: 1 },
+      }));
+    const { scheduler, flushAll } = manualScheduler();
+    const controller = new SessionController({} as KikiClient, fakeView({ snapshot: reads }, {}), 'session_test', { scheduler });
+    try {
+      await controller.open();
+      controller.handleTranscript(resetEvent('main', emptySnapshot(), 1));
+      controller.flushFrames();
+      flushAll();
+
+      const beforeState = controller.getState();
+      const beforeRoster = beforeState.snapshotSubagents;
+      const onPublish = vi.fn();
+      controller.subscribe(onPublish);
+
+      // Warm hint returns structurally identical row & counts -> refreshRoster itself
+      // must NOT trigger a redundant state/forest publish or allocate a new roster array.
+      controller.handleSignal({
+        type: 'sessionCursorAdvanced',
+        cursor: { seq: 11, epoch: 'epoch-1' },
+        rosterAgentId: 'child-unchanged',
+        generation: 0,
+      });
+      const publishesAfterCursorAdvance = onPublish.mock.calls.length;
+      await waitFor(() => reads.mock.calls.length === 2);
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(controller.getState().snapshotSubagents).toBe(beforeRoster);
+      expect(onPublish.mock.calls.length).toBe(publishesAfterCursorAdvance);
+
+      // Subsequent hint with an actual status transition DOES publish cleanly.
+      controller.handleSignal({
+        type: 'sessionCursorAdvanced',
+        cursor: { seq: 12, epoch: 'epoch-1' },
+        rosterAgentId: 'child-unchanged',
+        generation: 0,
+      });
+      await waitFor(() => controller.getForest()?.byId['child-unchanged']?.status === 'completed');
+      expect(onPublish.mock.calls.length).toBeGreaterThan(publishesAfterCursorAdvance);
+    } finally {
+      controller.close();
     }
   });
 

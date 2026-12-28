@@ -10,7 +10,7 @@
  * `act` tests observe zero behavioral change.
  */
 
-import type { TokensList } from 'marked';
+import type { Token, TokensList } from 'marked';
 import { useEffect, useSyncExternalStore } from 'react';
 
 type StreamdownModule = typeof import('streamdown');
@@ -26,6 +26,7 @@ export interface LoadedStreamdownRuntime {
   readonly tableDataToCSV: StreamdownModule['tableDataToCSV'];
   readonly tableDataToTSV: StreamdownModule['tableDataToTSV'];
   readonly lexMarkdownTokens: (markdown: string) => TokensList;
+  readonly lexInlineTokens: (markdown: string) => Token[];
   readonly cjk: CjkModule['cjk'];
 }
 
@@ -139,6 +140,7 @@ export function ensureStreamdownRuntime(): Promise<LoadedStreamdownRuntime | nul
         tableDataToCSV: sd.tableDataToCSV,
         tableDataToTSV: sd.tableDataToTSV,
         lexMarkdownTokens: (markdown: string) => markedMod.Lexer.lex(markdown, { gfm: true }),
+        lexInlineTokens: (markdown: string) => markedMod.Lexer.lexInline(markdown, { gfm: true }),
         cjk: normalizeCjkPlugin(cjkMod.cjk),
       };
       emit();

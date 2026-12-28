@@ -473,6 +473,43 @@
   border-radius: 4px;
 }
 
+.kiki-md .kiki-md-table-wrap[data-virtualized='true'] .kiki-md-table-scroll {
+  max-height: min(62vh, 540px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.kiki-md .kiki-md-table-wrap[data-virtualized='true'][data-view='table'] thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background-color: color-mix(in srgb, var(--color-ink) 4.5%, var(--color-paper));
+  border-bottom: 1.5px solid var(--kiki-md-rule-strong, color-mix(in srgb, var(--color-ink) 27%, transparent));
+}
+
+[data-theme='dark'] .kiki-md .kiki-md-table-wrap[data-virtualized='true'][data-view='table'] thead th {
+  background-color: color-mix(in srgb, var(--color-ink) 6%, var(--color-paper));
+}
+
+.kiki-md .kiki-md-table-wrap[data-virtualized='true'][data-sticky-col1='true'] thead th:first-child {
+  z-index: 3;
+}
+
+.kiki-md tr[data-table-spacer] td {
+  padding: 0 !important;
+  border: 0 !important;
+  background: transparent !important;
+  pointer-events: none;
+}
+
+:is(.kiki-md [data-view='cards'], .kiki-md[data-view='cards']) tbody tr[data-table-spacer] {
+  border: none !important;
+  padding: 0 !important;
+  background: transparent !important;
+  margin: 0 !important;
+  pointer-events: none;
+}
+
 .kiki-md .kiki-md-table-scroll:focus-visible {
   outline: 2px solid color-mix(in srgb, var(--color-selected-ink) 50%, transparent);
   outline-offset: 2px;

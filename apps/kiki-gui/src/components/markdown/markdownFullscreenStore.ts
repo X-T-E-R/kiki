@@ -1,5 +1,6 @@
 import { useSyncExternalStore, type ReactNode } from 'react';
 
+import type { CleanTableData } from './tableExport';
 import type { TableViewMode } from './tableViewContext';
 
 export type MarkdownFullscreenPayload =
@@ -10,6 +11,10 @@ export type MarkdownFullscreenPayload =
       readonly cols: number;
       readonly headers: readonly string[];
       readonly initialMode: TableViewMode;
+      /** Optional lossless data extractor for virtualized tables whose DOM holds only a window of rows. */
+      readonly getFullTableData?: () => CleanTableData;
+      /** Optional virtualized table-body renderer bound to the modal's scroll container. */
+      readonly renderTableContent?: (scrollContainer: HTMLDivElement | null, mode: TableViewMode) => ReactNode;
     }
   | {
       readonly kind: 'mermaid';
