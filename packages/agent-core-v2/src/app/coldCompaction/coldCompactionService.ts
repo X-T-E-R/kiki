@@ -106,7 +106,10 @@ export class ColdCompactionService extends Disposable implements IColdCompaction
     }
     if (this.sessions.registerMaintenanceBarrier !== undefined) {
       this._register(
-        this.sessions.registerMaintenanceBarrier((sessionId) => this.preemptAndWaitSessionRelease(sessionId)),
+        this.sessions.registerMaintenanceBarrier(
+          (sessionId) => this.preemptAndWaitSessionRelease(sessionId),
+          (sessionId) => this.activeSessionRuns.has(sessionId),
+        ),
       );
     }
     if (this.isFileBacked()) {

@@ -6,6 +6,7 @@ import { Error2, ErrorCodes } from '#/errors';
 import {
   isCompactDispatchResumeLabel,
   isValidDispatchResumeRef,
+  shouldExternalizeDispatchResumeRequest,
   type CompactDispatchResumeLabel,
 } from '#/session/sessionMetadata/dispatchResumeStore';
 import type { AgentMeta, ISessionMetadata } from '#/session/sessionMetadata/sessionMetadata';
@@ -15,7 +16,9 @@ import type { DispatchRunOptions } from './dispatch';
 export interface DispatchResumeRecord {
   readonly operationId: string;
   readonly fingerprint: string;
-  readonly request: AgentRunRequest;
+  readonly request?: AgentRunRequest;
+  readonly requestKind?: AgentRunRequest['kind'];
+  readonly promptId?: string;
   readonly switchInput: ModelSwitchInput | { readonly operationId: string; readonly mode: 'direct'; readonly model?: undefined; readonly thinking?: undefined };
   readonly toolOverride?: import('#/agent/profile/profile').ToolBindingOverride;
   readonly endpoint?: import('@kiki/protocol').BoundEndpoint;
@@ -29,13 +32,6 @@ export interface DispatchResumeRecord {
   readonly payloadRef?: string;
   readonly payloadSha256?: string;
   readonly payloadReclaimed?: true;
-}
-
-/** Result of hydrating a saved resume record together with its externalized request payload. */
-export interface HydratedDispatchResumeRecord {
-  readonly record: DispatchResumeRecord;
-  readonly hydrated: boolean;
-  readonly payloadMissing: boolean;
 }
 
 export function resumeFingerprint(request: AgentRunRequest, options: DispatchRunOptions): string {
@@ -64,15 +60,10 @@ function label(operationId: string): string {
   return `dispatchResume:${operationId}`;
 }
 
-function placeholderRequest(requestKind: AgentRunRequest['kind'], promptId?: string): AgentRunRequest {
-  if (requestKind === 'prompt') {
-    return promptId === undefined ? { kind: 'prompt', prompt: '' } : { kind: 'prompt', prompt: '', promptId };
-  }
-  return { kind: requestKind } as AgentRunRequest;
-}
-
 function serializeResumeRecord(record: DispatchResumeRecord): string {
-  if (record.payloadRef !== undefined || record.payloadReclaimed === true) {
+  if (record.payloadRef !== undefined || record.payloadReclaimed === true || record.request === undefined) {
+    const requestKind = record.request?.kind ?? record.requestKind ?? 'prompt';
+    const promptId = record.request?.kind === 'prompt' ? record.request.promptId : record.promptId;
     const compact: CompactDispatchResumeLabel = {
       v: 2,
       operationId: record.operationId,
@@ -80,8 +71,8 @@ function serializeResumeRecord(record: DispatchResumeRecord): string {
       payloadRef: record.payloadReclaimed === true ? undefined : record.payloadRef,
       payloadSha256: record.payloadSha256,
       payloadReclaimed: record.payloadReclaimed,
-      requestKind: record.request.kind,
-      promptId: record.request.kind === 'prompt' ? record.request.promptId : undefined,
+      requestKind,
+      promptId,
       switchInput: record.switchInput,
       toolOverride: record.toolOverride,
       endpoint: record.endpoint,
@@ -121,7 +112,9 @@ export function readResumeRecord(meta: AgentMeta | undefined, operationId: strin
     return {
       operationId: parsed.operationId,
       fingerprint: parsed.fingerprint,
-      request: placeholderRequest(parsed.requestKind, parsed.promptId),
+      request: undefined,
+      requestKind: parsed.requestKind,
+      promptId: parsed.promptId,
       switchInput,
       toolOverride: parsed.toolOverride as DispatchResumeRecord['toolOverride'],
       endpoint: parsed.endpoint as DispatchResumeRecord['endpoint'],
@@ -145,32 +138,6 @@ export function readResumeRecord(meta: AgentMeta | undefined, operationId: strin
   return record;
 }
 
-/** Reads a saved resume record and hydrates its externalized request document when present, degrading gracefully if missing. */
-export async function readHydratedResumeRecord(
-  metadata: ISessionMetadata,
-  agentId: string,
-  operationId: string,
-): Promise<HydratedDispatchResumeRecord | undefined> {
-  const saved = readResumeRecord((await metadata.read()).agents?.[agentId], operationId);
-  if (saved === undefined) return undefined;
-  if (saved.payloadRef === undefined) {
-    return { record: saved, hydrated: saved.payloadReclaimed !== true, payloadMissing: saved.payloadReclaimed === true };
-  }
-  if (metadata.readDispatchResumePayload === undefined) {
-    return { record: saved, hydrated: false, payloadMissing: true };
-  }
-  const request = await metadata.readDispatchResumePayload(
-    saved.payloadRef,
-    saved.operationId,
-    saved.fingerprint,
-    saved.payloadSha256,
-  );
-  if (request === undefined) {
-    return { record: saved, hydrated: false, payloadMissing: true };
-  }
-  return { record: { ...saved, request }, hydrated: true, payloadMissing: false };
-}
-
 export function assertResumeFingerprint(previous: string, fingerprint: string): void {
   if (previous !== fingerprint) {
     throw new Error2(ErrorCodes.REQUEST_INVALID, 'This resume operationId already belongs to a different request or binding. Use the original request to recover it.');
@@ -186,7 +153,9 @@ export async function writeResumeRecord(metadata: ISessionMetadata, agentId: str
   if (
     metadata.writeDispatchResumePayload !== undefined &&
     payloadReclaimed !== true &&
-    payloadRef === undefined
+    payloadRef === undefined &&
+    record.request !== undefined &&
+    shouldExternalizeDispatchResumeRequest(record.request)
   ) {
     if (existing?.payloadRef !== undefined && existing.payloadSha256 !== undefined) {
       payloadRef = existing.payloadRef;

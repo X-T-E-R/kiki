@@ -169,14 +169,8 @@ export class SessionMetadata extends Service implements ISessionMetadata {
     }
   }
 
-  private async cleanupOverlayFiles(previousIndex: AgentMetaOverlayIndex | undefined): Promise<void> {
-    if (previousIndex === undefined) return;
-    const rowKeys = Object.values(previousIndex.entries)
-      .filter((entry) => entry.deleted !== true)
-      .map((entry) => entry.docKey);
-    try {
-      await this.store.delete(this.scope, AGENT_META_OVERLAY_INDEX_KEY);
-    } catch {}
+  private async deleteOverlayRowKeys(rowKeys: readonly string[]): Promise<void> {
+    if (rowKeys.length === 0) return;
     for (let offset = 0; offset < rowKeys.length; offset += OVERLAY_WRITE_CONCURRENCY) {
       const slice = rowKeys.slice(offset, offset + OVERLAY_WRITE_CONCURRENCY);
       await Promise.all(slice.map((key) => this.store.delete(this.scope, key).catch(() => {})));
@@ -186,6 +180,7 @@ export class SessionMetadata extends Service implements ISessionMetadata {
   private async persist(): Promise<PersistedSessionMeta> {
     const sourceAgents = this.data.agents;
     const resumeProjected = await this.resumes.project(this.data);
+    this.outcomes.preserveRefs(sourceAgents, resumeProjected.meta.agents);
     const projected = await this.outcomes.project(resumeProjected.meta);
     const compactedRevision = this.overlayRevision > 0 ? this.overlayRevision : undefined;
     const encodedBase = encodeSessionMeta(projected.encoded);
@@ -198,7 +193,13 @@ export class SessionMetadata extends Service implements ISessionMetadata {
     const residentAgents = projected.resident.agents ?? resumeProjected.meta.agents;
     this.applyProjectedResidentAgents(sourceAgents, residentAgents);
     if (previousIndex !== undefined) {
-      void this.cleanupOverlayFiles(previousIndex);
+      await this.store.delete(this.scope, AGENT_META_OVERLAY_INDEX_KEY).catch(() => {});
+      const rowKeys = Object.values(previousIndex.entries)
+        .filter((entry) => entry.deleted !== true)
+        .map((entry) => entry.docKey);
+      if (rowKeys.length > 0) {
+        void this.deleteOverlayRowKeys(rowKeys);
+      }
     }
     if (resumeProjected.reclaimedRefs.length > 0) {
       void this.resumes.deletePayloads(resumeProjected.reclaimedRefs);
@@ -221,16 +222,18 @@ export class SessionMetadata extends Service implements ISessionMetadata {
     const deletedRowKeys: string[] = [];
     for (const id of mutatedIds) {
       const current = agents[id];
-      const docKey = agentMetaOverlayRowKey(id);
+      const prevEntry = prevEntries[id];
+      const docKey = agentMetaOverlayRowKey(id, nextRevision);
       if (current === undefined) {
         nextEntries[id] = { docKey, revision: nextRevision, deleted: true };
-        if (prevEntries[id] !== undefined && prevEntries[id].deleted !== true) {
-          deletedRowKeys.push(prevEntries[id].docKey);
+        if (prevEntry !== undefined && prevEntry.deleted !== true) {
+          deletedRowKeys.push(prevEntry.docKey);
         }
         continue;
       }
       const resumeProjected = await this.resumes.projectAgent(id, current);
       if (resumeProjected.reclaimedRefs.length > 0) reclaimedRefs.push(...resumeProjected.reclaimedRefs);
+      this.outcomes.preserveAgentRef(current, resumeProjected.agent);
       const outcomeProjected = await this.outcomes.projectAgent(id, resumeProjected.agent);
       residentAgents[id] = outcomeProjected.resident;
       rowsToWrite.push({
@@ -243,22 +246,36 @@ export class SessionMetadata extends Service implements ISessionMetadata {
         },
       });
       nextEntries[id] = { docKey, revision: nextRevision };
+      if (prevEntry !== undefined && prevEntry.deleted !== true && prevEntry.docKey !== docKey) {
+        deletedRowKeys.push(prevEntry.docKey);
+      }
     }
-    for (let offset = 0; offset < rowsToWrite.length; offset += OVERLAY_WRITE_CONCURRENCY) {
-      const slice = rowsToWrite.slice(offset, offset + OVERLAY_WRITE_CONCURRENCY);
-      await Promise.all(
-        slice.map(({ key, doc }) => this.store.set(this.scope, key, doc, { cooperative: true })),
-      );
+    const writtenKeys: string[] = [];
+    try {
+      for (let offset = 0; offset < rowsToWrite.length; offset += OVERLAY_WRITE_CONCURRENCY) {
+        const slice = rowsToWrite.slice(offset, offset + OVERLAY_WRITE_CONCURRENCY);
+        await Promise.all(
+          slice.map(async ({ key, doc }) => {
+            await this.store.set(this.scope, key, doc, { cooperative: true });
+            writtenKeys.push(key);
+          }),
+        );
+      }
+      const nextIndex: AgentMetaOverlayIndex = {
+        version: 1,
+        revision: nextRevision,
+        updatedAt: touched ? nextUpdatedAt : this.overlayIndex?.updatedAt,
+        entries: nextEntries,
+      };
+      await this.store.set(this.scope, AGENT_META_OVERLAY_INDEX_KEY, nextIndex, { cooperative: true });
+      this.overlayIndex = nextIndex;
+      this.overlayRevision = nextRevision;
+    } catch (error) {
+      if (writtenKeys.length > 0) {
+        void this.deleteOverlayRowKeys(writtenKeys);
+      }
+      throw error;
     }
-    const nextIndex: AgentMetaOverlayIndex = {
-      version: 1,
-      revision: nextRevision,
-      updatedAt: touched ? nextUpdatedAt : this.overlayIndex?.updatedAt,
-      entries: nextEntries,
-    };
-    await this.store.set(this.scope, AGENT_META_OVERLAY_INDEX_KEY, nextIndex, { cooperative: true });
-    this.overlayIndex = nextIndex;
-    this.overlayRevision = nextRevision;
     return { residentAgents, reclaimedRefs, deletedRowKeys };
   }
 
@@ -508,15 +525,6 @@ export class SessionMetadata extends Service implements ISessionMetadata {
     request: import('#/session/subagent/subagent').AgentRunRequest,
   ): Promise<{ readonly payloadRef: string; readonly payloadSha256: string }> {
     return this.resumes.writePayload(agentId, operationId, fingerprint, request);
-  }
-
-  readDispatchResumePayload(
-    payloadRef: string,
-    operationId: string,
-    fingerprint: string,
-    expectedSha256?: string,
-  ): Promise<import('#/session/subagent/subagent').AgentRunRequest | undefined> {
-    return this.resumes.readPayload(payloadRef, operationId, fingerprint, expectedSha256);
   }
 
   isPrivate(): boolean {
@@ -822,10 +830,16 @@ export class SessionMetadata extends Service implements ISessionMetadata {
           }
         }
         const previousAgentsCount = previous === undefined ? 0 : Object.keys(previous).length;
-        const existingOverlaySize = Object.keys(this.overlayIndex?.entries ?? {}).length;
+        const existingEntries = this.overlayIndex?.entries;
+        let nextDirtyCount = existingEntries === undefined ? 0 : Object.keys(existingEntries).length;
+        for (const id of mutatedIds) {
+          if (existingEntries === undefined || !Object.hasOwn(existingEntries, id)) {
+            nextDirtyCount += 1;
+          }
+        }
         const useOverlay =
           (previousAgentsCount >= AGENT_META_OVERLAY_THRESHOLD || this.overlayIndex !== undefined) &&
-          existingOverlaySize + mutatedIds.size <= AGENT_META_OVERLAY_COMPACT_LIMIT;
+          nextDirtyCount <= AGENT_META_OVERLAY_COMPACT_LIMIT;
         if (useOverlay) {
           this.data = { ...this.data, agents, updatedAt: nextUpdatedAt };
           let overlayResult: Awaited<ReturnType<SessionMetadata['persistAgentOverlay']>>;
@@ -1052,15 +1066,21 @@ export function normalizeSessionMeta(raw: SessionMeta, sessionId: string): Sessi
     titleSource: _legacyTitleSource,
     isCustomTitle: _legacyIsCustomTitle,
     customTitle: _legacyCustomTitle,
-    agentOverlayCompactedRevision: _overlayCompactedRevision,
+    agentOverlayCompactedRevision: rawCompactedRevision,
     ...clean
   } = legacy;
+  const compactedRevision =
+    typeof rawCompactedRevision === 'number' &&
+    Number.isSafeInteger(rawCompactedRevision) &&
+    rawCompactedRevision >= 0
+      ? rawCompactedRevision
+      : undefined;
   const cwd =
     clean.cwd ?? (typeof legacyWorkDir === 'string' && legacyWorkDir.length > 0
       ? legacyWorkDir
       : undefined);
   const { title, titleKind } = normalizedTitle;
-  return {
+  const normalized: BaseSessionMetaWithOverlay = {
     ...clean,
     id: clean.version === SESSION_META_VERSION ? clean.id : sessionId,
     version: SESSION_META_VERSION,
@@ -1078,7 +1098,9 @@ export function normalizeSessionMeta(raw: SessionMeta, sessionId: string): Sessi
     archived: clean.archived === true,
     usage: clean.private === true ? undefined : clean.usage,
     agents: clean.private === true ? withoutAgentStatistics(clean.agents) : clean.agents,
+    ...(compactedRevision === undefined ? {} : { agentOverlayCompactedRevision: compactedRevision }),
   };
+  return normalized;
 }
 
 type LegacySessionMeta = Omit<SessionMeta, 'createdAt' | 'updatedAt'> & {

@@ -68,7 +68,10 @@ export interface EphemeralSessionEntry {
 export interface ISessionManager {
   readonly _serviceBrand: undefined;
   readonly onWillAccessSession?: Event<string>;
-  registerMaintenanceBarrier?(barrier: (sessionId: string) => Promise<void> | void): IDisposable;
+  registerMaintenanceBarrier?(
+    barrier: (sessionId: string) => Promise<void> | void,
+    isActive?: (sessionId: string) => boolean,
+  ): IDisposable;
   readonly onWillCreateSession?: Event<SessionWillCreateEvent>;
   readonly onDidCreateSession?: Event<SessionCreatedEvent & IWaitUntil>;
   readonly onWillCloseSession?: Event<SessionWillCloseEvent & IWaitUntil>;

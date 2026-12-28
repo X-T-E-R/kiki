@@ -665,6 +665,7 @@ export class SessionIndexProjector {
           sourceMaxMtimeMs,
           fingerprint.directMtimeMs,
           fingerprint.nestedMtimeMs,
+          fingerprint.overlayMtimeMs ?? 0,
         );
         if (
           !previousSessionSet.has(sessionId) ||
@@ -1156,7 +1157,9 @@ export function fingerprintEquals(
   return left?.directMtimeMs === right.directMtimeMs &&
     left.directSize === right.directSize &&
     left.nestedMtimeMs === right.nestedMtimeMs &&
-    left.nestedSize === right.nestedSize;
+    left.nestedSize === right.nestedSize &&
+    (left.overlayMtimeMs ?? 0) === (right.overlayMtimeMs ?? 0) &&
+    (left.overlaySize ?? 0) === (right.overlaySize ?? 0);
 }
 
 function sameStrings(left: readonly string[], right: readonly string[]): boolean {

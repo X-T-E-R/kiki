@@ -4,10 +4,14 @@ import { resolveSubagentDisplayName, subagentParentAgentId, subagentUserLabel } 
 import { detachSlicedString } from '../lib/detachString';
 import { primeRosterFieldRevision } from '../transport/klient/boundedContent';
 import { contentRevisionOfArray } from '../transport/klient/contentRevision';
+import {
+  classifySessionAgentCountBucket,
+  type SessionAgentCountBucket,
+} from './sessionAgentCounts';
 
 export type RuntimeAgentActivity = AgentActivityState & { readonly model?: string };
 
-type RosterCountBucket = 'completed' | 'failed' | 'cancelled' | 'active' | 'idle' | 'unknown';
+type RosterCountBucket = SessionAgentCountBucket;
 
 interface RosterSortKey {
   readonly active: boolean;
@@ -390,22 +394,6 @@ export function sessionAgentRoster(
   return result;
 }
 
-function countBucketFor(meta: AgentMeta | undefined, row: SnapshotSubagent | undefined): RosterCountBucket | undefined {
-  if (row !== undefined) {
-    const status = row.activity_status ?? row.status;
-    if (status === 'completed' || status === 'failed' || status === 'cancelled') return status;
-    if (status === 'lost') return 'failed';
-    if (status === 'idle') return 'idle';
-    return status !== 'unknown' && row.live !== false && row.refreshing !== true ? 'active' : 'unknown';
-  }
-  if (meta === undefined) return undefined;
-  if (meta.status !== undefined) return meta.status;
-  if (meta.branchTurn?.outcome === 'failed' || meta.branchTurn?.outcome === 'cancelled') return meta.branchTurn.outcome;
-  if (meta.labels?.['branchSealed'] === 'true') return 'completed';
-  if (meta.labels?.['branch'] === 'true') return 'idle';
-  return 'unknown';
-}
-
 function shallowSubagentEqual(left: SnapshotSubagent | undefined, right: SnapshotSubagent | undefined): boolean {
   if (left === right) return true;
   if (left === undefined || right === undefined) return false;
@@ -494,6 +482,17 @@ export class SessionAgentRosterIndex {
 
   sync(input: RosterSyncInput): RosterSyncResult {
     const agents = input.meta.agents;
+    if (
+      this.initialized &&
+      this.lastAgentsRev !== undefined &&
+      input.metadataAgentsRev !== undefined &&
+      input.metadataAgentsRev < this.lastAgentsRev
+    ) {
+      return new SessionAgentRosterIndex(this.sessionId).sync({
+        ...input,
+        changedMetadataAgentIds: undefined,
+      });
+    }
     const nextTrackedMap = new Map<string, SnapshotSubagent>();
     for (const row of input.tracked) {
       const id = row.agent_id ?? row.id;
@@ -562,7 +561,7 @@ export class SessionAgentRosterIndex {
         : enrichSnapshotSubagent(projected, registration, input.toolCallCounts.get(id));
       projectedCount += 1;
 
-      this.updateBucket(id, countBucketFor(registration, nextRow));
+      this.updateBucket(id, classifySessionAgentCountBucket(registration, nextRow));
 
       const prevEntry = this.entries.get(id);
       if (nextRow === undefined) {
@@ -674,7 +673,7 @@ export class SessionAgentRosterIndex {
         ? undefined
         : enrichSnapshotSubagent(projected, registration, toolCallCounts.get(id));
       projectedCount += 1;
-      this.updateBucket(id, countBucketFor(registration, row));
+      this.updateBucket(id, classifySessionAgentCountBucket(registration, row));
       if (row !== undefined) {
         const entry: IndexedRosterEntry = { id, row, sortKey: buildSortKey(row, this.nextInsertionSeq++) };
         nextEntries.push(entry);

@@ -146,7 +146,10 @@ export class SessionManager implements ISessionManager {
   private readonly unloadRefusals = new Map<string, number>();
   private readonly willAccessEmitter = new Emitter<string>();
   readonly onWillAccessSession: Event<string> = this.willAccessEmitter.event;
-  private readonly maintenanceBarriers = new Set<(sessionId: string) => Promise<void> | void>();
+  private readonly maintenanceBarriers = new Set<{
+    readonly barrier: (sessionId: string) => Promise<void> | void;
+    readonly isActive?: (sessionId: string) => boolean;
+  }>();
   private readonly willCreateEmitter = new Emitter<SessionWillCreateEvent>();
   readonly onWillCreateSession: Event<SessionWillCreateEvent> = this.willCreateEmitter.event;
   private readonly didCreateEmitter = new Emitter<SessionCreatedEvent & IWaitUntil>();
@@ -200,18 +203,29 @@ export class SessionManager implements ISessionManager {
     if (recovery !== undefined) await recovery;
   }
 
-  registerMaintenanceBarrier(barrier: (sessionId: string) => Promise<void> | void): IDisposable {
-    this.maintenanceBarriers.add(barrier);
+  registerMaintenanceBarrier(
+    barrier: (sessionId: string) => Promise<void> | void,
+    isActive?: (sessionId: string) => boolean,
+  ): IDisposable {
+    const entry = { barrier, isActive };
+    this.maintenanceBarriers.add(entry);
     return toDisposable(() => {
-      this.maintenanceBarriers.delete(barrier);
+      this.maintenanceBarriers.delete(entry);
     });
+  }
+
+  private hasActiveMaintenanceBarrier(sessionId: string): boolean {
+    for (const entry of this.maintenanceBarriers) {
+      if (entry.isActive === undefined || entry.isActive(sessionId)) return true;
+    }
+    return false;
   }
 
   private async awaitSessionMaintenanceRelease(sessionId: string): Promise<void> {
     this.willAccessEmitter.fire(sessionId);
     if (this.maintenanceBarriers.size === 0) return;
     const barriers = [...this.maintenanceBarriers];
-    await Promise.all(barriers.map((barrier) => Promise.resolve(barrier(sessionId))));
+    await Promise.all(barriers.map(({ barrier }) => Promise.resolve(barrier(sessionId))));
   }
 
   async create(options: CreateManagedSessionOptions): Promise<ISessionScopeHandle> {
@@ -354,7 +368,7 @@ export class SessionManager implements ISessionManager {
   }
 
   tryAcquireLive(sessionId: string, reason: string, options?: AcquireLiveSessionOptions): SessionLease | undefined {
-    if (this.maintenanceBarriers.size > 0) return undefined;
+    if (this.hasActiveMaintenanceBarrier(sessionId)) return undefined;
     const existing = this.residency.get(sessionId);
     if (existing?.evictionCommitted || existing?.closing !== undefined || (existing?.closingPending ?? 0) > 0) {
       return undefined;

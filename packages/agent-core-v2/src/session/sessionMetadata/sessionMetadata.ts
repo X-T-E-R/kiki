@@ -329,13 +329,6 @@ export interface ISessionMetadata {
     fingerprint: string,
     request: import('#/session/subagent/subagent').AgentRunRequest,
   ): Promise<{ readonly payloadRef: string; readonly payloadSha256: string }>;
-  /** Reads and verifies an externalized dispatch-resume request document, returning `undefined` if missing or invalid. */
-  readDispatchResumePayload?(
-    payloadRef: string,
-    operationId: string,
-    fingerprint: string,
-    expectedSha256?: string,
-  ): Promise<import('#/session/subagent/subagent').AgentRunRequest | undefined>;
   getAgentExecutor(agentId: string): Promise<string | undefined>;
   usage(): SessionUsageSummary | undefined;
   recordUsage(model: string, usage: TokenUsage, usageKnown?: boolean): void;

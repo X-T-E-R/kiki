@@ -40,6 +40,11 @@ import {
 import { IAgentScopeContext } from '@kiki/agent-core-v2/agent/scopeContext/scopeContext';
 import { IAppendLogStore } from '@kiki/agent-core-v2/persistence/interface/appendLogStore';
 import {
+  AGENT_META_OVERLAY_INDEX_KEY,
+  mergeAgentMetaOverlay,
+} from '@kiki/agent-core-v2/session/sessionMetadata/agentMetaOverlay';
+import { readCachedColdSessionMeta } from '@kiki/agent-core-v2/session/sessionMetadata/coldSessionMetaRead';
+import {
   captureSessionViewTimingDiagnostics,
   recordSessionViewTimingDiagnostics,
   snapshotSessionViewTimingDiagnostics,
@@ -1724,23 +1729,6 @@ export class TranscriptService {
   private readonly wireRecordReader: NonNullable<TranscriptServiceDeps['wireRecordReader']>;
   private readonly coldSnapshotFlights = new Map<string, ColdSnapshotFlight>();
   private readonly coldWindowFlights = new Map<string, ColdWindowFlight>();
-  private readonly firstScreenTailFlights = new Map<string, {
-    readonly controller: AbortController;
-    readonly promise: Promise<{
-      start: number;
-      records: ColdWireRecord[];
-      complete: boolean;
-      skippedTurnIds: string[];
-      spanMarkers: ScannedSpanMarker[];
-      toolTurnIds: Array<readonly [string, string]>;
-      navigationProof?: import('../history/historyNavigationProof').HistoryNavigationProof;
-      witness?: WirePrefixWitness;
-      loopBytes: number;
-    }>;
-    waiters: number;
-    settled: boolean;
-    diagnostics?: SessionViewTimingDiagnostics;
-  }>();
   private readonly coldTodosFlights = new Map<string, ColdTodosFlight>();
   private readonly coldTodosCache = new Map<string, { fingerprint: string; todos: readonly TranscriptTodo[]; verified: boolean }>();
   private readonly coldPlanCache = new Map<string, {
@@ -2953,46 +2941,29 @@ export class TranscriptService {
     const result = new Map<string, number>();
     const entry = this.live.get(sessionId);
     const resolved = this.resolvedToolCallCounts.get(sessionId);
-    if (agentIds === undefined) {
-      if (entry === undefined) {
-        if (resolved !== undefined) {
-          for (const [agentId, count] of resolved) result.set(agentId, count);
-        }
-        return result;
+    let targetIds: Iterable<string>;
+    if (agentIds !== undefined) {
+      targetIds = new Set(agentIds);
+    } else if (entry === undefined) {
+      if (resolved !== undefined) {
+        for (const [agentId, count] of resolved) result.set(agentId, count);
       }
-      const candidates = new Set<string>();
-      for (const agentId of entry.agentHistory.keys()) candidates.add(agentId);
+      return result;
+    } else {
+      const candidates = new Set<string>(entry.agentHistory.keys());
       if (resolved !== undefined) {
         for (const agentId of resolved.keys()) candidates.add(agentId);
       }
-      for (const agentId of candidates) {
-        if (entry.unavailableAgents.has(agentId)) continue;
-        if (!this.isTranscriptLiveCoverageVerified(sessionId, agentId)) continue;
-        if (entry.agentHistory.get(agentId)?.status === 'complete') {
-          const state = entry.agentToolCallStates.get(agentId);
-          if (state?.known === true) {
-            result.set(agentId, state.toolCallCount);
-            continue;
-          }
-          const transcript = entry.store.getAgent(agentId);
-          if (transcript !== undefined) {
-            result.set(agentId, countToolCallFrames(transcript.getItems()));
-            continue;
-          }
-        }
-        const count = resolved?.get(agentId);
-        if (count !== undefined) result.set(agentId, count);
-      }
-      return result;
+      targetIds = candidates;
     }
     if (entry === undefined) {
-      for (const agentId of new Set(agentIds)) {
+      for (const agentId of targetIds) {
         const count = resolved?.get(agentId);
         if (count !== undefined) result.set(agentId, count);
       }
       return result;
     }
-    for (const agentId of new Set(agentIds)) {
+    for (const agentId of targetIds) {
       if (entry.unavailableAgents.has(agentId)) continue;
       if (!this.isTranscriptLiveCoverageVerified(sessionId, agentId)) continue;
       if (entry.agentHistory.get(agentId)?.status === 'complete') {
@@ -3390,18 +3361,38 @@ export class TranscriptService {
     signal?.throwIfAborted();
     if (location === undefined) return undefined;
     const path = join(location.sessionDir, STATE_FILE);
+    const overlayPath = join(location.sessionDir, AGENT_META_OVERLAY_INDEX_KEY);
+    const readRevision = async (): Promise<string> => {
+      const stateStatPromise = stat(path, { bigint: true });
+      const overlayStatPromise = stat(overlayPath, { bigint: true }).catch(() => undefined);
+      const [stateStat, overlayStat] = await Promise.all([
+        signal === undefined ? stateStatPromise : abortable(stateStatPromise, signal),
+        signal === undefined ? overlayStatPromise : abortable(overlayStatPromise, signal),
+      ]);
+      return `${stateFingerprint(stateStat)}\0${overlayStat === undefined ? 'none' : stateFingerprint(overlayStat)}`;
+    };
     let revision: string;
     let meta: SessionMeta;
     try {
-      const statPromise = stat(path, { bigint: true });
-      revision = stateFingerprint(signal === undefined ? await statPromise : await abortable(statPromise, signal));
+      revision = await readRevision();
       const cached = location.ephemeral ? undefined : this.coldRosterCache.get(sessionId);
       if (cached?.revision === revision) {
         this.coldRosterCache.delete(sessionId);
         this.coldRosterCache.set(sessionId, cached);
         return [...cached.roster];
       }
-      meta = JSON.parse(await readFile(path, { encoding: 'utf-8', signal })) as SessionMeta;
+      const storage = this.optionalCoreService<IFileSystemStorageService>(IFileSystemStorageService);
+      const docs = this.optionalCoreService<IAtomicDocumentStore>(IAtomicDocumentStore);
+      const fromStore = storage !== undefined && docs !== undefined
+        ? await readCachedColdSessionMeta(storage, docs, location.sessionScope)
+        : undefined;
+      if (fromStore !== undefined) {
+        meta = fromStore;
+      } else {
+        const base = JSON.parse(await readFile(path, { encoding: 'utf-8', signal })) as SessionMeta;
+        const merged = await this.mergeColdOverlayFromFs(location.sessionDir, location.sessionScope, base, signal);
+        meta = merged;
+      }
     } catch (error) {
       if (signal?.aborted === true || (error instanceof Error && (error.name === 'AbortError' || (error as { code?: unknown }).code === 'ABORT_ERR'))) throw error;
       return [];
@@ -3411,11 +3402,10 @@ export class TranscriptService {
       descriptorFromMeta(agentId, agentMeta),
     );
     if (!location.ephemeral) {
-      const afterStat = stat(path, { bigint: true });
-      const after = await (signal === undefined ? afterStat : abortable(afterStat, signal)).catch(() => undefined);
+      const after = await readRevision().catch(() => undefined);
       signal?.throwIfAborted();
       this.coldRosterCache.delete(sessionId);
-      if (after !== undefined && stateFingerprint(after) === revision) {
+      if (after !== undefined && after === revision) {
         this.coldRosterCache.set(sessionId, { revision, roster });
         while (this.coldRosterCache.size > COLD_ROSTER_CACHE_MAX_ENTRIES) {
           this.coldRosterCache.delete(this.coldRosterCache.keys().next().value!);
@@ -5086,70 +5076,7 @@ export class TranscriptService {
   }
 
   private async firstScreenRecords(agentId: string, wirePath: string, info: WireFileStat, signal: AbortSignal): Promise<{ start: number; records: ColdWireRecord[]; complete: boolean; skippedTurnIds: string[]; spanMarkers: ScannedSpanMarker[]; toolTurnIds: Array<readonly [string, string]>; navigationProof?: import('../history/historyNavigationProof').HistoryNavigationProof; witness?: WirePrefixWitness; loopBytes: number }> {
-    const tailKey = `${wirePath}\0${wireExactFingerprint(info)}`;
-    const awaitTailFlight = async (
-      flight: NonNullable<ReturnType<typeof this.firstScreenTailFlights.get>>,
-      callerSignal: AbortSignal,
-    ) => {
-      callerSignal.throwIfAborted();
-      flight.waiters += 1;
-      let released = false;
-      const release = (): void => {
-        if (released) return;
-        released = true;
-        flight.waiters -= 1;
-        if (flight.waiters <= 0 && !flight.settled) {
-          flight.controller.abort(callerSignal.reason ?? new DOMException('Aborted', 'AbortError'));
-        }
-      };
-      return new Promise<Awaited<typeof flight.promise>>((resolve, reject) => {
-        const onAbort = (): void => {
-          release();
-          reject(callerSignal.reason ?? new DOMException('Aborted', 'AbortError'));
-        };
-        callerSignal.addEventListener('abort', onAbort, { once: true });
-        flight.promise.then(
-          (result) => {
-            callerSignal.removeEventListener('abort', onAbort);
-            release();
-            if (callerSignal.aborted) reject(callerSignal.reason ?? new DOMException('Aborted', 'AbortError'));
-            else resolve(result);
-          },
-          (error: unknown) => {
-            callerSignal.removeEventListener('abort', onAbort);
-            release();
-            if (callerSignal.aborted) reject(callerSignal.reason ?? new DOMException('Aborted', 'AbortError'));
-            else reject(error);
-          },
-        );
-      });
-    };
-    const existing = this.firstScreenTailFlights.get(tailKey);
-    if (existing !== undefined && !existing.controller.signal.aborted) {
-      this.coldReadsShared += 1;
-      const waitStartedAt = performance.now();
-      const result = await awaitTailFlight(existing, signal);
-      this.recordWaiterDiagnostics(existing.diagnostics, performance.now() - waitStartedAt);
-      return result;
-    }
-    signal.throwIfAborted();
-    const controller = new AbortController();
-    let created!: NonNullable<ReturnType<typeof this.firstScreenTailFlights.get>>;
-    const promise = Promise.resolve()
-      .then(() =>
-        captureSessionViewTimingDiagnostics(
-          () => this.scheduleHistoryRead(controller.signal, (owned) => this.firstScreenRecordsInLane(agentId, wirePath, info, owned), true),
-          (diagnostics) => { created.diagnostics = diagnostics; },
-        ).then((captured) => captured.result),
-      )
-      .finally(() => {
-        created.settled = true;
-        if (this.firstScreenTailFlights.get(tailKey) === created) this.firstScreenTailFlights.delete(tailKey);
-      });
-    void promise.catch(() => undefined);
-    created = { controller, promise, waiters: 0, settled: false };
-    this.firstScreenTailFlights.set(tailKey, created);
-    return awaitTailFlight(created, signal);
+    return this.scheduleHistoryRead(signal, (owned) => this.firstScreenRecordsInLane(agentId, wirePath, info, owned), true);
   }
 
   private async firstScreenRecordsInLane(agentId: string, wirePath: string, info: WireFileStat, signal: AbortSignal): Promise<{ start: number; records: ColdWireRecord[]; complete: boolean; skippedTurnIds: string[]; spanMarkers: ScannedSpanMarker[]; toolTurnIds: Array<readonly [string, string]>; navigationProof?: import('../history/historyNavigationProof').HistoryNavigationProof; witness?: WirePrefixWitness; loopBytes: number }> {
@@ -6413,6 +6340,30 @@ export class TranscriptService {
     }
   }
 
+  private async mergeColdOverlayFromFs(
+    sessionDir: string,
+    sessionScope: string,
+    base: SessionMeta,
+    signal?: AbortSignal,
+  ): Promise<SessionMeta> {
+    const merged = await mergeAgentMetaOverlay(
+      {
+        get: async <T>(_scope: string, key: string): Promise<T | undefined> => {
+          try {
+            const raw = await readFile(join(sessionDir, key), { encoding: 'utf8', signal });
+            return JSON.parse(raw) as T;
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') return undefined;
+            throw error;
+          }
+        },
+      },
+      sessionScope,
+      base,
+    );
+    return merged.meta;
+  }
+
   private async readSessionMetaDocument(
     sessionDir: string,
     sessionScope: string,
@@ -6421,16 +6372,30 @@ export class TranscriptService {
   ): Promise<SessionMeta | undefined> {
     signal?.throwIfAborted();
     if (docs !== undefined) {
-      const direct = await docs.get<SessionMeta>(sessionScope, STATE_FILE).catch(() => undefined);
-      if (direct !== undefined) return direct;
+      const storage = this.optionalCoreService<IFileSystemStorageService>(IFileSystemStorageService);
+      if (storage !== undefined) {
+        const cached = await readCachedColdSessionMeta(storage, docs, sessionScope).catch(() => undefined);
+        if (cached !== undefined) return cached;
+      } else {
+        const direct = await docs.get<SessionMeta>(sessionScope, STATE_FILE).catch(() => undefined);
+        if (direct !== undefined) {
+          const merged = await mergeAgentMetaOverlay(docs, sessionScope, direct).catch(() => undefined);
+          if (merged !== undefined) return merged.meta;
+          return direct;
+        }
+      }
       return docs.get<SessionMeta>(`${sessionScope}/session-meta`, STATE_FILE).catch(() => undefined);
     }
-    for (const candidate of [join(sessionDir, STATE_FILE), join(sessionDir, 'session-meta', STATE_FILE)]) {
+    for (const [index, candidate] of [join(sessionDir, STATE_FILE), join(sessionDir, 'session-meta', STATE_FILE)].entries()) {
       const raw = await readFile(candidate, 'utf8').catch(() => undefined);
       signal?.throwIfAborted();
       if (raw === undefined) continue;
       try {
-        return JSON.parse(raw) as SessionMeta;
+        const parsed = JSON.parse(raw) as SessionMeta;
+        if (index === 0) {
+          return await this.mergeColdOverlayFromFs(sessionDir, sessionScope, parsed, signal).catch(() => parsed);
+        }
+        return parsed;
       } catch {
         continue;
       }
@@ -8321,10 +8286,6 @@ export class TranscriptService {
       if (!flight.settled) flight.controller.abort(new DOMException('Transcript service is disposing', 'AbortError'));
     }
     this.coldWindowFlights.clear();
-    for (const flight of this.firstScreenTailFlights.values()) {
-      if (!flight.settled) flight.controller.abort(new DOMException('Transcript service is disposing', 'AbortError'));
-    }
-    this.firstScreenTailFlights.clear();
     for (const flight of this.coldTodosFlights.values()) {
       if (!flight.settled) flight.controller.abort(new DOMException('Transcript service is disposing', 'AbortError'));
     }

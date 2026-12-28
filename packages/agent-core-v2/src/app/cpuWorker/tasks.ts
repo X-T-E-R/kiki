@@ -65,6 +65,41 @@ export type CpuOperation =
   | { readonly type: 'workspace.paths'; readonly root: string; readonly limit: number }
   | WorkspaceTrigramOperation;
 
+const BUILTIN_CPU_OPERATION_TYPE_MAP: Readonly<Record<CpuOperation['type'], true>> = {
+  'image.decode': true,
+  'image.compress': true,
+  'image.crop': true,
+  'image.normalizeAvatar': true,
+  'image.dimensions': true,
+  'image.toPng': true,
+  'wire.context': true,
+  'wire.parseJournalSlice': true,
+  'wire.parseJournalStream': true,
+  'wire.threadTurnRecord': true,
+  'wire.goalScan': true,
+  'checkpoint.read': true,
+  'checkpoint.slim': true,
+  'storage.checkSqliteSuccessor': true,
+  'file.lineRange': true,
+  'file.tailRange': true,
+  'workspace.pathFilter': true,
+  'workspace.pathFilterPacked': true,
+  'workspace.path': true,
+  'workspace.paths': true,
+  'workspace.trigram.begin': true,
+  'workspace.trigram.update': true,
+  'workspace.trigram.finish': true,
+  'workspace.trigram.query': true,
+  'workspace.trigram.maintain': true,
+};
+
+/** Normalizes any CPU worker operation type to a formal built-in operation name or `'unknown'`. */
+export function normalizeCpuOperationType(value: unknown): CpuOperation['type'] | 'unknown' {
+  return typeof value === 'string' && Object.hasOwn(BUILTIN_CPU_OPERATION_TYPE_MAP, value)
+    ? (value as CpuOperation['type'])
+    : 'unknown';
+}
+
 const lineReader = new LocalLineReader();
 
 async function readCheckpointStatesFromFile(
@@ -77,7 +112,7 @@ async function readCheckpointStatesFromFile(
 
 /** Lightweight, privacy-safe per-operation execution telemetry captured inside the CPU worker. */
 export interface CpuOperationMetrics {
-  readonly type: CpuOperation['type'];
+  readonly type: CpuOperation['type'] | 'unknown';
   readonly wallMs: number;
   readonly cpuUserUs: number;
   readonly cpuSystemUs: number;
@@ -86,6 +121,16 @@ export interface CpuOperationMetrics {
   readonly heapUsedAfterBytes: number;
   readonly heapDeltaBytes: number;
   readonly outcome: 'ok' | 'cancelled' | 'error';
+}
+
+function readWorkerThreadCpuUsage(previous?: NodeJS.CpuUsage): NodeJS.CpuUsage {
+  const proc = process as NodeJS.Process & {
+    readonly threadCpuUsage?: (previousValue?: NodeJS.CpuUsage) => NodeJS.CpuUsage;
+  };
+  if (typeof proc.threadCpuUsage === 'function') {
+    return proc.threadCpuUsage(previous);
+  }
+  return process.cpuUsage(previous);
 }
 
 function estimateOperationBytes(operation: CpuOperation): number {
@@ -103,11 +148,13 @@ function estimateOperationBytes(operation: CpuOperation): number {
           ? operation.data.byteLength
           : 0;
     case 'workspace.pathFilterPacked':
-      return operation.pathsText.length;
-    case 'workspace.pathFilter':
-      return operation.paths.length;
+      return Buffer.byteLength(operation.pathsText, 'utf8');
+    case 'workspace.pathFilter': {
+      let bytes = 0;
+      for (const path of operation.paths) bytes += Buffer.byteLength(path, 'utf8');
+      return bytes;
+    }
     case 'file.lineRange':
-      return operation.options.fileSize ?? 0;
     case 'file.tailRange':
       return operation.options.fileSize ?? 0;
     default:
@@ -196,7 +243,7 @@ export async function executeCpuOperation(
 ): Promise<unknown> {
   if (onMetrics === undefined) return runCpuOperation(operation, signal);
   const startedAt = performance.now();
-  const cpuBefore = process.cpuUsage();
+  const cpuBefore = readWorkerThreadCpuUsage();
   const heapUsedBeforeBytes = getHeapStatistics().used_heap_size;
   const inputBytes = estimateOperationBytes(operation);
   let outcome: CpuOperationMetrics['outcome'] = 'ok';
@@ -208,10 +255,10 @@ export async function executeCpuOperation(
     outcome = signal?.aborted ? 'cancelled' : 'error';
     throw error;
   } finally {
-    const cpuDiff = process.cpuUsage(cpuBefore);
+    const cpuDiff = readWorkerThreadCpuUsage(cpuBefore);
     const heapUsedAfterBytes = getHeapStatistics().used_heap_size;
     onMetrics({
-      type: operation.type,
+      type: normalizeCpuOperationType(operation.type),
       wallMs: Math.max(0, performance.now() - startedAt),
       cpuUserUs: cpuDiff.user,
       cpuSystemUs: cpuDiff.system,

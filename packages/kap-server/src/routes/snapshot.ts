@@ -274,40 +274,35 @@ type ColdBrowseRoster = {
 const coldBrowseRosters = new WeakMap<SessionMeta, ColdBrowseRoster>();
 
 interface CachedLiveRoster {
-  readonly metadata: ISessionMetadata;
+  readonly sessionId: string;
   readonly index: SessionAgentRosterIndex;
 }
 
-const liveRosterIndexes = new WeakMap<SessionEventBroadcaster, Map<string, CachedLiveRoster>>();
+const liveRosterIndexes = new WeakMap<ISessionMetadata, CachedLiveRoster>();
 
 function syncLiveSessionRoster(
   broadcaster: SessionEventBroadcaster,
   sessionId: string,
   metadata: ISessionMetadata,
   meta: SessionMeta,
+  capturedAgentsRev: number | undefined,
   tracked: readonly SnapshotSubagent[],
   runtime: ReadonlyMap<string, RuntimeAgentActivity>,
 ): RosterSyncResult {
-  let perSession = liveRosterIndexes.get(broadcaster);
-  if (perSession === undefined) {
-    perSession = new Map();
-    liveRosterIndexes.set(broadcaster, perSession);
-  }
-  let cached = perSession.get(sessionId);
-  if (cached === undefined || cached.metadata !== metadata) {
-    cached = { metadata, index: new SessionAgentRosterIndex(sessionId) };
-    perSession.set(sessionId, cached);
+  let cached = liveRosterIndexes.get(metadata);
+  if (cached === undefined || cached.sessionId !== sessionId) {
+    cached = { sessionId, index: new SessionAgentRosterIndex(sessionId) };
+    liveRosterIndexes.set(metadata, cached);
   }
   const prevRev = cached.index.currentAgentsRevision;
-  const nextRev = metadata.agentsRevision?.();
   const changedMetadataAgentIds =
-    prevRev !== undefined && nextRev !== undefined
-      ? metadata.getChangedAgentIdsSince?.(prevRev)
+    prevRev !== undefined && capturedAgentsRev !== undefined && capturedAgentsRev >= prevRev
+      ? (capturedAgentsRev === prevRev ? [] : metadata.getChangedAgentIdsSince?.(prevRev))
       : undefined;
   const toolCallCounts = broadcaster.getMaterializedTranscriptToolCallCounts(sessionId);
   return cached.index.sync({
     meta,
-    metadataAgentsRev: nextRev,
+    metadataAgentsRev: capturedAgentsRev,
     changedMetadataAgentIds,
     tracked,
     runtime,
@@ -396,11 +391,16 @@ export async function searchSessionSubagents(
     const state = await broadcaster.getSnapshotState(sessionId, {
       captureMessages: false,
       timing,
-      capture: async () => ({
-        meta: metadata.snapshot(),
-        runtime: new Map(liveHandle.accessor.get(IAgentLifecycleService).list().map((agent) =>
-          [agent.id, { ...agent.accessor.get(IAgentActivityView).state(), model: readBoundModel(agent) }] as const)),
-      }),
+      capture: async () => {
+        const meta = metadata.snapshot();
+        const agentsRev = metadata.agentsRevision?.();
+        return {
+          meta,
+          agentsRev,
+          runtime: new Map(liveHandle.accessor.get(IAgentLifecycleService).list().map((agent) =>
+            [agent.id, { ...agent.accessor.get(IAgentActivityView).state(), model: readBoundModel(agent) }] as const)),
+        };
+      },
     });
     timing.signal?.throwIfAborted();
     if (state.captured === undefined) throw new SnapshotNotFoundError(sessionId);
@@ -409,6 +409,7 @@ export async function searchSessionSubagents(
       sessionId,
       metadata,
       state.captured.meta,
+      state.captured.agentsRev,
       state.subagents,
       state.captured.runtime,
     );
@@ -639,6 +640,7 @@ async function prepareSnapshotFromLease(
       const ctx = handle.accessor.get(ISessionContext);
       const workspaceId = ctx.workspaceId;
       const meta = metadata.snapshot();
+      const agentsRev = metadata.agentsRevision?.();
       const facts = resolveSessionFacts(core, sessionId);
       const model = main === undefined ? undefined : readBoundModel(main);
       const runtime = new Map(handle.accessor.get(IAgentLifecycleService).list().map((agent) =>
@@ -652,6 +654,7 @@ async function prepareSnapshotFromLease(
       const projected = toWireSession({ ...meta, workspaceId }, workspace?.root ?? '', facts, undefined, ctx.ephemeral);
       return {
         meta,
+        agentsRev,
         runtime,
         session: {
           ...projected,
@@ -665,8 +668,8 @@ async function prepareSnapshotFromLease(
     },
   });
   if (snapState.captured === undefined) throw new SnapshotNotFoundError(sessionId);
-  const { meta, session, runtime } = snapState.captured;
-  const syncedRoster = syncLiveSessionRoster(broadcaster, sessionId, metadata, meta, snapState.subagents, runtime);
+  const { meta, agentsRev, session, runtime } = snapState.captured;
+  const syncedRoster = syncLiveSessionRoster(broadcaster, sessionId, metadata, meta, agentsRev, snapState.subagents, runtime);
   const subagents = syncedRoster.subagents;
   const status = snapState.status;
 
@@ -836,11 +839,16 @@ export async function readBrowseSnapshotContent(
       const state = await broadcaster.getSnapshotState(sessionId, {
         captureMessages: false,
         timing,
-        capture: async () => ({
-          meta: metadata.snapshot(),
-          runtime: new Map(liveHandle.accessor.get(IAgentLifecycleService).list().map((agent) =>
-            [agent.id, { ...agent.accessor.get(IAgentActivityView).state(), model: readBoundModel(agent) }] as const)),
-        }),
+        capture: async () => {
+          const meta = metadata.snapshot();
+          const agentsRev = metadata.agentsRevision?.();
+          return {
+            meta,
+            agentsRev,
+            runtime: new Map(liveHandle.accessor.get(IAgentLifecycleService).list().map((agent) =>
+              [agent.id, { ...agent.accessor.get(IAgentActivityView).state(), model: readBoundModel(agent) }] as const)),
+          };
+        },
       });
       timing.signal?.throwIfAborted();
       if (state.captured === undefined) return undefined;
@@ -849,6 +857,7 @@ export async function readBrowseSnapshotContent(
         sessionId,
         metadata,
         state.captured.meta,
+        state.captured.agentsRev,
         state.subagents,
         state.captured.runtime,
       ).subagents;
@@ -891,9 +900,10 @@ export async function readBrowseSnapshotContent(
         timing,
         capture: field !== 'session' && field !== 'subagents' ? undefined : async () => {
           const meta = metadata.snapshot();
+          const agentsRev = metadata.agentsRevision?.();
           const runtime = new Map(handle.accessor.get(IAgentLifecycleService).list().map((agent) =>
             [agent.id, { ...agent.accessor.get(IAgentActivityView).state(), model: readBoundModel(agent) }] as const));
-          if (field === 'subagents') return { meta, runtime, session: undefined };
+          if (field === 'subagents') return { meta, agentsRev, runtime, session: undefined };
           const ctx = handle.accessor.get(ISessionContext);
           const workspaceId = ctx.workspaceId;
           const facts = resolveSessionFacts(core, sessionId);
@@ -906,7 +916,7 @@ export async function readBrowseSnapshotContent(
           ]);
           timing.signal?.throwIfAborted();
           const projected = toWireSession({ ...meta, workspaceId }, workspace?.root ?? '', facts, undefined, ctx.ephemeral);
-          return { meta, runtime, session: { ...projected, message_count: count,
+          return { meta, agentsRev, runtime, session: { ...projected, message_count: count,
             agent_config: { ...projected.agent_config, model: model ?? projected.agent_config?.model, ...controls } } };
         },
       });
@@ -930,6 +940,7 @@ export async function readBrowseSnapshotContent(
             sessionId,
             metadata,
             state.captured.meta,
+            state.captured.agentsRev,
             state.subagents,
             state.captured.runtime,
           ).subagents,

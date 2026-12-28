@@ -9,6 +9,14 @@ const DISPATCH_RESUME_DOC_PREFIX = 'dispatch-resumes/';
 const DISPATCH_RESUME_REF_RE = /^dispatch-resumes\/[a-f0-9]{32}\.json$/;
 const MIGRATION_CONCURRENCY = 16;
 
+/** Requests smaller than this UTF-8 JSON size stay inline inside the metadata label instead of writing a sidecar document. */
+export const DISPATCH_RESUME_INLINE_MAX_BYTES = 4096;
+
+/** Returns true when a dispatch resume request is large enough to be stored in an external atomic document. */
+export function shouldExternalizeDispatchResumeRequest(request: AgentRunRequest): boolean {
+  return Buffer.byteLength(JSON.stringify(request), 'utf8') >= DISPATCH_RESUME_INLINE_MAX_BYTES;
+}
+
 /** External atomic document storing the large `request` payload for one dispatch resume operation. */
 export interface DispatchResumePayloadDocument {
   readonly version: 1;
@@ -229,7 +237,8 @@ export class DispatchResumeDocuments {
   ): Promise<{ readonly payloadRef: string; readonly payloadSha256: string }> {
     const payloadRef = dispatchResumePayloadRef(agentId, operationId);
     const payloadSha256 = dispatchResumeRequestDigest(request);
-    if (this.writtenDigests.get(payloadRef) === payloadSha256) {
+    const cacheToken = `${fingerprint}\0${payloadSha256}`;
+    if (this.writtenDigests.get(payloadRef) === cacheToken) {
       return { payloadRef, payloadSha256 };
     }
     const document: DispatchResumePayloadDocument = {
@@ -240,7 +249,7 @@ export class DispatchResumeDocuments {
       request,
     };
     await this.store.set(this.scope, payloadRef, document, { cooperative: true });
-    this.writtenDigests.set(payloadRef, payloadSha256);
+    this.writtenDigests.set(payloadRef, cacheToken);
     return { payloadRef, payloadSha256 };
   }
 
@@ -333,6 +342,9 @@ export class DispatchResumeDocuments {
         continue;
       }
       const typedRequest = request as AgentRunRequest;
+      if (!shouldExternalizeDispatchResumeRequest(typedRequest)) {
+        continue;
+      }
       const terminal = isProvenTerminal(record);
       if (terminal) {
         const digest = dispatchResumeRequestDigest(typedRequest);
@@ -393,4 +405,59 @@ export class DispatchResumeDocuments {
     }
     return { meta: { ...meta, agents: nextAgents }, changed: true, reclaimedRefs };
   }
+}
+
+/** Inlines still-active external dispatch-resume sidecar payloads back into a self-contained session state document for portable export. */
+export async function inlineExternalDispatchResumes<
+  T extends { readonly agents?: Record<string, AgentMeta> },
+>(
+  meta: T,
+  readDoc: (docKey: string) => Promise<unknown>,
+): Promise<T> {
+  const sourceAgents = meta.agents;
+  if (sourceAgents === undefined) return meta;
+  let nextAgents: Record<string, AgentMeta> | undefined;
+  for (const [agentId, agent] of Object.entries(sourceAgents)) {
+    const labels = agent.labels;
+    if (labels === undefined) continue;
+    let nextLabels: Record<string, string> | undefined;
+    for (const [key, raw] of Object.entries(labels)) {
+      if (!key.startsWith(DISPATCH_RESUME_LABEL_PREFIX)) continue;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(raw);
+      } catch {
+        continue;
+      }
+      if (!isCompactDispatchResumeLabel(parsed) || parsed.payloadReclaimed === true || parsed.payloadRef === undefined) {
+        continue;
+      }
+      const doc = await readDoc(parsed.payloadRef);
+      if (!isValidPayloadDocument(doc, parsed.operationId, parsed.fingerprint, parsed.payloadSha256)) {
+        continue;
+      }
+      const inlined = {
+        operationId: parsed.operationId,
+        fingerprint: parsed.fingerprint,
+        request: doc.request,
+        switchInput: parsed.switchInput,
+        toolOverride: parsed.toolOverride,
+        endpoint: parsed.endpoint,
+        state: parsed.state,
+        externalStart: parsed.externalStart,
+        turnId: parsed.turnId,
+        taskId: parsed.taskId,
+        createdAt: parsed.createdAt,
+        retentionVersion: parsed.retentionVersion,
+        outcome: parsed.outcome,
+      };
+      nextLabels ??= { ...labels };
+      nextLabels[key] = JSON.stringify(inlined);
+    }
+    if (nextLabels !== undefined) {
+      nextAgents ??= { ...sourceAgents };
+      nextAgents[agentId] = { ...agent, labels: nextLabels };
+    }
+  }
+  return nextAgents === undefined ? meta : { ...meta, agents: nextAgents };
 }

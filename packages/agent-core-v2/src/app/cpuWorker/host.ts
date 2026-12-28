@@ -2,7 +2,7 @@ import { channel } from 'node:diagnostics_channel';
 import { availableParallelism } from 'node:os';
 import { Worker, type Transferable } from 'node:worker_threads';
 import type { CpuRequest, CpuResponse } from './protocol';
-import type { CpuOperationMetrics } from './tasks';
+import { normalizeCpuOperationType, type CpuOperationMetrics } from './tasks';
 import { fromErrorPayload } from '#/_base/errors/serialize';
 import { isSharedPointerCage, RESOURCE_DEFAULTS, SHARED_POINTER_CAGE_WORKER_IDLE_MS, workerResourceLimits } from '#/_base/node/resourceDefaults';
 import { reportUnexpectedWorkerFailure, workerErrorFields } from '#/_base/node/workerDiagnostics';
@@ -43,8 +43,7 @@ interface MutableCpuOperationStats {
 
 function operationTypeOf(operation: unknown): string {
   if (operation !== null && typeof operation === 'object' && 'type' in operation) {
-    const type = (operation as { readonly type?: unknown }).type;
-    if (typeof type === 'string' && type.length > 0) return type;
+    return normalizeCpuOperationType((operation as { readonly type?: unknown }).type);
   }
   return 'unknown';
 }
@@ -216,7 +215,7 @@ export class CpuWorkerPool {
     metrics?: CpuOperationMetrics,
     heapTotalBytes?: number,
   ): void {
-    const type = metrics?.type ?? pending.operationType;
+    const type = normalizeCpuOperationType(metrics?.type ?? pending.operationType);
     const now = performance.now();
     const queueWaitMs = pending.dispatchedAt === undefined
       ? Math.max(0, now - pending.enqueuedAt)

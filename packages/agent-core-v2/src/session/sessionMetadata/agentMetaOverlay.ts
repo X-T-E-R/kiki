@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 
+import { Error2, ErrorCodes } from '#/errors';
 import type { IAtomicDocumentStore } from '#/persistence/interface/atomicDocumentStore';
 import type { IFileSystemStorageService } from '#/persistence/interface/storage';
 import type { AgentMeta, SessionMeta } from './sessionMetadata';
@@ -8,11 +9,14 @@ import type { AgentMeta, SessionMeta } from './sessionMetadata';
 export const AGENT_META_OVERLAY_INDEX_KEY = 'agent-meta/index.json';
 
 const AGENT_META_ROW_PREFIX = 'agent-meta/rows/';
-const AGENT_META_ROW_RE = /^agent-meta\/rows\/[a-f0-9]{32}\.json$/;
+const AGENT_META_ROW_RE = /^agent-meta\/rows\/[a-f0-9]{32}(?:-r\d+)?\.json$/;
 const OVERLAY_READ_CONCURRENCY = 16;
 
 /** Minimum total agent count before single-agent mutations write to the O(1) overlay instead of rewriting `state.json`. */
 export const AGENT_META_OVERLAY_THRESHOLD = 32;
+
+/** Minimum `state.json` size in bytes before cold stat probes check for a sibling `agent-meta/index.json` overlay. */
+export const AGENT_META_OVERLAY_MIN_BASE_BYTES = 1024;
 
 /** Maximum dirty overlay rows before compacting back into `state.json` on the next full write. */
 export const AGENT_META_OVERLAY_COMPACT_LIMIT = 256;
@@ -45,10 +49,10 @@ export type BaseSessionMetaWithOverlay = SessionMeta & {
   readonly agentOverlayCompactedRevision?: number;
 };
 
-/** Deterministic, cross-platform-safe document key for one agent's overlay row. */
-export function agentMetaOverlayRowKey(agentId: string): string {
+/** Deterministic, immutable revision-versioned document key for one agent's overlay row. */
+export function agentMetaOverlayRowKey(agentId: string, revision: number): string {
   const hash = createHash('sha256').update(agentId).digest('hex').slice(0, 32);
-  return `${AGENT_META_ROW_PREFIX}${hash}.json`;
+  return `${AGENT_META_ROW_PREFIX}${hash}-r${revision}.json`;
 }
 
 /** Validates an overlay row document key. */
@@ -78,16 +82,17 @@ function isValidRowDocument(
   const candidate = value as Record<string, unknown>;
   if (candidate['version'] !== 1) return false;
   if (candidate['agentId'] !== expectedAgentId) return false;
-  if (typeof candidate['revision'] !== 'number' || candidate['revision'] < expectedRevision) return false;
+  if (candidate['revision'] !== expectedRevision) return false;
   const meta = candidate['meta'];
   return meta !== null && typeof meta === 'object' && !Array.isArray(meta);
 }
 
 /** Result of merging `agent-meta/index.json` and active overlay rows onto a base `SessionMeta`. */
-export interface MergedAgentMetaOverlay {
-  readonly meta: SessionMeta;
+export interface MergedAgentMetaOverlay<T = SessionMeta> {
+  readonly meta: T;
   readonly index: AgentMetaOverlayIndex | undefined;
   readonly revision: number;
+  readonly overlayRowBytes: number;
 }
 
 /** Returns true when a session's `state.json` is large enough or previously compacted to carry an active overlay. */
@@ -106,16 +111,16 @@ export function canHaveAgentMetaOverlay(base: {
 }
 
 /** Reads `agent-meta/index.json` and merges every entry newer than `base.agentOverlayCompactedRevision` onto `base`. */
-export async function mergeAgentMetaOverlay(
+export async function mergeAgentMetaOverlay<T extends { readonly agents?: Record<string, AgentMeta>; readonly updatedAt?: number }>(
   store: Pick<IAtomicDocumentStore, 'get'>,
   scope: string,
-  base: SessionMeta,
+  base: T,
   storage?: Pick<IFileSystemStorageService, 'stat' | 'size'>,
-): Promise<MergedAgentMetaOverlay> {
-  if (!canHaveAgentMetaOverlay(base)) {
-    return { meta: base, index: undefined, revision: 0 };
+): Promise<MergedAgentMetaOverlay<T>> {
+  if (!canHaveAgentMetaOverlay(base as { readonly agents?: Record<string, unknown>; readonly agentOverlayCompactedRevision?: unknown })) {
+    return { meta: base, index: undefined, revision: 0, overlayRowBytes: 0 };
   }
-  const baseWithOverlay = base as BaseSessionMetaWithOverlay;
+  const baseWithOverlay = base as T & { readonly agentOverlayCompactedRevision?: number };
   const compactedRevision =
     typeof baseWithOverlay.agentOverlayCompactedRevision === 'number' &&
     Number.isSafeInteger(baseWithOverlay.agentOverlayCompactedRevision) &&
@@ -127,12 +132,18 @@ export async function mergeAgentMetaOverlay(
       ? (await storage.stat(scope, AGENT_META_OVERLAY_INDEX_KEY)) !== undefined
       : (await storage.size(scope, AGENT_META_OVERLAY_INDEX_KEY)) !== undefined;
     if (!exists) {
-      return { meta: base, index: undefined, revision: compactedRevision };
+      return { meta: base, index: undefined, revision: compactedRevision, overlayRowBytes: 0 };
     }
   }
   const rawIndex = await store.get<AgentMetaOverlayIndex>(scope, AGENT_META_OVERLAY_INDEX_KEY);
-  if (!isValidAgentMetaOverlayIndex(rawIndex) || rawIndex.revision <= compactedRevision) {
-    return { meta: base, index: undefined, revision: compactedRevision };
+  if (rawIndex === undefined) {
+    return { meta: base, index: undefined, revision: compactedRevision, overlayRowBytes: 0 };
+  }
+  if (!isValidAgentMetaOverlayIndex(rawIndex)) {
+    throw new Error2(ErrorCodes.STORAGE_DECODE_FAILED, `Invalid agent metadata overlay index in "${scope}".`);
+  }
+  if (rawIndex.revision <= compactedRevision) {
+    return { meta: base, index: undefined, revision: compactedRevision, overlayRowBytes: 0 };
   }
   const activeEntries = Object.entries(rawIndex.entries).filter(
     ([, entry]) =>
@@ -146,10 +157,12 @@ export async function mergeAgentMetaOverlay(
       meta: base,
       index: rawIndex,
       revision: Math.max(compactedRevision, rawIndex.revision),
+      overlayRowBytes: 0,
     };
   }
   const mergedAgents: Record<string, AgentMeta> = { ...base.agents };
   let changed = false;
+  let overlayRowBytes = 0;
   const toRead: Array<readonly [string, AgentMetaOverlayEntry]> = [];
   for (const [agentId, entry] of activeEntries) {
     if (entry.deleted === true) {
@@ -159,9 +172,13 @@ export async function mergeAgentMetaOverlay(
       }
       continue;
     }
-    if (isValidAgentMetaOverlayRowKey(entry.docKey)) {
-      toRead.push([agentId, entry]);
+    if (!isValidAgentMetaOverlayRowKey(entry.docKey)) {
+      throw new Error2(
+        ErrorCodes.STORAGE_DECODE_FAILED,
+        `Invalid agent metadata overlay row key for "${agentId}" in "${scope}".`,
+      );
     }
+    toRead.push([agentId, entry]);
   }
   for (let offset = 0; offset < toRead.length; offset += OVERLAY_READ_CONCURRENCY) {
     const slice = toRead.slice(offset, offset + OVERLAY_READ_CONCURRENCY);
@@ -173,14 +190,20 @@ export async function mergeAgentMetaOverlay(
       })),
     );
     for (const { agentId, entry, row } of loaded) {
-      if (isValidRowDocument(row, agentId, entry.revision)) {
-        mergedAgents[agentId] = row.meta;
-        changed = true;
+      if (!isValidRowDocument(row, agentId, entry.revision)) {
+        throw new Error2(
+          ErrorCodes.STORAGE_DECODE_FAILED,
+          `Missing or inconsistent agent metadata overlay row "${entry.docKey}" for "${agentId}" in "${scope}".`,
+        );
       }
+      overlayRowBytes += Buffer.byteLength(JSON.stringify(row), 'utf8');
+      mergedAgents[agentId] = row.meta;
+      changed = true;
     }
   }
+  const baseUpdatedAt = typeof base.updatedAt === 'number' ? base.updatedAt : 0;
   const nextUpdatedAt =
-    typeof rawIndex.updatedAt === 'number' && Number.isFinite(rawIndex.updatedAt) && rawIndex.updatedAt > base.updatedAt
+    typeof rawIndex.updatedAt === 'number' && Number.isFinite(rawIndex.updatedAt) && rawIndex.updatedAt > baseUpdatedAt
       ? rawIndex.updatedAt
       : base.updatedAt;
   if (!changed && nextUpdatedAt === base.updatedAt) {
@@ -188,24 +211,15 @@ export async function mergeAgentMetaOverlay(
       meta: base,
       index: rawIndex,
       revision: Math.max(compactedRevision, rawIndex.revision),
+      overlayRowBytes,
     };
   }
   return {
     meta: { ...base, agents: mergedAgents, updatedAt: nextUpdatedAt },
     index: rawIndex,
     revision: Math.max(compactedRevision, rawIndex.revision),
+    overlayRowBytes,
   };
-}
-
-/** Reads `state.json` and merges any active per-agent overlay entries on top. */
-export async function readSessionMetaWithOverlay(
-  store: Pick<IAtomicDocumentStore, 'get'>,
-  scope: string,
-  metaKey = 'state.json',
-): Promise<SessionMeta | undefined> {
-  const base = await store.get<SessionMeta>(scope, metaKey);
-  if (base === undefined) return undefined;
-  return (await mergeAgentMetaOverlay(store, scope, base)).meta;
 }
 
 /** Lists effective agent IDs from `state.json` merged with `agent-meta/index.json` without reading row bodies. */
@@ -220,8 +234,12 @@ export async function mergeOverlayAgentIds(
     typeof base.agentOverlayCompactedRevision === 'number' && Number.isSafeInteger(base.agentOverlayCompactedRevision)
       ? base.agentOverlayCompactedRevision
       : 0;
-  const rawIndex = await store.get<AgentMetaOverlayIndex>(scope, AGENT_META_OVERLAY_INDEX_KEY).catch(() => undefined);
-  if (!isValidAgentMetaOverlayIndex(rawIndex) || rawIndex.revision <= compactedRevision) {
+  const rawIndex = await store.get<AgentMetaOverlayIndex>(scope, AGENT_META_OVERLAY_INDEX_KEY);
+  if (rawIndex === undefined) return ids;
+  if (!isValidAgentMetaOverlayIndex(rawIndex)) {
+    throw new Error2(ErrorCodes.STORAGE_DECODE_FAILED, `Invalid agent metadata overlay index in "${scope}".`);
+  }
+  if (rawIndex.revision <= compactedRevision) {
     return ids;
   }
   for (const [agentId, entry] of Object.entries(rawIndex.entries)) {

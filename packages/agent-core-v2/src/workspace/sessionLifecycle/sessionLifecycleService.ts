@@ -1358,7 +1358,10 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
           item.deliveryReason === 'external_retry' || item.deliveryReason === 'interrupted_turn')) return false;
         if (record.turnId === undefined) return agentQuiescent();
         if (openTurns.has(record.turnId)) return false;
-        const promptId = record.request.kind === 'prompt' ? record.request.promptId ?? `resume-prompt:${record.operationId}` : undefined;
+        const requestKind = record.request?.kind ?? record.requestKind;
+        const promptId = requestKind === 'prompt'
+          ? (record.request?.kind === 'prompt' ? record.request.promptId : record.promptId) ?? `resume-prompt:${record.operationId}`
+          : undefined;
         if (promptId !== undefined && queuedPromptIds.has(promptId)) return false;
         if (record.taskId !== undefined) {
           const task = tasks.getTask(record.taskId) ?? parentTasks.map((owner) => owner.getTask(record.taskId!)).find((info) => info !== undefined);

@@ -3,7 +3,9 @@ import { createReadStream } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
 import { dirname, join } from 'node:path';
 import { lstat, mkdir, readdir, readFile, rename, rm } from 'node:fs/promises';
-import { ConfigTarget, isSkillSyncExcluded, openPinnedLogicalRead, planSkillSync, readPinnedRange, type IBootstrapService, type IConfigRegistry, type IConfigService, type IFileSystemStorageService, type IMemoryScopes, type IMemoryStore, type ISessionIndex, type ISessionManager } from '@kiki/agent-core-v2';
+import { ConfigTarget, isSkillSyncExcluded, openPinnedLogicalRead, planSkillSync, readPinnedRange, type AgentMeta, type IBootstrapService, type IConfigRegistry, type IConfigService, type IFileSystemStorageService, type IMemoryScopes, type IMemoryStore, type ISessionIndex, type ISessionManager } from '@kiki/agent-core-v2';
+import { mergeAgentMetaOverlay } from '@kiki/agent-core-v2/session/sessionMetadata/agentMetaOverlay';
+import { inlineExternalDispatchResumes } from '@kiki/agent-core-v2/session/sessionMetadata/dispatchResumeStore';
 import { SESSION_LOCK_SCOPE, sessionLockKey } from '@kiki/agent-core-v2/persistence/backends/node-fs/fileLock';
 import { isStorageError, StorageErrors, type IStorageLock } from '@kiki/agent-core-v2/persistence/interface/storage';
 import { IMcpConfigStore } from '@kiki/agent-core-v2/app/mcpConfig/configStore';
@@ -283,11 +285,30 @@ export async function collectCanonicalSessionSources(
       const target = join(root, rel);
       const info = await missing(lstat(target));
       if (!info || info.isSymbolicLink() || !info.isFile()) return undefined;
-      return await missing(readFile(target));
+      return missing(readFile(target));
     };
-    const stateFile = (await readRegularMetaFile('state.json'))
-      ?? (await readRegularMetaFile('session-meta/state.json'));
-    const parsedState = stateFile ? object(JSON.parse(stateFile.toString('utf8'))) : undefined;
+    const directStateFile = await readRegularMetaFile('state.json');
+    const stateFile = directStateFile ?? (await readRegularMetaFile('session-meta/state.json'));
+    let parsedState = stateFile ? object(JSON.parse(stateFile.toString('utf8'))) : undefined;
+    if (directStateFile !== undefined && parsedState !== undefined) {
+      const readRegularJson = async (rel: string): Promise<unknown> => {
+        const raw = await readRegularMetaFile(rel);
+        return raw === undefined ? undefined : JSON.parse(raw.toString('utf8'));
+      };
+      const merged = await mergeAgentMetaOverlay(
+        {
+          get: async <T>(_scope: string, key: string): Promise<T | undefined> =>
+            (await readRegularJson(key)) as T | undefined,
+        },
+        scope,
+        parsedState as Data & { readonly agents?: Record<string, AgentMeta>; readonly updatedAt?: number },
+      );
+      const inlined = await inlineExternalDispatchResumes(merged.meta, readRegularJson);
+      const { agentOverlayCompactedRevision: _ignored, ...canonicalState } = inlined as Data & {
+        readonly agentOverlayCompactedRevision?: unknown;
+      };
+      parsedState = canonicalState;
+    }
     eligible.push({ session, root, scope, stateFile, parsedState });
   }
   for (const { session, root, scope, stateFile, parsedState } of eligible) {
@@ -704,7 +725,7 @@ export async function commitStagedSessionDirectory(
       } catch (rollbackError) {
         throw new AggregateError(
           [error, rollbackError],
-          `Session directory swap failed for '${safeSessionId}' and rollback also failed`,
+          `Session directory swap failed for '${safeSessionId}' and rollback also failed`, { cause: rollbackError },
         );
       }
       throw error;
@@ -851,8 +872,8 @@ export async function readLive(live: LiveServices, sessions: PortableSpaceSessio
       }
     }
   }
-  const extensions = { ...parseToml(files.get('extensions.toml')), ...(repositories.length ? { skill_repos: repositories } : {}), ...(plugins.length ? { plugins } : {}) };
-  if (Object.keys(extensions).length) files.set('extensions.toml', encodeToml(extensions));
+  const extensions = { ...parseToml(files.get('extensions.toml')), ...(repositories.length > 0 ? { skill_repos: repositories } : {}), ...(plugins.length > 0 ? { plugins } : {}) };
+  if (Object.keys(extensions).length > 0) files.set('extensions.toml', encodeToml(extensions));
   if (includeMemory) for (const scope of await discoverMemoryScopes(home, live.scopes, live.memoryPersistence)) {
     for (const entry of await live.memory.list(scope)) {
       if (entry.status !== 'active' || entry.applicability === 'machine-local') continue;
@@ -950,7 +971,7 @@ export async function writeLive(
     const old = object(object(publicBefore['providers'])[id]);
     const { type, base_url } = object(provider);
     const secret = object(credential['providers'])[id];
-    if (Object.keys(old).length && (old['type'] !== type || old['base_url'] !== base_url) && secret !== undefined && isDeepStrictEqual(secret, object(beforeCredential['providers'])[id])) {
+    if (Object.keys(old).length > 0 && (old['type'] !== type || old['base_url'] !== base_url) && secret !== undefined && isDeepStrictEqual(secret, object(beforeCredential['providers'])[id])) {
       throw new Error(`Provider ${id} changed its endpoint; replace or remove its existing inline credentials explicitly`);
     }
   }
@@ -1013,7 +1034,7 @@ export async function writeLive(
     if (existing?.applicability === 'machine-local' || existing && existing.status !== 'active') throw new Error(`Memory ${change.doc.id} collides with a non-portable target entry`);
     return { ...change, existing };
   }))).filter((entry): entry is NonNullable<typeof entry> => entry !== undefined);
-  if (configDomains.size) await live.config.replaceSections(transformTomlData(patch, live.registry), ConfigTarget.User, expected);
+  if (configDomains.size > 0) await live.config.replaceSections(transformTomlData(patch, live.registry), ConfigTarget.User, expected);
   for (const { name, exists, input } of mcpChanges) {
     if (input === undefined) { if (exists) await live.mcp.remove(name); }
     else if (exists) await live.mcp.update(input);
@@ -1115,7 +1136,7 @@ export async function writeLive(
       pluginErrors.push(...result.errors);
     }
   }
-  if (configDomains.size) await live.config.reload();
+  if (configDomains.size > 0) await live.config.reload();
   return syncSkills(home, next, before);
 }
 
@@ -1324,7 +1345,7 @@ export async function holdBackgroundPluginChanges(input: {
   return {
     nextUnits: filteredNext,
     nextBaseUnits: filteredBase,
-    heldPluginIds: [...heldSet].sort(),
+    heldPluginIds: [...heldSet].toSorted(),
   };
 }
 
@@ -1334,7 +1355,7 @@ export async function uninstallPortableOwnedPlugins(
   ownedPluginIds: readonly string[],
   protectedPluginIds: ReadonlySet<string> = new Set(),
 ): Promise<{ readonly removedIds: string[]; readonly skippedIds: string[]; readonly errors: readonly OfficialPluginReconcileError[] }> {
-  const uniqueIds = [...new Set(ownedPluginIds.filter((id) => isPortablePluginId(id) && !protectedPluginIds.has(id)))].sort();
+  const uniqueIds = [...new Set(ownedPluginIds.filter((id) => isPortablePluginId(id) && !protectedPluginIds.has(id)))].toSorted();
   const removedIds: string[] = [];
   const skippedIds: string[] = [];
   const errors: OfficialPluginReconcileError[] = [];

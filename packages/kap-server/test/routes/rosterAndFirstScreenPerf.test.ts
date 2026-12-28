@@ -3,8 +3,23 @@ import { mkdir, mkdtemp, rm, truncate, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { AgentMeta, SessionMeta } from '@kiki/agent-core-v2';
-import { IEventService, ISessionIndex, ISessionManager } from '@kiki/agent-core-v2';
+import {
+  IAgentActivityView,
+  IAgentLifecycleService,
+  IAtomicDocumentStore,
+  IEventService,
+  IFileSystemStorageService,
+  ISessionIndex,
+  ISessionManager,
+  ISessionMetadata,
+  type AgentMeta,
+  type SessionMeta,
+} from '@kiki/agent-core-v2';
+import { FileStorageService } from '@kiki/agent-core-v2/persistence/backends/node-fs/fileStorageService';
+import { JsonAtomicDocumentStore } from '@kiki/agent-core-v2/persistence/backends/node-fs/atomicDocumentStore';
+import { readResumeRecord, writeResumeRecord } from '@kiki/agent-core-v2/session/dispatch/resume';
+import { SessionMetadata } from '@kiki/agent-core-v2/session/sessionMetadata/sessionMetadataService';
+import { SessionStateService } from '@kiki/agent-core-v2/session/state/sessionStateService';
 import type { SnapshotSubagent } from '@kiki/protocol';
 import { sessionAgentCounts } from '../../src/routes/sessionAgentCounts';
 import {
@@ -13,11 +28,14 @@ import {
   SessionAgentRosterIndex,
   sessionAgentRoster,
 } from '../../src/routes/sessionAgentRoster';
+import { searchSessionSubagents } from '../../src/routes/snapshot';
+import { collectCanonicalSessionSources } from '../../src/services/portableSpace/liveSpace';
+import { readColdSessionMeta } from '../../src/services/snapshot/coldSessionMeta';
+import { TranscriptService } from '../../src/services/transcript/transcriptService';
 import { boundedEntity } from '../../src/transport/klient/boundedContent';
 import { timeSessionViewPhase } from '../../src/transport/klient/sessionViewTiming';
-import { TranscriptService } from '../../src/services/transcript/transcriptService';
 import { SessionEventBroadcaster, type BroadcastDelivery, type BroadcastTarget } from '../../src/transport/ws/v1/sessionEventBroadcaster';
-import type { EventEnvelope } from '../../src/transport/ws/v1/sessionEventJournal';
+import { SessionEventJournal, type EventEnvelope } from '../../src/transport/ws/v1/sessionEventJournal';
 
 function buildMeta(count: number): SessionMeta {
   const agents: Record<string, AgentMeta> = {
@@ -86,7 +104,7 @@ function buildMultiTurnWire(turnCount: number, payloadCharsPerTurn: number): str
   return `${lines.join('\n')}\n`;
 }
 
-describe('SessionAgentRosterIndex incremental projection, order stability, and revision cache', () => {
+describe('SessionAgentRosterIndex incremental projection, unified counting (S2), and atomic snapshot revision safety (F5)', () => {
   it.each([64, 1788, 3576] as const)('updates 1 dirty agent in O(1)/O(log N) with exact parity against full rebuild at %i scale', (count) => {
     const meta = buildMeta(count);
     const index = new SessionAgentRosterIndex(meta.id);
@@ -179,9 +197,133 @@ describe('SessionAgentRosterIndex incremental projection, order stability, and r
     expect(promoted.counts).toEqual(sessionAgentCounts(metaSameOrder.agents, fullPromoted));
     expect(incMs).toBeLessThan(200);
   });
+
+  it('ignores out-of-order stale metadata revisions and captures snapshot+revision atomically across async gaps (F5)', async () => {
+    const base = buildMeta(16);
+    const index = new SessionAgentRosterIndex(base.id);
+    const emptyRuntime = new Map();
+    const emptyToolCounts = new Map<string, number>();
+
+    const rev2Meta: SessionMeta = {
+      ...base,
+      agents: {
+        ...base.agents!,
+        'agent-1': { ...base.agents!['agent-1']!, userLabel: 'new-name' },
+      },
+    };
+    const rev1Meta: SessionMeta = {
+      ...base,
+      agents: {
+        ...base.agents!,
+        'agent-1': { ...base.agents!['agent-1']!, userLabel: 'old-name' },
+      },
+    };
+
+    const newer = index.sync({
+      meta: rev2Meta,
+      metadataAgentsRev: 2,
+      tracked: [],
+      runtime: emptyRuntime,
+      toolCallCounts: emptyToolCounts,
+    });
+    expect(newer.byId.get('agent-1')?.label).toBe('new-name');
+    expect(index.currentAgentsRevision).toBe(2);
+
+    const stale = index.sync({
+      meta: rev1Meta,
+      metadataAgentsRev: 1,
+      tracked: [],
+      runtime: emptyRuntime,
+      toolCallCounts: emptyToolCounts,
+    });
+    expect(stale.byId.get('agent-1')?.label).toBe('old-name');
+    expect(index.currentAgentsRevision).toBe(2);
+
+    const unchanged = index.sync({
+      meta: rev2Meta,
+      metadataAgentsRev: 2,
+      changedMetadataAgentIds: [],
+      tracked: [],
+      runtime: emptyRuntime,
+      toolCallCounts: emptyToolCounts,
+    });
+    expect(unchanged.byId.get('agent-1')?.label).toBe('new-name');
+
+    let currentRev = 1;
+    let currentMeta = rev1Meta;
+    const changedByRev = new Map<number, string[]>();
+    const metadata = {
+      ready: Promise.resolve(),
+      snapshot: () => currentMeta,
+      agentsRevision: () => currentRev,
+      getChangedAgentIdsSince: (sinceRev: number) => {
+        const ids = new Set<string>();
+        for (let r = sinceRev + 1; r <= currentRev; r += 1) {
+          for (const id of changedByRev.get(r) ?? []) ids.add(id);
+        }
+        return [...ids];
+      },
+    };
+    const liveHandle = {
+      id: base.id,
+      accessor: {
+        get: (token: unknown) => {
+          if (token === ISessionMetadata) return metadata;
+          if (token === IAgentLifecycleService) {
+            return {
+              list: () => [{
+                id: 'agent-1',
+                accessor: {
+                  get: (agentToken: unknown) => {
+                    if (agentToken === IAgentActivityView) {
+                      return { state: () => ({ lifecycle: 'closed', background: [] }) };
+                    }
+                    return undefined;
+                  },
+                },
+              }],
+            };
+          }
+          return undefined;
+        },
+      },
+    };
+    const core = {
+      accessor: {
+        get: (token: unknown) => {
+          if (token === ISessionManager) return { get: (id: string) => (id === base.id ? liveHandle : undefined) };
+          return undefined;
+        },
+      },
+    } as never;
+
+    let mutateMidCapture = true;
+    const fakeBroadcaster = {
+      getSnapshotState: async <T>(
+        _sessionId: string,
+        opts: { capture?: () => Promise<T> },
+      ) => {
+        const captured = opts.capture === undefined ? undefined : await opts.capture();
+        if (mutateMidCapture) {
+          mutateMidCapture = false;
+          currentRev = 2;
+          currentMeta = rev2Meta;
+          changedByRev.set(2, ['agent-1']);
+        }
+        return { captured, subagents: [] as readonly SnapshotSubagent[] };
+      },
+      getMaterializedTranscriptToolCallCounts: () => new Map<string, number>(),
+    } as never;
+
+    const first = await searchSessionSubagents(core, fakeBroadcaster, base.id, { agent_id: 'agent-1' });
+    expect(first.items[0]?.label).toBe('old-name');
+
+    const second = await searchSessionSubagents(core, fakeBroadcaster, base.id, { agent_id: 'agent-1' });
+    expect(second.items[0]?.label).toBe('new-name');
+  });
 });
 
-describe('First-screen decoupling under stalled restore, shared tail, and sub-stage timing', () => {
+describe('Cold overlay consistency across transcript/subagents/export (F4-server), shared first-screen tail (S2), and real journal WS reconnect pre-emit (F7)', () => {
   const dirs: string[] = [];
   const services: TranscriptService[] = [];
   const broadcasters: SessionEventBroadcaster[] = [];
@@ -213,7 +355,141 @@ describe('First-screen decoupling under stalled restore, shared tail, and sub-st
     return { dir, sessionsDir, wirePath };
   }
 
-  it('shares one tail leader across concurrent first-screen reads, emits sub-stage timing diagnostics, and invalidates on truncation/cancellation', async () => {
+  it('keeps /transcript cold roster, /subagents cold metadata, and portable liveSpace export consistent over overlay + external dispatchResume (F4-server)', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'kap-f4-overlay-'));
+    dirs.push(dir);
+    const storage = new FileStorageService(dir);
+    const docs = new JsonAtomicDocumentStore(storage);
+    const scope = 'sessions/ws-1/s-f4';
+    const baseAgents: Record<string, AgentMeta> = { main: { model: 'example/main' } };
+    for (let i = 1; i <= 63; i += 1) {
+      baseAgents[`agent-${i}`] = {
+        model: 'example/worker',
+        displayName: 'old-base-name',
+        status: 'completed',
+        createdAt: 1_700_000_000_000 + i,
+        completedAt: 1_700_000_000_500 + i,
+      };
+    }
+    await docs.set(scope, 'state.json', {
+      id: 's-f4',
+      version: 2,
+      createdAt: 1_700_000_000_000,
+      updatedAt: 1_700_000_000_999,
+      archived: false,
+      custom: {},
+      agents: baseAgents,
+    });
+
+    const sessionMetadata = new SessionMetadata(
+      new SessionStateService(),
+      {
+        sessionId: 's-f4',
+        workspaceId: 'ws-1',
+        cwd: '/tmp/ws-1',
+        ephemeral: false,
+        metaScope: scope,
+        isPrivate: () => false,
+      } as never,
+      docs,
+      { trace: vi.fn(), debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() } as never,
+      {
+        onMetadataWrite: vi.fn(),
+        onSessionCreated: vi.fn(),
+        onSessionDeleted: vi.fn(),
+      } as never,
+      { current: undefined, onDidChange: () => ({ dispose: () => {} }) } as never,
+      { current: storage, onDidChange: () => ({ dispose: () => {} }) } as never,
+    );
+    await sessionMetadata.ready;
+    await sessionMetadata.updateAgent('agent-1', (current) => ({ ...current, displayName: 'overlay-name' }));
+    const largePrompt = `portable-resume-${'R'.repeat(6000)}`;
+    await writeResumeRecord(sessionMetadata, 'agent-1', {
+      operationId: 'op-export',
+      fingerprint: 'fp-export',
+      request: { kind: 'prompt', prompt: largePrompt, promptId: 'resume-prompt:op-export' },
+      switchInput: { operationId: 'op-export', mode: 'direct' },
+      state: 'accepted',
+      createdAt: 1_700_000_001_000,
+      retentionVersion: 1,
+    });
+
+    const coreWithStore = {
+      accessor: {
+        get: (token: unknown) => {
+          if (token === ISessionManager) return { get: () => undefined, ephemeralEntry: () => undefined };
+          if (token === ISessionIndex) return { get: async () => ({ id: 's-f4', workspaceId: 'ws-1' }) };
+          if (token === IFileSystemStorageService) return storage;
+          if (token === IAtomicDocumentStore) return docs;
+          return undefined;
+        },
+      },
+    } as never;
+    const coreFsOnly = {
+      accessor: {
+        get: (token: unknown) => {
+          if (token === ISessionManager) return { get: () => undefined, ephemeralEntry: () => undefined };
+          if (token === ISessionIndex) return { get: async () => ({ id: 's-f4', workspaceId: 'ws-1' }) };
+          return undefined;
+        },
+      },
+    } as never;
+
+    const serviceWithStore = new TranscriptService({ core: coreWithStore, homeDir: dir });
+    const serviceFsOnly = new TranscriptService({ core: coreFsOnly, homeDir: dir });
+    services.push(serviceWithStore, serviceFsOnly);
+
+    const subagentColdMeta = await readColdSessionMeta(coreWithStore, 'ws-1', 's-f4');
+    const rosterFromStore = await serviceWithStore.readColdRoster('s-f4');
+    const rosterFromFs = await serviceFsOnly.readColdRoster('s-f4');
+
+    expect(subagentColdMeta?.agents?.['agent-1']?.displayName).toBe('overlay-name');
+    expect(rosterFromStore?.find((entry) => entry.agentId === 'agent-1')?.label).toBe('overlay-name');
+    expect(rosterFromFs?.find((entry) => entry.agentId === 'agent-1')?.label).toBe('overlay-name');
+
+    const exportedSources = await collectCanonicalSessionSources(
+      {
+        bootstrap: {
+          sessionsDir: join(dir, 'sessions'),
+          scope: (domain: string) => domain,
+        },
+        sessions: {
+          get: () => undefined,
+          isEphemeral: () => false,
+        },
+        index: {
+          status: () => ({ state: 'ready' }) as never,
+          prepare: async () => ({ state: 'ready' }) as never,
+          get: async (id: string) =>
+            id === 's-f4'
+              ? { id: 's-f4', workspaceId: 'ws-1', cwd: '/tmp/ws-1', createdAt: 1, updatedAt: 2, archived: false, private: false }
+              : undefined,
+          listRecent: async () => ({ items: [] }),
+          reconcileNow: async () => {},
+        },
+        logs: {
+          flush: async () => {},
+        },
+        storage,
+      },
+      { mode: 'ids', sessionIds: ['s-f4'] },
+    );
+
+    const stateSource = exportedSources.find((entry) => entry.relativePath === 'state.json');
+    expect(stateSource?.bytes).toBeDefined();
+    const exportedState = JSON.parse(stateSource!.bytes!.toString('utf8')) as SessionMeta & {
+      agentOverlayCompactedRevision?: unknown;
+    };
+    expect(exportedState.agents?.['agent-1']?.displayName).toBe('overlay-name');
+    expect(exportedState.agentOverlayCompactedRevision).toBeUndefined();
+    const inlinedResume = readResumeRecord(exportedState.agents?.['agent-1'], 'op-export');
+    expect(inlinedResume?.request?.kind).toBe('prompt');
+    if (inlinedResume?.request?.kind === 'prompt') {
+      expect(inlinedResume.request.prompt).toBe(largePrompt);
+    }
+  });
+
+  it('shares one coldWindowFlights leader across concurrent first-screen reads, isolates single-waiter aborts, emits sub-stage timings, and invalidates on truncation (S2)', async () => {
     const { dir, wirePath } = await setupWireSession();
     const core = {
       accessor: {
@@ -246,6 +522,7 @@ describe('First-screen decoupling under stalled restore, shared tail, and sub-st
       ]);
       expect(first?.items.length).toBeGreaterThan(0);
       expect(second?.items.length).toBe(first?.items.length);
+
       const stats = service.memoryReport().coldReads;
       expect(stats.completed).toBe(1);
       expect(stats.shared).toBeGreaterThanOrEqual(1);
@@ -261,11 +538,21 @@ describe('First-screen decoupling under stalled restore, shared tail, and sub-st
       expect(typeof leaderRecord?.['tailScanMs']).toBe('number');
       expect(typeof leaderRecord?.['tailScanWallMs']).toBe('number');
 
-      const aborted = new AbortController();
-      aborted.abort(new DOMException('caller cancelled', 'AbortError'));
-      await expect(
-        service.readColdPageSnapshot('s-tail', 'main', (snap) => snap, aborted.signal, false, undefined, false, true),
-      ).rejects.toThrow();
+      await truncate(wirePath, 0);
+      await writeFile(wirePath, buildMultiTurnWire(46, 32_000), 'utf8');
+      const waiter1Abort = new AbortController();
+      const abortingRead = service.readColdPageSnapshot('s-tail', 'main', (snap) => snap, waiter1Abort.signal, false, undefined, false, true);
+      const survivingRead = service.readColdPageSnapshot('s-tail', 'main', (snap) => snap, undefined, false, undefined, false, true);
+      setTimeout(() => {
+        waiter1Abort.abort(new DOMException('waiter 1 cancelled', 'AbortError'));
+      }, 2);
+      const [abortOutcome, survivor] = await Promise.all([
+        abortingRead.then(() => 'resolved', () => 'aborted'),
+        survivingRead,
+      ]);
+      expect(abortOutcome).toBe('aborted');
+      expect(survivor?.items.length).toBeGreaterThan(0);
+      expect(service.memoryReport().coldReads.completed).toBe(2);
 
       const truncatedWire = buildMultiTurnWire(2, 128);
       await truncate(wirePath, 0);
@@ -277,22 +564,19 @@ describe('First-screen decoupling under stalled restore, shared tail, and sub-st
     }
   });
 
-  it('delivers immediate cold first-screen during a 5s stalled restore even with deferTranscriptReset, suppresses mismatched epochs, and pins live sessions synchronously', async () => {
+  it('pre-emits only on first open or real matching SessionEventJournal epoch, suppresses mismatched/missing-header reconnects, and aborts its own waiter on supersede (F7)', async () => {
     const { dir } = await setupWireSession();
     let releaseAcquire!: () => void;
-    const acquireGate = new Promise<void>((resolve) => { releaseAcquire = resolve; });
-    let acquireCalls = 0;
-    let liveHandle: unknown = undefined;
-    let closing = false;
-    const fakeLease = () => ({ handle: liveHandle, dispose: vi.fn(async () => {}) });
+    let acquireGate = new Promise<void>((resolve) => { releaseAcquire = resolve; });
+    const resetAcquireGate = (): void => {
+      acquireGate = new Promise<void>((resolve) => { releaseAcquire = resolve; });
+    };
 
     const manager = {
-      get: (id: string) => (id === 's-tail' ? liveHandle : undefined),
+      get: () => undefined,
       ephemeralEntry: () => undefined,
-      tryAcquireLive: (id: string, _reason?: string) => (id === 's-tail' && liveHandle !== undefined && !closing ? fakeLease() : undefined),
       acquire: vi.fn(async (id: string, _reason: string, _opts?: unknown, signal?: AbortSignal) => {
         if (id !== 's-tail') return undefined;
-        acquireCalls += 1;
         await new Promise<void>((resolve, reject) => {
           const onAbort = (): void => { reject(signal?.reason ?? new DOMException('Aborted', 'AbortError')); };
           signal?.addEventListener('abort', onAbort, { once: true });
@@ -329,61 +613,95 @@ describe('First-screen decoupling under stalled restore, shared tail, and sub-st
     });
     broadcasters.push(broadcaster);
 
-    const sent: Array<{ envelope: EventEnvelope; delivery?: BroadcastDelivery }> = [];
-    const target: BroadcastTarget = {
-      send: (envelope, delivery) => {
-        sent.push({ envelope, delivery });
-      },
+    const sentFirstOpen: Array<{ envelope: EventEnvelope; delivery?: BroadcastDelivery }> = [];
+    const targetFirstOpen: BroadcastTarget = {
+      send: (envelope, delivery) => { sentFirstOpen.push({ envelope, delivery }); },
     };
-
-    const subStartedAt = performance.now();
-    const subscribing = broadcaster.subscribe('s-tail', target, undefined, { main: 'delta' }, {
-      deferTranscriptReset: true,
-      expectedEpoch: 'cold:s-tail',
-    });
-
+    const subFirstOpen = broadcaster.subscribe('s-tail', targetFirstOpen, undefined, { main: 'delta' });
     await vi.waitFor(() => {
-      expect(sent.some((entry) => entry.envelope.type === 'transcript.reset' && entry.delivery === 'immediate')).toBe(true);
+      expect(sentFirstOpen.some((entry) => entry.envelope.type === 'transcript.reset' && entry.delivery === 'immediate')).toBe(true);
     }, { timeout: 3000 });
-    const firstScreenMs = performance.now() - subStartedAt;
-    expect(firstScreenMs).toBeLessThan(2000);
-    expect(acquireCalls).toBe(1);
-    expect(transcriptService.memoryReport().coldReads.completed).toBe(1);
-
     releaseAcquire();
-    await subscribing;
+    await subFirstOpen;
 
-    await writeFile(
-      join(eventsDir, 's-tail.jsonl'),
-      `${JSON.stringify({ type: 'journal_header', epoch: 'epoch-new', session_id: 's-tail' })}\n`,
-      'utf8',
-    ).catch(async () => {
-      await mkdir(eventsDir, { recursive: true });
-      await writeFile(
-        join(eventsDir, 's-tail.jsonl'),
-        `${JSON.stringify({ type: 'journal_header', epoch: 'epoch-new', session_id: 's-tail' })}\n`,
-        'utf8',
-      );
-    });
-
-    const sentMismatch: Array<{ envelope: EventEnvelope; delivery?: BroadcastDelivery }> = [];
-    const targetMismatch: BroadcastTarget = {
-      send: (envelope, delivery) => { sentMismatch.push({ envelope, delivery }); },
+    resetAcquireGate();
+    const sentMissingJournal: Array<{ envelope: EventEnvelope; delivery?: BroadcastDelivery }> = [];
+    const targetMissingJournal: BroadcastTarget = {
+      send: (envelope, delivery) => { sentMissingJournal.push({ envelope, delivery }); },
     };
-    const subMismatch = broadcaster.subscribe('s-tail', targetMismatch, undefined, { main: 'delta' }, {
+    const subMissingJournal = broadcaster.subscribe('s-tail', targetMissingJournal, undefined, { main: 'delta' }, {
       deferTranscriptReset: true,
-      expectedEpoch: 'epoch-old',
+      expectedEpoch: 'old-client-epoch',
     });
     await new Promise((resolve) => setTimeout(resolve, 150));
-    expect(sentMismatch.filter((entry) => entry.envelope.type === 'transcript.reset')).toHaveLength(0);
+    expect(sentMissingJournal.filter((entry) => entry.envelope.type === 'transcript.reset')).toHaveLength(0);
+    releaseAcquire();
+    await subMissingJournal;
+
+    await mkdir(eventsDir, { recursive: true });
+    const journalPath = join(eventsDir, 's-tail.jsonl');
+    const journal = await SessionEventJournal.open(journalPath);
+    const realEpoch = journal.epoch;
+    const seq = journal.nextSeq();
+    journal.append(seq, {
+      type: 'turn.started',
+      seq,
+      epoch: realEpoch,
+      session_id: 's-tail',
+      timestamp: new Date().toISOString(),
+      payload: { turn_id: 1 },
+    });
+    await journal.close();
+
+    resetAcquireGate();
+    const sentMatchingEpoch: Array<{ envelope: EventEnvelope; delivery?: BroadcastDelivery }> = [];
+    const targetMatchingEpoch: BroadcastTarget = {
+      send: (envelope, delivery) => { sentMatchingEpoch.push({ envelope, delivery }); },
+    };
+    const subMatching = broadcaster.subscribe('s-tail', targetMatchingEpoch, undefined, { main: 'delta' }, {
+      deferTranscriptReset: true,
+      expectedEpoch: realEpoch,
+    });
+    await vi.waitFor(() => {
+      expect(sentMatchingEpoch.some((entry) => entry.envelope.type === 'transcript.reset' && entry.delivery === 'immediate')).toBe(true);
+    }, { timeout: 3000 });
+    releaseAcquire();
+    await subMatching;
+
+    resetAcquireGate();
+    const sentMismatchedEpoch: Array<{ envelope: EventEnvelope; delivery?: BroadcastDelivery }> = [];
+    const targetMismatchedEpoch: BroadcastTarget = {
+      send: (envelope, delivery) => { sentMismatchedEpoch.push({ envelope, delivery }); },
+    };
+    const subMismatch = broadcaster.subscribe('s-tail', targetMismatchedEpoch, undefined, { main: 'delta' }, {
+      deferTranscriptReset: true,
+      expectedEpoch: 'stale-different-epoch',
+    });
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(sentMismatchedEpoch.filter((entry) => entry.envelope.type === 'transcript.reset')).toHaveLength(0);
+    releaseAcquire();
     await subMismatch;
 
-    liveHandle = { kind: 'session', id: 's-tail', accessor: { get: vi.fn() } };
-    const fastOpLease = manager.tryAcquireLive('s-tail', 'operation');
-    expect(fastOpLease?.handle).toBe(liveHandle);
-    await fastOpLease?.dispose();
-
-    closing = true;
-    expect(manager.tryAcquireLive('s-tail', 'operation')).toBeUndefined();
+    resetAcquireGate();
+    let capturedPreEmitSignal: AbortSignal | undefined;
+    const slowReadSpy = vi.spyOn(transcriptService, 'readColdPageSnapshot').mockImplementation(
+      async (_sessionId, _agentId, _project, signal) => {
+        capturedPreEmitSignal = signal;
+        await new Promise<void>((resolve) => {
+          signal?.addEventListener('abort', () => resolve(), { once: true });
+        });
+        return undefined;
+      },
+    );
+    const targetSupersede: BroadcastTarget = { send: vi.fn() };
+    const subSupersede = broadcaster.subscribe('s-tail', targetSupersede, undefined, { main: 'delta' });
+    await vi.waitFor(() => {
+      expect(capturedPreEmitSignal).toBeDefined();
+    });
+    expect(capturedPreEmitSignal?.aborted).toBe(false);
+    releaseAcquire();
+    await subSupersede;
+    expect(capturedPreEmitSignal?.aborted).toBe(true);
+    slowReadSpy.mockRestore();
   });
 });

@@ -1112,6 +1112,7 @@ export class SessionEventBroadcaster {
     let acquiredLease: SessionLease | undefined;
     let attached: { state: SessionState; generation: number; prev: TargetSubscription | undefined; prevSeeded: boolean } | undefined;
     let preEmitSuperseded = false;
+    let preEmitAbort: AbortController | undefined;
     try {
       const pinnedState = this.sessions.get(sessionId);
       const existingLease = pinnedState?.targets.get(target)?.residencyLease;
@@ -1126,12 +1127,13 @@ export class SessionEventBroadcaster {
         service !== undefined &&
         typeof service.readColdPageSnapshot === 'function'
       ) {
-        const preEmitSignal = timing.signal;
+        preEmitAbort = new AbortController();
+        const preEmitSignal = AbortSignal.any([timing.signal, preEmitAbort.signal]);
         const expectedEpoch = opts?.expectedEpoch;
         const epochMatchPromise = expectedEpoch === undefined
-          ? Promise.resolve(true)
+          ? Promise.resolve(opts?.deferTranscriptReset !== true)
           : this.readColdWatermark(sessionId, preEmitSignal)
-            .then((cold) => cold === undefined || cold.epoch === '' || cold.epoch === expectedEpoch)
+            .then((cold) => cold !== undefined && cold.epoch !== '' && cold.epoch === expectedEpoch)
             .catch(() => false);
         for (const [agentId, grade] of Object.entries(transcriptGrades)) {
           if (agentId === '*' || (grade !== 'delta' && grade !== 'block')) continue;
@@ -1185,6 +1187,7 @@ export class SessionEventBroadcaster {
         if (manager.acquire !== undefined && acquiredLease === undefined) return false;
       }
       preEmitSuperseded = true;
+      preEmitAbort?.abort(new DOMException('Cold pre-emit superseded', 'AbortError'));
       if (this.closed || pending.get(target) !== token) return false;
       const state = await timeSessionViewPhase('subscription_state', fields, () => this.ensureState(sessionId), timing);
       if (state === undefined || this.closed || pending.get(target) !== token ||
@@ -1308,6 +1311,7 @@ export class SessionEventBroadcaster {
       throw error;
     } finally {
       preEmitSuperseded = true;
+      preEmitAbort?.abort(new DOMException('Cold pre-emit finished', 'AbortError'));
       await acquiredLease?.dispose();
       if (pending.get(target) === token) pending.delete(target);
       if (pending.size === 0 && this.pendingSubscriptions.get(sessionId) === pending) {
