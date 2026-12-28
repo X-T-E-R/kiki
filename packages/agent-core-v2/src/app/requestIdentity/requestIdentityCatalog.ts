@@ -283,7 +283,11 @@ export class RequestIdentityCatalog extends Disposable implements IRequestIdenti
         }));
       const params: Record<string, string | number | boolean> = { ...projection.params };
       if (projection.cacheKey !== undefined) {
-        params[input.protocol === 'anthropic' ? 'metadata.user_id' : 'prompt_cache_key'] = projection.cacheKey;
+        if (input.protocol === 'anthropic') {
+          params['metadata.user_id'] = projection.cacheKey;
+        } else if (input.protocol === 'openai_responses' || input.protocol === 'openai') {
+          params['prompt_cache_key'] = projection.cacheKey;
+        }
       }
       const metadata = projection.wire?.responsesClientMetadata;
       if (metadata !== undefined) params['client_metadata'] = JSON.stringify(metadata);
@@ -372,15 +376,15 @@ export class RequestIdentityCatalog extends Disposable implements IRequestIdenti
     const seed = requireSeed(id);
     const at = new Date().toISOString();
     let revision: RequestIdentityTrackRevision | undefined;
-    let error: string | undefined;
+    let errorMessage: string | undefined;
     try {
       revision = await this.readSource(seed, source, at);
-    } catch (failure) {
-      error = failure instanceof Error ? failure.message : String(failure);
+    } catch (error) {
+      errorMessage = error instanceof Error ? error.message : String(error);
     }
     return this.mutate(() => {
       const track = this.storedTrack(id);
-      track.lastCheck = { source, at, ok: revision !== undefined, version: revision?.version, error };
+      track.lastCheck = { source, at, ok: revision !== undefined, version: revision?.version, error: errorMessage };
       const current = track.current ?? seed.builtin;
       if (revision !== undefined) track.candidate = sameRevision(revision, current) ? undefined : revision;
       return this.trackView(id);

@@ -438,15 +438,33 @@ describe('request identity final fetch projection', () => {
     expect(body['prompt_cache_key']).toBe('raw-session-example');
   });
 
-  it('fails closed when a custom SDK client bypasses final User-Agent suppression', async () => {
-    const provider = new OpenAIResponsesChatProvider({
+  it.each([
+    ['openai_responses clientFactory', () => new OpenAIResponsesChatProvider({
       model: 'gpt-5',
       clientFactory: () => ({ responses: { create: vi.fn() } }) as never,
-    });
-    const failure = await provider.generate('', [], PROBE_HISTORY, {
-      requestIdentity: { suppressUserAgent: true },
-    }).catch((error: unknown) => error);
-    expect(failure).toMatchObject({ code: 'request_identity.unsupported' });
+    })],
+    ['openai clientFactory', () => new OpenAILegacyChatProvider({
+      model: 'gpt-4o',
+      clientFactory: () => ({ chat: { completions: { create: vi.fn() } } }) as never,
+    })],
+    ['openai httpClient', () => new OpenAILegacyChatProvider({
+      model: 'gpt-4o',
+      apiKey: 'sk-probe',
+      baseUrl: 'https://api.example.test/v1',
+      httpClient: {},
+    })],
+  ] as const)('fails closed when %s bypasses final User-Agent suppression', async (_label, factory) => {
+    vi.stubGlobal('fetch', vi.fn(async () => {
+      throw new Error('unexpected network call');
+    }));
+    try {
+      const failure = await factory().generate('', [], PROBE_HISTORY, {
+        requestIdentity: { suppressUserAgent: true },
+      }).catch((error: unknown) => error);
+      expect(failure).toMatchObject({ code: 'request_identity.unsupported' });
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it('captures the Codex turn-state response header for the current logical turn', async () => {
@@ -756,6 +774,15 @@ describe('request identity final fetch projection', () => {
   });
 
   it.each([
+    ['openai', () => new OpenAILegacyChatProvider({
+      model: 'gpt-4o', apiKey: 'sk-probe', baseUrl: 'https://api.example.test/v1',
+      defaultHeaders: { 'User-Agent': 'host/1.0', 'X-Msh-Device-Id': 'device', 'x-kiki-session-id': 'legacy' },
+    })],
+    ['kimi openai', () => registry.createChatProvider({
+      protocol: 'openai', providerType: 'kimi', modelName: 'kimi-k2', apiKey: 'sk-probe',
+      baseUrl: 'https://api.example.test/v1',
+      defaultHeaders: { 'User-Agent': 'host/1.0', 'X-Msh-Device-Id': 'device', 'x-kiki-session-id': 'legacy' },
+    })],
     ['openai_responses', () => new OpenAIResponsesChatProvider({
       model: 'gpt-5', apiKey: 'sk-probe', baseUrl: 'https://api.example.test/v1',
       defaultHeaders: { 'User-Agent': 'host/1.0', 'X-Msh-Device-Id': 'device', 'x-kiki-session-id': 'legacy' },
@@ -767,6 +794,7 @@ describe('request identity final fetch projection', () => {
   ] as const)('removes all none-owned identity and User-Agent at final fetch for %s', async (_protocol, factory) => {
     const request = await captureRejectedFetch(() =>
       factory().generate('sys', [], PROBE_HISTORY, {
+        cacheKey: 'caller-direct-cache-key',
         headers: { 'x-kiki-internal-suppress-request-identity': '1' },
         requestParams: {
           prompt_cache_key: 'caller-cache-key',

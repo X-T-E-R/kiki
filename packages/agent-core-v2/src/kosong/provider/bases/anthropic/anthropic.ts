@@ -2214,12 +2214,16 @@ export class AnthropicChatProvider implements ChatProvider {
     let useBetaApi = this._betaApi;
 
     let metadata = this._metadata;
-    if (options?.requestIdentity?.suppressMessagesMetadataUserId === true && metadata !== undefined) {
+    if (
+      (options?.requestIdentity?.suppressMessagesMetadataUserId === true ||
+        options?.requestIdentity?.suppressIdentity === true) &&
+      metadata !== undefined
+    ) {
       metadata = { ...metadata };
       delete metadata['user_id'];
       if (Object.keys(metadata).length === 0) metadata = undefined;
     }
-    if (options?.cacheKey !== undefined) {
+    if (options?.cacheKey !== undefined && options?.requestIdentity?.suppressIdentity !== true) {
       metadata = { ...metadata, user_id: options.cacheKey };
     }
 

@@ -172,7 +172,7 @@ describe('RequestIdentityCatalog profiles', () => {
 });
 
 describe('RequestIdentityCatalog preview', () => {
-  it.each(['openai_responses', 'anthropic'] as const)('uses the Kimi agent-session default in built-in and copied profile previews on %s', async (protocol) => {
+  it.each(['openai_responses', 'openai', 'anthropic'] as const)('uses the Kimi agent-session default in built-in and copied profile previews on %s', async (protocol) => {
     const { catalog } = createCatalog();
     const field = protocol === 'anthropic' ? 'metadata.user_id' : 'prompt_cache_key';
     const copy = await catalog.duplicateProfile('kimi_code');
@@ -187,6 +187,14 @@ describe('RequestIdentityCatalog preview', () => {
     expect((await catalog.preview({ draft, protocol, model: 'example-model' })).params[field])
       .toBe('00000000-0000-4000-8000-000000000002');
     expect((await catalog.preview({ profile: 'none', protocol, model: 'example-model' })).params).toEqual({});
+    await catalog.dispose();
+  });
+
+  it('omits prompt_cache_key from native Google GenAI previews while keeping Kimi headers', async () => {
+    const { catalog } = createCatalog();
+    const preview = await catalog.preview({ profile: 'kimi_code', protocol: 'google-genai', model: 'gemini-2.5-pro' });
+    expect(preview.error).toBeUndefined();
+    expect(preview.params).toEqual({});
     await catalog.dispose();
   });
 

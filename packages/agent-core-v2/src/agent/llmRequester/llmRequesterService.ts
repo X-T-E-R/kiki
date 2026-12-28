@@ -3093,7 +3093,7 @@ function resolveRequestIdentityDimensions(
         format === 'claude_code' ||
         (format === 'kimi_code' && isKimiProvider && !hostHasDeviceIdentity)),
     sharedSessionIdentity:
-      (policy.lineage.sessionScope === 'shared_session' || sessionScope === 'shared_session') && policy.preset !== 'kimi_code',
+      (policy.lineage.sessionScope === 'shared_session' || sessionScope === 'shared_session') && format !== 'kimi_code',
     agentSessionIdentity: sessionScope === 'agent_session',
     threadIdentity:
       policy.lineage.threadIdentity === 'agent' ||
