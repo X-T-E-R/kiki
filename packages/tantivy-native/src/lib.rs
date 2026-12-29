@@ -364,6 +364,23 @@ impl Task for CommitTask {
     }
 }
 
+pub struct RollbackTask {
+    engine: Arc<TantivyEngine>,
+}
+
+impl Task for RollbackTask {
+    type Output = u64;
+    type JsValue = f64;
+
+    fn compute(&mut self) -> Result<u64> {
+        self.engine.rollback().map_err(Error::from_reason)
+    }
+
+    fn resolve(&mut self, _env: Env, output: u64) -> Result<f64> {
+        Ok(output as f64)
+    }
+}
+
 pub struct CommitPayloadTask {
     engine: Arc<TantivyEngine>,
 }
@@ -521,6 +538,13 @@ impl TantivyIndexHandle {
         AsyncTask::new(CommitTask {
             engine: Arc::clone(&self.engine),
             payload,
+        })
+    }
+
+    #[napi]
+    pub fn rollback(&self) -> AsyncTask<RollbackTask> {
+        AsyncTask::new(RollbackTask {
+            engine: Arc::clone(&self.engine),
         })
     }
 

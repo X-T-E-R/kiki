@@ -392,6 +392,11 @@ export async function runSqliteIndexerCommand(path: string): Promise<void> {
             documents: 0, error: error instanceof Error ? error.message : String(error) }))
             .finally(() => { rebuilding = false; if ((targeted.size > 0 || pending.size > 0) && !syncing) void drain(); });
         }
+      } else if (message.type === 'retry') {
+        lastDrainError = undefined;
+        if (!rebuilding && !syncing && (targeted.size > 0 || pending.size > 0 || inventory !== undefined)) {
+          void drain();
+        }
       } else if (message.type === 'close') {
         stopped = true;
         clearInterval(timer);

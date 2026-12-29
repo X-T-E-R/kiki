@@ -123,6 +123,7 @@ export function registerSearchRoutes(app: RouteHost, core: Scope): void {
       indexed_sessions: indexer.indexedSessions, total_sessions: indexer.totalSessions,
       documents: indexer.documents, stale: indexer.stale,
       reason: status.lifecycle.detail === 'disabled' ? 'disabled' : indexer.reason,
+      degraded: indexer.degraded ?? status.degraded,
       retry_after_ms: indexer.retryAfterMs, writer: indexer.state !== 'readonly',
     } }, req.id));
   });

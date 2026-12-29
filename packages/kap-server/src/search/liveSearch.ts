@@ -149,10 +149,12 @@ export class LiveSearch {
     this.expirations.set(state.id, expiration);
     const timeout = new AbortController();
     const signal = input.signal === undefined ? timeout.signal : AbortSignal.any([input.signal, timeout.signal]);
-    const timer = setTimeout(() => timeout.abort(new LiveDeadline()), Math.max(0, input.deadlineAt - Date.now()));
+    const timer = Number.isFinite(input.deadlineAt)
+      ? setTimeout(() => { timeout.abort(new LiveDeadline()); }, Math.max(0, input.deadlineAt - Date.now()))
+      : undefined;
     const check = (): void => {
       input.signal?.throwIfAborted();
-      if (Date.now() >= input.deadlineAt) throw new LiveDeadline();
+      if (Number.isFinite(input.deadlineAt) && Date.now() >= input.deadlineAt) throw new LiveDeadline();
       signal.throwIfAborted();
     };
     let deadline = false;
@@ -196,7 +198,8 @@ export class LiveSearch {
             state.rows.push({ ...matched, value: { ...matched.value,
               text: matched.value.kind === 'title' ? matched.value.text : makeSnippet(matched.value.text, q.query, 80,
                 matched.anchor === undefined || q.literalQuery === undefined ? undefined : { at: matched.anchor, len: q.literalQuery.length }) } });
-            if (state.rows.length >= Math.min(input.maxHits, 4096)) {
+            const maxResidentHits = input.maxHits > 0 ? Math.min(input.maxHits, 4096) : 4096;
+            if (state.rows.length >= maxResidentHits) {
               state.gaps.add('candidate_cap');
               finishResident(state, q);
             }
@@ -373,7 +376,7 @@ function markOf(id: string, text: string, pending: boolean): TextMark {
 
 function digestOf(text: string, length: number): number {
   let hash = 0x811c9dc5;
-  for (let index = 0; index < length; index += 1) hash = Math.imul(hash ^ text.charCodeAt(index), 0x01000193);
+  for (let index = 0; index < length; index += 1) hash = Math.imul(hash ^ (text.codePointAt(index) ?? 0), 0x01000193);
   return hash >>> 0;
 }
 

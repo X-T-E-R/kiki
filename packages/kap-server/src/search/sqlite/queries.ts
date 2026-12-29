@@ -1,6 +1,6 @@
 import type { NormalizedQuery, SearchBudgets } from '../match';
 import { SqliteSearchIndex, type SqliteSearchResult } from './index';
-import { beforeDeadline, DEFAULT_SEARCH_BUDGETS, queryBudget } from './queryBudget';
+import { beforeDeadline, deadlineFromMs, DEFAULT_SEARCH_BUDGETS, queryBudget } from './queryBudget';
 
 const deadlineResult = (): SqliteSearchResult => ({ rows: [], hasMore: false, incomplete: 'deadline' });
 
@@ -14,9 +14,9 @@ export class SqliteSearchQueries {
   }
 
   async search(query: NormalizedQuery, pageToken?: string, budgets: SearchBudgets = DEFAULT_SEARCH_BUDGETS,
-    deadlineAt = Date.now() + budgets.queryDeadlineMs): Promise<SqliteSearchResult> {
+    deadlineAt = deadlineFromMs(budgets.queryDeadlineMs)): Promise<SqliteSearchResult> {
     const budget = queryBudget(budgets, deadlineAt);
-    if (Date.now() >= deadlineAt) return deadlineResult();
+    if (Number.isFinite(deadlineAt) && Date.now() >= deadlineAt) return deadlineResult();
     const key = this.cacheMs ? JSON.stringify([query, pageToken, budgets]) : '';
     const version = this.cacheMs
       ? (this.reader.db.prepare('PRAGMA data_version').get() as { data_version: number }).data_version : 0;

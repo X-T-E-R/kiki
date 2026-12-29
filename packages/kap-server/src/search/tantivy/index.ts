@@ -716,6 +716,14 @@ export class TantivySearchIndex {
     return this.storeBytes;
   }
 
+  get publishedGeneration(): number {
+    return this.manifest.generation;
+  }
+
+  hasUnflushedChanges(): boolean {
+    return this.dirty || this.pendingBatch.length > 0;
+  }
+
   get syncStatus(): SearchSyncStatus {
     const hasQuarantinedFiles = Object.values(this.manifest.files).some((file) => file.policy === 'quarantined');
     const indexedSessions = Object.keys(this.manifest.sessions).length;
@@ -853,13 +861,23 @@ export class TantivySearchIndex {
     this.clearDirtyTrackers();
   }
 
+  async rollbackUncommitted(): Promise<void> {
+    if (this.closed || this._readOnly) return;
+    await this.handle.rollback().catch(() => {});
+    try {
+      this.manifestStore?.clearPending();
+    } catch {}
+    this.rollbackMemoryToPublished();
+  }
+
   async flush(): Promise<void> {
     if (this.closed || this._readOnly) return;
     let committedNative = false;
+    let nextGeneration = this.manifest.generation;
     try {
       await this.flushUpsertBuffer();
       if (!this.dirty) return;
-      const nextGeneration = this.manifest.generation + 1;
+      nextGeneration = this.manifest.generation + 1;
       const deltas = this.buildPendingDeltas();
       this.manifestStore?.stagePending(nextGeneration, this.manifest.cursorGeneration, deltas);
       const commitStats = await this.handle.commit(String(nextGeneration));
@@ -871,7 +889,21 @@ export class TantivySearchIndex {
       this.clearDirtyTrackers();
     } catch (error) {
       if (!committedNative) {
-        this.rollbackMemoryToPublished();
+        const actualGen = parseCommitGeneration(await this.handle.commitPayload().catch(() => null));
+        if (actualGen === nextGeneration && nextGeneration > this.manifest.generation) {
+          committedNative = true;
+          this.manifest.generation = nextGeneration;
+          this.pendingBatch = [];
+          this.pendingBatchBytes = 0;
+          this.uncommittedDocs = 0;
+          this.uncommittedBytes = 0;
+        } else {
+          await this.handle.rollback().catch(() => {});
+          try {
+            this.manifestStore?.clearPending();
+          } catch {}
+          this.rollbackMemoryToPublished();
+        }
       } else {
         this.pendingBatch = [];
         this.pendingBatchBytes = 0;
@@ -1427,8 +1459,10 @@ export class TantivySearchIndex {
     pageToken?: string,
     budgets: SearchBudgets = DEFAULT_SEARCH_BUDGETS,
     budget: SqliteQueryBudget = queryBudget(budgets),
+    signal?: AbortSignal,
   ): Promise<TantivySearchResult> {
     if (this.closed) throw new Error('search index is closed');
+    signal?.throwIfAborted();
     const generation = this.generationFor(q);
     const page = decodePageToken(q, 'index', pageToken, generation);
     if (Number.isFinite(budget.deadlineAt) && Date.now() >= budget.deadlineAt) {
@@ -1444,8 +1478,13 @@ export class TantivySearchIndex {
     let legacySkip = page.kind === 'legacy' ? page.skip : undefined;
     let incomplete: GlobalSearchIncomplete | undefined;
     let nativeHasMore = false;
+    const rawCap = q.mode === 'literal' ? budgets.literalCandidateCap : budgets.maxTextHits;
+    let remainingCap = rawCap > 0 ? Math.min(rawCap, budget.candidatesLeft) : Number.POSITIVE_INFINITY;
+    let fetchLimit = Math.max(q.pageSize + 9, q.pageSize + 1);
+    let prevLastKey: string | undefined;
 
-    for (let attempt = 0; attempt < 4; attempt += 1) {
+    for (;;) {
+      signal?.throwIfAborted();
       const remainingMs = Number.isFinite(budget.deadlineAt)
         ? budget.deadlineAt - Date.now()
         : 0;
@@ -1453,11 +1492,29 @@ export class TantivySearchIndex {
         incomplete = 'deadline';
         break;
       }
+      if (Number.isFinite(remainingCap) && remainingCap <= 0) {
+        incomplete = 'candidate_cap';
+        break;
+      }
       const need = q.pageSize + 1 - valid.length;
       if (need <= 0) break;
-      const fetchLimit = Math.max(need + 8, q.pageSize + 1);
-      const req = buildTantivyRequest(q, fetchLimit, currentBoundary, legacySkip, budgets, remainingMs);
+      const effectiveLimit = Number.isFinite(remainingCap)
+        ? Math.max(1, Math.min(fetchLimit, remainingCap))
+        : fetchLimit;
+      const req = buildTantivyRequest(
+        q,
+        effectiveLimit,
+        currentBoundary,
+        legacySkip,
+        budgets,
+        remainingMs,
+        Number.isFinite(remainingCap) ? Math.max(1, remainingCap) : 0,
+      );
       const response = await this.handle.search(req);
+      signal?.throwIfAborted();
+      if (Number.isFinite(remainingCap)) {
+        remainingCap -= Math.max(response.totalCandidates, response.hits.length);
+      }
       if (response.incomplete === 'deadline' || response.incomplete === 'candidate_cap') {
         incomplete ??= response.incomplete;
       }
@@ -1465,27 +1522,37 @@ export class TantivySearchIndex {
       const rows = response.hits.map((hit) => toMatchedRow(hit, this.manifest.sessions[hit.sessionId]?.title));
       if (rows.length === 0) break;
 
-      const verified = await this.verifySources(rows, budget, identities);
+      const verified = await this.verifySources(rows, budget, identities, signal);
       if (verified === undefined) {
         incomplete = 'deadline';
         break;
       }
+      const beforeCount = valid.length;
       for (let i = 0; i < rows.length; i += 1) {
         if (verified[i]) {
           valid.push(rows[i]!);
           if (valid.length >= q.pageSize + 1) break;
         }
       }
-      if (valid.length >= q.pageSize + 1 || !nativeHasMore) break;
-      currentBoundary = boundaryOf(q, rows.at(-1)!);
+      if (valid.length >= q.pageSize + 1 || !nativeHasMore || incomplete !== undefined) break;
+      const lastRow = rows.at(-1)!;
+      if (lastRow.key === prevLastKey) break;
+      prevLastKey = lastRow.key;
+      currentBoundary = boundaryOf(q, lastRow);
       legacySkip = undefined;
+      if (valid.length === beforeCount) {
+        fetchLimit = Math.min(512, fetchLimit * 2);
+      }
     }
 
-    const hasMore = valid.length > q.pageSize || nativeHasMore;
     const pageRows = valid.slice(0, q.pageSize);
+    const hasMore = valid.length > q.pageSize || (pageRows.length > 0 && nativeHasMore);
+    if (pageRows.length === 0 && nativeHasMore && incomplete === undefined) {
+      incomplete = 'candidate_cap';
+    }
     return {
       rows: pageRows,
-      hasMore: hasMore && pageRows.length > 0,
+      hasMore,
       incomplete,
       pageToken: hasMore && pageRows.length > 0
         ? encodePageToken(q, 'index', boundaryOf(q, pageRows.at(-1)!), generation)
@@ -1497,7 +1564,9 @@ export class TantivySearchIndex {
     rows: readonly MatchedRow[],
     budget: SqliteQueryBudget,
     identities: Map<string, Promise<string | undefined>>,
+    signal?: AbortSignal,
   ): Promise<boolean[] | undefined> {
+    signal?.throwIfAborted();
     if (Number.isFinite(budget.deadlineAt) && Date.now() >= budget.deadlineAt) return undefined;
     const checks = rows.map((row) => {
       const source = this.manifest.sessions[row.value.sessionId];
@@ -1511,7 +1580,9 @@ export class TantivySearchIndex {
       }
       return check.then((current) => current === source.identity);
     });
-    return beforeDeadline(Promise.all(checks), budget.deadlineAt);
+    const verified = await beforeDeadline(Promise.all(checks), budget.deadlineAt);
+    signal?.throwIfAborted();
+    return verified;
   }
 
   async close(): Promise<void> {
@@ -1535,13 +1606,14 @@ function buildTantivyRequest(
   legacySkip: number | undefined,
   budgets: SearchBudgets,
   remainingMs: number,
+  maxCandidatesOverride?: number,
 ): TantivySearchRequest {
   const historyMode = q.historyPlan !== undefined &&
     (q.historyPlan.mode === 'auto' || q.historyPlan.mode === 'all' || q.historyPlan.mode === 'any')
     ? q.historyPlan.mode
     : undefined;
   const isScoreBoundary = boundary !== undefined && boundary.length === 3;
-  const rawCap = q.mode === 'literal' ? budgets.literalCandidateCap : budgets.maxTextHits;
+  const rawCap = maxCandidatesOverride ?? (q.mode === 'literal' ? budgets.literalCandidateCap : budgets.maxTextHits);
   return {
     query: q.query,
     mode: q.mode,

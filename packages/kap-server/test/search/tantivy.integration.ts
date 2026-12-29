@@ -6,19 +6,30 @@ import { DatabaseSync } from 'node:sqlite';
 
 import type {
   IBootstrapService,
+  IConfigService,
+  IEventService,
   IFlagService,
   ILogService,
   ISessionIndex,
+  Scope,
   SessionSummary,
 } from '@kiki/agent-core-v2';
 import { Event } from '@kiki/agent-core-v2/_base/event';
 import { normalizeLiteral, tokenize } from '@kiki/lexical';
+import { TranscriptStore } from '@kiki/transcript';
+import Fastify from 'fastify';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { registerSearchRoutes } from '../../src/routes/search';
 import { GlobalSearchError } from '../../src/search/contract';
 import type { NormalizedQuery } from '../../src/search/match';
+import { SearchConfigSchema, type SearchConfig } from '../../src/search/searchConfig';
 import { DEFAULT_SEARCH_BUDGETS } from '../../src/search/sqlite/queryBudget';
-import { drainGlobalSearchDisposals, GlobalSearchService } from '../../src/search/searchService';
+import {
+  drainGlobalSearchDisposals,
+  GlobalSearchService,
+  IGlobalSearchService,
+} from '../../src/search/searchService';
 import { TantivySearchHost } from '../../src/search/tantivy/host';
 import { TantivySearchIndex } from '../../src/search/tantivy/index';
 import { requireTantivyNative } from '../../src/search/tantivy/loader';
@@ -135,6 +146,40 @@ const makeBootstrap = (homeDir: string): IBootstrapService => ({
   homeDir,
   scope: (name: string) => name,
 } as unknown as IBootstrapService);
+
+function makeConfig(search?: Partial<SearchConfig>, backend?: string): IConfigService {
+  const parsed = search === undefined ? undefined : SearchConfigSchema.parse(search);
+  return {
+    get: (section: string) => {
+      if (section === 'search') return parsed;
+      if (section === 'search_backend') return backend;
+      return undefined;
+    },
+  } as unknown as IConfigService;
+}
+
+function makeLiveStore(sessionId: string, prompts: readonly string[]): TranscriptStore {
+  const store = new TranscriptStore(sessionId);
+  store.ensureAgent('main', { agentId: 'main', type: 'main' });
+  const agent = store.getAgent('main')!;
+  for (let i = 0; i < prompts.length; i += 1) {
+    agent.apply([
+      {
+        op: 'turn.upsert',
+        turn: {
+          kind: 'turn',
+          turnId: `t${i}`,
+          ordinal: i,
+          state: 'completed',
+          origin: { kind: 'user' },
+          prompt: prompts[i]!,
+          startedAt: new Date(T1 + i * 1000).toISOString(),
+        },
+      },
+    ]);
+  }
+  return store;
+}
 
 describe('Tantivy primary search backend', () => {
   let home: string;
@@ -699,5 +744,340 @@ describe('Tantivy primary search backend', () => {
     openIndexes.push(idx);
     await expect(idx.search(makeQuery('anything', 'terms', 'score', 10), 'not-a-token'))
       .rejects.toBeInstanceOf(GlobalSearchError);
+  });
+
+  it('F4a: rolls back native IndexWriter on pre-commit failure so reverted lines never leak into next retry commit', async () => {
+    const dir = join(home, 'tantivy-f4a');
+    const baselineLine = userLine('baseline keepword', T1);
+    const filePath = await writeWire(home, WS_A, 's-f4a', [baselineLine]);
+    const input = {
+      id: 's-f4a',
+      workspaceId: WS_A,
+      title: 'f4a',
+      dir: join(home, 'sessions', WS_A, 's-f4a'),
+      updatedAt: T1,
+    };
+    const host = new TantivySearchHost({ directory: dir });
+    openHosts.push(host);
+    host.sync([input]);
+    await expect.poll(() => host.snapshot().state, { timeout: 10_000 }).toBe('ready');
+    expect(host.snapshot().documents).toBe(1);
+
+    const db = new DatabaseSync(join(dir, 'manifest.sqlite'));
+    try {
+      db.exec(`CREATE TRIGGER refuse_two_docs BEFORE INSERT ON manifest_pending_deltas BEGIN SELECT RAISE(ABORT, 'reject two session docs'); END;`);
+    } finally {
+      db.close();
+    }
+
+    await appendFile(filePath, `${userLine('badfirst staged', T2)}\n${userLine('badsecond staged', T2 + 1)}\n`, 'utf8');
+    host.syncSession({ ...input, updatedAt: T2 + 1 });
+    await expect.poll(() => host.snapshot().state, { timeout: 10_000 }).toBe('unavailable');
+    expect(host.snapshot().pendingSessions).toBe(1);
+    expect(host.snapshot().documents).toBe(1);
+
+    const db2 = new DatabaseSync(join(dir, 'manifest.sqlite'));
+    try {
+      db2.exec('DROP TRIGGER refuse_two_docs');
+    } finally {
+      db2.close();
+    }
+
+    await writeFile(filePath, `${baselineLine}\n${userLine('goodretry committed', T3)}\n`, 'utf8');
+    host.retryIndexer();
+    await expect.poll(() => host.snapshot().state === 'ready' && host.snapshot().pendingSessions === 0, { timeout: 10_000 }).toBe(true);
+    expect(host.snapshot().documents).toBe(2);
+    expect((await host.search(makeQuery('keepword'))).rows).toHaveLength(1);
+    expect((await host.search(makeQuery('goodretry'))).rows).toHaveLength(1);
+    expect((await host.search(makeQuery('badfirst'))).rows).toEqual([]);
+    expect((await host.search(makeQuery('badsecond'))).rows).toEqual([]);
+  });
+
+  it('F4b: retains unpublished pending sessions when reindex final flush fails and recovers via retryIndexer', async () => {
+    await writeWire(home, WS_A, 's-r1', [userLine('present alpha one', T1)]);
+    await writeWire(home, WS_A, 's-r2', [userLine('present beta two', T2)]);
+    const items = [makeSummary(WS_A, 's-r1', 'r1', T1), makeSummary(WS_A, 's-r2', 'r2', T2)];
+    const service = new GlobalSearchService(makeSessionIndex(items), makeBootstrap(home), noopLog, makeFlags());
+    openServices.push(service);
+    await service.reindex();
+    expect((await service.search({ query: 'present', indexOnly: true })).items).toHaveLength(2);
+
+    const manifestPath = join(home, 'search-index-tantivy-v1', 'manifest.sqlite');
+    const db = new DatabaseSync(manifestPath);
+    try {
+      db.exec(`CREATE TRIGGER fail_stage BEFORE INSERT ON manifest_pending_deltas WHEN NEW.kind = 'session_upsert' BEGIN SELECT RAISE(ABORT, 'reject_final_flush'); END;`);
+    } finally {
+      db.close();
+    }
+
+    await expect(service.reindex()).rejects.toThrow('reject_final_flush');
+    const failedStatus = (await service.status()).indexer!;
+    expect(failedStatus.state).toBe('unavailable');
+    expect(failedStatus.stale).toBe(true);
+    expect(failedStatus.pendingSessions).toBe(2);
+    expect(failedStatus.degraded).toContain('reject_final_flush');
+
+    const db2 = new DatabaseSync(manifestPath);
+    try {
+      db2.exec('DROP TRIGGER fail_stage');
+    } finally {
+      db2.close();
+    }
+
+    service.retryIndexer();
+    await expect.poll(async () => {
+      const st = (await service.status()).indexer!;
+      return st.state === 'ready' && st.pendingSessions === 0;
+    }, { timeout: 10_000 }).toBe(true);
+    const recovered = await service.search({ query: 'present', indexOnly: true });
+    expect(recovered.items).toHaveLength(2);
+  });
+
+  it('F7: preserves existing indexed sessions when readonly host promotes without authoritative full inventory', async () => {
+    const dir = join(home, 'tantivy-f7-takeover');
+    await writeWire(home, WS_A, 's1', [userLine('targetword session one', T1)]);
+    await writeWire(home, WS_A, 's2', [userLine('targetword session two', T2)]);
+    const s1 = { id: 's1', workspaceId: WS_A, title: 's1', dir: join(home, 'sessions', WS_A, 's1'), updatedAt: T1 };
+    const s2 = { id: 's2', workspaceId: WS_A, title: 's2', dir: join(home, 'sessions', WS_A, 's2'), updatedAt: T2 };
+
+    const host1 = new TantivySearchHost({ directory: dir });
+    openHosts.push(host1);
+    host1.sync([s1, s2]);
+    await expect.poll(() => host1.snapshot().state === 'ready' && host1.snapshot().indexedSessions === 2, { timeout: 10_000 }).toBe(true);
+
+    const host2 = new TantivySearchHost({ directory: dir });
+    openHosts.push(host2);
+    await host2.open();
+    expect(host2.snapshot().state).toBe('readonly');
+    expect((await host2.search(makeQuery('targetword'))).rows).toHaveLength(2);
+
+    await host1.close();
+    openHosts.splice(openHosts.indexOf(host1), 1);
+
+    host2.retryIndexer();
+    await expect.poll(() => host2.snapshot().state === 'ready', { timeout: 10_000 }).toBe(true);
+    expect((await host2.search(makeQuery('targetword'))).rows).toHaveLength(2);
+    const dbCheck1 = new DatabaseSync(join(dir, 'manifest.sqlite'), { readOnly: true });
+    try {
+      expect((dbCheck1.prepare('SELECT count(*) AS n FROM manifest_sessions').get() as { n: number }).n).toBe(2);
+    } finally {
+      dbCheck1.close();
+    }
+
+    const host3 = new TantivySearchHost({ directory: dir });
+    openHosts.push(host3);
+    await host3.open();
+    expect(host3.snapshot().state).toBe('readonly');
+    await host2.close();
+    openHosts.splice(openHosts.indexOf(host2), 1);
+
+    host3.syncSession(s1);
+    host3.retryIndexer();
+    await expect.poll(() => host3.snapshot().state === 'ready' && host3.snapshot().pendingSessions === 0, { timeout: 10_000 }).toBe(true);
+    expect((await host3.search(makeQuery('targetword'))).rows).toHaveLength(2);
+    const dbCheck2 = new DatabaseSync(join(dir, 'manifest.sqlite'), { readOnly: true });
+    try {
+      expect((dbCheck2.prepare('SELECT count(*) AS n FROM manifest_sessions').get() as { n: number }).n).toBe(2);
+    } finally {
+      dbCheck2.close();
+    }
+  });
+
+  it('B1: treats query_deadline_ms=0 and max_candidates=0 as unlimited consistently across Tantivy, SQLite, and live routes', async () => {
+    const lines = Array.from({ length: 30 }, (_, i) => userLine(`capword row${i}`, T1 + i));
+    const sessionDir = join(home, 'sessions', WS_A, 's-b1');
+    await writeWire(home, WS_A, 's-b1', lines);
+    await writeFile(join(sessionDir, 'state.json'), JSON.stringify({ title: 'b1' }), 'utf8');
+    const items = [makeSummary(WS_A, 's-b1', 'b1', T2)];
+    const store = makeLiveStore('s-b1', ['capword live0', 'capword live1', 'capword live2', 'capword live3']);
+    const liveSource = {
+      forSessionLive: (id: string) => (id === 's-b1' ? store : undefined),
+      whenReady: async () => {},
+      ensureAgentHistory: async (_sessionId: string, agentId: string) => store.getAgent(agentId),
+    };
+
+    const cases = [
+      { deadline: 5000, cap: 100, expectedIndex: 30, expectedLive: 4, expectCap: false },
+      { deadline: 0, cap: 100, expectedIndex: 30, expectedLive: 4, expectCap: false },
+      { deadline: 5000, cap: 0, expectedIndex: 30, expectedLive: 4, expectCap: false },
+      { deadline: 0, cap: 0, expectedIndex: 30, expectedLive: 4, expectCap: false },
+      { deadline: 5000, cap: 5, expectedIndex: 5, expectedLive: 4, expectCap: true },
+    ] as const;
+
+    for (const backend of ['tantivy', 'sqlite'] as const) {
+      for (const spec of cases) {
+        const subHome = await mkdtemp(join(home, `b1-${backend}-${spec.deadline}-${spec.cap}-`));
+        await writeWire(subHome, WS_A, 's-b1', lines);
+        await writeFile(join(subHome, 'sessions', WS_A, 's-b1', 'state.json'), JSON.stringify({ title: 'b1' }), 'utf8');
+        const svc = new GlobalSearchService(
+          makeSessionIndex(items),
+          makeBootstrap(subHome),
+          noopLog,
+          makeFlags(),
+          makeConfig({ query_deadline_ms: spec.deadline, max_candidates: spec.cap }, backend),
+        );
+        openServices.push(svc);
+        await svc.reindex();
+        svc.setLiveTranscriptSource(liveSource);
+
+        const termsRes = await svc.search({ query: 'capword', pageSize: 50, indexOnly: true });
+        const litRes = await svc.search({ query: 'capword', mode: 'literal', pageSize: 50, indexOnly: true });
+        const liveRes = await svc.search({ query: 'capword', container: { sessionId: 's-b1' }, pageSize: 50 });
+
+        expect(termsRes.items.length, `${backend} terms ${spec.deadline}/${spec.cap}`).toBe(spec.expectedIndex);
+        expect(litRes.items.length, `${backend} literal ${spec.deadline}/${spec.cap}`).toBe(spec.expectedIndex);
+        expect(liveRes.items.length, `${backend} live ${spec.deadline}/${spec.cap}`).toBe(spec.expectedLive);
+        if (spec.expectCap) {
+          expect(termsRes.incomplete).toBe('candidate_cap');
+          expect(litRes.incomplete).toBe('candidate_cap');
+        } else {
+          expect(termsRes.incomplete).toBeUndefined();
+          expect(litRes.incomplete).toBeUndefined();
+          expect(liveRes.incomplete).toBeUndefined();
+        }
+        svc.dispose();
+        await drainGlobalSearchDisposals();
+        openServices.pop();
+      }
+    }
+  }, 60_000);
+
+  it('B2: continues past 100 stale-directory hits to return the 101st valid document at pageSize 1 and 10', async () => {
+    const retiringLines = Array.from({ length: 100 }, (_, i) => userLine(`retiring validword ${i}`, T2 + i));
+    await writeWire(home, WS_A, 's-retiring', retiringLines);
+    await writeWire(home, WS_A, 's-wanted', [userLine('wanted validword survivor', T1)]);
+    const items = [makeSummary(WS_A, 's-retiring', 'retiring', T3), makeSummary(WS_A, 's-wanted', 'wanted', T1)];
+    const service = new GlobalSearchService(
+      makeSessionIndex(items),
+      makeBootstrap(home),
+      noopLog,
+      makeFlags(),
+      makeConfig({ query_deadline_ms: 0, max_candidates: 0 }),
+    );
+    openServices.push(service);
+    await service.reindex();
+
+    service.syncDebounceMs = 60_000;
+    await rm(join(home, 'sessions', WS_A, 's-retiring'), { recursive: true, force: true });
+
+    for (const pageSize of [1, 10]) {
+      const page = await service.search({
+        query: 'validword',
+        sort: 'time_desc',
+        pageSize,
+        indexOnly: true,
+      });
+      expect(page.items.map((h) => h.sessionId), `pageSize=${pageSize}`).toEqual(['s-wanted']);
+      expect(page.hasMore).toBe(false);
+      expect(page.incomplete).toBeUndefined();
+    }
+  });
+
+  it('F4c: surfaces SQLite write failure via degraded state/events and immediately wakes live indexer on retryIndexer', async () => {
+    const sqliteHome = await mkdtemp(join(home, 'f4c-sqlite-'));
+    const filePath = await writeWire(sqliteHome, WS_A, 's-sql', [userLine('seed sqlite initial', T1)]);
+    const items = [makeSummary(WS_A, 's-sql', 'sql', T1)];
+    const publishedEvents: unknown[] = [];
+    const events = {
+      publish: (event: unknown) => { publishedEvents.push(event); },
+      onDidPublish: Event.None,
+    } as unknown as IEventService;
+    const service = new GlobalSearchService(
+      makeSessionIndex(items),
+      makeBootstrap(sqliteHome),
+      noopLog,
+      makeFlags(),
+      makeConfig(undefined, 'sqlite'),
+      events,
+    );
+    openServices.push(service);
+    await service.reindex();
+
+    const dbPath = join(sqliteHome, 'search-index-v2', 'index.sqlite');
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.exec(`CREATE TRIGGER fail_sqlite_update BEFORE UPDATE ON sessions BEGIN SELECT RAISE(ABORT, 'sqlite_readback_reject'); END;`);
+    } finally {
+      db.close();
+    }
+
+    service.syncDebounceMs = 0;
+    await appendFile(filePath, `${userLine('recoveredword sqlite live', T2)}\n`, 'utf8');
+    items[0] = makeSummary(WS_A, 's-sql', 'sql', T2);
+    await service.search({ query: 'seed', indexOnly: true });
+
+    await expect.poll(async () => (await service.status()).indexer?.state, { timeout: 10_000 }).toBe('unavailable');
+    const failedIndexer = (await service.status()).indexer!;
+    expect(failedIndexer.stale).toBe(true);
+    expect(failedIndexer.degraded).toContain('sqlite_readback_reject');
+    expect(
+      publishedEvents.some((ev) =>
+        typeof ev === 'object' && ev !== null && 'payload' in ev &&
+        typeof (ev as { payload?: { degraded?: string } }).payload?.degraded === 'string' &&
+        (ev as { payload?: { degraded?: string } }).payload!.degraded!.includes('sqlite_readback_reject'),
+      ),
+    ).toBe(true);
+
+    const app = Fastify();
+    registerSearchRoutes(app, {
+      accessor: { get: (id: unknown) => (id === IGlobalSearchService ? service : undefined) },
+    } as unknown as Scope);
+    try {
+      const statusBefore = await app.inject({ method: 'GET', url: '/search/status' });
+      expect(statusBefore.statusCode).toBe(200);
+      const statusBeforeBody = statusBefore.json() as {
+        data: { index_state: { state: string; stale?: boolean; degraded?: string } };
+      };
+      expect(statusBeforeBody.data.index_state.state).toBe('unavailable');
+      expect(statusBeforeBody.data.index_state.stale).toBe(true);
+      expect(statusBeforeBody.data.index_state.degraded).toContain('sqlite_readback_reject');
+
+      const db2 = new DatabaseSync(dbPath);
+      try {
+        db2.exec('DROP TRIGGER fail_sqlite_update');
+      } finally {
+        db2.close();
+      }
+
+      const retryStart = performance.now();
+      const retryRes = await app.inject({ method: 'POST', url: '/search/retry' });
+      expect(retryRes.statusCode).toBe(200);
+      await expect.poll(async () => {
+        const st = (await service.status()).indexer!;
+        return st.state === 'ready' && st.pendingSessions === 0;
+      }, { timeout: 5_000 }).toBe(true);
+      expect(performance.now() - retryStart).toBeLessThan(5_000);
+
+      const statusAfter = await app.inject({ method: 'GET', url: '/search/status' });
+      expect(statusAfter.statusCode).toBe(200);
+      const statusAfterBody = statusAfter.json() as {
+        data: { index_state: { state: string; degraded?: string } };
+      };
+      expect(statusAfterBody.data.index_state.state).toBe('ready');
+      expect(statusAfterBody.data.index_state.degraded).toBeUndefined();
+      expect((await service.search({ query: 'recoveredword', indexOnly: true })).items).toHaveLength(1);
+    } finally {
+      await app.close();
+    }
+  }, 30_000);
+
+  it('F5: frames long-body normalized auto matches past offset 220 with original fullwidth and halfwidth katakana text', async () => {
+    const prefix = '日志'.repeat(110);
+    await writeWire(home, WS_A, 's-f5-long', [
+      userLine(`${prefix} ＡＢ route marker`, T1),
+      userLine(`${prefix} ｶﾀｶﾅ tail marker`, T2),
+    ]);
+    const items = [makeSummary(WS_A, 's-f5-long', 'f5-long', T2)];
+    const service = new GlobalSearchService(makeSessionIndex(items), makeBootstrap(home), noopLog, makeFlags());
+    openServices.push(service);
+    await service.reindex();
+
+    const fw = await service.search({ query: 'ab', historyMode: 'auto', workspaceId: WS_A, indexOnly: true });
+    expect(fw.items).toHaveLength(1);
+    expect(fw.items[0]?.snippet).toContain('ＡＢ');
+
+    const hw = await service.search({ query: 'カタ', historyMode: 'auto', workspaceId: WS_A, indexOnly: true });
+    expect(hw.items).toHaveLength(1);
+    expect(hw.items[0]?.snippet).toContain('ｶﾀｶﾅ');
   });
 });

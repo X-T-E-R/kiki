@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
-import { IRetainedUsageService, ISessionIndex, IThreadCommunicationService, type HistorySearchPage, type Scope } from '@kiki/agent-core-v2';
+import { IRetainedUsageService, ISessionIndex, IThreadCommunicationService, type HistorySearchPage, type Scope, type SessionSummary } from '@kiki/agent-core-v2';
+import { Event } from '@kiki/agent-core-v2/_base/event';
+import { ThreadCommunicationService } from '@kiki/agent-core-v2/app/threadCommunication/threadCommunicationService';
 import type { TranscriptService } from '../src/services/transcript/transcriptService';
 import { historyArchiveSeed } from '../src/services/historyArchive';
 
@@ -296,73 +298,112 @@ describe('history archive', () => {
     expect(listMessages.mock.calls.every((call) => (call[0]?.limit ?? 0) > 1)).toBe(true);
   });
 
-  it('F8: preserves v2 mailbox cursor semantics across mid-pagination visibility changes and rejects generation drift', async () => {
-    let generation = 1;
-    const visibleSessions = new Set(['s3', 's2', 's1']);
-    const messages = [
-      {
-        messageId: 'm3',
-        acceptedAt: 1_700_000_003_000,
-        content: 'shared needle m3',
-        source: { kind: 'external' as const },
-        target: { ref: { hostId: 'host-local', workspaceId: 'ws-a', sessionId: 's3' } },
-      },
-      {
-        messageId: 'm2',
-        acceptedAt: 1_700_000_002_000,
-        content: 'shared needle m2',
-        source: { kind: 'external' as const },
-        target: { ref: { hostId: 'host-local', workspaceId: 'ws-a', sessionId: 's2' } },
-      },
-      {
-        messageId: 'm1',
-        acceptedAt: 1_700_000_001_000,
-        content: 'shared needle m1',
-        source: { kind: 'external' as const },
-        target: { ref: { hostId: 'host-local', workspaceId: 'ws-a', sessionId: 's1' } },
-      },
-    ];
-    const orderOf = (m: { acceptedAt: number; messageId: string }) =>
-      `${m.acceptedAt.toString().padStart(16, '0')}/${m.messageId}`;
-    const listMessages = vi.fn(async (req: { cursor?: string; limit?: number }) => {
-      let before: string | undefined;
-      if (req.cursor !== undefined) {
-        const parsed = JSON.parse(Buffer.from(req.cursor, 'base64url').toString('utf8')) as {
-          v: number;
-          kind: string;
-          before: string;
-          generation: number;
-        };
-        if (parsed.generation !== generation) {
-          throw new Error('Stale thread communication cursor');
-        }
-        before = parsed.before;
-      }
-      const filtered = messages.filter((m) =>
-        visibleSessions.has(m.target.ref.sessionId) && (before === undefined || orderOf(m) < before),
-      );
-      const limit = req.limit ?? 20;
-      const slice = filtered.slice(0, limit);
-      const nextCursor = filtered.length > slice.length && slice.length > 0
-        ? Buffer.from(JSON.stringify({
-          v: 2,
-          kind: 'messages',
-          conditions: { hostId: 'host-local', workspaceId: 'ws-a' },
-          before: orderOf(slice.at(-1)!),
-          generation,
-        })).toString('base64url')
-        : undefined;
-      return {
-        items: slice,
-        nextCursor,
-        history: { generation, total: filtered.length },
+  it('F8: preserves real ThreadCommunicationService v2 cursor semantics across mid-pagination visibility changes and rejects generation drift', async () => {
+    let generation = 'gen-1';
+    const summaries = new Map<string, SessionSummary>([
+      ['s3', { id: 's3', workspaceId: 'ws-a', title: 'S3', createdAt: 1_700_000_003_000, updatedAt: 1_700_000_003_000, archived: false, private: false }],
+      ['s2', { id: 's2', workspaceId: 'ws-a', title: 'S2', createdAt: 1_700_000_002_000, updatedAt: 1_700_000_002_000, archived: false, private: false }],
+      ['s1', { id: 's1', workspaceId: 'ws-a', title: 'S1', createdAt: 1_700_000_001_000, updatedAt: 1_700_000_001_000, archived: false, private: false }],
+    ]);
+    const orderOf = (acceptedAt: number, messageId: string) =>
+      `${acceptedAt.toString().padStart(16, '0')}/${messageId}`;
+    const bootstrap = { homeDir: '/tmp/kiki-peer-r2-test', scope: (name: string) => name };
+    const sessionIndex = { get: async (id: string) => summaries.get(id) };
+    const sessionManager = {
+      list: () => [],
+      onDidCreateSession: Event.None,
+      onDidForkSession: Event.None,
+      onDidArchiveSession: Event.None,
+      onDidDeleteSession: Event.None,
+    };
+    const records: Array<{
+      order: string;
+      message: {
+        messageId: string;
+        target: { hostId: string; workspaceId: string; sessionId: string };
+        producer: { kind: 'room'; roomId: string };
+        content: string;
+        acceptedAt: number;
+        targetSeq: number;
       };
-    });
+      delivery: 'delivered';
+    }> = [];
+    const mailbox = {
+      readMessages: async (req: { before?: string; generation?: string; limit: number }) => {
+        if (req.generation !== undefined && req.generation !== generation) {
+          return {
+            items: [],
+            cursorExpired: true,
+            history: { state: 'complete' as const, generation },
+          };
+        }
+        const remaining = records.filter((row) => req.before === undefined || row.order < req.before);
+        const slice = remaining.slice(0, req.limit);
+        const nextBefore = remaining.length > slice.length ? slice.at(-1)?.order : undefined;
+        return {
+          items: slice,
+          nextBefore,
+          cursorExpired: false,
+          history: { state: 'complete' as const, generation },
+        };
+      },
+    };
+    const comm = new ThreadCommunicationService(
+      bootstrap as never,
+      {} as never,
+      {} as never,
+      sessionIndex as never,
+      sessionManager as never,
+      mailbox as never,
+      {} as never,
+      { get: async () => undefined } as never,
+      { warn() {}, info() {}, error() {}, debug() {}, trace() {} } as never,
+      {} as never,
+    );
+    records.push(
+      {
+        order: orderOf(1_700_000_003_000, 'm3'),
+        message: {
+          messageId: 'm3',
+          target: { hostId: comm.hostId, workspaceId: 'ws-a', sessionId: 's3' },
+          producer: { kind: 'room', roomId: 'room-1' },
+          content: 'shared needle m3',
+          acceptedAt: 1_700_000_003_000,
+          targetSeq: 3,
+        },
+        delivery: 'delivered',
+      },
+      {
+        order: orderOf(1_700_000_002_000, 'm2'),
+        message: {
+          messageId: 'm2',
+          target: { hostId: comm.hostId, workspaceId: 'ws-a', sessionId: 's2' },
+          producer: { kind: 'room', roomId: 'room-1' },
+          content: 'shared needle m2',
+          acceptedAt: 1_700_000_002_000,
+          targetSeq: 2,
+        },
+        delivery: 'delivered',
+      },
+      {
+        order: orderOf(1_700_000_001_000, 'm1'),
+        message: {
+          messageId: 'm1',
+          target: { hostId: comm.hostId, workspaceId: 'ws-a', sessionId: 's1' },
+          producer: { kind: 'room', roomId: 'room-1' },
+          content: 'shared needle m1',
+          acceptedAt: 1_700_000_001_000,
+          targetSeq: 1,
+        },
+        delivery: 'delivered',
+      },
+    );
+    const listSpy = vi.spyOn(comm, 'listMessages');
     const core = {
       accessor: {
         get: (id: unknown) => {
-          if (id === ISessionIndex) return { get: async () => undefined };
-          if (id === IThreadCommunicationService) return { hostId: 'host-local', listMessages };
+          if (id === ISessionIndex) return sessionIndex;
+          if (id === IThreadCommunicationService) return comm;
           throw new Error(`unexpected token ${String(id)}`);
         },
       },
@@ -372,48 +413,65 @@ describe('history archive', () => {
       search(input: unknown): Promise<HistorySearchPage>;
     };
 
-    const page1 = await archive.search({
-      query: 'needle',
-      mode: 'literal',
-      peer: true,
-      workspaceId: 'ws-a',
-      pageSize: 1,
-    });
-    expect(page1.items.map((h) => h.communication?.messageId)).toEqual(['m3']);
-    expect(page1.hasMore).toBe(true);
-    expect(page1.pageToken).toBeDefined();
+    try {
+      const page1 = await archive.search({
+        query: 'needle',
+        mode: 'literal',
+        peer: true,
+        workspaceId: 'ws-a',
+        pageSize: 1,
+      });
+      expect(page1.items.map((h) => h.communication?.messageId)).toEqual(['m3']);
+      expect(page1.hasMore).toBe(true);
+      expect(page1.pageToken).toBeDefined();
+      const decodedToken = JSON.parse(Buffer.from(page1.pageToken!, 'base64url').toString('utf8')) as {
+        v: number;
+        kind: string;
+        before: string;
+        generation: string;
+      };
+      expect(decodedToken).toMatchObject({
+        v: 2,
+        kind: 'messages',
+        before: orderOf(1_700_000_003_000, 'm3'),
+        generation: 'gen-1',
+      });
 
-    visibleSessions.delete('s3');
-    const page2 = await archive.search({
-      query: 'needle',
-      mode: 'literal',
-      peer: true,
-      workspaceId: 'ws-a',
-      pageSize: 1,
-      pageToken: page1.pageToken,
-    });
-    expect(page2.items.map((h) => h.communication?.messageId)).toEqual(['m2']);
-    expect(page2.hasMore).toBe(true);
+      summaries.set('s3', { ...summaries.get('s3')!, private: true });
+      const page2 = await archive.search({
+        query: 'needle',
+        mode: 'literal',
+        peer: true,
+        workspaceId: 'ws-a',
+        pageSize: 1,
+        pageToken: page1.pageToken,
+      });
+      expect(page2.items.map((h) => h.communication?.messageId)).toEqual(['m2']);
+      expect(page2.hasMore).toBe(true);
 
-    const page3 = await archive.search({
-      query: 'needle',
-      mode: 'literal',
-      peer: true,
-      workspaceId: 'ws-a',
-      pageSize: 1,
-      pageToken: page2.pageToken,
-    });
-    expect(page3.items.map((h) => h.communication?.messageId)).toEqual(['m1']);
-    expect(page3.hasMore).toBe(false);
+      const page3 = await archive.search({
+        query: 'needle',
+        mode: 'literal',
+        peer: true,
+        workspaceId: 'ws-a',
+        pageSize: 1,
+        pageToken: page2.pageToken,
+      });
+      expect(page3.items.map((h) => h.communication?.messageId)).toEqual(['m1']);
+      expect(page3.hasMore).toBe(false);
+      expect(listSpy.mock.calls.length).toBeGreaterThanOrEqual(3);
 
-    generation = 2;
-    await expect(archive.search({
-      query: 'needle',
-      mode: 'literal',
-      peer: true,
-      workspaceId: 'ws-a',
-      pageSize: 1,
-      pageToken: page1.pageToken,
-    })).rejects.toThrow(/Stale|invalid_page_token/i);
+      generation = 'gen-2';
+      await expect(archive.search({
+        query: 'needle',
+        mode: 'literal',
+        peer: true,
+        workspaceId: 'ws-a',
+        pageSize: 1,
+        pageToken: page1.pageToken,
+      })).rejects.toMatchObject({ code: 'thread.cursor_invalid' });
+    } finally {
+      await comm.shutdown();
+    }
   });
 });

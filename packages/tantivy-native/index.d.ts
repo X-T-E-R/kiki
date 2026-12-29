@@ -91,6 +91,7 @@ export interface TantivyIndexHandle {
   deleteByFileKey(fileKey: string): Promise<void>;
   deleteByDocId(docId: string): Promise<void>;
   commit(payload?: string): Promise<TantivyCommitStats>;
+  rollback(): Promise<number>;
   commitPayload(): Promise<string | null>;
   reload(): Promise<TantivyStats>;
   clearAll(payload?: string): Promise<void>;

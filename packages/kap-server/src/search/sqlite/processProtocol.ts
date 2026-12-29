@@ -12,6 +12,7 @@ export type IndexerRequest =
   | { type: 'sync_session'; revision: number; session: SqliteSessionInput }
   | { type: 'retire_session'; revision: number; sessionId: string }
   | { type: 'reindex'; id: number; revision: number; sessions: SqliteSessionInput[] }
+  | { type: 'retry' }
   | { type: 'close' };
 
 export type IndexerEvent =

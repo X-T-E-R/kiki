@@ -63,6 +63,6 @@ export interface SearchHost {
   invalidateQueryCache(): void;
   reindex(sessions: readonly SearchSessionInput[]): Promise<{ sessions: number; documents: number }>;
   retryIndexer(): void;
-  search(query: NormalizedQuery, pageToken?: string, budgets?: SearchBudgets): Promise<SearchHostResult>;
+  search(query: NormalizedQuery, pageToken?: string, budgets?: SearchBudgets, signal?: AbortSignal): Promise<SearchHostResult>;
   close(): Promise<void>;
 }

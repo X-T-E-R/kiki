@@ -349,6 +349,32 @@ impl TantivyEngine {
         })
     }
 
+    pub fn rollback(&self) -> Result<u64, String> {
+        let guard = self
+            .state
+            .read()
+            .map_err(|_| "tantivy state lock poisoned".to_owned())?;
+        let state = guard
+            .as_ref()
+            .ok_or_else(|| "tantivy index is closed".to_owned())?;
+        if state.read_only {
+            return Ok(0);
+        }
+        let mut writer_guard = state
+            .writer
+            .lock()
+            .map_err(|_| "tantivy writer lock poisoned".to_owned())?;
+        if let Some(writer) = writer_guard.as_mut() {
+            let opstamp = writer
+                .rollback()
+                .map_err(|e| format!("tantivy rollback failed: {e}"))?;
+            let _ = writer.garbage_collect_files().wait();
+            Ok(opstamp)
+        } else {
+            Ok(0)
+        }
+    }
+
     pub fn commit_payload(&self) -> Result<Option<String>, String> {
         let guard = self
             .state
@@ -2095,5 +2121,35 @@ mod tests {
         assert_eq!(res.hits.len(), 1);
         assert_eq!(res.hits[0].doc_id, "d2");
         second.close().unwrap();
+    }
+
+    #[test]
+    fn rollback_discards_uncommitted_adds_and_deletes_before_next_commit() {
+        let dir = tempdir().unwrap();
+        let engine = TantivyEngine::open(dir.path().to_path_buf(), default_cfg(), false).unwrap();
+        engine
+            .upsert_batch(vec![mk_doc("d0", "ws1", "user", 10, "baseline keepword")])
+            .unwrap();
+        engine.commit(Some("1".to_owned())).unwrap();
+
+        engine
+            .upsert_batch(vec![
+                mk_doc("d1", "ws1", "user", 20, "badfirst staged"),
+                mk_doc("d2", "ws1", "user", 21, "badsecond staged"),
+            ])
+            .unwrap();
+        engine.delete_by_doc_id("d0").unwrap();
+        engine.rollback().unwrap();
+
+        engine
+            .upsert_batch(vec![mk_doc("d1", "ws1", "user", 22, "goodretry committed")])
+            .unwrap();
+        let stats = engine.commit(Some("2".to_owned())).unwrap();
+        assert_eq!(stats.stats.num_docs, 2);
+        assert_eq!(engine.search(&base_req("keepword")).unwrap().hits.len(), 1);
+        assert_eq!(engine.search(&base_req("goodretry")).unwrap().hits.len(), 1);
+        assert_eq!(engine.search(&base_req("badfirst")).unwrap().hits.len(), 0);
+        assert_eq!(engine.search(&base_req("badsecond")).unwrap().hits.len(), 0);
+        engine.close().unwrap();
     }
 }

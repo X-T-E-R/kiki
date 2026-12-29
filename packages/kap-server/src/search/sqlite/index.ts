@@ -672,9 +672,10 @@ export class SqliteSearchIndex {
     const generation = this.generation;
     const page = decodePageToken(q, 'index', pageToken, generation);
     const { deadlineAt } = budget;
-    if (Date.now() >= deadlineAt || budget.textCharsLeft < 0) return { rows: [], hasMore: false, incomplete: 'deadline' };
-    budgets = { ...budgets, maxTextHits: Math.min(budgets.maxTextHits, budget.candidatesLeft),
-      literalCandidateCap: Math.min(budgets.literalCandidateCap, budget.candidatesLeft) };
+    if ((Number.isFinite(deadlineAt) && Date.now() >= deadlineAt) || budget.textCharsLeft < 0) return { rows: [], hasMore: false, incomplete: 'deadline' };
+    const effectiveMaxHits = budgets.maxTextHits > 0 ? Math.min(budgets.maxTextHits, budget.candidatesLeft) : budget.candidatesLeft;
+    const effectiveLiteralCap = budgets.literalCandidateCap > 0 ? Math.min(budgets.literalCandidateCap, budget.candidatesLeft) : budget.candidatesLeft;
+    const sqlLimit = (cap: number): number => (Number.isFinite(cap) ? Math.max(1, Math.trunc(cap)) + 1 : -1);
     let incomplete: GlobalSearchIncomplete | undefined;
     const terms = q.termsQuery ?? [...new Set(tokenize(q.query))];
     const literal = q.literalQuery ?? normalizeLiteral(q.query);
@@ -695,6 +696,7 @@ export class SqliteSearchIndex {
     const joins = (table: string) => `JOIN docs d ON d.id=${table}.rowid
       JOIN sessions s ON s.id=d.session_id LEFT JOIN files f ON f.id=d.file_id`;
     const scopedWhere = filters.length > 0 ? ` AND ${filters.join(' AND ')}` : '';
+    const rankedCap = budgets.maxTextHits === 0 ? Number.POSITIVE_INFINITY : Math.min(effectiveMaxHits, 64);
     if (q.mode === 'terms') {
       if (terms.length === 0) matchedIds = [];
       else {
@@ -703,7 +705,7 @@ export class SqliteSearchIndex {
           matchedIds = db.prepare(`SELECT docs_terms.rowid, docs_terms.rank FROM docs_terms
             ${scopedWhere ? "JOIN docs d ON d.id=docs_terms.rowid" : ''}
             WHERE docs_terms MATCH ?${scopedWhere} ORDER BY rank LIMIT ?`)
-            .all(expression, Math.min(budgets.maxTextHits, 64) + 1) as { rowid: number; rank: number }[];
+            .all(expression, sqlLimit(rankedCap)) as { rowid: number; rank: number }[];
         } else if (q.sort === 'time_desc' && page.kind === 'first' && q.historyPlan === undefined) {
           matchedIds = db.prepare(`SELECT docs_terms.rowid FROM docs_terms ${joins('docs_terms')}
             WHERE docs_terms MATCH ?${scopedWhere}
@@ -712,31 +714,31 @@ export class SqliteSearchIndex {
               ELSE d.session_id||'/'||f.agent_id||'/'||
                 CASE WHEN f.path=s.dir||char(92)||'wire.jsonl' OR f.path=s.dir||'/wire.jsonl'
                   THEN 'root' ELSE 'agents' END||':'||d.line_offset||':'||d.ord END ASC LIMIT ?`)
-            .all(expression, ...filterValues, Math.min(65, budgets.maxTextHits + 1)) as { rowid: number }[];
+            .all(expression, ...filterValues, Number.isFinite(effectiveMaxHits) ? Math.min(65, effectiveMaxHits + 1) : 65) as { rowid: number }[];
         } else {
           matchedIds = db.prepare(`SELECT docs_terms.rowid FROM docs_terms ${joins('docs_terms')}
             WHERE docs_terms MATCH ?${scopedWhere} LIMIT ?`)
-            .all(expression, ...filterValues, budgets.maxTextHits + 1) as { rowid: number }[];
+            .all(expression, ...filterValues, sqlLimit(effectiveMaxHits)) as { rowid: number }[];
         }
       }
     } else if (Array.from(literal).length >= 3) {
       matchedIds = db.prepare(`SELECT docs_tri.rowid FROM docs_tri ${joins('docs_tri')}
         WHERE docs_tri MATCH ?${scopedWhere} LIMIT ?`)
-        .all(quoteTerm(literal), ...filterValues, budgets.literalCandidateCap + 1) as { rowid: number }[];
+        .all(quoteTerm(literal), ...filterValues, sqlLimit(effectiveLiteralCap)) as { rowid: number }[];
     } else {
       const cjk = /^[\u3400-\u9FFF\u3040-\u30FF\uFF00-\uFFEF]{2}$/.test(literal);
       matchedIds = cjk
         ? db.prepare(`SELECT docs_terms.rowid FROM docs_terms ${joins('docs_terms')}
           WHERE docs_terms MATCH ?${scopedWhere} LIMIT ?`)
-          .all(quoteTerm(encodeTerm(literal)), ...filterValues, budgets.literalCandidateCap + 1) as { rowid: number }[]
+          .all(quoteTerm(encodeTerm(literal)), ...filterValues, sqlLimit(effectiveLiteralCap)) as { rowid: number }[]
         : db.prepare(`SELECT d.id AS rowid FROM docs d JOIN sessions s ON s.id=d.session_id
           LEFT JOIN files f ON f.id=d.file_id WHERE 1=1${scopedWhere} LIMIT ?`)
-          .all(...filterValues, budgets.literalCandidateCap + 1) as { rowid: number }[];
+          .all(...filterValues, sqlLimit(effectiveLiteralCap)) as { rowid: number }[];
     }
-    const cap = ranked ? Math.min(budgets.maxTextHits, 64) :
-      q.mode === 'terms' ? budgets.maxTextHits : budgets.literalCandidateCap;
-    if (matchedIds.length > cap) { matchedIds.length = cap; incomplete = 'candidate_cap'; }
-    budget.candidatesLeft -= matchedIds.length;
+    const cap = ranked ? rankedCap :
+      q.mode === 'terms' ? effectiveMaxHits : effectiveLiteralCap;
+    if (Number.isFinite(cap) && matchedIds.length > cap) { matchedIds.length = cap; incomplete = 'candidate_cap'; }
+    if (Number.isFinite(budget.candidatesLeft)) budget.candidatesLeft -= matchedIds.length;
     const rows: { key: string; value: MessageDoc | TitleDoc; score: number }[] = [];
     const DF_COUNT_CAP = 10_000;
     let N = 0;

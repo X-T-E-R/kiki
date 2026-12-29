@@ -36,10 +36,11 @@ import {
 import { decodePageToken, type MatchedRow, type NormalizedQuery, type SearchBudgets } from './match';
 import { makeSnippet } from './snippet';
 import { SearchIndexStateChanged } from './events';
-import { originalRange, planHistoryQuery } from '../services/history/historyQuery';
+import { matchHistoryText, originalRange, planHistoryQuery } from '../services/history/historyQuery';
 import { SEARCH_BACKEND_SECTION, type SearchConfig } from './searchConfig';
 import type { SearchHost, SearchHostSnapshot, SearchSessionInput } from './searchHost';
 import { SqliteSearchHost } from './sqlite/host';
+import { deadlineFromMs } from './sqlite/queryBudget';
 import { TantivySearchHost } from './tantivy/host';
 import { isTantivyAvailable, tantivyLoadError } from './tantivy/loader';
 
@@ -285,7 +286,7 @@ export class GlobalSearchService implements IGlobalSearchService {
     const onStateChange = (snapshot: SearchHostSnapshot): void => {
       if (this.disposed) return;
       const state: SearchMessagesResponse['index_state'] = {
-        state: snapshot.state, reason: snapshot.reason,
+        state: snapshot.state, reason: snapshot.reason, degraded: snapshot.degraded,
         indexed_sessions: snapshot.indexedSessions, total_sessions: snapshot.totalSessions,
         documents: snapshot.documents, stale: snapshot.stale,
       };
@@ -809,7 +810,7 @@ export class GlobalSearchService implements IGlobalSearchService {
    * alive, so a scan failure is a real error, not a degradation signal.
    */
   async search(input: GlobalSearchQuery): Promise<GlobalSearchPage> {
-    const deadlineAt = Date.now() + this.queryDeadlineMs;
+    const deadlineAt = deadlineFromMs(this.queryDeadlineMs);
     input.signal?.throwIfAborted();
     const q = normalizeQuery(input, this.maxQueryTerms);
     if (this.disposed) throw new GlobalSearchError('index_unavailable', 'search service is disposed');
@@ -912,7 +913,7 @@ export class GlobalSearchService implements IGlobalSearchService {
       return before.reason ? this.unavailablePage(before.reason, undefined, before) : this.sqliteBuildingPage(before);
     }
     try {
-      const result = await host.search(q, pageToken, this.budgets());
+      const result = await host.search(q, pageToken, this.budgets(), signal);
       const snapshot = host.snapshot();
       const rows = await this.filterPrivateRows(result.rows, signal);
       return {
@@ -960,8 +961,30 @@ export class GlobalSearchService implements IGlobalSearchService {
       } else {
         snippet = makeSnippet(doc.text, q.query);
       }
+    } else if (q.historyPlan !== undefined) {
+      const matched = matchHistoryText(doc.text, q.historyPlan);
+      if (matched !== undefined && matched.end > matched.start) {
+        snippet = makeSnippet(doc.text, q.query, 80, { at: matched.start, len: matched.end - matched.start });
+      } else {
+        snippet = makeSnippet(doc.text, q.query);
+      }
     } else {
-      snippet = makeSnippet(doc.text, q.query);
+      const normalized = normalizeLiteral(doc.text);
+      let normStart = -1;
+      let normLen = 0;
+      for (const term of q.termsQuery ?? []) {
+        const at = normalized.indexOf(term);
+        if (at >= 0 && (normStart === -1 || at < normStart || (at === normStart && term.length > normLen))) {
+          normStart = at;
+          normLen = term.length;
+        }
+      }
+      if (normStart >= 0) {
+        const [origStart, origEnd] = originalRange(doc.text, normStart, normStart + normLen);
+        snippet = makeSnippet(doc.text, q.query, 80, { at: origStart, len: Math.max(1, origEnd - origStart) });
+      } else {
+        snippet = makeSnippet(doc.text, q.query);
+      }
     }
     return {
       sessionId: doc.sessionId,

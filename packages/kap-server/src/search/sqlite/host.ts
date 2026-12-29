@@ -15,6 +15,7 @@ import type { SearchHostSnapshot } from '../searchHost';
 import { uniquePendingCount } from '../sourceScan';
 import type { SqliteSearchResult, SqliteSessionInput, SqliteSyncStatus } from './index';
 import { INDEXER_COMMAND, MEMORY_BUDGET_EXIT, type IndexerEvent, type IndexerRequest, type QueryEvent, type QueryRequest } from './processProtocol';
+import { deadlineFromMs } from './queryBudget';
 
 export interface SqliteHostOptions {
   readonly database: string;
@@ -93,6 +94,7 @@ export class SqliteSearchHost {
   private ready = false;
   private readonlyWriter = false;
   private reason?: GlobalSearchUnavailableReason;
+  private lastError?: string;
   private rss?: number;
   private heapLimit?: number;
   private dbBytes?: number;
@@ -112,7 +114,7 @@ export class SqliteSearchHost {
     const totalSessions = Math.max(indexedSessions, this.known.size);
     return { state: this.reason ? 'unavailable' : this.readonlyWriter ? 'readonly' :
       this.ready && !this.rebuilding && !this.inventoryInFlight && this.pending.size === 0 && this.targeted.size === 0 && indexedSessions >= totalSessions ? 'ready' : 'building',
-      reason: this.reason, stale: !!this.reason || this.rebuilding || this.inventoryInFlight || this.pending.size > 0 || this.targeted.size > 0,
+      reason: this.reason, degraded: this.lastError, stale: !!this.reason || this.rebuilding || this.inventoryInFlight || this.pending.size > 0 || this.targeted.size > 0,
       indexedSessions, totalSessions, documents: this.status?.documents ?? 0,
       retryAfterMs: this.retryAt > Date.now() ? this.retryAt - Date.now() : undefined,
       indexerTerminal: this.terminal, indexerPid: this.child?.pid, indexerRss: this.rss, indexerHeapLimit: this.heapLimit, indexerStatus: this.status,
@@ -134,7 +136,17 @@ export class SqliteSearchHost {
     this.failures = 0;
     this.memoryFailures = 0;
     this.terminal = false;
+    this.reason = undefined;
+    this.lastError = undefined;
+    if (this.child?.connected) {
+      this.safeSend(this.child, { type: 'retry' });
+      this.flushPending();
+      this.flushTargeted();
+      this.options.onStateChange?.(this.snapshot());
+      return;
+    }
     this.startIndexer();
+    this.options.onStateChange?.(this.snapshot());
   }
 
   private setInventory(sessions: readonly SqliteSessionInput[]): void {
@@ -341,7 +353,7 @@ export class SqliteSearchHost {
       }, this.options.queryTimeoutMs ?? 10_000);
       this.queries.set(id, { resolve: (value) => resolve({ ...value, stale: this.snapshot().stale }), reject, timer, release });
       const request: QueryRequest = { id, type: 'search', query, pageToken, budgets,
-        deadlineAt: Date.now() + (budgets?.queryDeadlineMs ?? 500) };
+        deadlineAt: deadlineFromMs(budgets?.queryDeadlineMs ?? 500) };
       try { reader.postMessage(request); }
       catch (error) { clearTimeout(timer); this.queries.delete(id); release(); reject(error); }
     });
@@ -445,7 +457,7 @@ export class SqliteSearchHost {
         this.inflight = message.inflight;
         if (message.status.state === 'wal_stuck') this.reason = 'wal_stuck';
         else if (this.reason === 'wal_stuck' ||
-          (this.pending.size === 0 && !message.inflight && message.rss <=
+          (this.pending.size === 0 && this.targeted.size === 0 && this.lastError === undefined && !message.inflight && message.rss <=
             Number(this.options.indexerHardMb ?? process.env['KIKI_SEARCH_INDEXER_HARD_MB'] ?? RESOURCE_DEFAULTS.searchIndexerHardMb) * 1048576 &&
             (this.reason === 'indexer_backoff' || this.reason === 'memory_budget'))) {
           this.reason = undefined;
@@ -458,22 +470,35 @@ export class SqliteSearchHost {
         this.targeted.delete(message.sessionId);
         this.pending.delete(message.sessionId);
         if (message.missing) this.known.delete(message.sessionId);
+        this.lastError = undefined;
+        if (this.reason === 'disk_low' || this.reason === 'indexer_backoff' || this.reason === 'memory_budget') {
+          this.reason = undefined;
+        }
       } else if (message.type === 'synced') {
         if (message.revision !== this.inventoryRevision || this.targeted.has(message.sessionId)) return;
+        this.lastError = undefined;
         if (this.reason === 'disk_low' || this.reason === 'indexer_backoff' ||
           this.reason === 'memory_budget') this.reason = undefined;
         this.pending.delete(message.sessionId);
         if (message.missing) this.known.delete(message.sessionId);
         if (this.pending.size === 0) { this.failures = 0; this.memoryFailures = 0; }
       } else if (message.type === 'inventory_synced') {
-        if (message.revision === this.inventoryRevision) this.inventoryInFlight = false;
+        if (message.revision === this.inventoryRevision) {
+          this.inventoryInFlight = false;
+          this.lastError = undefined;
+        }
       } else if (message.type === 'reindexed') {
         if (this.reindexRequest?.id === message.id) this.finishReindex(
           message.error ? new Error(message.error) : undefined,
           { sessions: message.sessions, documents: message.documents });
       } else if (message.type === 'error') {
-        if (message.message === 'disk_low' || message.message === 'sqlite_unavailable') this.reason = message.message;
-        else process.stderr.write(`search indexer: ${message.message}\n`);
+        this.lastError = message.message;
+        if (message.message === 'disk_low' || message.message === 'sqlite_unavailable' || message.message === 'corrupt_rebuilding') {
+          this.reason = message.message;
+        } else {
+          this.reason = 'indexer_backoff';
+          process.stderr.write(`search indexer: ${message.message}\n`);
+        }
       }
       if (message.type !== 'heartbeat') this.options.onStateChange?.(this.snapshot());
     });

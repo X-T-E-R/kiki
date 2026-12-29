@@ -5,6 +5,9 @@ import { uniquePendingCount } from '../sourceScan';
 import { DEFAULT_SEARCH_BUDGETS, queryBudget } from '../sqlite/queryBudget';
 import { TantivySearchIndex } from './index';
 
+const INVENTORY_PUBLISH_BATCH_SESSIONS = 64;
+const EVENT_LOOP_YIELD_INTERVAL = 8;
+
 export interface TantivyHostOptions {
   readonly directory: string;
   readonly indexSubagents?: boolean;
@@ -23,6 +26,7 @@ export class TantivySearchHost implements SearchHost {
   private readonly targeted = new Map<string, { revision: number; session?: SearchSessionInput }>();
   private revision = 0;
   private inventoryRevision = 0;
+  private hasAuthoritativeInventory = false;
   private inventoryPendingReconcile = false;
   private inventoryInFlight = false;
   private rebuilding = false;
@@ -57,7 +61,6 @@ export class TantivySearchHost implements SearchHost {
       documents: status?.documents ?? 0,
       indexerPid: process.pid,
       dbBytes: this.index?.dbBytes,
-      filesPending: pendingSessions,
       lastBatchMs: this.lastBatchMs,
       indexerStatus: status,
       inflight: this.inflight,
@@ -112,6 +115,7 @@ export class TantivySearchHost implements SearchHost {
   sync(sessions: readonly SearchSessionInput[]): void {
     if (this.stopped) return;
     this.inventoryRevision = ++this.revision;
+    this.hasAuthoritativeInventory = true;
     this.known.clear();
     this.pending.clear();
     this.targeted.clear();
@@ -154,7 +158,7 @@ export class TantivySearchHost implements SearchHost {
       for (const [id, session] of this.known) {
         if (!this.pending.has(id)) this.pending.set(id, session);
       }
-      this.inventoryPendingReconcile = true;
+      this.inventoryPendingReconcile = this.hasAuthoritativeInventory;
     }
     this.emitState();
     this.scheduleDrain();
@@ -169,7 +173,7 @@ export class TantivySearchHost implements SearchHost {
         !this.rebuilding &&
         this.reason === undefined &&
         this.index?.readOnly !== true &&
-        (this.targeted.size > 0 || this.pending.size > 0 || this.inventoryPendingReconcile)
+        (this.targeted.size > 0 || this.pending.size > 0 || (this.inventoryPendingReconcile && this.hasAuthoritativeInventory))
       ) {
         this.scheduleDrain();
       }
@@ -193,8 +197,8 @@ export class TantivySearchHost implements SearchHost {
       for (const [id, session] of this.known) {
         if (!this.pending.has(id)) this.pending.set(id, session);
       }
-      this.inventoryPendingReconcile = true;
-      this.inventoryInFlight = true;
+      this.inventoryPendingReconcile = this.hasAuthoritativeInventory;
+      this.inventoryInFlight = this.hasAuthoritativeInventory;
       this.reason = undefined;
       this.lastSyncError = undefined;
       this.emitState();
@@ -202,6 +206,18 @@ export class TantivySearchHost implements SearchHost {
     } catch (error) {
       this.recordDrainFailure(error);
       return false;
+    }
+  }
+
+  private confirmPublishedSessions(
+    index: TantivySearchIndex,
+    entries: readonly { id: string; session: SearchSessionInput }[],
+  ): void {
+    for (const { id, session } of entries) {
+      if (this.pending.get(id) === session) this.pending.delete(id);
+      if (!index.hasSession(id) && this.known.get(id) === session) {
+        this.known.delete(id);
+      }
     }
   }
 
@@ -222,8 +238,11 @@ export class TantivySearchHost implements SearchHost {
       }
     }
 
-    let mutated = false;
-    while (!this.stopped && !this.rebuilding && (this.targeted.size > 0 || this.pending.size > 0 || this.inventoryPendingReconcile)) {
+    while (
+      !this.stopped &&
+      !this.rebuilding &&
+      (this.targeted.size > 0 || this.pending.size > 0 || (this.inventoryPendingReconcile && this.hasAuthoritativeInventory))
+    ) {
       if (this.targeted.size > 0) {
         const entry = this.targeted.entries().next().value as [string, { revision: number; session?: SearchSessionInput }] | undefined;
         if (entry === undefined) break;
@@ -237,8 +256,8 @@ export class TantivySearchHost implements SearchHost {
             await index.syncSession(work.session);
           }
           await index.flush();
-          mutated = false;
         } catch (error) {
+          await index.rollbackUncommitted().catch(() => {});
           this.lastBatchMs = Date.now() - started;
           this.recordDrainFailure(error);
           return;
@@ -256,54 +275,80 @@ export class TantivySearchHost implements SearchHost {
         continue;
       }
 
-      if (this.inventoryPendingReconcile) {
-        const rev = this.inventoryRevision;
-        const currentIds = new Set(this.known.keys());
-        try {
-          await index.reconcileSessions(currentIds);
-          mutated = true;
-        } catch (error) {
-          this.recordDrainFailure(error);
-          return;
-        }
-        if (this.inventoryRevision === rev) {
-          this.inventoryPendingReconcile = false;
-        }
-        continue;
-      }
-
-      const entry = this.pending.entries().next().value;
-      if (entry === undefined) break;
-      const [sessionId, session] = entry;
-      this.inflight = session.dir;
-      const started = Date.now();
+      const batchStarted = Date.now();
+      let lastGen = index.publishedGeneration;
+      let reconcileRev: number | undefined;
+      const unflushed: Array<{ id: string; session: SearchSessionInput }> = [];
       try {
-        await index.syncSession(session);
-        await index.flush();
-        mutated = false;
+        if (this.inventoryPendingReconcile && this.hasAuthoritativeInventory) {
+          const rev = this.inventoryRevision;
+          const currentIds = new Set(this.known.keys());
+          await index.reconcileSessions(currentIds);
+          reconcileRev = rev;
+        }
+
+        let processed = 0;
+        for (const [sessionId, session] of Array.from(this.pending)) {
+          if (this.stopped || this.rebuilding || this.targeted.size > 0) break;
+          if (processed >= INVENTORY_PUBLISH_BATCH_SESSIONS) break;
+          this.inflight = session.dir;
+          await index.syncSession(session);
+          processed += 1;
+
+          if (index.publishedGeneration > lastGen) {
+            this.confirmPublishedSessions(index, unflushed);
+            unflushed.length = 0;
+            if (reconcileRev !== undefined && this.inventoryRevision === reconcileRev) {
+              this.inventoryPendingReconcile = false;
+              reconcileRev = undefined;
+            }
+            lastGen = index.publishedGeneration;
+          }
+
+          if (index.hasUnflushedChanges()) {
+            unflushed.push({ id: sessionId, session });
+          } else {
+            this.confirmPublishedSessions(index, [{ id: sessionId, session }]);
+          }
+
+          if (processed % EVENT_LOOP_YIELD_INTERVAL === 0) {
+            await new Promise<void>((resolve) => { setImmediate(resolve); });
+          }
+        }
+
+        if (unflushed.length > 0 || reconcileRev !== undefined || index.hasUnflushedChanges()) {
+          await index.flush();
+          this.confirmPublishedSessions(index, unflushed);
+          unflushed.length = 0;
+          if (reconcileRev !== undefined && this.inventoryRevision === reconcileRev) {
+            this.inventoryPendingReconcile = false;
+            reconcileRev = undefined;
+          }
+        }
       } catch (error) {
-        this.lastBatchMs = Date.now() - started;
+        await index.rollbackUncommitted().catch(() => {});
+        this.lastBatchMs = Date.now() - batchStarted;
         this.recordDrainFailure(error);
         return;
       }
-      this.lastBatchMs = Date.now() - started;
-      if (this.pending.get(sessionId) === session) this.pending.delete(sessionId);
-      if (!index.hasSession(sessionId)) this.known.delete(sessionId);
+
+      this.lastBatchMs = Date.now() - batchStarted;
       this.inflight = undefined;
       this.reason = undefined;
       this.lastSyncError = undefined;
-      await new Promise<void>((resolve) => { setImmediate(resolve); });
-    }
-
-    if (mutated && !this.stopped) {
-      try {
-        await index.flush();
-      } catch (error) {
-        this.recordDrainFailure(error);
-        return;
+      this.emitState();
+      if (this.pending.size > 0 || this.targeted.size > 0) {
+        await new Promise<void>((resolve) => { setImmediate(resolve); });
       }
     }
-    if (!this.stopped && !this.rebuilding && this.targeted.size === 0 && this.pending.size === 0 && !this.inventoryPendingReconcile) {
+
+    if (
+      !this.stopped &&
+      !this.rebuilding &&
+      this.targeted.size === 0 &&
+      this.pending.size === 0 &&
+      !(this.inventoryPendingReconcile && this.hasAuthoritativeInventory)
+    ) {
       this.inventoryInFlight = false;
       this.reason = undefined;
       this.lastSyncError = undefined;
@@ -327,6 +372,7 @@ export class TantivySearchHost implements SearchHost {
       await this.drainPromise?.catch(() => {});
       if (this.stopped) throw new GlobalSearchError('index_unavailable', 'search host is closed');
       this.inventoryRevision = ++this.revision;
+      this.hasAuthoritativeInventory = true;
       this.known.clear();
       this.pending.clear();
       this.targeted.clear();
@@ -341,15 +387,27 @@ export class TantivySearchHost implements SearchHost {
       this.emitState();
 
       await index.clearForReindex();
+      let lastGen = index.publishedGeneration;
+      const unflushed: Array<{ id: string; session: SearchSessionInput }> = [];
       for (const session of sessions) {
         if (this.stopped) throw new GlobalSearchError('index_unavailable', 'search host is closed');
         this.inflight = session.dir;
         await index.syncSession(session);
-        this.pending.delete(session.id);
-        if (!index.hasSession(session.id)) this.known.delete(session.id);
+        if (index.publishedGeneration > lastGen) {
+          this.confirmPublishedSessions(index, unflushed);
+          unflushed.length = 0;
+          lastGen = index.publishedGeneration;
+        }
+        if (index.hasUnflushedChanges()) {
+          unflushed.push({ id: session.id, session });
+        } else {
+          this.confirmPublishedSessions(index, [{ id: session.id, session }]);
+        }
       }
       this.inflight = undefined;
       await index.flush();
+      this.confirmPublishedSessions(index, unflushed);
+      unflushed.length = 0;
       this.inventoryInFlight = false;
       this.reason = undefined;
       this.lastSyncError = undefined;
@@ -359,6 +417,7 @@ export class TantivySearchHost implements SearchHost {
         documents: status.documents ?? 0,
       };
     } catch (error) {
+      await index.rollbackUncommitted().catch(() => {});
       this.lastSyncError = error instanceof Error ? error.message : String(error);
       this.reason = 'indexer_backoff';
       throw error;
@@ -376,12 +435,13 @@ export class TantivySearchHost implements SearchHost {
     query: NormalizedQuery,
     pageToken?: string,
     budgets: SearchBudgets = DEFAULT_SEARCH_BUDGETS,
+    signal?: AbortSignal,
   ): Promise<SearchHostResult> {
     const index = await this.ensureIndex();
     if (index.readOnly) {
       await index.reloadIfReadOnly();
     }
-    const result = await index.search(query, pageToken, budgets, queryBudget(budgets));
+    const result = await index.search(query, pageToken, budgets, queryBudget(budgets), signal);
     return { ...result, stale: this.snapshot().stale };
   }
 

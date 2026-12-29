@@ -9,11 +9,15 @@ export interface SqliteQueryBudget extends MatchBudget {
   candidatesLeft: number;
 }
 
+export function deadlineFromMs(ms: number): number {
+  return ms > 0 ? Date.now() + ms : Number.POSITIVE_INFINITY;
+}
+
 export function queryBudget(
   budgets: SearchBudgets,
-  deadlineAt = budgets.queryDeadlineMs > 0 ? Date.now() + budgets.queryDeadlineMs : Number.POSITIVE_INFINITY,
+  deadlineAt = deadlineFromMs(budgets.queryDeadlineMs),
 ): SqliteQueryBudget {
-  const maxCap = budgets.literalCandidateCap === 0 && budgets.maxTextHits === 0
+  const maxCap = budgets.literalCandidateCap === 0 || budgets.maxTextHits === 0
     ? Number.POSITIVE_INFINITY
     : Math.max(budgets.literalCandidateCap, budgets.maxTextHits);
   return { deadlineAt, textCharsLeft: budgets.queryTextBudgetChars, candidatesLeft: maxCap };
