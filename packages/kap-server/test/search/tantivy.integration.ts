@@ -966,6 +966,153 @@ describe('Tantivy primary search backend', () => {
     expect((await reopened.search(makeQuery('badsecond'))).rows).toEqual([]);
   });
 
+  it('F4a: retains authoritative retirement when reindex([s2]) fails during pending promotion and converges on single retryIndexer', async () => {
+    const dir = join(home, 'tantivy-f4a-reindex-retire');
+    const baselineLines = [
+      userLine('baseline keepword commonword', T1),
+      ...Array.from({ length: 332 }, (_, idx) => userLine(`baseline filler ${idx} commonword`, T1 + idx + 1)),
+    ];
+    const s1Path = await writeWire(home, WS_A, 's-f4a-old', baselineLines);
+    await writeWire(home, WS_A, 's-f4a-new', [userLine('freshonly commonword', T3)]);
+    const s1 = {
+      id: 's-f4a-old',
+      workspaceId: WS_A,
+      title: '',
+      dir: join(home, 'sessions', WS_A, 's-f4a-old'),
+      updatedAt: T1,
+    };
+    const s2 = {
+      id: 's-f4a-new',
+      workspaceId: WS_A,
+      title: '',
+      dir: join(home, 'sessions', WS_A, 's-f4a-new'),
+      updatedAt: T3,
+    };
+    const host = new TantivySearchHost({ directory: dir });
+    openHosts.push(host);
+    host.sync([s1]);
+    await expect.poll(() => host.snapshot().state, { timeout: 10_000 }).toBe('ready');
+    expect(host.snapshot().documents).toBe(333);
+
+    const manifestPath = join(dir, 'manifest.sqlite');
+    const db = new DatabaseSync(manifestPath);
+    try {
+      db.exec(
+        `CREATE TRIGGER refuse_post BEFORE UPDATE OF published_generation ON manifest_meta ` +
+        `WHEN NEW.published_generation > OLD.published_generation ` +
+        `BEGIN SELECT RAISE(ABORT, 'reject_post'); END;`,
+      );
+    } finally {
+      db.close();
+    }
+
+    await appendFile(s1Path, `${userLine('badfirst staged', T2)}\n${userLine('badsecond staged', T2 + 1)}\n`, 'utf8');
+    host.syncSession({ ...s1, updatedAt: T2 + 1 });
+    await expect.poll(() => host.snapshot().state, { timeout: 10_000 }).toBe('unavailable');
+
+    await expect(host.reindex([s2])).rejects.toThrow('reject_post');
+    expect(host.snapshot().state).toBe('unavailable');
+
+    const dbDrop = new DatabaseSync(manifestPath);
+    try {
+      dbDrop.exec('DROP TRIGGER refuse_post');
+    } finally {
+      dbDrop.close();
+    }
+
+    host.retryIndexer();
+    await expect.poll(
+      () => host.snapshot().state === 'ready' && !host.snapshot().stale && host.snapshot().pendingSessions === 0,
+      { timeout: 10_000 },
+    ).toBe(true);
+    expect(host.snapshot().indexedSessions).toBe(1);
+    expect(host.snapshot().documents).toBe(1);
+    expect((await host.search(makeQuery('keepword'))).rows).toEqual([]);
+    expect((await host.search(makeQuery('badfirst'))).rows).toEqual([]);
+    expect((await host.search(makeQuery('badsecond'))).rows).toEqual([]);
+    expect((await host.search(makeQuery('freshonly'))).rows).toHaveLength(1);
+    expect((await host.search(makeQuery('commonword', 'terms', 'time_desc', 20))).rows).toHaveLength(1);
+
+    await host.close();
+
+    const reopened = new TantivySearchHost({ directory: dir });
+    openHosts.push(reopened);
+    await reopened.open();
+    expect(reopened.snapshot().state).toBe('ready');
+    expect(reopened.snapshot().indexedSessions).toBe(1);
+    expect(reopened.snapshot().documents).toBe(1);
+    expect((await reopened.search(makeQuery('keepword'))).rows).toEqual([]);
+    expect((await reopened.search(makeQuery('freshonly'))).rows).toHaveLength(1);
+  });
+
+  it('F4a: retains authoritative retirement when reindex([]) fails during pending promotion and converges to zero on single retryIndexer', async () => {
+    const dir = join(home, 'tantivy-f4a-reindex-empty');
+    const baselineLines = [
+      userLine('baseline keepword', T1),
+      ...Array.from({ length: 332 }, (_, idx) => userLine(`baseline filler ${idx}`, T1 + idx + 1)),
+    ];
+    const s1Path = await writeWire(home, WS_A, 's-f4a-empty', baselineLines);
+    const s1 = {
+      id: 's-f4a-empty',
+      workspaceId: WS_A,
+      title: '',
+      dir: join(home, 'sessions', WS_A, 's-f4a-empty'),
+      updatedAt: T1,
+    };
+    const host = new TantivySearchHost({ directory: dir });
+    openHosts.push(host);
+    host.sync([s1]);
+    await expect.poll(() => host.snapshot().state, { timeout: 10_000 }).toBe('ready');
+    expect(host.snapshot().documents).toBe(333);
+
+    const manifestPath = join(dir, 'manifest.sqlite');
+    const db = new DatabaseSync(manifestPath);
+    try {
+      db.exec(
+        `CREATE TRIGGER refuse_post BEFORE UPDATE OF published_generation ON manifest_meta ` +
+        `WHEN NEW.published_generation > OLD.published_generation ` +
+        `BEGIN SELECT RAISE(ABORT, 'reject_post'); END;`,
+      );
+    } finally {
+      db.close();
+    }
+
+    await appendFile(s1Path, `${userLine('badfirst staged', T2)}\n${userLine('badsecond staged', T2 + 1)}\n`, 'utf8');
+    host.syncSession({ ...s1, updatedAt: T2 + 1 });
+    await expect.poll(() => host.snapshot().state, { timeout: 10_000 }).toBe('unavailable');
+
+    await expect(host.reindex([])).rejects.toThrow('reject_post');
+    expect(host.snapshot().state).toBe('unavailable');
+
+    const dbDrop = new DatabaseSync(manifestPath);
+    try {
+      dbDrop.exec('DROP TRIGGER refuse_post');
+    } finally {
+      dbDrop.close();
+    }
+
+    host.retryIndexer();
+    await expect.poll(
+      () => host.snapshot().state === 'ready' && !host.snapshot().stale && host.snapshot().pendingSessions === 0,
+      { timeout: 10_000 },
+    ).toBe(true);
+    expect(host.snapshot().indexedSessions).toBe(0);
+    expect(host.snapshot().documents).toBe(0);
+    expect((await host.search(makeQuery('keepword'))).rows).toEqual([]);
+    expect((await host.search(makeQuery('badfirst'))).rows).toEqual([]);
+    expect((await host.search(makeQuery('badsecond'))).rows).toEqual([]);
+
+    await host.close();
+
+    const reopened = new TantivySearchHost({ directory: dir });
+    openHosts.push(reopened);
+    await reopened.open();
+    expect(reopened.snapshot().state).toBe('ready');
+    expect(reopened.snapshot().indexedSessions).toBe(0);
+    expect(reopened.snapshot().documents).toBe(0);
+    expect((await reopened.search(makeQuery('keepword'))).rows).toEqual([]);
+  });
+
   it('F4b: retains unpublished pending sessions when reindex final flush fails and recovers via retryIndexer', async () => {
     await writeWire(home, WS_A, 's-r1', [userLine('present alpha one', T1)]);
     await writeWire(home, WS_A, 's-r2', [userLine('present beta two', T2)]);

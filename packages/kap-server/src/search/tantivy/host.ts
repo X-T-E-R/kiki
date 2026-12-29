@@ -399,12 +399,13 @@ export class TantivySearchHost implements SearchHost {
         this.pending.set(session.id, session);
       }
       this.inventoryInFlight = true;
-      this.inventoryPendingReconcile = false;
+      this.inventoryPendingReconcile = true;
       this.reason = undefined;
       this.lastSyncError = undefined;
       this.emitState();
 
       await index.clearForReindex();
+      this.inventoryPendingReconcile = false;
       let lastGen = index.publishedGeneration;
       const unflushed: Array<{ id: string; session: SearchSessionInput }> = [];
       for (const session of sessions) {
@@ -443,7 +444,15 @@ export class TantivySearchHost implements SearchHost {
       this.rebuilding = false;
       this.inflight = undefined;
       this.emitState();
-      if (!this.stopped && this.reason === undefined && (this.targeted.size > 0 || this.pending.size > 0)) {
+      if (
+        !this.stopped &&
+        this.reason === undefined &&
+        (
+          this.targeted.size > 0 ||
+          this.pending.size > 0 ||
+          (this.inventoryPendingReconcile && this.hasAuthoritativeInventory)
+        )
+      ) {
         this.scheduleDrain();
       }
     }

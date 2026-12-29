@@ -78,28 +78,157 @@ void test("rejects stale flake workspace entries", () => {
   assert.deepEqual(result.extraPaths, ["./apps/stale"]);
 });
 
-void test("native Rust Nix sources merge all locked Cargo vendors into an explicit offline build environment", () => {
+function extractNativeCargoVendor(flake) {
+  const start = flake.indexOf("nativeCargoVendor =");
+  assert.ok(start >= 0, "expected nativeCargoVendor definition in flake.nix");
+  const end = flake.indexOf("kiki = pkgs.stdenv.mkDerivation", start);
+  assert.ok(end > start, "expected kiki derivation after nativeCargoVendor");
+  const block = flake.slice(start, end);
+
+  const lockBindings = new Map();
+  for (const match of block.matchAll(
+    /(\w+)\s*=\s*pkgs\.rustPlatform\.importCargoLock\s*\{\s*lockFile\s*=\s*\.\/([^;\s]+)\/Cargo\.lock;\s*\};/g,
+  )) {
+    lockBindings.set(match[1], match[2]);
+  }
+
+  const runMatch = block.match(/pkgs\.runCommand\s+"kiki-native-cargo-vendor"\s*\{\s*\}\s*''([\s\S]*?)''\s*;/);
+  assert.ok(runMatch, "expected runCommand script body inside nativeCargoVendor");
+  return { lockBindings, mergeScript: runMatch[1] };
+}
+
+function runNativeCargoVendorMerge(flake, mockVendorsByPkgDir) {
+  const { lockBindings, mergeScript } = extractNativeCargoVendor(flake);
+  const scratch = mkdtempSync(join(tmpdir(), "kiki-nix-vendor-merge-"));
+  fixtures.push(scratch);
+  const outDir = join(scratch, "out");
+  const toPosix = (p) => p.replaceAll("\\", "/");
+
+  const resolvedScript = mergeScript.replaceAll(/\$\{(\w+)\}/g, (_whole, name) => {
+    const pkgDir = lockBindings.get(name);
+    assert.ok(pkgDir, `unexpected Nix interpolation \${${name}} in nativeCargoVendor`);
+    const vendorPath = mockVendorsByPkgDir.get(pkgDir);
+    assert.ok(vendorPath, `no mock vendor directory provided for ${pkgDir}`);
+    return toPosix(vendorPath);
+  });
+
+  const bash = process.platform === "win32" ? "C:\\Program Files\\Git\\usr\\bin\\bash.exe" : "bash";
+  const result = spawnSync(bash, ["-euo", "pipefail", "-c", resolvedScript], {
+    env: { ...process.env, out: toPosix(outDir) },
+    encoding: "utf8",
+  });
+  assert.equal(result.error, undefined, result.error?.message);
+  assert.equal(result.status, 0, `nativeCargoVendor script failed: ${result.stderr}`);
+  return outDir;
+}
+
+void test("native Rust Nix vendor merge combines all three Cargo locks and configures offline Cargo home", () => {
   const flake = readFileSync(new URL("../flake.nix", import.meta.url), "utf8");
   const nativePackages = [
     "packages/auth-native",
     "packages/search-native",
     "packages/tantivy-native",
   ];
+  const { lockBindings } = extractNativeCargoVendor(flake);
   for (const pkgDir of nativePackages) {
-    assert.match(
-      flake,
-      new RegExp(`pkgs\\.rustPlatform\\.importCargoLock\\s*\\{\\s*lockFile\\s*=\\s*\\./${pkgDir.replaceAll("/", "\\/")}/Cargo\\.lock;`),
+    assert.ok(
+      [...lockBindings.values()].includes(pkgDir),
       `expected flake.nix to import ${pkgDir}/Cargo.lock`,
     );
   }
-  assert.match(flake, /nativeCargoVendor\s*=/);
+
+  const vendorFixtureRoot = mkdtempSync(join(tmpdir(), "kiki-nix-vendor-inputs-"));
+  fixtures.push(vendorFixtureRoot);
+  const makeMockVendor = (label, crates) => {
+    const dir = join(vendorFixtureRoot, label);
+    mkdirSync(join(dir, ".cargo"), { recursive: true });
+    writeFileSync(join(dir, ".cargo", "config.toml"), "[source.crates-io]\nreplace-with = \"vendored-sources\"\n");
+    writeFileSync(join(dir, "Cargo.lock"), `version = 4\n# ${label}\n`);
+    for (const [crateKey, origin] of crates) {
+      const crateDir = join(dir, crateKey);
+      mkdirSync(crateDir, { recursive: true });
+      writeFileSync(join(crateDir, ".cargo-checksum.json"), JSON.stringify({ files: {}, package: "0".repeat(64) }));
+      writeFileSync(join(crateDir, "origin.txt"), origin);
+    }
+    return dir;
+  };
+  const mockVendors = new Map([
+    [
+      "packages/auth-native",
+      makeMockVendor("auth", [
+        ["auth-only-1.0.0", "auth"],
+        ["shared-crate-1.0.0", "auth"],
+        ["napi-build-2.6.0", "auth"],
+      ]),
+    ],
+    [
+      "packages/search-native",
+      makeMockVendor("search", [
+        ["search-only-1.0.0", "search"],
+        ["shared-crate-1.0.0", "search"],
+        ["napi-build-2.6.0", "search"],
+      ]),
+    ],
+    [
+      "packages/tantivy-native",
+      makeMockVendor("tantivy", [
+        ["tantivy-only-1.0.0", "tantivy"],
+        ["shared-crate-1.0.0", "tantivy"],
+        ["napi-build-2.8.0", "tantivy"],
+      ]),
+    ],
+  ]);
+
+  const mergedOut = runNativeCargoVendorMerge(flake, mockVendors);
+  assert.equal(existsSync(join(mergedOut, ".cargo")), false);
+  assert.equal(existsSync(join(mergedOut, "Cargo.lock")), false);
+  for (const expectedCrate of [
+    "auth-only-1.0.0",
+    "search-only-1.0.0",
+    "tantivy-only-1.0.0",
+    "shared-crate-1.0.0",
+    "napi-build-2.6.0",
+    "napi-build-2.8.0",
+  ]) {
+    assert.equal(existsSync(join(mergedOut, expectedCrate, ".cargo-checksum.json")), true, expectedCrate);
+  }
+  assert.equal(readFileSync(join(mergedOut, "shared-crate-1.0.0", "origin.txt"), "utf8"), "auth");
+  assert.equal(readFileSync(join(mergedOut, "napi-build-2.6.0", "origin.txt"), "utf8"), "auth");
+  assert.equal(readFileSync(join(mergedOut, "napi-build-2.8.0", "origin.txt"), "utf8"), "tantivy");
+
+  const mutatedFlake = flake.replace(" ${tantivyCargoDeps}", "");
+  assert.notEqual(mutatedFlake, flake);
+  const mutatedOut = runNativeCargoVendorMerge(mutatedFlake, mockVendors);
+  assert.equal(existsSync(join(mutatedOut, "tantivy-only-1.0.0")), false);
+  assert.equal(existsSync(join(mutatedOut, "napi-build-2.8.0")), false);
+
   for (const input of ["pkgs.cargo", "pkgs.rustc"]) {
     assert.ok(flake.includes(input));
   }
-  assert.ok(flake.includes('export CARGO_HOME="$TMPDIR/kiki-native-cargo-home"'));
-  assert.ok(flake.includes('export CARGO_TARGET_DIR="$TMPDIR/kiki-native-cargo-target"'));
-  assert.ok(flake.includes("export CARGO_NET_OFFLINE=true"));
-  assert.match(flake, /\[source\.vendored-sources\][\s\S]*nativeCargoVendor/);
+  const buildPhaseStart = flake.indexOf("buildPhase = ''");
+  const buildPhaseEnd = flake.indexOf("installPhase = ''", buildPhaseStart);
+  assert.ok(buildPhaseStart >= 0 && buildPhaseEnd > buildPhaseStart);
+  const buildPhase = flake.slice(buildPhaseStart, buildPhaseEnd);
+  assert.ok(buildPhase.includes('export CARGO_HOME="$TMPDIR/kiki-native-cargo-home"'));
+  assert.ok(buildPhase.includes('export CARGO_TARGET_DIR="$TMPDIR/kiki-native-cargo-target"'));
+  assert.ok(buildPhase.includes("export CARGO_NET_OFFLINE=true"));
+  const printfMatch = buildPhase.match(/printf\s+'[^']+'\s*\\\s*\n\s*"\$\{nativeCargoVendor\}"\s*>\s*"\$CARGO_HOME\/config\.toml"/);
+  assert.ok(printfMatch, "expected buildPhase to write $CARGO_HOME/config.toml from nativeCargoVendor");
+  const configScratch = mkdtempSync(join(tmpdir(), "kiki-nix-cargo-config-"));
+  fixtures.push(configScratch);
+  const bash = process.platform === "win32" ? "C:\\Program Files\\Git\\usr\\bin\\bash.exe" : "bash";
+  const configCmd = printfMatch[0].replace("${nativeCargoVendor}", mergedOut.replaceAll("\\", "/"));
+  const configRun = spawnSync(bash, ["-euo", "pipefail", "-c", `mkdir -p "$CARGO_HOME"\n${configCmd}`], {
+    env: { ...process.env, CARGO_HOME: join(configScratch, "cargo-home").replaceAll("\\", "/") },
+    encoding: "utf8",
+  });
+  assert.equal(configRun.status, 0, configRun.stderr);
+  const generatedConfig = readFileSync(join(configScratch, "cargo-home", "config.toml"), "utf8");
+  assert.equal(
+    generatedConfig,
+    `[source.crates-io]\nreplace-with = "vendored-sources"\n\n[source.vendored-sources]\ndirectory = "${mergedOut.replaceAll("\\", "/")}"\n`,
+  );
+
   const checksums = new Map();
   for (const pkgDir of nativePackages) {
     const lock = readFileSync(new URL(`../${pkgDir}/Cargo.lock`, import.meta.url), "utf8");
