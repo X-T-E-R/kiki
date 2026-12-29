@@ -34,15 +34,28 @@ const SENSITIVE_DOT_VARIANT_SUFFIX_SET = new Set<string>(SENSITIVE_DOT_VARIANT_S
 function fastBasename(path: string): string {
   let end = path.length;
   while (end > 0) {
-    const ch = path.charCodeAt(end - 1);
+    const ch = path.codePointAt(end - 1);
     if (ch !== 47 && ch !== 92) break;
     end -= 1;
   }
   if (end === 0) return '';
   const slash = Math.max(path.lastIndexOf('/', end - 1), path.lastIndexOf('\\', end - 1));
   const start = slash + 1;
-  if (start === 0 && end === 2 && path.charCodeAt(1) === 58) return '';
+  if (start === 0 && end === 2 && path.codePointAt(1) === 58) return '';
   return start === 0 && end === path.length ? path : path.slice(start, end);
+}
+
+export const VCS_METADATA_DIRECTORIES = ['.git', '.svn', '.hg', '.bzr', '.jj', '.sl'] as const;
+const VCS_METADATA_DIRECTORY_SET = new Set<string>(VCS_METADATA_DIRECTORIES);
+
+export function hasVcsMetadataPathSegment(filePath: string, caseInsensitive = false): boolean {
+  const segments = filePath.split(/[/\\]+/);
+  for (const segment of segments) {
+    if (segment === '') continue;
+    const comparable = caseInsensitive ? segment.toLowerCase() : segment;
+    if (VCS_METADATA_DIRECTORY_SET.has(comparable)) return true;
+  }
+  return false;
 }
 
 export function isSensitiveFile(path: string): boolean {
@@ -56,7 +69,7 @@ export function isSensitiveFile(path: string): boolean {
   if (SENSITIVE_BASENAMES.has(comparableName)) return true;
   if (comparableName.startsWith(ENV_PREFIX)) return true;
 
-  const first = comparableName.charCodeAt(0);
+  const first = comparableName.codePointAt(0);
   if (first === 105 || first === 99) {
     for (const prefix of SENSITIVE_BASENAME_PREFIXES) {
       if (comparableName === prefix) return true;

@@ -307,7 +307,7 @@ jobs:
             echo "KIKI_TEMP_UPDATER_PUBLIC_KEY=$temp_public_key"
           } >> "$GITHUB_ENV"
 
-      - name: Cache bundled Node 24 runtime archive
+      - name: Cache bundled Node runtime archive
         if: inputs.build-desktop && matrix.desktop-name != ''
         uses: actions/cache@v4
         with:

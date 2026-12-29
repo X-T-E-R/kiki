@@ -31,8 +31,8 @@ export default defineConfig({
     __KIKI_VERSION__: JSON.stringify(packageJson.version),
   },
   deps: {
-    alwaysBundle: [/^@kiki\/(?!(?:auth-native|tantivy-native)$)/, '@nb-corp/nb-im'],
-    neverBundle: ['@kiki/auth-native', '@kiki/tantivy-native'],
+    alwaysBundle: [/^@kiki\/(?!(?:auth-native|search-native|tantivy-native)$)/, '@nb-corp/nb-im'],
+    neverBundle: ['@kiki/auth-native', '@kiki/search-native', '@kiki/tantivy-native'],
     onlyBundle: false,
   },
   outputOptions: {

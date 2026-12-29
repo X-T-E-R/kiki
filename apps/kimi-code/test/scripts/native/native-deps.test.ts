@@ -7,7 +7,12 @@ import { describe, expect, it, vi } from 'vitest';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { buildWindowsProcessHelper, collectWindowsProcessAssets } from '../../../scripts/native/windows-process-assets.mjs';
-import { collectAuthNativePackage, collectNodePtyPackage, collectTantivyNativePackage } from '../../../scripts/native/assets.mjs';
+import {
+  collectAuthNativePackage,
+  collectNodePtyPackage,
+  collectSearchNativePackage,
+  collectTantivyNativePackage,
+} from '../../../scripts/native/assets.mjs';
 
 import {
   nativeDeps,
@@ -203,6 +208,56 @@ describe('tantivy-native optional loading unit', () => {
     if (realCollected !== null) {
       const realPaths = realCollected.packageManifest.files.map((file: { relativePath: string }) => file.relativePath);
       expect(realPaths).toContain(`node_modules/@kiki/tantivy-native/prebuilds/${hostTarget}/tantivy-native.node`);
+    }
+  });
+});
+
+describe('search-native loading unit', () => {
+  it('registers all six targets, collects host prebuild when present, and degrades gracefully without prebuild', async () => {
+    for (const target of SUPPORTED_TARGETS) {
+      expect(resolveTargetDeps(target).find((dep) => dep.id === 'search-native')).toMatchObject({
+        collect: 'search-native',
+        resolvedName: '@kiki/search-native',
+        parentName: '@kiki/agent-core-v2',
+      });
+    }
+    const packageRoot = resolve(import.meta.dirname, '../../../../../packages/search-native');
+    const hostTarget = `${process.platform}-${process.arch}`;
+    const hostCollected = await collectSearchNativePackage({ packageRoot, target: hostTarget });
+    const hostPaths = hostCollected.packageManifest.files.map((file: { relativePath: string }) => file.relativePath);
+    expect(hostPaths).toContain('node_modules/@kiki/search-native/index.cjs');
+    expect(hostPaths).toContain('node_modules/@kiki/search-native/LICENSE');
+    if (hostTarget === 'win32-x64') {
+      expect(hostPaths).toContain('node_modules/@kiki/search-native/prebuilds/win32-x64/search-native.node');
+    }
+    const foreignTarget = SUPPORTED_TARGETS.find((candidate) => candidate !== hostTarget)!;
+    const foreignCollected = await collectSearchNativePackage({ packageRoot, target: foreignTarget });
+    const foreignPaths = foreignCollected.packageManifest.files.map((file: { relativePath: string }) => file.relativePath);
+    expect(foreignPaths).toContain('node_modules/@kiki/search-native/index.cjs');
+    expect(foreignPaths).toContain('node_modules/@kiki/search-native/LICENSE');
+    expect(foreignPaths.filter((p: string) => p.endsWith('.node'))).toHaveLength(0);
+
+    mkdirSync(resolve('.tmp'), { recursive: true });
+    const cleanRoot = mkdtempSync(resolve('.tmp', 'search-native-clean-'));
+    try {
+      writeFileSync(join(cleanRoot, 'package.json'), '{"name":"@kiki/search-native","main":"index.cjs"}');
+      writeFileSync(join(cleanRoot, 'index.cjs'), 'module.exports = { isNativeSearchAvailable: () => false, grepNative() {}, globNative() {} };');
+      writeFileSync(join(cleanRoot, 'LICENSE'), 'MIT');
+      await expect(
+        collectSearchNativePackage({ packageRoot: cleanRoot, target: 'win32-x64', requirePrebuild: true }),
+      ).rejects.toThrow(/prebuild is missing for required target win32-x64/);
+      const optionalShell = await collectSearchNativePackage({
+        packageRoot: cleanRoot,
+        target: 'linux-x64',
+        requirePrebuild: false,
+      });
+      expect(optionalShell.packageManifest.files.map((f: { relativePath: string }) => f.relativePath)).toEqual([
+        'node_modules/@kiki/search-native/LICENSE',
+        'node_modules/@kiki/search-native/index.cjs',
+        'node_modules/@kiki/search-native/package.json',
+      ]);
+    } finally {
+      rmSync(cleanRoot, { recursive: true, force: true });
     }
   });
 });

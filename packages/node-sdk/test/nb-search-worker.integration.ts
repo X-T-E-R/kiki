@@ -21,7 +21,7 @@ it('runs fetch and search async snapshots through the hosted child launcher', as
     const entry = join(root, 'worker.mjs');
     const moduleUrl = process.env['NB_SEARCH_TEST_WORKER_ENTRY'] === undefined ? import.meta.resolve('@nb-corp/nb-search') : pathToFileURL(process.env['NB_SEARCH_TEST_WORKER_ENTRY']).href;
     await writeFile(entry, `import { runWorker } from ${JSON.stringify(moduleUrl)}; await runWorker(process.argv[3], process.env, process.argv[4], () => process.send('nb-search-worker-ready-v1', () => process.disconnect()));`);
-    const launcher = { launch: (id: string, jobs: string) => launchNbSearchWorker({ executable: process.execPath, entryArgs: ['--experimental-transform-types', entry] }, env, id, jobs) };
+    const launcher = { launch: (id: string, jobs: string) => launchNbSearchWorker({ executable: process.execPath, entryArgs: [entry] }, env, id, jobs) };
     const options = { env, config: { home: root, jobs_root: join(root, 'jobs'), execution: { retry_count: 0 } }, launcher };
     const runtime = createNbSearchRuntime(options);
     for (const kind of ['fetch', 'search'] as const) {

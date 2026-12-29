@@ -46,6 +46,7 @@ Kiki maintains **two UI codebases** across all client surfaces:
 | `packages/pi-tui` | `@kiki/pi-tui` | Vendored differential-rendering terminal UI library (runs on `node --test`); see `packages/pi-tui/AGENTS.md`. |
 | `packages/plugin-sdk` | `@kiki/plugin-sdk` | Public authoring contracts and media/panel schemas for Kiki plugins. |
 | `packages/protocol` | `@kiki/protocol` | Shared browser-safe Zod wire schemas, REST/WS contracts, pairing helpers, and error envelopes. |
+| `packages/search-native` | `@kiki/search-native` | In-process multi-threaded ripgrep search and file globbing engine (Rust N-API over `ignore`, `grep-matcher`, `grep-searcher`, `grep-regex`). |
 | `packages/session-core` | `@kiki/session-core` | Framework-free client session controller, settings models (`packages/session-core/src/settings/settings.test.ts`), composer helpers, and i18n; see `packages/session-core/AGENTS.md`. |
 | `packages/shell-quoting` | `@kiki/shell-quoting` | Dependency-free POSIX `shlex.quote` and Windows `cmd` shell argument quoting utilities. |
 | `packages/tantivy-native` | `@kiki/tantivy-native` | Native Tantivy full-text search index for history and desktop search (Rust N-API). |
@@ -55,7 +56,7 @@ Kiki maintains **two UI codebases** across all client surfaces:
 
 ## Environment & Workspace Sync
 
-- **Toolchain**: Node `>=24.22.1 <25 || >=26.12.1` (`.nvmrc` = `24.22.1`), `pnpm@10.33.0` (`engine-strict=true` in `.npmrc`).
+- **Toolchain**: Node `>=24.22.1 <25 || >=26.12.1` (`.nvmrc` = `26.15.1`), `pnpm@10.33.0` (`engine-strict=true` in `.npmrc`).
 - **Workspace parity**: Whenever adding or removing a workspace package, update `pnpm-workspace.yaml`, `flake.nix` (`workspacePaths` and `workspaceNames`), and `## Workspace Map` above in the same change, then run `pnpm run check:meta` (`scripts/check-repo-meta.mjs` enforces workspace parity, `scripts/check-nix-workspace.mjs`, dependency boundaries, and links).
 
 ## Coding, Testing & Flags

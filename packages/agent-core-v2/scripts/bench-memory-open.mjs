@@ -22,7 +22,7 @@ const identityModulePath = join(packageRoot, 'src', 'app', 'memory', 'memorySour
 
 function usage() {
   return [
-    'Usage: node --experimental-transform-types packages/agent-core-v2/scripts/bench-memory-open.mjs [options]',
+    'Usage: node packages/agent-core-v2/scripts/bench-memory-open.mjs [options]',
     '',
     '--sizes=5000,10000,50000  Fixture sizes (default: 5000,10000,50000)',
     '--modes=native,legacy      Seed modes (default: native,legacy)',
@@ -233,7 +233,7 @@ async function measureWorkerOpen(path) {
   const started = performance.now();
   const worker = new Worker(pathToFileURL(join(dirname(currentModulePath), 'entry.ts')), {
     workerData: { database: path }, resourceLimits: { maxOldGenerationSizeMb: 128 },
-    execArgv: ['--experimental-transform-types', '--disable-warning=ExperimentalWarning'],
+    execArgv: [],
   });
   const exited = new Promise((resolve, reject) => { worker.once('exit', resolve); worker.once('error', reject); });
   let peakHeapUsed = 0; let samples = 0; let sampling;

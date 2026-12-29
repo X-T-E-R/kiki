@@ -28,6 +28,7 @@ const builtins = new Set([
 const allowedOptionalExternals = new Set([
   '@napi-rs/keyring',
   '@kiki/auth-native',
+  '@kiki/search-native',
   '@kiki/tantivy-native',
   'node-pty',
   '@mariozechner/clipboard',

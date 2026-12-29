@@ -599,6 +599,16 @@ export function ComposerCodeMirror(props: ComposerInputProps) {
               propsRef.current.onPaste(event);
               return event.defaultPrevented;
             },
+            drop: (event) => {
+              const dt = event.dataTransfer;
+              if (dt === null || dt === undefined) return false;
+              // Block CodeMirror's built-in `handlers.drop`, which calls
+              // `FileReader.readAsText` and inserts dropped text file bodies
+              // into the editor. Returning `true` skips the built-in handler
+              // (and calls `preventDefault()`) while still bubbling to the
+              // enclosing Composer card / shell path-insertion handlers.
+              return (dt.files?.length ?? 0) > 0 || Array.from(dt.types ?? []).includes('Files');
+            },
           }),
           keymap.of(standardKeymap.map((binding) => ({
             ...binding,

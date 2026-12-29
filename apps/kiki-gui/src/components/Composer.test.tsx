@@ -1,8 +1,8 @@
 // @vitest-environment jsdom
 
-import { act, useState } from 'react';
+import { act, useMemo, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { MemoryRouter } from 'react-router-dom';
+import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -20,13 +20,15 @@ import { clearToasts, getToasts } from '../lib/toasts';
 import { PERMISSION_MODES } from '../lib/permissionModes';
 import { composerInputOf as registeredComposerInputOf } from '../lib/composerInput';
 import { Composer } from './Composer';
+import { ConversationShell, useRegisterSeat } from './ConversationShell';
 import { useComposerWorking, type ComposerWorkingInput, type ComposerWorkingTiming } from './composerWorking';
 import { composerInput, setComposerInputValue, type ComposerInputElement } from './composerInputTestUtils';
 import { LazyMediaLightbox } from './preview/PreviewLoadBoundary';
 import { activateSkillWithConditionalClear, canAbortActiveTurn } from './SessionView';
 
-const { selectFilesNative, selectFilePathNative, readClipboardFiles, connectionScope, onFileDrop, desktopRuntime, vscodeRuntime, preparePrompt } = vi.hoisted(() => ({
+const { selectFilesNative, selectFilePathNative, readClipboardFiles, readDroppedFiles, connectionScope, onFileDrop, desktopRuntime, vscodeRuntime, preparePrompt } = vi.hoisted(() => ({
   readClipboardFiles: vi.fn(),
+  readDroppedFiles: vi.fn(),
   connectionScope: { id: null as string | null, source: 'desktop' as 'desktop' | 'ssh' | 'remote' | 'manual', url: 'http://127.0.0.1:1234', serverId: 'server-a', startedAt: 'generation-one', pluginSlots: false },
   selectFilesNative: vi.fn(),
   selectFilePathNative: vi.fn(),
@@ -173,7 +175,7 @@ vi.mock('../state/connection', () => ({
 vi.mock('../host', () => ({
   useHost: () =>
     desktopRuntime.value
-      ? { kind: 'tauri', pickFiles: selectFilesNative, pickFilePath: selectFilePathNative, readClipboardFiles, onFileDrop }
+      ? { kind: 'tauri', pickFiles: selectFilesNative, pickFilePath: selectFilePathNative, readClipboardFiles, readDroppedFiles, onFileDrop }
       : { kind: 'browser' },
 }));
 vi.mock('../host/vscode', () => ({
@@ -217,6 +219,7 @@ beforeEach(() => {
   selectFilesNative.mockReset();
   selectFilePathNative.mockReset();
   readClipboardFiles.mockReset().mockResolvedValue(null);
+  readDroppedFiles.mockReset().mockImplementation(async (paths: readonly string[]) => ({ paths: [...paths], media: [] }));
   connectionScope.id = null;
   connectionScope.source = 'desktop';
   connectionScope.url = 'http://127.0.0.1:1234';
@@ -2790,6 +2793,276 @@ describe('Composer file drops', () => {
       deliver?.({ paths: ['C:\\my dir\\inside.txt'], position: { x: 100, y: 100 } });
     });
     expect(onChange).toHaveBeenCalledExactlyOnceWith('"C:\\my dir\\inside.txt"');
+  });
+
+  it('never reads text file contents via FileReader when a text file is dropped directly onto .cm-content', async () => {
+    const readAsTextSpy = vi.spyOn(FileReader.prototype, 'readAsText');
+    try {
+      const emittedValues: string[] = [];
+      const container = document.createElement('div');
+      document.body.append(container);
+      containers.push(container);
+      const root = createRoot(container);
+      roots.push(root);
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      const ObservedComposer = () => {
+        const [value, setValue] = useState('');
+        return (
+          <Composer
+            {...DEFAULT_COMPOSER_PROPS}
+            value={value}
+            onChange={(next) => {
+              emittedValues.push(next);
+              setValue(next);
+            }}
+          />
+        );
+      };
+      await act(async () => {
+        root.render(
+          <QueryClientProvider client={client}>
+            <I18nProvider>
+              <MemoryRouter>
+                <ObservedComposer />
+              </MemoryRouter>
+            </I18nProvider>
+          </QueryClientProvider>,
+        );
+      });
+      await settleMany(2);
+
+      const editorContent = container.querySelector<HTMLElement>('.cm-content')!;
+      expect(editorContent).not.toBeNull();
+      const textarea = composerInputOf(container);
+
+      const multilineBody = 'SECRET LINE ONE\nSECRET LINE TWO\nSECRET LINE THREE';
+      const textFile = new File([multilineBody], 'note.txt', { type: 'text/plain' });
+
+      const event = await dispatchFileDrop(editorContent, [textFile]);
+      // Wait long enough for any async FileReader.readAsText callback to settle.
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 40));
+      });
+      await settleMany(2);
+
+      expect(event.defaultPrevented).toBe(true);
+      expect(readAsTextSpy).not.toHaveBeenCalled();
+      expect(textarea.value).toBe('note.txt');
+      expect(textarea.value).not.toContain('SECRET LINE ONE');
+      expect(emittedValues).toEqual(['note.txt']);
+    } finally {
+      readAsTextSpy.mockRestore();
+    }
+  });
+
+  it('inserts the OS path once on Electron two-phase capture+bubble drops onto .cm-content and ConversationShell column without file contents or bare filename duplication', async () => {
+    desktopRuntime.value = true;
+    const readAsTextSpy = vi.spyOn(FileReader.prototype, 'readAsText');
+    const nativeListeners = new Set<(drop: HostFileDrop) => void>();
+    onFileDrop.mockImplementation((callback: (drop: HostFileDrop) => void) => {
+      nativeListeners.add(callback);
+      return () => { nativeListeners.delete(callback); };
+    });
+
+    const container = document.createElement('div');
+    document.body.append(container);
+    containers.push(container);
+    const root = createRoot(container);
+    roots.push(root);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    function SeatedComposerRoute() {
+      const [value, setValue] = useState('');
+      const seat = useMemo(() => ({
+        phase: 'active' as const,
+        composer: <Composer {...DEFAULT_COMPOSER_PROPS} value={value} onChange={setValue} />,
+      }), [value]);
+      useRegisterSeat(seat);
+      return <div data-transcript-body>transcript body</div>;
+    }
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <I18nProvider>
+            <MemoryRouter initialEntries={['/new']}>
+              <Routes>
+                <Route element={<ConversationShell />}>
+                  <Route path="/new" element={<SeatedComposerRoute />} />
+                </Route>
+              </Routes>
+            </MemoryRouter>
+          </I18nProvider>
+        </QueryClientProvider>,
+      );
+    });
+    await settleMany(2);
+
+    const card = container.querySelector<HTMLDivElement>('[data-composer-card]')!;
+    const column = container.querySelector<HTMLDivElement>('.conversation-center')!;
+    const editorContent = container.querySelector<HTMLElement>('.cm-content')!;
+    const transcriptBody = container.querySelector<HTMLElement>('[data-transcript-body]')!;
+    const textarea = composerInputOf(container);
+
+    vi.spyOn(column, 'getBoundingClientRect').mockReturnValue({
+      x: 0, y: 0, left: 0, top: 0, right: 800, bottom: 700, width: 800, height: 700, toJSON: () => ({}),
+    } as DOMRect);
+    vi.spyOn(card, 'getBoundingClientRect').mockReturnValue({
+      x: 40, y: 500, left: 40, top: 500, right: 760, bottom: 660, width: 720, height: 160, toJSON: () => ({}),
+    } as DOMRect);
+
+    const fileToOsPath = new Map<File, string>();
+    // Mirrors Electron preload/index.ts capture listener under contextIsolation: true.
+    const preloadCaptureListener = (event: Event) => {
+      const dropEvent = event as DragEvent;
+      const files = dropEvent.dataTransfer?.files;
+      if (!files || files.length === 0) return;
+      const paths: string[] = [];
+      for (const file of Array.from(files)) {
+        const resolved = fileToOsPath.get(file);
+        if (resolved) paths.push(resolved);
+      }
+      if (paths.length === 0) return;
+      const drop: HostFileDrop = {
+        paths,
+        position: { x: dropEvent.clientX, y: dropEvent.clientY },
+      };
+      for (const listener of nativeListeners) listener(drop);
+    };
+    window.addEventListener('drop', preloadCaptureListener, true);
+
+    try {
+      // 1) Drop a multi-line text file without `.path` directly onto `.cm-content`.
+      const noteFile = new File(['BODY LINE 1\nBODY LINE 2'], 'note.txt', { type: 'text/plain' });
+      fileToOsPath.set(noteFile, 'C:\\work\\note.txt');
+      const dragEnter = new Event('dragenter', { bubbles: true, cancelable: true });
+      Object.defineProperty(dragEnter, 'dataTransfer', { value: { files: [noteFile], types: ['Files'] } });
+      await act(async () => { editorContent.dispatchEvent(dragEnter); });
+
+      const dropOnEditor = new Event('drop', { bubbles: true, cancelable: true });
+      Object.defineProperty(dropOnEditor, 'clientX', { value: 200 });
+      Object.defineProperty(dropOnEditor, 'clientY', { value: 560 });
+      Object.defineProperty(dropOnEditor, 'dataTransfer', { value: { files: [noteFile], types: ['Files'] } });
+      await act(async () => { editorContent.dispatchEvent(dropOnEditor); });
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 40)); });
+      await settleMany(2);
+
+      expect(readAsTextSpy).not.toHaveBeenCalled();
+      expect(textarea.value).toBe('C:\\work\\note.txt');
+      // Drag-highlight overlay must clear after the drop finishes.
+      expect(card.className).not.toContain('ring-accent/50');
+
+      // 2) Drop a second text file onto the ConversationShell column outside `[data-composer-card]`.
+      const readmeFile = new File(['README CONTENT\nSECOND LINE'], 'readme.md', { type: 'text/markdown' });
+      fileToOsPath.set(readmeFile, 'C:\\work\\readme.md');
+      const dropOnColumn = new Event('drop', { bubbles: true, cancelable: true });
+      Object.defineProperty(dropOnColumn, 'clientX', { value: 200 });
+      Object.defineProperty(dropOnColumn, 'clientY', { value: 120 });
+      Object.defineProperty(dropOnColumn, 'dataTransfer', { value: { files: [readmeFile], types: ['Files'] } });
+      await act(async () => { transcriptBody.dispatchEvent(dropOnColumn); });
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 40)); });
+      await settleMany(2);
+
+      expect(readAsTextSpy).not.toHaveBeenCalled();
+      expect(textarea.value).toBe('C:\\work\\note.txt C:\\work\\readme.md');
+    } finally {
+      window.removeEventListener('drop', preloadCaptureListener, true);
+      readAsTextSpy.mockRestore();
+    }
+  });
+
+  it('preserves non-file plain text drag-and-drop into .cm-content', async () => {
+    const { container } = await renderStatefulComposer();
+    const editorContent = container.querySelector<HTMLElement>('.cm-content')!;
+    const textarea = composerInputOf(container);
+    await typeText(textarea, 'hello ');
+    textarea.setSelectionRange(6, 6);
+
+    const dropEvent = new Event('drop', { bubbles: true, cancelable: true });
+    Object.defineProperty(dropEvent, 'clientX', { value: 10 });
+    Object.defineProperty(dropEvent, 'clientY', { value: 10 });
+    Object.defineProperty(dropEvent, 'dataTransfer', {
+      value: {
+        files: [],
+        types: ['text/plain'],
+        getData: (type: string) => (type === 'Text' || type === 'text/plain' ? 'world' : ''),
+      },
+    });
+
+    await act(async () => {
+      editorContent.dispatchEvent(dropEvent);
+    });
+    await settle();
+
+    expect(textarea.value).toContain('world');
+  });
+
+  it('handles Electron two-phase drop in queueEditing without duplicating images or bare text filenames', async () => {
+    desktopRuntime.value = true;
+    const readAsTextSpy = vi.spyOn(FileReader.prototype, 'readAsText');
+    const nativeListeners = new Set<(drop: HostFileDrop) => void>();
+    onFileDrop.mockImplementation((callback: (drop: HostFileDrop) => void) => {
+      nativeListeners.add(callback);
+      return () => { nativeListeners.delete(callback); };
+    });
+    const nativePng = new File(['png-bytes'], 'shot.png', { type: 'image/png' });
+    readDroppedFiles.mockResolvedValue({
+      paths: ['C:\\work\\notes.txt'],
+      media: [{ name: 'shot.png', size: 9, type: 'image/png', read: async () => nativePng }],
+    });
+
+    let latestAttachments: readonly ComposerAttachment[] = [];
+    const onChangeAttachments = vi.fn((update: readonly ComposerAttachment[] | ((current: readonly ComposerAttachment[]) => readonly ComposerAttachment[])) => {
+      latestAttachments = typeof update === 'function' ? update(latestAttachments) : update;
+    });
+    const { container } = await renderStatefulComposer({
+      queueEditing: true,
+      onQueueEditConfirm: vi.fn(async () => {}),
+      onQueueEditCancel: vi.fn(),
+      onQueueEditRemove: vi.fn(),
+      onChangeAttachments,
+    });
+    const card = container.querySelector<HTMLDivElement>('[data-composer-card]')!;
+    const editorContent = container.querySelector<HTMLElement>('.cm-content')!;
+    const textarea = composerInputOf(container);
+    vi.spyOn(card, 'getBoundingClientRect').mockReturnValue({
+      x: 20, y: 30, left: 20, top: 30, right: 320, bottom: 230, width: 300, height: 200, toJSON: () => ({}),
+    } as DOMRect);
+
+    const imgFile = new File(['png-bytes'], 'shot.png', { type: 'image/png' });
+    const txtFile = new File(['TEXT BODY DO NOT INSERT'], 'notes.txt', { type: 'text/plain' });
+    const preloadCaptureListener = (event: Event) => {
+      const dropEvent = event as DragEvent;
+      for (const listener of nativeListeners) {
+        listener({
+          paths: ['C:\\work\\shot.png', 'C:\\work\\notes.txt'],
+          position: { x: dropEvent.clientX, y: dropEvent.clientY },
+        });
+      }
+    };
+    window.addEventListener('drop', preloadCaptureListener, true);
+
+    try {
+      const dropEvent = new Event('drop', { bubbles: true, cancelable: true });
+      Object.defineProperty(dropEvent, 'clientX', { value: 100 });
+      Object.defineProperty(dropEvent, 'clientY', { value: 100 });
+      Object.defineProperty(dropEvent, 'dataTransfer', {
+        value: { files: [imgFile, txtFile], types: ['Files'] },
+      });
+      await act(async () => { editorContent.dispatchEvent(dropEvent); });
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 40)); });
+      await settleMany(3);
+
+      expect(readAsTextSpy).not.toHaveBeenCalled();
+      expect(readDroppedFiles).toHaveBeenCalledExactlyOnceWith(['C:\\work\\shot.png', 'C:\\work\\notes.txt']);
+      expect(textarea.value).toBe('C:\\work\\notes.txt');
+      // Only the single native image attachment should be added (no duplicate from React onDrop).
+      expect(latestAttachments).toHaveLength(1);
+      expect(latestAttachments[0]?.name).toBe('shot.png');
+    } finally {
+      window.removeEventListener('drop', preloadCaptureListener, true);
+      readAsTextSpy.mockRestore();
+    }
   });
 });
 

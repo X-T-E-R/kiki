@@ -295,7 +295,7 @@ void test('npm stages preserve public distribution names and synchronized worksp
 });
 
 void test('local and release Node gates accept patched lines and reject affected 26.x', async () => {
-  const accepted = ['24.22.1', '24.23.0', '26.12.1', '26.13.4', '27.0.0', 'v24.22.1'];
+  const accepted = ['24.22.1', '24.23.0', '26.12.1', '26.13.4', '26.15.1', '27.0.0', 'v24.22.1', 'v26.15.1'];
   const rejected = [
     '24.22.0', '24.21.0', '24.19.0', '24.15.0', '24.14.1',
     '26.12.0', '26.11.0', '26.0.0', '25.0.0', '25.9.1',
@@ -315,7 +315,7 @@ void test('local and release Node gates accept patched lines and reject affected
   const bundle = build.indexOf('await runBundleStep()');
   assert.ok(check >= 0 && bundle >= 0 && check < bundle);
   assert.match(build, /default: 'local'/);
-  assert.equal(await read('.nvmrc'), '24.22.1\n');
+  assert.equal(await read('.nvmrc'), '26.15.1\n');
   assert.equal(NODE_RUNTIME_RANGE, '>=24.22.1 <25 || >=26.12.1');
 
   const manifests = [

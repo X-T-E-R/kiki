@@ -21,7 +21,9 @@ function normalizeSql(value: string): string { return value.replaceAll(/\s+/g, '
 export class MemoryReconciliation {
   baseline: boolean;
   private readonly invalidTriggers: readonly [string, string][];
-  constructor(private readonly db: DatabaseSync) {
+  private readonly db: DatabaseSync;
+  constructor(db: DatabaseSync) {
+    this.db = db;
     this.db.exec(`
       CREATE INDEX IF NOT EXISTS memory_sources_object ON sources(scope,object_id);
       CREATE INDEX IF NOT EXISTS memory_source_link_objects ON source_links(scope,object_id,source_id);

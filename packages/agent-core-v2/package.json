@@ -74,6 +74,7 @@
     "@kiki/oauth": "workspace:^",
     "@kiki/plugin-sdk": "workspace:*",
     "@kiki/protocol": "workspace:^",
+    "@kiki/search-native": "workspace:^",
     "@kiki/tree-sitter-bash": "workspace:^",
     "@modelcontextprotocol/sdk": "1.32.0",
     "@napi-rs/keyring": "2.1.0",

@@ -145,7 +145,10 @@ export class UsageJsonStream {
   private exponentNegative = false;
   private sticky = false;
 
-  constructor(private readonly batchObserver?: UsageFactJsonObserver) {}
+  private readonly batchObserver?: UsageFactJsonObserver;
+  constructor(batchObserver?: UsageFactJsonObserver) {
+    this.batchObserver = batchObserver;
+  }
 
   snapshot(): object {
     const { batchObserver: _observer, ...state } = this;

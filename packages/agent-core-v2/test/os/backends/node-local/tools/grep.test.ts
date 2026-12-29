@@ -1,4 +1,4 @@
-import { mkdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, rm, utimes, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { Readable, type Writable } from 'node:stream';
 
@@ -55,6 +55,7 @@ import { GrepTool as ProductionGrepTool } from '#/agent/tools/os/grep/grepTool';
 import { IAgentRuntimeService } from '#/agent/runtimeBinding/agentRuntime';
 import { FakeRuntime } from '#/runtime/fakeRuntime';
 import { ensureRgPath } from '#/os/backends/node-local/tools/rgLocator';
+import { setSearchNativeLoaderForTest } from '#/os/backends/node-local/tools/searchNative';
 import { stubWorkspaceContext } from '../../../../session/workspaceContext/stub-workspace-context';
 import { recordingTelemetry, type TelemetryRecord } from '../../../../app/telemetry/stubs';
 import { registerStateServices } from '../../../../state/stubs';
@@ -74,6 +75,7 @@ import { registerTestAgentWireServices } from '../../../../wire/stubs';
 
 vi.mock('#/os/backends/node-local/tools/rgLocator', () => ({
   ensureRgPath: vi.fn(async () => ({ path: '/mock/rg', source: 'system-path' })),
+  invalidateRgPathCache: vi.fn(),
   rgUnavailableMessage: (cause: unknown) =>
     `rg unavailable: ${cause instanceof Error ? cause.message : String(cause)}`,
 }));
@@ -2440,5 +2442,354 @@ describe('GrepTool with real ripgrep', () => {
 
     expect(result.isError).not.toBe(true);
     expect(toolContentString(result).split('\n').toSorted()).toEqual(['other/b.ts:1:foo(2)', 'pkg/src/a.ts:1:foo(1)']);
+  });
+});
+
+describe('GrepTool native search engine integration', () => {
+  let dir: string | undefined;
+
+  afterEach(async () => {
+    setSearchNativeLoaderForTest(undefined);
+    vi.restoreAllMocks();
+    if (dir !== undefined) await rm(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
+    dir = undefined;
+  });
+
+  function createNativeLocalTool(rootDir: string): {
+    readonly tool: ProductionGrepTool;
+    readonly processService: HostProcessService;
+  } {
+    const hostFs = new HostFileSystem();
+    const processService = new HostProcessService();
+    const environment: IHostEnvironment = {
+      _serviceBrand: undefined,
+      osKind: process.platform === 'win32' ? 'Windows' : 'Linux',
+      osArch: process.arch,
+      osVersion: 'test',
+      shellName: 'bash',
+      shellPath: '/bin/bash',
+      pathClass: process.platform === 'win32' ? 'win32' : 'posix',
+      homeDir: rootDir,
+      ready: Promise.resolve(),
+    };
+    const wrappedFs = Object.create(hostFs) as IHostFileSystem;
+    const backend = Object.assign(
+      new FakeRuntime(
+        { workspaceId: 'workspace', runtimeId: 'local', generation: 'test' },
+        { capabilities: ['fs', 'process'], pathClass: environment.pathClass },
+      ),
+      {
+        fs: wrappedFs,
+        process: processService,
+        environment,
+      },
+    );
+    const runtime: IAgentRuntimeService = {
+      _serviceBrand: undefined,
+      onDidChange: () => ({ dispose: () => {} }),
+      isAvailable: () => true,
+      inspect: () => backend,
+      acquire: () => ({ runtime: backend, track: (resource) => resource, dispose: () => {} }),
+    };
+    return {
+      tool: new ProductionGrepTool(runtime, stubWorkspaceContext(rootDir), noopTelemetryService),
+      processService,
+    };
+  }
+
+  it('executes in-process without spawning rg, preserves mtime/count/context/.env.example semantics, and never falls back on invalid regex', async () => {
+    dir = await createTestTempDir();
+    await mkdir(join(dir, 'src'), { recursive: true });
+    await writeFile(join(dir, 'src', 'older.ts'), 'alpha\nneedle needle\nomega\n');
+    await utimes(join(dir, 'src', 'older.ts'), 1_700_000_010, 1_700_000_010);
+    await writeFile(join(dir, 'src', 'newer.ts'), 'needle\n');
+    await utimes(join(dir, 'src', 'newer.ts'), 1_700_000_090, 1_700_000_090);
+    await writeFile(join(dir, '.env'), 'needle\n');
+    await writeFile(join(dir, '.env.example'), 'needle\n');
+    await utimes(join(dir, '.env.example'), 1_700_000_050, 1_700_000_050);
+
+    const { tool, processService } = createNativeLocalTool(dir);
+    const spawnSpy = vi.spyOn(processService, 'spawn');
+
+    const filesRes = await executeTool(tool, context({ pattern: 'needle', output_mode: 'files_with_matches' }));
+    expect(filesRes.isError).not.toBe(true);
+    expect(filesRes.output).toBe(['src/newer.ts', '.env.example', 'src/older.ts'].join('\n'));
+    expect(spawnSpy).not.toHaveBeenCalled();
+
+    const countRes = await executeTool(tool, context({ pattern: 'needle', output_mode: 'count_matches' }));
+    expect(countRes.isError).not.toBe(true);
+    expect(toolContentString(countRes)).toContain('Found 4 total occurrences across 3 files.');
+
+    const contextZero = await executeTool(tool, context({ pattern: 'needle', path: 'src/older.ts', output_mode: 'content', '-C': 0 }));
+    expect(contextZero.output).toBe('src/older.ts:2:needle needle');
+
+    const contextOne = await executeTool(tool, context({ pattern: 'needle', path: 'src/older.ts', output_mode: 'content', '-C': 1 }));
+    expect(contextOne.output).toBe([
+      'src/older.ts-1-alpha',
+      'src/older.ts:2:needle needle',
+      'src/older.ts-3-omega',
+    ].join('\n'));
+
+    const invalidRegex = await executeTool(tool, context({ pattern: '(unclosed', output_mode: 'files_with_matches' }));
+    expect(invalidRegex.isError).toBe(true);
+    expect(toolContentString(invalidRegex)).toContain('Failed to grep:');
+    expect(spawnSpy).not.toHaveBeenCalled();
+  });
+
+  it('falls back transparently to rg when the native binding is unavailable', async () => {
+    dir = await createTestTempDir();
+    await writeFile(join(dir, 'sample.ts'), 'fallback_marker\n');
+    setSearchNativeLoaderForTest(() => undefined);
+
+    const { tool, processService } = createNativeLocalTool(dir);
+    const spawnSpy = vi.spyOn(processService, 'spawn').mockResolvedValue(
+      processWithOutput(nullRecord(join(dir, 'sample.ts'))),
+    );
+
+    const result = await executeTool(tool, context({ pattern: 'fallback_marker', output_mode: 'files_with_matches' }));
+    expect(result.isError).not.toBe(true);
+    expect(result.output).toBe('sample.ts');
+    expect(spawnSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('matches ripgrep glob + .gitignore + sensitive exclusion semantics across whitelist and negated globs', async () => {
+    dir = await createTestTempDir();
+    await mkdir(join(dir, '.git'), { recursive: true });
+    await mkdir(join(dir, 'node_modules', 'pkg'), { recursive: true });
+    await mkdir(join(dir, 'dist'), { recursive: true });
+    await mkdir(join(dir, 'src'), { recursive: true });
+    await writeFile(join(dir, '.git', 'HEAD'), 'ref: refs/heads/main\n');
+    await writeFile(join(dir, '.gitignore'), 'node_modules/\ndist\nignored.ts\n');
+    await writeFile(join(dir, 'node_modules', 'pkg', 'a.ts'), 'GLOB_IGN_NEEDLE\n');
+    await writeFile(join(dir, 'dist', 'bundle.ts'), 'GLOB_IGN_NEEDLE\n');
+    await writeFile(join(dir, 'ignored.ts'), 'GLOB_IGN_NEEDLE\n');
+    await writeFile(join(dir, 'src', 'keep.ts'), 'GLOB_IGN_NEEDLE\n');
+    await writeFile(join(dir, 'src', 'other.js'), 'GLOB_IGN_NEEDLE\n');
+    await writeFile(join(dir, '.env'), 'GLOB_IGN_NEEDLE\n');
+    await writeFile(join(dir, '.env.example'), 'GLOB_IGN_NEEDLE\n');
+
+    const { tool, processService } = createNativeLocalTool(dir);
+    let realRg: string | undefined;
+    try {
+      const actual = await vi.importActual<typeof import('#/os/backends/node-local/tools/rgLocator')>(
+        '#/os/backends/node-local/tools/rgLocator',
+      );
+      realRg = (await actual.ensureRgPath({
+        exec: async ([command, ...rest]) => {
+          const proc = await processService.spawn(command!, rest);
+          proc.stdin.end();
+          proc.stdout.resume();
+          proc.stderr.resume();
+          const exitCode = await proc.wait();
+          void proc.dispose();
+          return { exitCode };
+        },
+      }, { allowCachedFallback: false })).path;
+    } catch {
+      realRg = undefined;
+    }
+
+    const cases: ReadonlyArray<readonly [string, readonly string[]]> = [
+      ['*.ts', ['ignored.ts', 'src/keep.ts']],
+      ['**/*.ts', ['ignored.ts', 'src/keep.ts']],
+      ['src/**/*.ts', ['src/keep.ts']],
+      ['!*.js', ['.env.example', 'src/keep.ts']],
+      ['**/.env', ['No matches found']],
+      ['node_modules/**/*.ts', ['No matches found']],
+    ];
+    for (const [glob, expected] of cases) {
+      setSearchNativeLoaderForTest(undefined);
+      const nativeRes = await executeTool(tool, context({ pattern: 'GLOB_IGN_NEEDLE', glob, output_mode: 'files_with_matches' }));
+      expect(nativeRes.isError).not.toBe(true);
+      const nativeLines = toolContentString(nativeRes).split('\n').toSorted();
+      expect(nativeLines).toEqual([...expected].toSorted());
+      expect(nativeLines).not.toContain('node_modules/pkg/a.ts');
+      expect(nativeLines).not.toContain('dist/bundle.ts');
+      expect(nativeLines).not.toContain('.env');
+
+      if (realRg !== undefined) {
+        vi.mocked(ensureRgPath).mockResolvedValueOnce({ path: realRg, source: 'system-path' });
+        setSearchNativeLoaderForTest(() => undefined);
+        const rgRes = await executeTool(tool, context({ pattern: 'GLOB_IGN_NEEDLE', glob, output_mode: 'files_with_matches' }));
+        setSearchNativeLoaderForTest(undefined);
+        expect(rgRes.isError).not.toBe(true);
+        const rgLines = toolContentString(rgRes).split('\n').toSorted();
+        expect(nativeLines).toEqual(rgLines);
+      }
+    }
+  }, 15_000);
+
+  it('handles 134 MiB multiline file natively and surfaces stderr errors without returning No matches found or falling back to rg', async () => {
+    dir = await createTestTempDir();
+    const largePath = join(dir, 'large.txt');
+    const chunk = 'x'.repeat(1024 * 1024);
+    const largeBuf = Buffer.concat([
+      Buffer.from('needle\nsecond\n'),
+      ...Array.from({ length: 128 }, () => Buffer.from(chunk)),
+    ]);
+    await writeFile(largePath, largeBuf);
+    await writeFile(join(dir, 'normal.txt'), 'needle\nsecond\n');
+
+    const { tool, processService } = createNativeLocalTool(dir);
+    const spawnSpy = vi.spyOn(processService, 'spawn');
+
+    const largeRes = await executeTool(
+      tool,
+      context({ path: 'large.txt', pattern: 'needle.*?second', multiline: true, output_mode: 'files_with_matches' }),
+    );
+    expect(largeRes.isError).not.toBe(true);
+    expect(largeRes.output).toBe('large.txt');
+
+    const mixedRes = await executeTool(
+      tool,
+      context({ pattern: 'needle.*?second', multiline: true, output_mode: 'files_with_matches' }),
+    );
+    expect(mixedRes.isError).not.toBe(true);
+    expect(toolContentString(mixedRes).split('\n').toSorted()).toEqual(['large.txt', 'normal.txt']);
+    expect(spawnSpy).not.toHaveBeenCalled();
+
+    setSearchNativeLoaderForTest(() => ({
+      isNativeSearchAvailable: () => true,
+      getNativeSearchLoadError: () => null,
+      grepNative: async () => ({
+        aborted: false,
+        timedOut: false,
+        bufferTruncated: false,
+        stderr: 'large.txt: simulated read failure',
+        files: [],
+      }),
+      globNative: async () => ({ aborted: false, timedOut: false, paths: [] }),
+    }));
+    const allFailed = await executeTool(tool, context({ pattern: 'needle', output_mode: 'files_with_matches' }));
+    expect(allFailed.isError).toBe(true);
+    expect(toolContentString(allFailed)).toContain('Failed to grep:');
+    expect(toolContentString(allFailed)).toContain('simulated read failure');
+    expect(spawnSpy).not.toHaveBeenCalled();
+
+    setSearchNativeLoaderForTest(() => ({
+      isNativeSearchAvailable: () => true,
+      getNativeSearchLoadError: () => null,
+      grepNative: async () => ({
+        aborted: false,
+        timedOut: false,
+        bufferTruncated: false,
+        stderr: 'broken.txt: permission denied',
+        files: [{ path: join(dir!, 'ok.txt'), mtimeSecs: 100 }],
+      }),
+      globNative: async () => ({ aborted: false, timedOut: false, paths: [] }),
+    }));
+    const partial = await executeTool(tool, context({ pattern: 'needle', output_mode: 'files_with_matches' }));
+    expect(partial.isError).not.toBe(true);
+    expect(toolContentString(partial)).toContain('ok.txt');
+    expect(toolContentString(partial)).toContain('Some files could not be searched; results may be incomplete');
+    expect(spawnSpy).not.toHaveBeenCalled();
+  }, 30_000);
+
+  it('paginates static 1520-file content results without missing or duplicating entries', async () => {
+    dir = await createTestTempDir();
+    const totalDirs = 30;
+    const filesPerDir = 50;
+    const extraFiles = 20;
+    await Promise.all(
+      Array.from({ length: totalDirs }, async (_, d) => {
+        const sub = join(dir!, `d${String(d).padStart(2, '0')}`);
+        await mkdir(sub, { recursive: true });
+        const count = d === 0 ? filesPerDir + extraFiles : filesPerDir;
+        await Promise.all(
+          Array.from({ length: count }, (_, f) =>
+            writeFile(join(sub, `f${String(f).padStart(3, '0')}.txt`), `STATIC_PAGE_HIT_${d}_${f}\n`),
+          ),
+        );
+      }),
+    );
+
+    const { tool, processService } = createNativeLocalTool(dir);
+    const spawnSpy = vi.spyOn(processService, 'spawn');
+    const fullRes = await executeTool(
+      tool,
+      context({ pattern: 'STATIC_PAGE_HIT_', output_mode: 'content', head_limit: 0 }),
+    );
+    expect(fullRes.isError).not.toBe(true);
+    const fullLines = toolContentString(fullRes).split('\n').filter(Boolean);
+    expect(fullLines).toHaveLength(1520);
+
+    const pagedLines: string[] = [];
+    for (let offset = 0; offset < 1520; offset += 250) {
+      const pageRes = await executeTool(
+        tool,
+        context({ pattern: 'STATIC_PAGE_HIT_', output_mode: 'content', head_limit: 250, offset }),
+      );
+      expect(pageRes.isError).not.toBe(true);
+      const lines = toolContentString(pageRes)
+        .split('\n')
+        .filter((line) => line !== '' && !line.startsWith('Results truncated to '));
+      pagedLines.push(...lines);
+    }
+    expect(pagedLines).toEqual(fullLines);
+    expect(new Set(pagedLines).size).toBe(1520);
+    expect(spawnSpy).not.toHaveBeenCalled();
+  }, 30_000);
+
+  it('honors .rgignore, blocks explicit .git roots and pointer files, counts line anchors accurately, and validates single-file type/glob', async () => {
+    dir = await createTestTempDir();
+    await mkdir(join(dir, '.git'), { recursive: true });
+    await mkdir(join(dir, '.github'), { recursive: true });
+    await mkdir(join(dir, 'sub'), { recursive: true });
+    await mkdir(join(dir, 'cache'), { recursive: true });
+    await writeFile(join(dir, '.git', 'HEAD'), 'ref: refs/heads/main\n');
+    await writeFile(join(dir, '.git', 'inside.ts'), 'VCS_HIT\n');
+    await writeFile(join(dir, 'sub', '.git'), 'gitdir: ../.git/modules/sub\nVCS_HIT\n');
+    await writeFile(join(dir, '.github', 'ci.ts'), 'VCS_HIT\n');
+    await writeFile(join(dir, '.rgignore'), 'drop_rg.ts\ncache/\n');
+    await writeFile(join(dir, 'drop_rg.ts'), 'RGIGN_HIT\n');
+    await writeFile(join(dir, 'cache', 'build.ts'), 'RGIGN_HIT\n');
+    await writeFile(join(dir, 'keep.ts'), 'RGIGN_HIT\n');
+    await writeFile(join(dir, 'single.txt'), 'foo bar\nfoo foo\n');
+
+    const { tool, processService } = createNativeLocalTool(dir);
+    const spawnSpy = vi.spyOn(processService, 'spawn');
+
+    const rgignRes = await executeTool(tool, context({ pattern: 'RGIGN_HIT', output_mode: 'files_with_matches' }));
+    expect(rgignRes.output).toBe('keep.ts');
+
+    const rgignGlobRes = await executeTool(tool, context({ pattern: 'RGIGN_HIT', glob: '*.ts', output_mode: 'files_with_matches' }));
+    expect(toolContentString(rgignGlobRes).split('\n').toSorted()).toEqual(['drop_rg.ts', 'keep.ts']);
+
+    const vcsRootRes = await executeTool(
+      tool,
+      context({ path: '.git', pattern: 'VCS_HIT', include_ignored: true, output_mode: 'files_with_matches' }),
+    );
+    expect(vcsRootRes.isError).not.toBe(true);
+    expect(vcsRootRes.output).toBe('No matches found');
+
+    const vcsAllRes = await executeTool(
+      tool,
+      context({ pattern: 'VCS_HIT', include_ignored: true, output_mode: 'files_with_matches' }),
+    );
+    expect(vcsAllRes.output).toBe('.github/ci.ts');
+
+    for (const pattern of ['^', '$', '.*', '^.*$']) {
+      const countRes = await executeTool(
+        tool,
+        context({ path: 'single.txt', pattern, output_mode: 'count_matches' }),
+      );
+      expect(countRes.isError).not.toBe(true);
+      expect(toolContentString(countRes)).toContain('Found 2 total occurrences across 1 file.');
+    }
+
+    const badType = await executeTool(
+      tool,
+      context({ path: 'single.txt', pattern: 'foo', type: 'nosuchlang', output_mode: 'files_with_matches' }),
+    );
+    expect(badType.isError).toBe(true);
+    expect(toolContentString(badType)).toContain('Failed to grep:');
+
+    const badGlob = await executeTool(
+      tool,
+      context({ path: 'single.txt', pattern: 'foo', glob: '[abc', output_mode: 'files_with_matches' }),
+    );
+    expect(badGlob.isError).toBe(true);
+    expect(toolContentString(badGlob)).toContain('Failed to grep:');
+    expect(spawnSpy).not.toHaveBeenCalled();
   });
 });

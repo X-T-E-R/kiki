@@ -1,0 +1,31 @@
+{
+  "name": "@kiki/search-native",
+  "version": "0.1.0",
+  "private": true,
+  "description": "In-process multi-threaded ripgrep native addon (ignore + grep-matcher + grep-searcher + grep-regex)",
+  "license": "MIT AND Apache-2.0",
+  "main": "index.cjs",
+  "types": "index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./index.cjs"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.cjs",
+    "index.d.ts",
+    "prebuilds",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test": "node --test tests/search-native.test.cjs",
+    "typecheck": "node --check index.cjs",
+    "clean": "node -e \"require('node:fs').rmSync('prebuilds', { recursive: true, force: true })\""
+  },
+  "engines": {
+    "node": ">=24.22.1 <25 || >=26.12.1"
+  }
+}

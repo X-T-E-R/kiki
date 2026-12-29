@@ -44,7 +44,7 @@ export class MailboxWorker {
     });
     this.worker = new Worker(entry, {
       name: 'kiki-canonical-mailbox', workerData: { database, create, readOnly },
-      execArgv: entry.pathname.endsWith('.ts') ? ['--experimental-transform-types', '--disable-warning=ExperimentalWarning'] : [],
+      execArgv: [],
       resourceLimits: workerResourceLimits(RESOURCE_DEFAULTS.workerHeapMb),
     });
     const threadId = this.worker.threadId;

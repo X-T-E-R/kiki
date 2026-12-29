@@ -144,6 +144,7 @@
         ./packages/pi-tui
         ./packages/plugin-sdk
         ./packages/protocol
+        ./packages/search-native
         ./packages/session-core
         ./packages/shell-quoting
         ./packages/tantivy-native
@@ -174,6 +175,7 @@
         "@kiki/pi-tui"
         "@kiki/plugin-sdk"
         "@kiki/protocol"
+        "@kiki/search-native"
         "@kiki/session-core"
         "@kiki/shell-quoting"
         "@kiki/tantivy-native"

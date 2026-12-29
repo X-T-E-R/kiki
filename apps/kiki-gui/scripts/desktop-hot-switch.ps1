@@ -1738,7 +1738,7 @@ function Select-InstalledRelease([string]$ReleaseId, [string]$BuildId, [string]$
         }
         $serverEntry = Get-ArtifactInfo (Join-Path $path $v2.ServerEntryRel) "$Label Kiki server entry"
         $nativeAddons = Get-ArtifactInfo (Join-Path $path $v2.NativeAddonsRel) "$Label Kiki native addon manifest"
-        $bundledNode = if ($schema -eq 3) { Get-ArtifactInfo (Join-Path $path 'resources\runtime\node\node.exe') "$Label bundled Node 24 runtime" } else { $null }
+        $bundledNode = if ($schema -eq 3) { Get-ArtifactInfo (Join-Path $path 'resources\runtime\node\node.exe') "$Label bundled Node runtime" } else { $null }
         if (('{0}-{1}' -f $desktop.Hash.Substring(0,24), $serverEntry.Hash.Substring(0,24)) -cne $ReleaseId) {
             throw "The $($Label.ToLowerInvariant()) binaries no longer match their installed release. Restore the release files before continuing."
         }

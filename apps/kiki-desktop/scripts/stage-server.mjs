@@ -25,7 +25,9 @@ import { resolvePnpmInvocation } from '../../kimi-code/scripts/native/01-bundle.
 import {
   collectAuthNativePackage,
   collectNodePtyPackage,
+  collectSearchNativePackage,
   collectTantivyNativePackage,
+  SEARCH_NATIVE_REQUIRED_TARGETS,
 } from '../../kimi-code/scripts/native/assets.mjs';
 import { stageNodeRuntime } from './stage-node-runtime.mjs';
 import { checkBundle } from '../../kimi-code/scripts/native/check-bundle.mjs';
@@ -65,6 +67,7 @@ const builtins = new Set([
 const optionalNativeDependencies = new Set([
   '@napi-rs/keyring',
   '@kiki/auth-native',
+  '@kiki/search-native',
   '@kiki/tantivy-native',
   'node-pty',
   '@mariozechner/clipboard',
@@ -243,6 +246,30 @@ export async function stageDesktopServer({ skipGuiBuild = false, env = process.e
       cwd: repoRoot,
       env,
     });
+  }
+
+  const searchPrebuild = resolve(repoRoot, 'packages/search-native/prebuilds', target, 'search-native.node');
+  const searchNativeRequired = SEARCH_NATIVE_REQUIRED_TARGETS.has(target);
+  if (!existsSync(searchPrebuild)) {
+    if (searchNativeRequired) {
+      console.log(`[stage-server] Building required @kiki/search-native for ${target}...`);
+      runChecked(pnpm.command, [...pnpm.args, '--filter', '@kiki/search-native', 'build'], {
+        cwd: repoRoot,
+        env,
+      });
+    } else if (target === `${process.platform}-${process.arch}`) {
+      console.log(`[stage-server] Attempting optional @kiki/search-native build for ${target}...`);
+      const optionalBuild = spawnSync(
+        pnpm.command,
+        [...pnpm.args, '--filter', '@kiki/search-native', 'build', '--', '--optional'],
+        { cwd: repoRoot, env, stdio: 'inherit' },
+      );
+      if (optionalBuild.error || optionalBuild.status !== 0) {
+        console.warn(
+          `[stage-server] Optional @kiki/search-native build unavailable for ${target}; staging JS fallback shell.`,
+        );
+      }
+    }
   }
 
   const guiDistIndex = resolve(guiRoot, 'dist/index.html');
@@ -463,6 +490,13 @@ export async function stageDesktopServer({ skipGuiBuild = false, env = process.e
         continue;
       }
       sourceFiles = Object.values(collected.assets);
+    } else if (dep.collect === 'search-native') {
+      const collected = await collectSearchNativePackage({
+        packageRoot: sourceRoot,
+        target,
+        requirePrebuild: searchNativeRequired,
+      });
+      sourceFiles = Object.values(collected.assets);
     } else {
       sourceFiles = await collectJsAndNativePackageFiles(sourceRoot, {
         includeNativeFiles: dep.collect === 'native-files',
@@ -591,7 +625,7 @@ export async function stageDesktopServer({ skipGuiBuild = false, env = process.e
       "import { DatabaseSync } from 'node:sqlite';",
       "import { getHeapStatistics } from 'node:v8';",
       "import { Worker } from 'node:worker_threads';",
-      "assert.equal(process.versions.electron, undefined, 'Expected standalone Node 24, not Electron');",
+      "assert.equal(process.versions.electron, undefined, 'Expected standalone Node, not Electron');",
       "assert.notEqual(process.config?.variables?.v8_enable_pointer_compression, 1, 'Expected uncaged 64-bit V8');",
       "assert.ok(getHeapStatistics().heap_size_limit / 1048576 > 7500, 'Expected uncaged 8GiB heap limit');",
       `const req = createRequire(${JSON.stringify(join(nativeModulesDir, '.kimi-native-entry.cjs'))});`,
@@ -602,6 +636,11 @@ export async function stageDesktopServer({ skipGuiBuild = false, env = process.e
             "const tantivy = req('@kiki/tantivy-native');",
             "if (typeof tantivy.isAvailable !== 'function' || !tantivy.isAvailable()) throw new Error('tantivy-native failed');",
           ]
+        : []),
+      "const searchNative = req('@kiki/search-native');",
+      "if (typeof searchNative.isNativeSearchAvailable !== 'function' || typeof searchNative.grepNative !== 'function' || typeof searchNative.globNative !== 'function') throw new Error('search-native failed');",
+      ...(searchNativeRequired || existsSync(searchPrebuild)
+        ? ["if (!searchNative.isNativeSearchAvailable()) throw new Error('search-native native binding unavailable');"]
         : []),
       "const keyring = req('@napi-rs/keyring');",
       "if (typeof keyring.AsyncEntry !== 'function') throw new Error('keyring failed');",
@@ -621,8 +660,8 @@ export async function stageDesktopServer({ skipGuiBuild = false, env = process.e
       "if (!ptyOut.includes('PTY_STAGE_OK')) throw new Error('node-pty echo mismatch: ' + ptyOut);",
       "const db = new DatabaseSync(':memory:');",
       "db.exec('CREATE VIRTUAL TABLE t USING fts5(body)');",
-      "db.prepare('INSERT INTO t(body) VALUES (?)').run('bundled node 24');",
-      "assert.equal(db.prepare('SELECT body FROM t WHERE t MATCH ?').get('bundled').body, 'bundled node 24');",
+      "db.prepare('INSERT INTO t(body) VALUES (?)').run('bundled node');",
+      "assert.equal(db.prepare('SELECT body FROM t WHERE t MATCH ?').get('bundled').body, 'bundled node');",
       "db.close();",
       "const w = new Worker('import { parentPort } from \"node:worker_threads\"; parentPort.postMessage(\"WORKER_OK\");', { eval: true });",
       "const [wMsg] = await once(w, 'message');",
@@ -646,7 +685,7 @@ export async function stageDesktopServer({ skipGuiBuild = false, env = process.e
     );
     if (probe.status !== 0 || !probe.stdout.includes('ABI_OK:')) {
       throw new Error(
-        `Bundled Node 24 runtime probe failed (status=${probe.status}):\nstdout: ${probe.stdout}\nstderr: ${probe.stderr}`,
+        `Bundled Node v${stagedNode.nodeVersion} runtime probe failed (status=${probe.status}):\nstdout: ${probe.stdout}\nstderr: ${probe.stderr}`,
       );
     }
     console.log(

@@ -57,7 +57,7 @@ export function isSupportedTarget(target) {
  * @property {string} id                — stable internal id used for parent refs
  * @property {(target: string) => string} name
  *           — npm package name (may depend on target)
- * @property {'js-only'|'native-files'|'js-and-native-file'|'native-file-only'|'node-pty'|'auth-native'|'tantivy-native'|'virtual'} collect
+ * @property {'js-only'|'native-files'|'js-and-native-file'|'native-file-only'|'node-pty'|'auth-native'|'search-native'|'tantivy-native'|'virtual'} collect
  * @property {boolean} [optional]
  *           — when true, a missing prebuild for a target is skipped cleanly instead of failing the build
  * @property {string|null} parent
@@ -107,6 +107,12 @@ export const nativeDeps = Object.freeze([
     name: () => '@kiki/auth-native',
     collect: 'auth-native',
     parent: null,
+  },
+  {
+    id: 'search-native',
+    name: () => '@kiki/search-native',
+    collect: 'search-native',
+    parent: 'agent-core',
   },
   {
     id: 'tantivy-native',

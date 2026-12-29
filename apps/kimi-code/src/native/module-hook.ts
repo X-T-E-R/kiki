@@ -30,6 +30,7 @@ const NATIVE_HOOK_SPECIFIERS = new Set([
   '@mariozechner/clipboard',
   'node-pty',
   '@kiki/auth-native',
+  '@kiki/search-native',
   '@kiki/tantivy-native',
 ]);
 
@@ -81,6 +82,12 @@ export function installNativeModuleHook(): void {
     }
     if (request === '@kiki/auth-native' && getSeaAssetSource() === null) {
       const packagedRoot = join(import.meta.dirname, '..', 'native', 'auth-native');
+      if (existsSync(join(packagedRoot, 'package.json'))) {
+        return originalLoad.call(this, packagedRoot, parent, isMain);
+      }
+    }
+    if (request === '@kiki/search-native' && getSeaAssetSource() === null) {
+      const packagedRoot = join(import.meta.dirname, '..', 'native', 'search-native');
       if (existsSync(join(packagedRoot, 'package.json'))) {
         return originalLoad.call(this, packagedRoot, parent, isMain);
       }

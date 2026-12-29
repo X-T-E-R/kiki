@@ -14,6 +14,7 @@ const optionalRuntimeRequires = new Set([
   '@napi-rs/keyring',
   '@mariozechner/clipboard',
   '@kiki/auth-native',
+  '@kiki/search-native',
   '@kiki/tantivy-native',
   'node-pty',
   'ajv-formats/dist/formats',

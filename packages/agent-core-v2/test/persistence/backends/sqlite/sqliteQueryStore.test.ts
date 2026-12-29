@@ -272,7 +272,7 @@ describe('SqliteQueryStore', () => {
     await store.put('source', 'head', { offset: 0 });
     const entry = fileURLToPath(new URL('../../../../src/persistence/backends/sqlite/entry.ts', import.meta.url));
     const script = `import { Worker } from 'node:worker_threads';
-      const worker = new Worker(new URL(process.argv[2]), { workerData: { database: process.argv[1] }, execArgv: ['--experimental-transform-types', '--disable-warning=ExperimentalWarning'] });
+      const worker = new Worker(new URL(process.argv[2]), { workerData: { database: process.argv[1] }, execArgv: [] });
       let id = 0;
       const call = (operation) => new Promise((resolve, reject) => { const serial = ++id; const receive = (message) => { if(message.id !== serial) return; worker.off('message', receive); message.error ? reject(new Error(message.error.message)) : resolve(message.result); }; worker.on('message', receive); worker.postMessage({id:serial,operation}); });
       try { const result = await call({type:'batch',conditions:[{collection:'source',key:'head',value:{offset:0}}],ops:[{kind:'put',collection:'source',key:'head',value:{offset:Number(process.argv[3])}},{kind:'put',collection:'source',key:'row',value:{offset:Number(process.argv[3])}}]}); console.log(JSON.stringify(result)); await call({type:'close'}); } catch(error) { await worker.terminate(); throw error; }`;

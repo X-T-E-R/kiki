@@ -21,6 +21,7 @@ const builtins = new Set([
 const optionalNativeDependencies = new Set([
   '@napi-rs/keyring',
   '@kiki/auth-native',
+  '@kiki/search-native',
   '@kiki/tantivy-native',
   'node-pty',
   '@mariozechner/clipboard',

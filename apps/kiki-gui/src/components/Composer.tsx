@@ -3051,9 +3051,10 @@ function ComposerFull({
       node !== null
         ? { start: node.selectionStart, end: node.selectionEnd }
         : { start: lastCursorRef.current, end: lastCursorRef.current };
-    const next = insertDroppedPaths(text, selection, paths);
-    if (next.text === text) return;
-    pushUndoSnapshot({ text, cursor: lastCursorRef.current });
+    const currentText = liveTextRef.current;
+    const next = insertDroppedPaths(currentText, selection, paths);
+    if (next.text === currentText) return;
+    pushUndoSnapshot({ text: currentText, cursor: lastCursorRef.current });
     historyIndexRef.current = null;
     applyTextChange(next.text, next.cursor);
   };
@@ -3076,9 +3077,16 @@ function ComposerFull({
   const insertDroppedFilePathsRef = useRef(insertNativeDrop);
   insertDroppedFilePathsRef.current = insertNativeDrop;
 
+  // Electron's preload emits `host.onFileDrop` synchronously during `window`
+  // capture on the same DOM `drop` event that then bubbles to `[data-composer-card]`
+  // and `ConversationShell`. Suppress the HTML5 `dropFiles` fallback for that
+  // event while letting `onDrop` reset drag-highlight state and prevent navigation.
+  const nativeDropHandledRef = useRef(false);
+  const nativeDropHandledSeqRef = useRef(0);
+
   /** The card's drop path; the seated composer also gets the column's drops. */
   const dropFiles = (files: readonly File[]) => {
-    if (disabled || files.length === 0) return;
+    if (nativeDropHandledRef.current || disabled || files.length === 0) return;
     const images = queueEditing || messageEditing ? files.filter((file) => ACCEPTED_IMAGE_MIMES.includes(file.type)) : [];
     if (images.length > 0) addFiles(readyAttachmentFiles(images));
     insertDroppedFilePaths(files.filter((file) => !images.includes(file)).map(droppedFilePath));
@@ -3115,10 +3123,19 @@ function ComposerFull({
         if (!contains(card.getBoundingClientRect())) {
           const column = seatFileDropRef.current?.column ?? null;
           if (column === null || !contains(column.getBoundingClientRect())) return;
-          const under = document.elementFromPoint(x, y)?.closest('[data-composer-card]');
+          const under = typeof document.elementFromPoint === 'function'
+            ? document.elementFromPoint(x, y)?.closest('[data-composer-card]')
+            : null;
           if (under !== null && under !== undefined && under !== card) return;
         }
       }
+      const seq = ++nativeDropHandledSeqRef.current;
+      nativeDropHandledRef.current = true;
+      queueMicrotask(() => {
+        if (nativeDropHandledSeqRef.current === seq) {
+          nativeDropHandledRef.current = false;
+        }
+      });
       insertDroppedFilePathsRef.current(drop.paths);
     });
   }, [host]);
@@ -4480,8 +4497,9 @@ function ComposerFull({
             dragDepthRef.current = 0;
             setDragActive(false);
             const files = [...event.dataTransfer.files];
-            if (disabled || files.length === 0) return;
+            if (files.length === 0) return;
             event.preventDefault();
+            if (disabled) return;
             dropFiles(files);
           }}
         >
