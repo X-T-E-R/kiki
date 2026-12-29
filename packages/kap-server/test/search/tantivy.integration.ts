@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs';
-import { appendFile, cp, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { appendFile, cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -791,6 +791,179 @@ describe('Tantivy primary search backend', () => {
     expect((await host.search(makeQuery('goodretry'))).rows).toHaveLength(1);
     expect((await host.search(makeQuery('badfirst'))).rows).toEqual([]);
     expect((await host.search(makeQuery('badsecond'))).rows).toEqual([]);
+  });
+
+  it('F4a: promotes committed pending manifest on clean reopen without wiping the index after post-commit promotion failure', async () => {
+    const dir = join(home, 'tantivy-f4a-post-reopen');
+    const baselineLines = [
+      userLine('baseline keepword', T1),
+      ...Array.from({ length: 332 }, (_, idx) => userLine(`baseline filler ${idx}`, T1 + idx + 1)),
+    ];
+    const filePath = await writeWire(home, WS_A, 's-f4a-post-reopen', baselineLines);
+    const input = {
+      id: 's-f4a-post-reopen',
+      workspaceId: WS_A,
+      title: '',
+      dir: join(home, 'sessions', WS_A, 's-f4a-post-reopen'),
+      updatedAt: T1,
+    };
+    const host = new TantivySearchHost({ directory: dir });
+    openHosts.push(host);
+    host.sync([input]);
+    await expect.poll(() => host.snapshot().state, { timeout: 10_000 }).toBe('ready');
+    expect(host.snapshot().documents).toBe(333);
+
+    const manifestPath = join(dir, 'manifest.sqlite');
+    const db = new DatabaseSync(manifestPath);
+    try {
+      db.exec(
+        `CREATE TRIGGER refuse_post BEFORE UPDATE OF published_generation ON manifest_meta ` +
+        `WHEN NEW.published_generation > OLD.published_generation ` +
+        `BEGIN SELECT RAISE(ABORT, 'reject_post'); END;`,
+      );
+    } finally {
+      db.close();
+    }
+
+    await appendFile(filePath, `${userLine('badfirst staged', T2)}\n${userLine('badsecond staged', T2 + 1)}\n`, 'utf8');
+    host.syncSession({ ...input, updatedAt: T2 + 1 });
+    await expect.poll(() => host.snapshot().state, { timeout: 10_000 }).toBe('unavailable');
+    expect(host.snapshot().stale).toBe(true);
+    expect(host.snapshot().pendingSessions).toBe(1);
+    expect(host.snapshot().documents).toBe(333);
+
+    const metaJson = JSON.parse(await readFile(join(dir, 'tantivy', 'meta.json'), 'utf8')) as { payload?: string };
+    expect(metaJson.payload).toBe('2');
+
+    const dbCheck = new DatabaseSync(manifestPath);
+    try {
+      const meta = dbCheck.prepare(
+        'SELECT published_generation, pending_generation FROM manifest_meta WHERE id = 1',
+      ).get() as { published_generation: number; pending_generation: number | null };
+      const deltaCount = (dbCheck.prepare(
+        'SELECT COUNT(*) AS count FROM manifest_pending_deltas WHERE generation = 2',
+      ).get() as { count: number }).count;
+      expect(meta.published_generation).toBe(1);
+      expect(meta.pending_generation).toBe(2);
+      expect(deltaCount).toBeGreaterThan(0);
+      dbCheck.exec('DROP TRIGGER refuse_post');
+    } finally {
+      dbCheck.close();
+    }
+
+    await host.close();
+
+    const reopened = new TantivySearchHost({ directory: dir });
+    openHosts.push(reopened);
+    await reopened.open();
+    expect(reopened.snapshot().state).toBe('ready');
+    expect(reopened.snapshot().documents).toBe(335);
+    expect((await reopened.search(makeQuery('keepword'))).rows).toHaveLength(1);
+    expect((await reopened.search(makeQuery('badfirst'))).rows).toHaveLength(1);
+    expect((await reopened.search(makeQuery('badsecond'))).rows).toHaveLength(1);
+
+    const dbAfter = new DatabaseSync(manifestPath);
+    try {
+      const meta = dbAfter.prepare(
+        'SELECT published_generation, pending_generation FROM manifest_meta WHERE id = 1',
+      ).get() as { published_generation: number; pending_generation: number | null };
+      const sessions = (dbAfter.prepare('SELECT COUNT(*) AS count FROM manifest_sessions').get() as { count: number }).count;
+      const docSum = (dbAfter.prepare('SELECT SUM(doc_count) AS total FROM manifest_files').get() as { total: number }).total;
+      expect(meta.published_generation).toBe(2);
+      expect(meta.pending_generation).toBeNull();
+      expect(sessions).toBe(1);
+      expect(docSum).toBe(335);
+    } finally {
+      dbAfter.close();
+    }
+  });
+
+  it('F4a: consumes committed pending manifest before retrying reverted source so withdrawn lines never remain', async () => {
+    const dir = join(home, 'tantivy-f4a-post-retry');
+    const baselineLines = [
+      userLine('baseline keepword', T1),
+      ...Array.from({ length: 332 }, (_, idx) => userLine(`baseline filler ${idx}`, T1 + idx + 1)),
+    ];
+    const filePath = await writeWire(home, WS_A, 's-f4a-post-retry', baselineLines);
+    const input = {
+      id: 's-f4a-post-retry',
+      workspaceId: WS_A,
+      title: '',
+      dir: join(home, 'sessions', WS_A, 's-f4a-post-retry'),
+      updatedAt: T1,
+    };
+    const host = new TantivySearchHost({ directory: dir });
+    openHosts.push(host);
+    host.sync([input]);
+    await expect.poll(() => host.snapshot().state, { timeout: 10_000 }).toBe('ready');
+    expect(host.snapshot().documents).toBe(333);
+
+    const manifestPath = join(dir, 'manifest.sqlite');
+    const db = new DatabaseSync(manifestPath);
+    try {
+      db.exec(
+        `CREATE TRIGGER refuse_post BEFORE UPDATE OF published_generation ON manifest_meta ` +
+        `WHEN NEW.published_generation > OLD.published_generation ` +
+        `BEGIN SELECT RAISE(ABORT, 'reject_post'); END;`,
+      );
+    } finally {
+      db.close();
+    }
+
+    await appendFile(filePath, `${userLine('badfirst staged', T2)}\n${userLine('badsecond staged', T2 + 1)}\n`, 'utf8');
+    host.syncSession({ ...input, updatedAt: T2 + 1 });
+    await expect.poll(() => host.snapshot().state, { timeout: 10_000 }).toBe('unavailable');
+    expect(host.snapshot().stale).toBe(true);
+    expect(host.snapshot().pendingSessions).toBe(1);
+    expect(host.snapshot().documents).toBe(333);
+
+    const dbDrop = new DatabaseSync(manifestPath);
+    try {
+      const meta = dbDrop.prepare(
+        'SELECT published_generation, pending_generation FROM manifest_meta WHERE id = 1',
+      ).get() as { published_generation: number; pending_generation: number | null };
+      expect(meta.published_generation).toBe(1);
+      expect(meta.pending_generation).toBe(2);
+      dbDrop.exec('DROP TRIGGER refuse_post');
+    } finally {
+      dbDrop.close();
+    }
+
+    await writeFile(filePath, `${[...baselineLines, userLine('goodretry committed', T3)].join('\n')}\n`, 'utf8');
+    host.retryIndexer();
+    await expect.poll(
+      () => host.snapshot().state === 'ready' && !host.snapshot().stale && host.snapshot().pendingSessions === 0,
+      { timeout: 10_000 },
+    ).toBe(true);
+    expect(host.snapshot().documents).toBe(334);
+    expect((await host.search(makeQuery('keepword'))).rows).toHaveLength(1);
+    expect((await host.search(makeQuery('goodretry'))).rows).toHaveLength(1);
+    expect((await host.search(makeQuery('badfirst'))).rows).toEqual([]);
+    expect((await host.search(makeQuery('badsecond'))).rows).toEqual([]);
+
+    const dbAfterRetry = new DatabaseSync(manifestPath);
+    try {
+      const docSum = (dbAfterRetry.prepare('SELECT SUM(doc_count) AS total FROM manifest_files').get() as { total: number }).total;
+      const meta = dbAfterRetry.prepare(
+        'SELECT published_generation, pending_generation FROM manifest_meta WHERE id = 1',
+      ).get() as { published_generation: number; pending_generation: number | null };
+      expect(docSum).toBe(334);
+      expect(meta.pending_generation).toBeNull();
+    } finally {
+      dbAfterRetry.close();
+    }
+
+    await host.close();
+
+    const reopened = new TantivySearchHost({ directory: dir });
+    openHosts.push(reopened);
+    await reopened.open();
+    expect(reopened.snapshot().state).toBe('ready');
+    expect(reopened.snapshot().documents).toBe(334);
+    expect((await reopened.search(makeQuery('keepword'))).rows).toHaveLength(1);
+    expect((await reopened.search(makeQuery('goodretry'))).rows).toHaveLength(1);
+    expect((await reopened.search(makeQuery('badfirst'))).rows).toEqual([]);
+    expect((await reopened.search(makeQuery('badsecond'))).rows).toEqual([]);
   });
 
   it('F4b: retains unpublished pending sessions when reindex final flush fails and recovers via retryIndexer', async () => {

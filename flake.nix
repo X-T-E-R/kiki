@@ -208,6 +208,32 @@
             else
               throw "Unsupported Kiki native target for ${pkgs.stdenv.hostPlatform.system}";
 
+          nativeCargoVendor =
+            let
+              authCargoDeps = pkgs.rustPlatform.importCargoLock {
+                lockFile = ./packages/auth-native/Cargo.lock;
+              };
+              searchCargoDeps = pkgs.rustPlatform.importCargoLock {
+                lockFile = ./packages/search-native/Cargo.lock;
+              };
+              tantivyCargoDeps = pkgs.rustPlatform.importCargoLock {
+                lockFile = ./packages/tantivy-native/Cargo.lock;
+              };
+            in
+            pkgs.runCommand "kiki-native-cargo-vendor" { } ''
+              mkdir -p "$out"
+              for vendor in ${authCargoDeps} ${searchCargoDeps} ${tantivyCargoDeps}; do
+                for entry in "$vendor"/*; do
+                  [ -d "$entry" ] || continue
+                  name="$(basename "$entry")"
+                  if [ -e "$out/$name" ]; then
+                    continue
+                  fi
+                  ln -s "$entry" "$out/$name"
+                done
+              done
+            '';
+
           kiki = pkgs.stdenv.mkDerivation (finalAttrs: {
             pname = "kiki";
             version = appPackageJson.version;
@@ -241,11 +267,6 @@
               hash = "sha256-eXsG6eqs2O41QOzmKtGPgCrb+GaxnWu1Hfmb1FNUliA=";
             };
 
-            cargoRoot = "packages/auth-native";
-            cargoDeps = pkgs.rustPlatform.importCargoLock {
-              lockFile = ./packages/auth-native/Cargo.lock;
-            };
-
             nativeBuildInputs = [
               nodejs
               pnpm
@@ -253,7 +274,6 @@
               pkgs.cargo
               pkgs.rustc
               pkgs.python3
-              pkgs.rustPlatform.cargoSetupHook
               pkgs.makeWrapper
             ]
             # The SEA inject step (postject) invalidates the macOS code
@@ -274,10 +294,12 @@
             buildPhase = ''
               runHook preBuild
               export KIKI_BUILD_TARGET=${nativeTarget}
-              export CARGO_HOME="$TMPDIR/kiki-auth-cargo-home"
-              export CARGO_TARGET_DIR="$TMPDIR/kiki-auth-cargo-target"
+              export CARGO_HOME="$TMPDIR/kiki-native-cargo-home"
+              export CARGO_TARGET_DIR="$TMPDIR/kiki-native-cargo-target"
               export CARGO_NET_OFFLINE=true
               mkdir -p "$CARGO_HOME" "$CARGO_TARGET_DIR"
+              printf '[source.crates-io]\nreplace-with = "vendored-sources"\n\n[source.vendored-sources]\ndirectory = "%s"\n' \
+                "${nativeCargoVendor}" > "$CARGO_HOME/config.toml"
               ${lib.optionalString pkgs.stdenv.hostPlatform.isDarwin ''
                 # pkgs.darwin.sigtool's codesign supports `--sign -` (ad-hoc)
                 # but not the inspection mode (`-dv`) that 05-verify.mjs runs

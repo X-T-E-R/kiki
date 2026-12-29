@@ -724,6 +724,12 @@ export class TantivySearchIndex {
     return this.dirty || this.pendingBatch.length > 0;
   }
 
+  hasPendingManifest(): boolean {
+    if (this.closed || this._readOnly) return false;
+    const meta = this.manifestStore?.readMeta();
+    return meta !== undefined && meta.pending_generation !== null;
+  }
+
   get syncStatus(): SearchSyncStatus {
     const hasQuarantinedFiles = Object.values(this.manifest.files).some((file) => file.policy === 'quarantined');
     const indexedSessions = Object.keys(this.manifest.sessions).length;
@@ -861,17 +867,103 @@ export class TantivySearchIndex {
     this.clearDirtyTrackers();
   }
 
-  async rollbackUncommitted(): Promise<void> {
+  async reconcilePendingManifest(): Promise<void> {
     if (this.closed || this._readOnly) return;
-    await this.handle.rollback().catch(() => {});
+    const meta = this.manifestStore?.readMeta();
+    if (meta === undefined || meta.pending_generation === null) return;
+    const actualGen = parseCommitGeneration(await this.handle.commitPayload());
+    if (actualGen === meta.pending_generation) {
+      this.manifestStore!.promotePending(meta.pending_generation);
+      const published = this.manifestStore!.loadPublished();
+      if (published !== undefined) {
+        this.manifest = published;
+      }
+      const stats = await this.handle.stats();
+      this.storeBytes = stats.storeBytes;
+      this.liveDocCount = stats.numDocs;
+      this.clearDirtyTrackers();
+      return;
+    }
+    if (
+      actualGen === meta.published_generation ||
+      (actualGen === undefined && meta.published_generation === 0)
+    ) {
+      await this.handle.rollback();
+      this.manifestStore!.clearPending();
+      this.rollbackMemoryToPublished();
+      return;
+    }
+    throw new Error(
+      `manifest generation mismatch: native=${actualGen ?? 'none'} published=${meta.published_generation} pending=${meta.pending_generation}`,
+    );
+  }
+
+  async recoverWriteError(error: unknown): Promise<unknown> {
+    if (this.closed || this._readOnly || error instanceof FlushPersistError) {
+      return error;
+    }
     try {
-      this.manifestStore?.clearPending();
-    } catch {}
-    this.rollbackMemoryToPublished();
+      const meta = this.manifestStore?.readMeta();
+      const actualGen = parseCommitGeneration(await this.handle.commitPayload());
+      const hasCommittedPending =
+        meta !== undefined &&
+        meta.pending_generation !== null &&
+        actualGen === meta.pending_generation;
+      if (hasCommittedPending) {
+        if (this.dirty || this.pendingBatch.length > 0 || this.uncommittedDocs > 0) {
+          await this.handle.rollback();
+        }
+        this.rollbackMemoryToPublished();
+        return error;
+      }
+      await this.handle.rollback();
+      if (meta !== undefined && meta.pending_generation !== null) {
+        this.manifestStore?.clearPending();
+      }
+      this.rollbackMemoryToPublished();
+      return error;
+    } catch (recoveryError) {
+      return new Error(
+        `${error instanceof Error ? error.message : String(error)}; rollback failed: ${recoveryError instanceof Error ? recoveryError.message : String(recoveryError)}`,
+        { cause: recoveryError },
+      );
+    }
+  }
+
+  private async recoverFlushFailure(
+    committedNative: boolean,
+    nextGeneration: number,
+    error: unknown,
+  ): Promise<never> {
+    try {
+      const meta = this.manifestStore?.readMeta();
+      const actualGen = committedNative
+        ? nextGeneration
+        : parseCommitGeneration(await this.handle.commitPayload());
+      const nativeCommitted =
+        committedNative ||
+        (actualGen === nextGeneration && nextGeneration > this.manifest.generation) ||
+        (meta !== undefined && meta.pending_generation !== null && actualGen === meta.pending_generation);
+      if (!nativeCommitted) {
+        await this.handle.rollback();
+        if (meta !== undefined && meta.pending_generation !== null) {
+          this.manifestStore?.clearPending();
+        }
+      }
+      this.rollbackMemoryToPublished();
+    } catch (recoveryError) {
+      const combined = new Error(
+        `${error instanceof Error ? error.message : String(error)}; recovery failed: ${recoveryError instanceof Error ? recoveryError.message : String(recoveryError)}`,
+        { cause: recoveryError },
+      );
+      throw new FlushPersistError(combined);
+    }
+    throw new FlushPersistError(error);
   }
 
   async flush(): Promise<void> {
     if (this.closed || this._readOnly) return;
+    await this.reconcilePendingManifest();
     let committedNative = false;
     let nextGeneration = this.manifest.generation;
     try {
@@ -882,35 +974,13 @@ export class TantivySearchIndex {
       this.manifestStore?.stagePending(nextGeneration, this.manifest.cursorGeneration, deltas);
       const commitStats = await this.handle.commit(String(nextGeneration));
       committedNative = true;
-      this.manifest.generation = nextGeneration;
       this.manifestStore?.promotePending(nextGeneration);
+      this.manifest.generation = nextGeneration;
       this.storeBytes = commitStats.storeBytes;
       this.liveDocCount = commitStats.numDocs;
       this.clearDirtyTrackers();
     } catch (error) {
-      if (!committedNative) {
-        const actualGen = parseCommitGeneration(await this.handle.commitPayload().catch(() => null));
-        if (actualGen === nextGeneration && nextGeneration > this.manifest.generation) {
-          committedNative = true;
-          this.manifest.generation = nextGeneration;
-          this.pendingBatch = [];
-          this.pendingBatchBytes = 0;
-          this.uncommittedDocs = 0;
-          this.uncommittedBytes = 0;
-        } else {
-          await this.handle.rollback().catch(() => {});
-          try {
-            this.manifestStore?.clearPending();
-          } catch {}
-          this.rollbackMemoryToPublished();
-        }
-      } else {
-        this.pendingBatch = [];
-        this.pendingBatchBytes = 0;
-        this.uncommittedDocs = 0;
-        this.uncommittedBytes = 0;
-      }
-      throw new FlushPersistError(error);
+      await this.recoverFlushFailure(committedNative, nextGeneration, error);
     }
   }
 
@@ -941,13 +1011,19 @@ export class TantivySearchIndex {
     if (this.manifestStore === undefined && existsSync(this.manifestDbPath)) {
       this.manifestStore = new ManifestStore(this.manifestDbPath, true);
     }
-    const diskManifest = this.manifestStore?.loadPublished();
+    const meta = this.manifestStore?.readMeta();
+    const tantivyGen = parseCommitGeneration(await this.handle.commitPayload());
+    const diskManifest =
+      meta !== undefined && meta.pending_generation !== null && tantivyGen === meta.pending_generation
+        ? this.manifestStore?.loadWithPending(meta.pending_generation)
+        : this.manifestStore?.loadPublished();
     if (diskManifest !== undefined) this.manifest = diskManifest;
   }
 
   async clearForReindex(): Promise<void> {
     if (this.closed) throw new Error('search index is closed');
     if (this._readOnly) throw new Error('another process owns the search index');
+    await this.reconcilePendingManifest();
     this.clearDirtyTrackers();
     const nextGeneration = this.manifest.generation + 1;
     const nextCursorGeneration = this.manifest.cursorGeneration + 1;
@@ -956,23 +1032,25 @@ export class TantivySearchIndex {
       generation: nextGeneration,
       cursorGeneration: nextCursorGeneration,
     };
+    let committedNative = false;
     try {
       this.manifestStore?.stagePending(nextGeneration, nextCursorGeneration, [
         { kind: 'clear_all', key: '*', payload: null },
       ]);
       await this.handle.clearAll(String(nextGeneration));
-      this.manifest = nextManifest;
+      committedNative = true;
       this.manifestStore?.promotePending(nextGeneration);
+      this.manifest = nextManifest;
       this.liveDocCount = 0;
       this.lastFileError = undefined;
     } catch (error) {
-      this.rollbackMemoryToPublished();
-      throw new FlushPersistError(error);
+      await this.recoverFlushFailure(committedNative, nextGeneration, error);
     }
   }
 
   async removeSession(sessionId: string): Promise<boolean> {
     if (this.closed || this._readOnly || this.options.isStopped?.()) return false;
+    await this.reconcilePendingManifest();
     await this.flushUpsertBuffer();
     const hadSession = Object.hasOwn(this.manifest.sessions, sessionId);
     const sessionFiles = Object.values(this.manifest.files).filter((file) => file.sessionId === sessionId);
@@ -994,6 +1072,7 @@ export class TantivySearchIndex {
 
   async reconcileSessions(current: ReadonlySet<string>): Promise<boolean> {
     if (this.closed || this._readOnly) return false;
+    await this.reconcilePendingManifest();
     for (const sessionId of Object.keys(this.manifest.sessions)) {
       if (this.closed || this.options.isStopped?.()) return false;
       if (!current.has(sessionId)) {
@@ -1021,6 +1100,7 @@ export class TantivySearchIndex {
   async syncSession(session: SearchSessionInput): Promise<boolean> {
     if (this.closed) throw new Error('search index is closed');
     if (this._readOnly || this.options.isStopped?.()) return false;
+    await this.reconcilePendingManifest();
     const id = await (this.options.sourceIdentity ?? identityOfDir)(session.dir);
     if (id === undefined) {
       await this.removeSession(session.id);

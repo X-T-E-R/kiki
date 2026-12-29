@@ -173,7 +173,12 @@ export class TantivySearchHost implements SearchHost {
         !this.rebuilding &&
         this.reason === undefined &&
         this.index?.readOnly !== true &&
-        (this.targeted.size > 0 || this.pending.size > 0 || (this.inventoryPendingReconcile && this.hasAuthoritativeInventory))
+        (
+          this.targeted.size > 0 ||
+          this.pending.size > 0 ||
+          (this.inventoryPendingReconcile && this.hasAuthoritativeInventory) ||
+          this.index?.hasPendingManifest() === true
+        )
       ) {
         this.scheduleDrain();
       }
@@ -238,6 +243,19 @@ export class TantivySearchHost implements SearchHost {
       }
     }
 
+    if (index.hasPendingManifest()) {
+      const started = Date.now();
+      try {
+        await index.reconcilePendingManifest();
+      } catch (error) {
+        this.lastBatchMs = Date.now() - started;
+        this.recordDrainFailure(error);
+        return;
+      }
+      this.lastBatchMs = Date.now() - started;
+      this.emitState();
+    }
+
     while (
       !this.stopped &&
       !this.rebuilding &&
@@ -257,9 +275,9 @@ export class TantivySearchHost implements SearchHost {
           }
           await index.flush();
         } catch (error) {
-          await index.rollbackUncommitted().catch(() => {});
+          const recorded = await index.recoverWriteError(error);
           this.lastBatchMs = Date.now() - started;
-          this.recordDrainFailure(error);
+          this.recordDrainFailure(recorded);
           return;
         }
         this.lastBatchMs = Date.now() - started;
@@ -326,9 +344,9 @@ export class TantivySearchHost implements SearchHost {
           }
         }
       } catch (error) {
-        await index.rollbackUncommitted().catch(() => {});
+        const recorded = await index.recoverWriteError(error);
         this.lastBatchMs = Date.now() - batchStarted;
-        this.recordDrainFailure(error);
+        this.recordDrainFailure(recorded);
         return;
       }
 
@@ -417,10 +435,10 @@ export class TantivySearchHost implements SearchHost {
         documents: status.documents ?? 0,
       };
     } catch (error) {
-      await index.rollbackUncommitted().catch(() => {});
-      this.lastSyncError = error instanceof Error ? error.message : String(error);
+      const recorded = await index.recoverWriteError(error);
+      this.lastSyncError = recorded instanceof Error ? recorded.message : String(recorded);
       this.reason = 'indexer_backoff';
-      throw error;
+      throw recorded;
     } finally {
       this.rebuilding = false;
       this.inflight = undefined;
