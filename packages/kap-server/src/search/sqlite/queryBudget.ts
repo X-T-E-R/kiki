@@ -9,12 +9,18 @@ export interface SqliteQueryBudget extends MatchBudget {
   candidatesLeft: number;
 }
 
-export function queryBudget(budgets: SearchBudgets, deadlineAt = Date.now() + budgets.queryDeadlineMs): SqliteQueryBudget {
-  return { deadlineAt, textCharsLeft: budgets.queryTextBudgetChars,
-    candidatesLeft: Math.max(budgets.literalCandidateCap, budgets.maxTextHits) };
+export function queryBudget(
+  budgets: SearchBudgets,
+  deadlineAt = budgets.queryDeadlineMs > 0 ? Date.now() + budgets.queryDeadlineMs : Number.POSITIVE_INFINITY,
+): SqliteQueryBudget {
+  const maxCap = budgets.literalCandidateCap === 0 && budgets.maxTextHits === 0
+    ? Number.POSITIVE_INFINITY
+    : Math.max(budgets.literalCandidateCap, budgets.maxTextHits);
+  return { deadlineAt, textCharsLeft: budgets.queryTextBudgetChars, candidatesLeft: maxCap };
 }
 
 export async function beforeDeadline<T>(work: Promise<T>, deadlineAt: number): Promise<T | undefined> {
+  if (!Number.isFinite(deadlineAt)) return work;
   void work.catch(() => {});
   const remaining = deadlineAt - Date.now();
   if (remaining <= 0) return undefined;

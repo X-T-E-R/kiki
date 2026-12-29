@@ -3,31 +3,45 @@ use std::collections::{BinaryHeap, HashSet};
 use std::fs;
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use tantivy::collector::{Collector, SegmentCollector, TopDocs};
+use tantivy::collector::{Collector, SegmentCollector};
 use tantivy::columnar::{Column, StrColumn};
 use tantivy::directory::MmapDirectory;
 use tantivy::indexer::IndexWriterOptions;
 use tantivy::query::{AllQuery, BooleanQuery, Occur, Query, RangeQuery, TermQuery, TermSetQuery, Weight};
 use tantivy::schema::{IndexRecordOption, Value};
+use tantivy::store::StoreReader;
 use tantivy::{
-    DocAddress, DocId, Index, IndexReader, IndexWriter, Order, ReloadPolicy, Score, Searcher,
-    SegmentOrdinal, SegmentReader, TantivyDocument, Term,
+    DocAddress, DocId, Index, IndexReader, IndexWriter, ReloadPolicy, Score, Searcher,
+    SegmentOrdinal, SegmentReader, TantivyDocument, TantivyError, Term, TERMINATED,
 };
 
 use crate::schema::{build_schema, index_settings, register_tokenizers, IndexFields, SCHEMA_VERSION};
 use crate::tokenizer::{
-    is_cjk_char, match_history_clauses, normalize_literal, query_terms_for_text, sample_trigrams,
+    encode_token_for_tantivy, is_ascii_ident_char, is_norm_cjk_char, match_history_clauses,
+    norm_cjk_query_terms, normalize_literal, original_utf16_anchor, query_terms_for_text,
+    sample_trigrams,
 };
 
 const DEFAULT_WRITER_HEAP_BYTES: usize = 32 * 1024 * 1024;
-const MIN_WRITER_HEAP_BYTES: usize = 16 * 1024 * 1024;
-const MAX_WRITER_HEAP_BYTES: usize = 128 * 1024 * 1024;
-const SCHEMA_MARKER_FILE: &str = ".kiki-tantivy-schema-v1";
+const MIN_BUDGET_PER_THREAD_BYTES: usize = 15 * 1024 * 1024;
+const SCHEMA_MARKER_FILE: &str = ".kiki-tantivy-schema-v2";
+const LEGACY_SCHEMA_MARKER_V1: &str = ".kiki-tantivy-schema-v1";
 const MAX_PREFIX_TERMS: usize = 4096;
+
+const STOP_NONE: u8 = 0;
+const STOP_DEADLINE: u8 = 1;
+const STOP_CAP: u8 = 2;
+
+#[derive(Clone, Copy, Debug)]
+pub struct WriterConfig {
+    pub heap_bytes: Option<usize>,
+    pub writer_threads: Option<usize>,
+    pub merge_threads: Option<usize>,
+}
 
 #[derive(Clone, Debug)]
 pub struct DocInput {
@@ -114,7 +128,7 @@ struct OpenState {
     reader: IndexReader,
     fields: IndexFields,
     writer: Mutex<Option<IndexWriter>>,
-    writer_heap_bytes: usize,
+    writer_cfg: WriterConfig,
     read_only: bool,
 }
 
@@ -125,7 +139,7 @@ pub struct TantivyEngine {
 impl TantivyEngine {
     pub fn open(
         dir: PathBuf,
-        writer_heap_bytes: Option<usize>,
+        writer_cfg: WriterConfig,
         read_only: bool,
     ) -> Result<Self, String> {
         fs::create_dir_all(&dir)
@@ -133,9 +147,16 @@ impl TantivyEngine {
 
         let (schema, fields) = build_schema();
         let marker_path = dir.join(SCHEMA_MARKER_FILE);
+        let legacy_v1_marker = dir.join(LEGACY_SCHEMA_MARKER_V1);
         let meta_path = dir.join("meta.json");
 
         if !read_only && meta_path.exists() && !marker_path.exists() {
+            if legacy_v1_marker.exists() {
+                return Err(format!(
+                    "SCHEMA_UPGRADE_REQUIRED: tantivy directory {} uses schema v1",
+                    dir.display()
+                ));
+            }
             return Err(format!(
                 "tantivy directory {} contains an unrecognized index layout",
                 dir.display()
@@ -169,14 +190,10 @@ impl TantivyEngine {
             .try_into()
             .map_err(|e| format!("failed to create tantivy reader: {e}"))?;
 
-        let heap = writer_heap_bytes
-            .unwrap_or(DEFAULT_WRITER_HEAP_BYTES)
-            .clamp(MIN_WRITER_HEAP_BYTES, MAX_WRITER_HEAP_BYTES);
-
         let initial_writer = if read_only {
             None
         } else {
-            let writer = create_writer(&index, heap)?;
+            let writer = create_writer(&index, writer_cfg)?;
             Some(writer)
         };
 
@@ -187,10 +204,45 @@ impl TantivyEngine {
                 reader,
                 fields,
                 writer: Mutex::new(initial_writer),
-                writer_heap_bytes: heap,
+                writer_cfg,
                 read_only,
             })),
         })
+    }
+
+    pub fn acquire_writer(&self) -> Result<bool, String> {
+        let mut guard = self
+            .state
+            .write()
+            .map_err(|_| "tantivy state lock poisoned".to_owned())?;
+        let state = guard
+            .as_mut()
+            .ok_or_else(|| "tantivy index is closed".to_owned())?;
+        let mut writer_guard = state
+            .writer
+            .lock()
+            .map_err(|_| "tantivy writer lock poisoned".to_owned())?;
+        if writer_guard.is_some() && !state.read_only {
+            return Ok(true);
+        }
+        match create_writer_raw(&state.index, state.writer_cfg) {
+            Ok(writer) => {
+                *writer_guard = Some(writer);
+                drop(writer_guard);
+                state.read_only = false;
+                let marker_path = state.dir.join(SCHEMA_MARKER_FILE);
+                if !marker_path.exists() {
+                    let _ = fs::write(&marker_path, format!("{SCHEMA_VERSION}\n"));
+                }
+                state
+                    .reader
+                    .reload()
+                    .map_err(|e| format!("tantivy reader reload failed after acquiring writer: {e}"))?;
+                Ok(true)
+            }
+            Err(TantivyError::LockFailure(_, _)) => Ok(false),
+            Err(e) => Err(format!("failed to acquire tantivy writer: {e}")),
+        }
     }
 
     fn with_writer<F, R>(&self, f: F) -> Result<R, String>
@@ -212,7 +264,7 @@ impl TantivyEngine {
             .lock()
             .map_err(|_| "tantivy writer lock poisoned".to_owned())?;
         if writer_guard.is_none() {
-            let writer = create_writer(&state.index, state.writer_heap_bytes)?;
+            let writer = create_writer(&state.index, state.writer_cfg)?;
             *writer_guard = Some(writer);
         }
         let writer = writer_guard.as_mut().unwrap();
@@ -245,6 +297,7 @@ impl TantivyEngine {
                     doc.add_text(f.step_id, step_id);
                 }
                 doc.add_text(f.body, &input.text);
+                doc.add_text(f.body_norm, &input.text);
                 doc.add_text(f.body_sub, &input.text);
                 writer
                     .add_document(doc)
@@ -382,7 +435,11 @@ impl TantivyEngine {
 
     pub fn search(&self, req: &SearchQueryInput) -> Result<SearchOutput, String> {
         let started = Instant::now();
-        let deadline = started + Duration::from_millis(req.deadline_ms.max(1));
+        let deadline = if req.deadline_ms == 0 {
+            None
+        } else {
+            Some(started + Duration::from_millis(req.deadline_ms))
+        };
 
         let guard = self
             .state
@@ -423,176 +480,166 @@ impl TantivyEngine {
             None
         };
         let has_history_filter = req.history_mode.is_some() && !req.history_clauses.is_empty();
-        let needs_post_filter = is_literal
-            || has_history_filter
-            || req.boundary_doc_id.is_some()
-            || req.legacy_skip.is_some();
+        let verify_mode = if let Some(ref needle) = literal_needle {
+            ExactVerify::Literal(needle.as_str())
+        } else if has_history_filter {
+            ExactVerify::History(
+                req.history_mode.as_deref().unwrap_or("auto"),
+                &req.history_clauses,
+            )
+        } else {
+            ExactVerify::None
+        };
 
         let target_needed = req.legacy_skip.unwrap_or(0) + req.limit + 1;
-        let max_candidates = req.max_candidates.max(target_needed).min(100_000);
+        let stop_reason = AtomicU8::new(STOP_NONE);
+        let checked_candidates = AtomicUsize::new(0);
+        let spec = CollectorSpec::from_request(req, deadline, fields, verify_mode, &stop_reason, &checked_candidates);
 
-        let initial_fetch = if needs_post_filter {
-            (target_needed * 4).max(256).min(max_candidates)
-        } else {
-            (target_needed + 64).min(max_candidates)
-        };
-
-        let mut fetch_limit = initial_fetch;
-        let mut final_hits: Vec<SearchHitOutput> = Vec::new();
-        let mut incomplete: Option<String> = None;
-        let mut total_candidates: usize = 0;
-
-        loop {
-            if Instant::now() >= deadline {
-                incomplete = Some("deadline".to_owned());
-                break;
-            }
-
-            let mut collector_timed_out = false;
-            let raw_addrs: Vec<(f64, DocAddress)> = match effective_sort {
-                "time_desc" => {
-                    let top = TopDocs::with_limit(fetch_limit)
-                        .order_by_fast_field::<i64>("time", Order::Desc);
-                    searcher
-                        .search(&*query, &top)
-                        .map_err(|e| format!("tantivy search failed: {e}"))?
-                        .into_iter()
-                        .map(|(_t, addr)| (0.0f64, addr))
-                        .collect()
-                }
-                "time_asc" => {
-                    let top = TopDocs::with_limit(fetch_limit)
-                        .order_by_fast_field::<i64>("time", Order::Asc);
-                    searcher
-                        .search(&*query, &top)
-                        .map_err(|e| format!("tantivy search failed: {e}"))?
-                        .into_iter()
-                        .map(|(_t, addr)| (0.0f64, addr))
-                        .collect()
-                }
-                _ => {
-                    let collector = FilteredWandCollector {
-                        limit: fetch_limit,
-                        spec: WandFilterSpec::from_request(req, deadline),
-                        timed_out: AtomicBool::new(false),
-                    };
-                    let results = searcher
-                        .search(&*query, &collector)
-                        .map_err(|e| format!("tantivy wand search failed: {e}"))?;
-                    collector_timed_out = collector.timed_out.load(AtomicOrdering::Relaxed);
-                    results
-                        .into_iter()
-                        .map(|(score, addr)| (score as f64, addr))
-                        .collect()
-                }
+        let selected: Vec<SegmentHit> = if use_wand {
+            let collector = FilteredWandCollector {
+                limit: target_needed,
+                spec,
             };
-
-            total_candidates = raw_addrs.len();
-            let exhausted = !collector_timed_out && raw_addrs.len() < fetch_limit;
-
-            let mut confirmed: Vec<SearchHitOutput> = Vec::with_capacity(raw_addrs.len().min(target_needed + 64));
-            let mut hit_deadline = collector_timed_out;
-
-            for (idx, (score, addr)) in raw_addrs.into_iter().enumerate() {
-                if (idx & 63) == 0 && Instant::now() >= deadline {
-                    hit_deadline = true;
-                    break;
-                }
-                let doc: TantivyDocument = searcher
-                    .doc(addr)
-                    .map_err(|e| format!("failed to read stored doc: {e}"))?;
-                let mut hit = extract_hit(&doc, fields, score);
-
-                if let Some(ref needle) = literal_needle {
-                    let norm_body = normalize_literal(&hit.text);
-                    let Some(byte_pos) = norm_body.find(needle.as_str()) else {
-                        continue;
-                    };
-                    let utf16_anchor = norm_body[..byte_pos].encode_utf16().count() as u32;
-                    hit.score = 0.0;
-                    hit.anchor = Some(utf16_anchor);
-                } else if has_history_filter {
-                    let mode_str = req.history_mode.as_deref().unwrap_or("auto");
-                    if hit.role == "title"
-                        || !match_history_clauses(&hit.text, mode_str, &req.history_clauses)
-                    {
-                        continue;
-                    }
-                }
-
-                if !after_boundary(effective_sort, req, &hit) {
-                    continue;
-                }
-
-                confirmed.push(hit);
-            }
-
-            sort_hits(effective_sort, &mut confirmed);
-            final_hits = confirmed;
-
-            if hit_deadline {
-                incomplete = Some("deadline".to_owned());
-                break;
-            }
-
-            if exhausted || final_hits.len() >= target_needed {
-                break;
-            }
-
-            if fetch_limit >= max_candidates {
-                incomplete = Some("candidate_cap".to_owned());
-                break;
-            }
-
-            fetch_limit = (fetch_limit * 4).min(max_candidates);
-        }
+            searcher
+                .search(&*query, &collector)
+                .map_err(|e| format!("tantivy wand search failed: {e}"))?
+        } else {
+            let collector = FilteredTimeCollector {
+                limit: target_needed,
+                asc: effective_sort == "time_asc",
+                spec,
+            };
+            searcher
+                .search(&*query, &collector)
+                .map_err(|e| format!("tantivy time search failed: {e}"))?
+        };
 
         let skip = req.legacy_skip.unwrap_or(0);
-        let sliced: Vec<SearchHitOutput> = if skip > 0 {
-            final_hits.into_iter().skip(skip).collect()
-        } else {
-            final_hits
+        let total_selected = selected.len();
+        let has_more = total_selected > skip + req.limit;
+
+        let mut hits = Vec::with_capacity(req.limit.min(total_selected.saturating_sub(skip)));
+        for item in selected.into_iter().skip(skip).take(req.limit) {
+            let doc: TantivyDocument = searcher
+                .doc(item.addr)
+                .map_err(|e| format!("failed to read stored doc: {e}"))?;
+            let mut hit = extract_hit(&doc, fields, item.score as f64);
+            if let Some(ref needle) = literal_needle {
+                let norm_body = normalize_literal(&hit.text);
+                if let Some(byte_pos) = norm_body.find(needle.as_str()) {
+                    hit.anchor = Some(original_utf16_anchor(&hit.text, byte_pos));
+                }
+                hit.score = 0.0;
+            }
+            hits.push(hit);
+        }
+
+        let incomplete = match stop_reason.load(AtomicOrdering::Relaxed) {
+            STOP_DEADLINE => Some("deadline".to_owned()),
+            STOP_CAP => Some("candidate_cap".to_owned()),
+            _ => None,
         };
-        let has_more = sliced.len() > req.limit;
-        let hits: Vec<SearchHitOutput> = sliced.into_iter().take(req.limit).collect();
 
         Ok(SearchOutput {
             hits,
             has_more,
             incomplete,
             elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
-            total_candidates: total_candidates as u32,
+            total_candidates: checked_candidates.load(AtomicOrdering::Relaxed) as u32,
         })
     }
 }
 
-fn create_writer(index: &Index, heap_bytes: usize) -> Result<IndexWriter, String> {
-    let num_worker_threads = if heap_bytes >= 64 * 1024 * 1024 { 2 } else { 1 };
-    let budget_per_thread = (heap_bytes / num_worker_threads).max(16 * 1024 * 1024);
-    let options = IndexWriterOptions::builder()
+fn resolve_writer_options(cfg: WriterConfig) -> IndexWriterOptions {
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let requested_heap = cfg.heap_bytes.unwrap_or(DEFAULT_WRITER_HEAP_BYTES);
+    let num_worker_threads = match cfg.writer_threads {
+        Some(n) if n > 0 => n,
+        _ => {
+            if requested_heap >= 64 * 1024 * 1024 && cpus >= 4 {
+                2
+            } else {
+                1
+            }
+        }
+    };
+    let budget_per_thread = (requested_heap / num_worker_threads).max(MIN_BUDGET_PER_THREAD_BYTES);
+    let num_merge_threads = match cfg.merge_threads {
+        Some(n) if n > 0 => n,
+        _ => 1,
+    };
+    IndexWriterOptions::builder()
         .num_worker_threads(num_worker_threads)
         .memory_budget_per_thread(budget_per_thread)
-        .num_merge_threads(1)
-        .build();
-    index
-        .writer_with_options(options)
-        .map_err(|e| format!("failed to acquire tantivy writer: {e}"))
+        .num_merge_threads(num_merge_threads)
+        .build()
+}
+
+fn create_writer_raw(index: &Index, cfg: WriterConfig) -> tantivy::Result<IndexWriter> {
+    index.writer_with_options(resolve_writer_options(cfg))
+}
+
+fn create_writer(index: &Index, cfg: WriterConfig) -> Result<IndexWriter, String> {
+    create_writer_raw(index, cfg).map_err(|e| match e {
+        TantivyError::LockFailure(_, _) => format!("LOCK_BUSY: failed to acquire tantivy writer: {e}"),
+        other => format!("failed to acquire tantivy writer: {other}"),
+    })
 }
 
 #[inline]
-fn prev_f32(v: f32) -> f32 {
-    if !v.is_finite() || v <= 0.0 {
-        return Score::MIN;
-    }
-    let bits = v.to_bits();
-    if bits == 0 {
+fn score_threshold_below(score: Score) -> Score {
+    if !score.is_finite() || score <= 0.0 {
         Score::MIN
     } else {
-        f32::from_bits(bits - 1)
+        score.next_down()
     }
 }
 
-struct WandFilterSpec<'a> {
+#[derive(Clone, Copy)]
+enum ExactVerify<'a> {
+    None,
+    Literal(&'a str),
+    History(&'a str, &'a [(String, bool)]),
+}
+
+impl ExactVerify<'_> {
+    #[inline]
+    fn is_needed(&self) -> bool {
+        !matches!(self, ExactVerify::None)
+    }
+
+    fn matches(&self, doc: &TantivyDocument, fields: IndexFields) -> bool {
+        match *self {
+            ExactVerify::None => true,
+            ExactVerify::Literal(needle) => {
+                let text = doc
+                    .get_first(fields.body)
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                normalize_literal(text).contains(needle)
+            }
+            ExactVerify::History(mode, clauses) => {
+                let role = doc
+                    .get_first(fields.role)
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if role == "title" {
+                    return false;
+                }
+                let text = doc
+                    .get_first(fields.body)
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                match_history_clauses(text, mode, clauses)
+            }
+        }
+    }
+}
+
+struct CollectorSpec<'a> {
     session_id: Option<&'a str>,
     agent_id: Option<&'a str>,
     workspace_id: Option<&'a str>,
@@ -603,11 +650,24 @@ struct WandFilterSpec<'a> {
     max_time: Option<i64>,
     boundary_score: Option<f64>,
     boundary_time: Option<i64>,
-    deadline: Instant,
+    boundary_doc_id: Option<&'a str>,
+    max_candidates: usize,
+    deadline: Option<Instant>,
+    fields: IndexFields,
+    verify: ExactVerify<'a>,
+    stop_reason: &'a AtomicU8,
+    checked_candidates: &'a AtomicUsize,
 }
 
-impl<'a> WandFilterSpec<'a> {
-    fn from_request(req: &'a SearchQueryInput, deadline: Instant) -> Self {
+impl<'a> CollectorSpec<'a> {
+    fn from_request(
+        req: &'a SearchQueryInput,
+        deadline: Option<Instant>,
+        fields: IndexFields,
+        verify: ExactVerify<'a>,
+        stop_reason: &'a AtomicU8,
+        checked_candidates: &'a AtomicUsize,
+    ) -> Self {
         Self {
             session_id: req.session_id.as_deref(),
             agent_id: req.agent_id.as_deref(),
@@ -619,8 +679,52 @@ impl<'a> WandFilterSpec<'a> {
             max_time: req.end_time,
             boundary_score: req.boundary_score,
             boundary_time: req.boundary_time,
+            boundary_doc_id: req.boundary_doc_id.as_deref(),
+            max_candidates: req.max_candidates,
             deadline,
+            fields,
+            verify,
+            stop_reason,
+            checked_candidates,
         }
+    }
+
+    #[inline]
+    fn stopped(&self) -> bool {
+        self.stop_reason.load(AtomicOrdering::Relaxed) != STOP_NONE
+    }
+
+    #[inline]
+    fn check_deadline(&self) -> bool {
+        if let Some(dl) = self.deadline {
+            if Instant::now() >= dl {
+                let _ = self.stop_reason.compare_exchange(
+                    STOP_NONE,
+                    STOP_DEADLINE,
+                    AtomicOrdering::Relaxed,
+                    AtomicOrdering::Relaxed,
+                );
+                return true;
+            }
+        }
+        false
+    }
+
+    #[inline]
+    fn record_candidate(&self) -> bool {
+        let prev = self
+            .checked_candidates
+            .fetch_add(1, AtomicOrdering::Relaxed);
+        if self.max_candidates > 0 && prev >= self.max_candidates {
+            let _ = self.stop_reason.compare_exchange(
+                STOP_NONE,
+                STOP_CAP,
+                AtomicOrdering::Relaxed,
+                AtomicOrdering::Relaxed,
+            );
+            return false;
+        }
+        true
     }
 }
 
@@ -678,7 +782,7 @@ fn resolve_required_str_filter(
 
 fn resolve_role_filter(
     reader: &SegmentReader,
-    spec: &WandFilterSpec<'_>,
+    spec: &CollectorSpec<'_>,
 ) -> tantivy::Result<Option<Option<SegmentStrFilter>>> {
     if spec.role.is_none() && !spec.exclude_tool && !spec.exclude_title {
         return Ok(Some(None));
@@ -725,34 +829,55 @@ struct SegmentFastFilter {
     workspace: Option<SegmentStrFilter>,
     role: Option<SegmentStrFilter>,
     time: Option<Column<i64>>,
+    doc_id: Option<StrColumn>,
+    min_doc_id_ord: Option<u64>,
 }
 
 impl SegmentFastFilter {
-    fn open(reader: &SegmentReader, spec: &WandFilterSpec<'_>) -> tantivy::Result<Option<Self>> {
+    fn open(reader: &SegmentReader, spec: &CollectorSpec<'_>) -> tantivy::Result<Option<Self>> {
         if let (Some(lo), Some(hi)) = (spec.min_time, spec.max_time) {
             if lo > hi {
                 return Ok(None);
             }
         }
-        let Some(session) = resolve_required_str_filter(reader, "session_id", spec.session_id)? else {
+        let Some(session) = resolve_required_str_filter(reader, "session_id", spec.session_id)?
+        else {
             return Ok(None);
         };
         let Some(agent) = resolve_required_str_filter(reader, "agent_id", spec.agent_id)? else {
             return Ok(None);
         };
-        let Some(workspace) = resolve_required_str_filter(reader, "workspace_id", spec.workspace_id)? else {
+        let Some(workspace) =
+            resolve_required_str_filter(reader, "workspace_id", spec.workspace_id)?
+        else {
             return Ok(None);
         };
         let Some(role) = resolve_role_filter(reader, spec)? else {
             return Ok(None);
         };
         let time = reader.fast_fields().i64("time").ok();
+        let doc_id = reader.fast_fields().str("doc_id")?;
+        let min_doc_id_ord = match (spec.boundary_doc_id, doc_id.as_ref()) {
+            (Some(bk), Some(col)) => {
+                let (lower, _) = col
+                    .dictionary()
+                    .term_bounds_to_ord(Bound::Excluded(bk.as_bytes()), Bound::Unbounded)?;
+                match lower {
+                    Bound::Included(v) => Some(v),
+                    Bound::Excluded(v) => Some(v.saturating_add(1)),
+                    Bound::Unbounded => None,
+                }
+            }
+            _ => None,
+        };
         Ok(Some(Self {
             session,
             agent,
             workspace,
             role,
             time,
+            doc_id,
+            min_doc_id_ord,
         }))
     }
 
@@ -762,7 +887,23 @@ impl SegmentFastFilter {
     }
 
     #[inline]
-    fn matches(&self, doc: DocId, doc_time: i64, spec: &WandFilterSpec<'_>) -> bool {
+    fn doc_id_ord(&self, doc: DocId) -> u64 {
+        self.doc_id
+            .as_ref()
+            .and_then(|c| c.ords().first(doc))
+            .unwrap_or(0)
+    }
+
+    fn doc_id_str(&self, ord: u64) -> String {
+        let mut out = String::new();
+        if let Some(ref col) = self.doc_id {
+            let _ = col.ord_to_str(ord, &mut out);
+        }
+        out
+    }
+
+    #[inline]
+    fn matches(&self, doc: DocId, doc_time: i64, spec: &CollectorSpec<'_>) -> bool {
         if let Some(lo) = spec.min_time {
             if doc_time < lo {
                 return false;
@@ -795,12 +936,85 @@ impl SegmentFastFilter {
         }
         true
     }
+
+    #[inline]
+    fn after_keyset_score(
+        &self,
+        spec: &CollectorSpec<'_>,
+        score: Score,
+        doc_time: i64,
+        doc_id_ord: u64,
+    ) -> bool {
+        if spec.boundary_doc_id.is_none() {
+            return true;
+        }
+        let Some(bt) = spec.boundary_time else {
+            return true;
+        };
+        let bs = spec.boundary_score.unwrap_or(0.0);
+        let s64 = score as f64;
+        if s64 > bs {
+            return false;
+        }
+        if s64 < bs {
+            return true;
+        }
+        if doc_time > bt {
+            return false;
+        }
+        if doc_time < bt {
+            return true;
+        }
+        self.min_doc_id_ord
+            .is_none_or(|min_ord| doc_id_ord >= min_ord)
+    }
+
+    #[inline]
+    fn after_keyset_time(
+        &self,
+        spec: &CollectorSpec<'_>,
+        asc: bool,
+        doc_time: i64,
+        doc_id_ord: u64,
+    ) -> bool {
+        if spec.boundary_doc_id.is_none() {
+            return true;
+        }
+        let Some(bt) = spec.boundary_time else {
+            return true;
+        };
+        if asc {
+            if doc_time < bt {
+                return false;
+            }
+            if doc_time > bt {
+                return true;
+            }
+        } else {
+            if doc_time > bt {
+                return false;
+            }
+            if doc_time < bt {
+                return true;
+            }
+        }
+        self.min_doc_id_ord
+            .is_none_or(|min_ord| doc_id_ord >= min_ord)
+    }
+}
+
+struct SegmentHit {
+    score: Score,
+    time: i64,
+    doc_id: String,
+    addr: DocAddress,
 }
 
 #[derive(Clone, Copy)]
 struct WandEntry {
     score: Score,
     time: i64,
+    doc_id_ord: u64,
     doc: DocId,
 }
 
@@ -823,6 +1037,42 @@ impl Ord for WandEntry {
         self.score
             .total_cmp(&other.score)
             .then_with(|| self.time.cmp(&other.time))
+            .then_with(|| other.doc_id_ord.cmp(&self.doc_id_ord))
+            .then_with(|| other.doc.cmp(&self.doc))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TimeEntry {
+    time: i64,
+    doc_id_ord: u64,
+    doc: DocId,
+    asc: bool,
+}
+
+impl Eq for TimeEntry {}
+
+impl PartialEq for TimeEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl PartialOrd for TimeEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for TimeEntry {
+    fn cmp(&self, other: &Self) -> Ordering {
+        let time_ord = if self.asc {
+            other.time.cmp(&self.time)
+        } else {
+            self.time.cmp(&other.time)
+        };
+        time_ord
+            .then_with(|| other.doc_id_ord.cmp(&self.doc_id_ord))
             .then_with(|| other.doc.cmp(&self.doc))
     }
 }
@@ -830,7 +1080,7 @@ impl Ord for WandEntry {
 struct DummySegmentCollector;
 
 impl SegmentCollector for DummySegmentCollector {
-    type Fruit = Vec<(Score, i64, DocAddress)>;
+    type Fruit = Vec<SegmentHit>;
 
     fn collect(&mut self, _doc: DocId, _score: Score) {}
 
@@ -841,12 +1091,11 @@ impl SegmentCollector for DummySegmentCollector {
 
 struct FilteredWandCollector<'a> {
     limit: usize,
-    spec: WandFilterSpec<'a>,
-    timed_out: AtomicBool,
+    spec: CollectorSpec<'a>,
 }
 
 impl<'a> Collector for FilteredWandCollector<'a> {
-    type Fruit = Vec<(Score, DocAddress)>;
+    type Fruit = Vec<SegmentHit>;
     type Child = DummySegmentCollector;
 
     fn for_segment(
@@ -865,14 +1114,15 @@ impl<'a> Collector for FilteredWandCollector<'a> {
         &self,
         segment_fruits: Vec<<Self::Child as SegmentCollector>::Fruit>,
     ) -> tantivy::Result<Self::Fruit> {
-        let mut all: Vec<(Score, i64, DocAddress)> = segment_fruits.into_iter().flatten().collect();
+        let mut all: Vec<SegmentHit> = segment_fruits.into_iter().flatten().collect();
         all.sort_by(|a, b| {
-            b.0.total_cmp(&a.0)
-                .then_with(|| b.1.cmp(&a.1))
-                .then_with(|| a.2.cmp(&b.2))
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| b.time.cmp(&a.time))
+                .then_with(|| a.doc_id.cmp(&b.doc_id))
         });
         all.truncate(self.limit);
-        Ok(all.into_iter().map(|(s, _t, addr)| (s, addr)).collect())
+        Ok(all)
     }
 
     fn collect_segment(
@@ -881,22 +1131,29 @@ impl<'a> Collector for FilteredWandCollector<'a> {
         segment_ord: u32,
         reader: &SegmentReader,
     ) -> tantivy::Result<<Self::Child as SegmentCollector>::Fruit> {
-        if self.limit == 0 || self.timed_out.load(AtomicOrdering::Relaxed) {
+        if self.limit == 0 || self.spec.stopped() {
             return Ok(Vec::new());
         }
         let Some(seg_filter) = SegmentFastFilter::open(reader, &self.spec)? else {
             return Ok(Vec::new());
         };
         let alive_bitset = reader.alive_bitset();
+        let store_reader: Option<StoreReader> = if self.spec.verify.is_needed() {
+            Some(reader.get_store_reader(1)?)
+        } else {
+            None
+        };
         let k = self.limit;
         let mut heap: BinaryHeap<Reverse<WandEntry>> = BinaryHeap::with_capacity(k + 1);
         let mut threshold = Score::MIN;
         let mut visits: u32 = 0;
 
         weight.for_each_pruning(Score::MIN, reader, &mut |doc, score| {
+            if self.spec.stopped() {
+                return Score::INFINITY;
+            }
             visits = visits.wrapping_add(1);
-            if (visits & 4095) == 0 && Instant::now() >= self.spec.deadline {
-                self.timed_out.store(true, AtomicOrdering::Relaxed);
+            if (visits & 4095) == 0 && self.spec.check_deadline() {
                 return Score::INFINITY;
             }
             if let Some(ref alive) = alive_bitset {
@@ -908,38 +1165,48 @@ impl<'a> Collector for FilteredWandCollector<'a> {
             if !seg_filter.matches(doc, doc_time, &self.spec) {
                 return threshold;
             }
-            if let Some(b_score) = self.spec.boundary_score {
-                let s64 = score as f64;
-                if s64 > b_score {
-                    return threshold;
-                }
-                if s64 == b_score {
-                    if let Some(b_time) = self.spec.boundary_time {
-                        if doc_time > b_time {
-                            return threshold;
-                        }
-                    }
-                }
+            let doc_id_ord = seg_filter.doc_id_ord(doc);
+            if !seg_filter.after_keyset_score(&self.spec, score, doc_time, doc_id_ord) {
+                return threshold;
+            }
+            if !self.spec.record_candidate() {
+                return Score::INFINITY;
             }
             let entry = WandEntry {
                 score,
                 time: doc_time,
+                doc_id_ord,
                 doc,
             };
+            if heap.len() == k {
+                if let Some(Reverse(min_entry)) = heap.peek() {
+                    if entry <= *min_entry {
+                        return threshold;
+                    }
+                }
+            }
+            if let Some(ref store) = store_reader {
+                match store.get::<TantivyDocument>(doc) {
+                    Ok(stored_doc) => {
+                        if !self.spec.verify.matches(&stored_doc, self.spec.fields) {
+                            return threshold;
+                        }
+                    }
+                    Err(_) => return threshold,
+                }
+            }
             if heap.len() < k {
                 heap.push(Reverse(entry));
                 if heap.len() == k {
                     if let Some(Reverse(min_entry)) = heap.peek() {
-                        threshold = prev_f32(min_entry.score);
+                        threshold = score_threshold_below(min_entry.score);
                     }
                 }
-            } else if let Some(Reverse(min_entry)) = heap.peek() {
-                if entry > *min_entry {
-                    heap.pop();
-                    heap.push(Reverse(entry));
-                    if let Some(Reverse(new_min)) = heap.peek() {
-                        threshold = prev_f32(new_min.score);
-                    }
+            } else {
+                heap.pop();
+                heap.push(Reverse(entry));
+                if let Some(Reverse(new_min)) = heap.peek() {
+                    threshold = score_threshold_below(new_min.score);
                 }
             }
             threshold
@@ -948,7 +1215,139 @@ impl<'a> Collector for FilteredWandCollector<'a> {
         Ok(heap
             .into_vec()
             .into_iter()
-            .map(|Reverse(e)| (e.score, e.time, DocAddress::new(segment_ord, e.doc)))
+            .map(|Reverse(e)| SegmentHit {
+                score: e.score,
+                time: e.time,
+                doc_id: seg_filter.doc_id_str(e.doc_id_ord),
+                addr: DocAddress::new(segment_ord, e.doc),
+            })
+            .collect())
+    }
+}
+
+struct FilteredTimeCollector<'a> {
+    limit: usize,
+    asc: bool,
+    spec: CollectorSpec<'a>,
+}
+
+impl<'a> Collector for FilteredTimeCollector<'a> {
+    type Fruit = Vec<SegmentHit>;
+    type Child = DummySegmentCollector;
+
+    fn for_segment(
+        &self,
+        _segment_local_id: SegmentOrdinal,
+        _segment: &SegmentReader,
+    ) -> tantivy::Result<Self::Child> {
+        Ok(DummySegmentCollector)
+    }
+
+    fn requires_scoring(&self) -> bool {
+        false
+    }
+
+    fn merge_fruits(
+        &self,
+        segment_fruits: Vec<<Self::Child as SegmentCollector>::Fruit>,
+    ) -> tantivy::Result<Self::Fruit> {
+        let mut all: Vec<SegmentHit> = segment_fruits.into_iter().flatten().collect();
+        if self.asc {
+            all.sort_by(|a, b| a.time.cmp(&b.time).then_with(|| a.doc_id.cmp(&b.doc_id)));
+        } else {
+            all.sort_by(|a, b| b.time.cmp(&a.time).then_with(|| a.doc_id.cmp(&b.doc_id)));
+        }
+        all.truncate(self.limit);
+        Ok(all)
+    }
+
+    fn collect_segment(
+        &self,
+        weight: &dyn Weight,
+        segment_ord: u32,
+        reader: &SegmentReader,
+    ) -> tantivy::Result<<Self::Child as SegmentCollector>::Fruit> {
+        if self.limit == 0 || self.spec.stopped() {
+            return Ok(Vec::new());
+        }
+        let Some(seg_filter) = SegmentFastFilter::open(reader, &self.spec)? else {
+            return Ok(Vec::new());
+        };
+        let alive_bitset = reader.alive_bitset();
+        let store_reader: Option<StoreReader> = if self.spec.verify.is_needed() {
+            Some(reader.get_store_reader(1)?)
+        } else {
+            None
+        };
+        let mut scorer = weight.scorer(reader, 1.0)?;
+        let k = self.limit;
+        let mut heap: BinaryHeap<Reverse<TimeEntry>> = BinaryHeap::with_capacity(k + 1);
+        let mut visits: u32 = 0;
+
+        let mut doc = scorer.doc();
+        while doc != TERMINATED {
+            visits = visits.wrapping_add(1);
+            if (visits & 4095) == 0 && self.spec.check_deadline() {
+                break;
+            }
+            let skip_deleted = alive_bitset
+                .as_ref()
+                .is_some_and(|alive| alive.is_deleted(doc));
+            if !skip_deleted {
+                let doc_time = seg_filter.doc_time(doc);
+                if seg_filter.matches(doc, doc_time, &self.spec) {
+                    let doc_id_ord = seg_filter.doc_id_ord(doc);
+                    if seg_filter.after_keyset_time(&self.spec, self.asc, doc_time, doc_id_ord) {
+                        if !self.spec.record_candidate() {
+                            break;
+                        }
+                        let entry = TimeEntry {
+                            time: doc_time,
+                            doc_id_ord,
+                            doc,
+                            asc: self.asc,
+                        };
+                        let qualifies = if heap.len() < k {
+                            true
+                        } else if let Some(Reverse(min_entry)) = heap.peek() {
+                            entry > *min_entry
+                        } else {
+                            true
+                        };
+                        if qualifies {
+                            let passed = match store_reader {
+                                Some(ref store) => match store.get::<TantivyDocument>(doc) {
+                                    Ok(stored_doc) => {
+                                        self.spec.verify.matches(&stored_doc, self.spec.fields)
+                                    }
+                                    Err(_) => false,
+                                },
+                                None => true,
+                            };
+                            if passed {
+                                if heap.len() < k {
+                                    heap.push(Reverse(entry));
+                                } else {
+                                    heap.pop();
+                                    heap.push(Reverse(entry));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            doc = scorer.advance();
+        }
+
+        Ok(heap
+            .into_vec()
+            .into_iter()
+            .map(|Reverse(e)| SegmentHit {
+                score: 0.0,
+                time: e.time,
+                doc_id: seg_filter.doc_id_str(e.doc_id_ord),
+                addr: DocAddress::new(segment_ord, e.doc),
+            })
             .collect())
     }
 }
@@ -1073,7 +1472,8 @@ fn build_query(
         };
         q
     } else if let Some(ref history_mode) = req.history_mode {
-        let Some(q) = build_history_query(searcher, fields, history_mode, &req.history_clauses)? else {
+        let Some(q) = build_history_query(searcher, fields, history_mode, &req.history_clauses)?
+        else {
             return Ok(None);
         };
         q
@@ -1164,9 +1564,9 @@ fn build_literal_query(
         return Ok(None);
     }
     if chars.len() == 2 {
-        if is_cjk_char(chars[0]) && is_cjk_char(chars[1]) {
+        if is_norm_cjk_char(chars[0]) && is_norm_cjk_char(chars[1]) {
             return Ok(Some(Box::new(TermQuery::new(
-                Term::from_field_text(fields.body, &needle),
+                Term::from_field_text(fields.body_norm, &needle),
                 IndexRecordOption::Basic,
             ))));
         }
@@ -1250,6 +1650,84 @@ fn build_sub_prefix_query(
     Ok(Some(Box::new(TermSetQuery::new(terms))))
 }
 
+fn build_history_clause_query(
+    searcher: &Searcher,
+    fields: IndexFields,
+    clause_text: &str,
+) -> Result<Option<Box<dyn Query>>, String> {
+    let norm = normalize_literal(clause_text);
+    if norm.is_empty() {
+        return Ok(None);
+    }
+
+    if norm.chars().all(is_ascii_ident_char) {
+        let encoded = encode_token_for_tantivy(norm);
+        return Ok(Some(Box::new(TermQuery::new(
+            Term::from_field_text(fields.body_norm, &encoded),
+            IndexRecordOption::WithFreqs,
+        ))));
+    }
+
+    if norm.chars().all(is_norm_cjk_char) {
+        let terms = norm_cjk_query_terms(&norm);
+        if terms.is_empty() {
+            return Ok(None);
+        }
+        if terms.len() == 1 {
+            return Ok(Some(Box::new(TermQuery::new(
+                Term::from_field_text(fields.body_norm, &terms[0]),
+                IndexRecordOption::WithFreqs,
+            ))));
+        }
+        let sub: Vec<(Occur, Box<dyn Query>)> = terms
+            .into_iter()
+            .map(|t| {
+                (
+                    Occur::Must,
+                    Box::new(TermQuery::new(
+                        Term::from_field_text(fields.body_norm, &t),
+                        IndexRecordOption::WithFreqs,
+                    )) as Box<dyn Query>,
+                )
+            })
+            .collect();
+        return Ok(Some(Box::new(BooleanQuery::new(sub))));
+    }
+
+    let char_len = norm.chars().count();
+    if char_len >= 3 {
+        let trigrams = sample_trigrams(&norm, 16);
+        if trigrams.is_empty() {
+            return Ok(Some(Box::new(AllQuery)));
+        }
+        if trigrams.len() == 1 {
+            return Ok(Some(Box::new(TermQuery::new(
+                Term::from_field_text(fields.body_sub, &trigrams[0]),
+                IndexRecordOption::Basic,
+            ))));
+        }
+        let sub: Vec<(Occur, Box<dyn Query>)> = trigrams
+            .into_iter()
+            .map(|tri| {
+                (
+                    Occur::Must,
+                    Box::new(TermQuery::new(
+                        Term::from_field_text(fields.body_sub, &tri),
+                        IndexRecordOption::Basic,
+                    )) as Box<dyn Query>,
+                )
+            })
+            .collect();
+        return Ok(Some(Box::new(BooleanQuery::new(sub))));
+    }
+
+    if char_len == 2 {
+        return build_sub_prefix_query(searcher, fields, &norm);
+    }
+
+    Ok(Some(Box::new(AllQuery)))
+}
+
 fn build_history_query(
     searcher: &Searcher,
     fields: IndexFields,
@@ -1274,52 +1752,14 @@ fn build_history_query(
     };
 
     for (clause_text, _) in active {
-        let mut parts: Vec<(Occur, Box<dyn Query>)> = Vec::new();
-        let terms = query_terms_for_text(clause_text);
-        for t in &terms {
-            parts.push((
-                Occur::Must,
-                Box::new(TermQuery::new(
-                    Term::from_field_text(fields.body, t),
-                    IndexRecordOption::WithFreqs,
-                )),
-            ));
-        }
-
-        let norm = normalize_literal(clause_text);
-        let has_non_term_chars = norm
-            .chars()
-            .any(|c| !c.is_ascii_lowercase() && !c.is_ascii_digit() && !is_cjk_char(c));
-        let char_len = norm.chars().count();
-        if has_non_term_chars && char_len >= 3 {
-            for tri in sample_trigrams(&norm, 16) {
-                parts.push((
-                    Occur::Must,
-                    Box::new(TermQuery::new(
-                        Term::from_field_text(fields.body_sub, &tri),
-                        IndexRecordOption::Basic,
-                    )),
-                ));
-            }
-        } else if parts.is_empty() && char_len == 2 {
-            if let Some(sub_q) = build_sub_prefix_query(searcher, fields, &norm)? {
-                parts.push((Occur::Must, sub_q));
-            } else {
+        match build_history_clause_query(searcher, fields, clause_text)? {
+            Some(q) => clause_queries.push((occur, q)),
+            None => {
                 if history_mode == "all" {
                     return Ok(None);
                 }
-                continue;
             }
-        } else if parts.is_empty() {
-            parts.push((Occur::Must, Box::new(AllQuery)));
         }
-
-        let clause_query: Box<dyn Query> = if parts.len() == 1 {
-            parts.pop().unwrap().1
-        } else {
-            Box::new(BooleanQuery::new(parts))
-        };
-        clause_queries.push((occur, clause_query));
     }
 
     if clause_queries.is_empty() {
@@ -1364,58 +1804,6 @@ fn extract_hit(doc: &TantivyDocument, fields: IndexFields, score: f64) -> Search
     }
 }
 
-fn after_boundary(effective_sort: &str, req: &SearchQueryInput, hit: &SearchHitOutput) -> bool {
-    let Some(ref bk) = req.boundary_doc_id else {
-        return true;
-    };
-    let Some(bt) = req.boundary_time else {
-        return true;
-    };
-    match effective_sort {
-        "score" => {
-            let bs = req.boundary_score.unwrap_or(0.0);
-            match bs.partial_cmp(&hit.score).unwrap_or(Ordering::Equal) {
-                Ordering::Greater => true,
-                Ordering::Less => false,
-                Ordering::Equal => match bt.cmp(&hit.time) {
-                    Ordering::Greater => true,
-                    Ordering::Less => false,
-                    Ordering::Equal => hit.doc_id.as_str() > bk.as_str(),
-                },
-            }
-        }
-        "time_asc" => match hit.time.cmp(&bt) {
-            Ordering::Greater => true,
-            Ordering::Less => false,
-            Ordering::Equal => hit.doc_id.as_str() > bk.as_str(),
-        },
-        _ => match bt.cmp(&hit.time) {
-            Ordering::Greater => true,
-            Ordering::Less => false,
-            Ordering::Equal => hit.doc_id.as_str() > bk.as_str(),
-        },
-    }
-}
-
-fn sort_hits(effective_sort: &str, hits: &mut [SearchHitOutput]) {
-    hits.sort_by(|a, b| match effective_sort {
-        "score" => b
-            .score
-            .partial_cmp(&a.score)
-            .unwrap_or(Ordering::Equal)
-            .then_with(|| b.time.cmp(&a.time))
-            .then_with(|| a.doc_id.cmp(&b.doc_id)),
-        "time_asc" => a
-            .time
-            .cmp(&b.time)
-            .then_with(|| a.doc_id.cmp(&b.doc_id)),
-        _ => b
-            .time
-            .cmp(&a.time)
-            .then_with(|| a.doc_id.cmp(&b.doc_id)),
-    });
-}
-
 fn collect_stats(state: &OpenState) -> IndexStatsOutput {
     let searcher = state.reader.searcher();
     let num_docs = searcher.num_docs();
@@ -1446,28 +1834,13 @@ fn dir_size(dir: &Path) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tempfile::tempdir;
 
-    struct TempDirGuard(PathBuf);
-    impl TempDirGuard {
-        fn new(label: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!(
-                "kiki-tantivy-test-{label}-{}-{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            ));
-            fs::create_dir_all(&dir).unwrap();
-            Self(dir)
-        }
-        fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-    impl Drop for TempDirGuard {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
+    fn default_cfg() -> WriterConfig {
+        WriterConfig {
+            heap_bytes: Some(32 * 1024 * 1024),
+            writer_threads: None,
+            merge_threads: None,
         }
     }
 
@@ -1508,15 +1881,15 @@ mod tests {
             boundary_time: None,
             boundary_doc_id: None,
             legacy_skip: None,
-            max_candidates: 10_000,
-            deadline_ms: 5_000,
+            max_candidates: 0,
+            deadline_ms: 0,
         }
     }
 
     #[test]
     fn filtered_wand_never_raises_threshold_on_filtered_docs_and_persists_payload() {
-        let dir = TempDirGuard::new("wand");
-        let engine = TantivyEngine::open(dir.path().to_path_buf(), Some(32 * 1024 * 1024), false).unwrap();
+        let dir = tempdir().unwrap();
+        let engine = TantivyEngine::open(dir.path().to_path_buf(), default_cfg(), false).unwrap();
 
         let mut docs = Vec::new();
         for i in 0..30 {
@@ -1528,9 +1901,21 @@ mod tests {
                 "Bun Deno Node 替换 调查 调研 Bun Deno Node 替换 调查 调研",
             ));
         }
-        docs.push(mk_doc("tool-1", "ws-target", "tool", 2000, "Bun Deno Node 替换 调查 调研"));
+        docs.push(mk_doc(
+            "tool-1",
+            "ws-target",
+            "tool",
+            2000,
+            "Bun Deno Node 替换 调查 调研",
+        ));
         docs.push(mk_doc("hit-low", "ws-target", "user", 3000, "Node 替换"));
-        docs.push(mk_doc("hit-high", "ws-target", "assistant", 2500, "Bun Deno Node 替换 调查 调研"));
+        docs.push(mk_doc(
+            "hit-high",
+            "ws-target",
+            "assistant",
+            2500,
+            "Bun Deno Node 替换 调查 调研",
+        ));
 
         engine.upsert_batch(docs).unwrap();
         engine.commit(Some("gen:7".to_owned())).unwrap();
@@ -1557,8 +1942,8 @@ mod tests {
 
     #[test]
     fn handles_65535_char_tokens_without_tantivy_truncation_alias() {
-        let dir = TempDirGuard::new("longtok");
-        let engine = TantivyEngine::open(dir.path().to_path_buf(), Some(32 * 1024 * 1024), false).unwrap();
+        let dir = tempdir().unwrap();
+        let engine = TantivyEngine::open(dir.path().to_path_buf(), default_cfg(), false).unwrap();
         let longest = "a".repeat(65_535);
         let almost = format!("{}b", "a".repeat(65_534));
         engine
@@ -1576,5 +1961,139 @@ mod tests {
         assert_eq!(res.hits[0].doc_id, "d-a");
 
         engine.close().unwrap();
+    }
+
+    #[test]
+    fn paginates_330_same_timestamp_docs_completely_across_all_modes() {
+        let dir = tempdir().unwrap();
+        let engine = TantivyEngine::open(dir.path().to_path_buf(), default_cfg(), false).unwrap();
+
+        let mut docs = Vec::with_capacity(330);
+        for i in (0..330).rev() {
+            docs.push(mk_doc(
+                &format!("doc-{i:04}"),
+                "ws1",
+                "user",
+                1_700_000_000_000,
+                "tie exact payload",
+            ));
+        }
+        engine.upsert_batch(docs).unwrap();
+        engine.commit(Some("gen:1".to_owned())).unwrap();
+
+        for (label, mode, sort, history_mode) in [
+            ("score", "terms", "score", None),
+            ("time_asc", "terms", "time_asc", None),
+            ("literal", "literal", "time_desc", None),
+            ("history_auto", "terms", "score", Some("auto")),
+        ] {
+            let mut req = base_req("tie");
+            req.mode = mode.to_owned();
+            req.sort = sort.to_owned();
+            req.limit = 10;
+            if let Some(hm) = history_mode {
+                req.history_mode = Some(hm.to_owned());
+                req.history_clauses = vec![("tie".to_owned(), false)];
+            }
+            let mut seen = Vec::new();
+            loop {
+                let page = engine.search(&req).unwrap();
+                assert!(page.incomplete.is_none(), "{label} unexpectedly incomplete");
+                for h in &page.hits {
+                    seen.push(h.doc_id.clone());
+                }
+                if !page.has_more {
+                    break;
+                }
+                let last = page.hits.last().unwrap();
+                req.boundary_score = Some(last.score);
+                req.boundary_time = Some(last.time);
+                req.boundary_doc_id = Some(last.doc_id.clone());
+            }
+            assert_eq!(seen.len(), 330, "{label} lost pages");
+            let mut sorted = seen.clone();
+            sorted.sort();
+            sorted.dedup();
+            assert_eq!(sorted.len(), 330, "{label} had duplicates");
+            assert_eq!(seen, sorted, "{label} out of doc_id order");
+        }
+
+        engine.close().unwrap();
+    }
+
+    #[test]
+    fn f5_nfkc_katakana_fullwidth_and_slash_history_superset() {
+        let dir = tempdir().unwrap();
+        let engine = TantivyEngine::open(dir.path().to_path_buf(), default_cfg(), false).unwrap();
+
+        engine
+            .upsert_batch(vec![
+                mk_doc("d-kata", "ws1", "user", 10, "半角 ｶﾀｶﾅ テスト"),
+                mk_doc("d-fw", "ws1", "user", 20, "全角 ＡＢ 样本"),
+                mk_doc("d-slash", "ws1", "user", 30, "路由 xrequestIdentity/requestY 命中"),
+                mk_doc(
+                    "d-comb",
+                    "ws1",
+                    "user",
+                    40,
+                    &format!("{}needle", "e\u{0301}".repeat(110)),
+                ),
+            ])
+            .unwrap();
+        engine.commit(Some("gen:1".to_owned())).unwrap();
+
+        let mut lit_kata = base_req("カタ");
+        lit_kata.mode = "literal".to_owned();
+        let r1 = engine.search(&lit_kata).unwrap();
+        assert_eq!(r1.hits.len(), 1);
+        assert_eq!(r1.hits[0].doc_id, "d-kata");
+
+        let mut auto_ab = base_req("ab");
+        auto_ab.history_mode = Some("auto".to_owned());
+        auto_ab.history_clauses = vec![("ab".to_owned(), false)];
+        let r2 = engine.search(&auto_ab).unwrap();
+        assert_eq!(r2.hits.len(), 1);
+        assert_eq!(r2.hits[0].doc_id, "d-fw");
+
+        let mut auto_slash = base_req("requestIdentity/request");
+        auto_slash.history_mode = Some("auto".to_owned());
+        auto_slash.history_clauses = vec![("requestidentity/request".to_owned(), false)];
+        let r3 = engine.search(&auto_slash).unwrap();
+        assert_eq!(r3.hits.len(), 1);
+        assert_eq!(r3.hits[0].doc_id, "d-slash");
+
+        let mut lit_comb = base_req("needle");
+        lit_comb.mode = "literal".to_owned();
+        let r4 = engine.search(&lit_comb).unwrap();
+        assert_eq!(r4.hits.len(), 1);
+        assert_eq!(r4.hits[0].anchor, Some(220));
+
+        engine.close().unwrap();
+    }
+
+    #[test]
+    fn readonly_instance_can_acquire_writer_after_owner_closes() {
+        let dir = tempdir().unwrap();
+        let writer = TantivyEngine::open(dir.path().to_path_buf(), default_cfg(), false).unwrap();
+        writer
+            .upsert_batch(vec![mk_doc("d1", "ws1", "user", 10, "first word")])
+            .unwrap();
+        writer.commit(Some("gen:1".to_owned())).unwrap();
+
+        let second = TantivyEngine::open(dir.path().to_path_buf(), default_cfg(), true).unwrap();
+        assert!(!second.acquire_writer().unwrap());
+
+        writer.close().unwrap();
+
+        assert!(second.acquire_writer().unwrap());
+        second
+            .upsert_batch(vec![mk_doc("d2", "ws1", "user", 20, "pastlease recovered")])
+            .unwrap();
+        second.commit(Some("gen:2".to_owned())).unwrap();
+
+        let res = second.search(&base_req("pastlease")).unwrap();
+        assert_eq!(res.hits.len(), 1);
+        assert_eq!(res.hits[0].doc_id, "d2");
+        second.close().unwrap();
     }
 }

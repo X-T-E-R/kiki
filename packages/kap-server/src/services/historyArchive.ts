@@ -484,36 +484,78 @@ async function withoutPrivateSessions(page: HistorySearchPage, sessions: ISessio
 }
 
 interface PeerBatchCursor {
-  readonly v: 'peer1';
+  readonly v: 'peer2';
   readonly c?: string;
-  readonly skip: number;
-  readonly lastId?: string;
+  readonly lastOrder: string;
+  readonly lastId: string;
+  readonly conditions: string;
 }
 
-function decodePeerCursor(token: string | undefined): { readonly cursor?: string; readonly skip: number; readonly lastId?: string } {
-  if (token === undefined) return { cursor: undefined, skip: 0 };
+const VALID_V2_ORDER = /^\d{16}\/[^/]+$/;
+
+function peerMessageOrder(message: { readonly acceptedAt: number; readonly messageId: string }): string {
+  return `${Math.max(0, Math.trunc(message.acceptedAt)).toString().padStart(16, '0')}/${message.messageId}`;
+}
+
+function peerConditions(workspaceId: string, sessionId?: string): string {
+  return JSON.stringify([workspaceId, sessionId ?? null, null]);
+}
+
+function extractV2CursorGeneration(token: string | undefined): string | undefined {
+  if (token === undefined) return undefined;
   try {
-    const parsed = JSON.parse(Buffer.from(token, 'base64url').toString('utf8')) as Partial<PeerBatchCursor>;
-    if (
-      parsed !== null &&
-      typeof parsed === 'object' &&
-      parsed.v === 'peer1' &&
-      typeof parsed.skip === 'number' &&
-      Number.isInteger(parsed.skip) &&
-      parsed.skip >= 0 &&
-      (parsed.c === undefined || typeof parsed.c === 'string') &&
-      (parsed.lastId === undefined || typeof parsed.lastId === 'string')
-    ) {
-      return { cursor: parsed.c, skip: parsed.skip, lastId: parsed.lastId };
+    const parsed = JSON.parse(Buffer.from(token, 'base64url').toString('utf8')) as Record<string, unknown>;
+    if (parsed !== null && typeof parsed === 'object' && parsed['v'] === 2 && parsed['kind'] === 'messages' &&
+      typeof parsed['generation'] === 'string') {
+      return parsed['generation'];
     }
   } catch {
   }
-  return { cursor: token, skip: 0 };
+  return undefined;
 }
 
-function encodePeerCursor(batchStartCursor: string | undefined, skip: number, lastId: string): string {
+function encodeV2PeerCursor(conditions: string, before: string, generation: string): string {
+  return Buffer.from(JSON.stringify({
+    v: 2,
+    kind: 'messages',
+    conditions,
+    before,
+    generation,
+  })).toString('base64url');
+}
+
+function decodePeerCursor(
+  token: string | undefined,
+  expectedConditions: string,
+): { readonly cursor?: string; readonly lastOrder?: string; readonly lastId?: string } {
+  if (token === undefined) return { cursor: undefined };
+  try {
+    const parsed = JSON.parse(Buffer.from(token, 'base64url').toString('utf8')) as Partial<PeerBatchCursor>;
+    if (parsed !== null && typeof parsed === 'object' && parsed.v === 'peer2') {
+      if (
+        parsed.conditions !== expectedConditions ||
+        typeof parsed.lastOrder !== 'string' ||
+        typeof parsed.lastId !== 'string' ||
+        (parsed.c !== undefined && typeof parsed.c !== 'string')
+      ) {
+        throw new GlobalSearchError('invalid_page_token', 'Communication cursor is invalid or does not match the filters.');
+      }
+      return { cursor: parsed.c, lastOrder: parsed.lastOrder, lastId: parsed.lastId };
+    }
+  } catch (error) {
+    if (error instanceof GlobalSearchError) throw error;
+  }
+  return { cursor: token };
+}
+
+function encodePeerFallbackCursor(
+  batchStartCursor: string | undefined,
+  lastOrder: string,
+  lastId: string,
+  conditions: string,
+): string {
   return Buffer.from(
-    JSON.stringify({ v: 'peer1', c: batchStartCursor, skip, lastId } satisfies PeerBatchCursor),
+    JSON.stringify({ v: 'peer2', c: batchStartCursor, lastOrder, lastId, conditions } satisfies PeerBatchCursor),
   ).toString('base64url');
 }
 
@@ -529,9 +571,10 @@ async function peerSearch(
 ): Promise<HistorySearchPage> {
   const plan = planHistoryQuery(input.query, input.mode ?? 'auto');
   const items: HistoryHit[] = [];
-  const decoded = decodePeerCursor(input.pageToken);
+  const conditions = peerConditions(input.workspaceId, input.sessionId);
+  const decoded = decodePeerCursor(input.pageToken, conditions);
   let cursor = decoded.cursor;
-  let pendingSkip = decoded.skip;
+  let pendingLastOrder = decoded.lastOrder;
   let pendingLastId = decoded.lastId;
   let scanned = 0;
   let bytes = 0;
@@ -560,7 +603,7 @@ async function peerSearch(
     input.signal?.throwIfAborted();
     const batchStartCursor = cursor;
     const remaining = PEER_MAX_SCAN - scanned;
-    const requestLimit = Math.min(100, pendingSkip + Math.min(PEER_BATCH_SIZE, remaining));
+    const requestLimit = Math.min(100, Math.min(PEER_BATCH_SIZE, remaining));
     const page = await service.listMessages({
       workspaceId: input.workspaceId,
       sessionId: input.sessionId,
@@ -569,17 +612,25 @@ async function peerSearch(
     });
     preparing = page.incomplete === 'history_preparing';
     let startIndex = 0;
-    if (pendingSkip > 0 || pendingLastId !== undefined) {
-      if (pendingLastId !== undefined) {
-        const targetLastId = pendingLastId;
-        const lastIdx = page.items.findIndex((msg) => msg.messageId === targetLastId);
-        startIndex = lastIdx >= 0 ? lastIdx + 1 : Math.min(pendingSkip, page.items.length);
+    if (pendingLastOrder !== undefined || pendingLastId !== undefined) {
+      const targetLastId = pendingLastId;
+      const targetLastOrder = pendingLastOrder;
+      const lastIdx = targetLastId === undefined
+        ? -1
+        : page.items.findIndex((msg) => msg.messageId === targetLastId);
+      if (lastIdx >= 0) {
+        startIndex = lastIdx + 1;
+      } else if (targetLastOrder !== undefined) {
+        const olderIdx = page.items.findIndex((msg) => peerMessageOrder(msg) < targetLastOrder);
+        startIndex = olderIdx >= 0 ? olderIdx : page.items.length;
       } else {
-        startIndex = Math.min(pendingSkip, page.items.length);
+        throw new GlobalSearchError('invalid_page_token', 'Communication cursor anchor is no longer valid.');
       }
-      pendingSkip = 0;
+      pendingLastOrder = undefined;
       pendingLastId = undefined;
     }
+    const v2Generation = page.history?.generation ?? extractV2CursorGeneration(page.nextCursor);
+    const supportsV2Cursor = page.history !== undefined || v2Generation !== undefined;
     let stoppedMidBatch = false;
     for (let index = startIndex; index < page.items.length; index += 1) {
       const message = page.items[index]!;
@@ -609,7 +660,10 @@ async function peerSearch(
       }
       if (items.length >= input.pageSize || scanned >= PEER_MAX_SCAN || bytes >= PEER_MAX_BYTES) {
         if (index + 1 < page.items.length) {
-          cursor = encodePeerCursor(batchStartCursor, index + 1, message.messageId);
+          const order = peerMessageOrder(message);
+          cursor = supportsV2Cursor && VALID_V2_ORDER.test(order)
+            ? encodeV2PeerCursor(conditions, order, v2Generation ?? 'unversioned')
+            : encodePeerFallbackCursor(batchStartCursor, order, message.messageId, conditions);
           more = true;
           stoppedMidBatch = true;
         }

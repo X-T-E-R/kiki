@@ -67,6 +67,8 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - name: Build host auth binding
         run: pnpm --filter @kiki/auth-native run build
+      - name: Build host tantivy binding
+        run: pnpm --filter @kiki/tantivy-native run build
       - name: Rebuild host PTY dependency
         run: |
           printf '["node-pty"]\n' > "$RUNNER_TEMP/ci-native-build-allowlist.json"
@@ -133,6 +135,8 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - name: Build host auth binding
         run: pnpm --filter @kiki/auth-native run build
+      - name: Build host tantivy binding
+        run: pnpm --filter @kiki/tantivy-native run build
       - name: Rebuild host PTY dependency
         run: |
           printf '["node-pty"]\n' > "$RUNNER_TEMP/ci-native-build-allowlist.json"
@@ -177,6 +181,8 @@ jobs:
           pnpm --filter @kiki/gui exec node -e "const { chromium } = require('playwright'); (async () => { const browser = await chromium.launch(); console.log(await browser.version()); await browser.close(); })()"
       - name: Build host auth binding
         run: pnpm --filter @kiki/auth-native run build
+      - name: Build host tantivy binding
+        run: pnpm --filter @kiki/tantivy-native run build
       - name: Rebuild host PTY dependency
         run: |
           printf '["node-pty"]\n' > "$RUNNER_TEMP/ci-native-build-allowlist.json"

@@ -1,13 +1,12 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir, open, readdir, readFile, stat } from 'node:fs/promises';
+import { mkdir, open, rm, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
-import { matchSingleMediaPathTag } from '@kiki/agent-core-v2/agent/media/mediaRef';
 import { FileStorageService } from '@kiki/agent-core-v2/persistence/backends/node-fs/fileStorageService';
 import { openPinnedLogicalRead, type PinnedLogicalRead } from '@kiki/agent-core-v2/persistence/coldSegmentLog';
-import { readPinnedRange, wireFileAddress } from '@kiki/agent-core-v2/persistence/logicalWireFile';
+import { wireFileAddress } from '@kiki/agent-core-v2/persistence/logicalWireFile';
 import type {
   TantivyDocInput,
   TantivyIndexHandle,
@@ -16,7 +15,7 @@ import type {
 } from '@kiki/tantivy-native';
 
 import type { GlobalSearchIncomplete } from '../contract';
-import { MAX_DOC_TEXT_CHARS, type MessageDoc, type StepTrackerState, type TitleDoc } from '../docs';
+import type { MessageDoc, StepTrackerState, TitleDoc } from '../docs';
 import {
   boundaryOf,
   decodePageToken,
@@ -26,28 +25,32 @@ import {
   type SearchBudgets,
   type SortBoundary,
 } from '../match';
-import type { SearchSessionInput, SearchSyncStatus } from '../searchHost';
+import type { SearchIndexResult, SearchSessionInput, SearchSyncStatus } from '../searchHost';
+import {
+  DEFAULT_WIRE_CHUNK_BYTES,
+  EMPTY_BRANCH_AGENTS,
+  EMPTY_STEP,
+  foldWireLine,
+  identityOfDir,
+  MAX_WIRE_LINE_BYTES,
+  QUARANTINE_STRIKES,
+  readTailHash,
+  sessionMetaInfo,
+  toSafeInt,
+  wireFiles,
+  type MutableStepState,
+  type WireTurnOpener,
+} from '../sourceScan';
 import { beforeDeadline, DEFAULT_SEARCH_BUDGETS, queryBudget, type SqliteQueryBudget } from '../sqlite/queryBudget';
-import { analyzeWireLine, type ExtractedWireMessage } from '../wireExtract';
 import { requireTantivyNative } from './loader';
 
-const MANIFEST_VERSION = 1;
-const CHUNK = 1 << 20;
-const MAX_LINE = 8 << 20;
-const QUARANTINE_STRIKES = 2;
+const MANIFEST_VERSION = 2;
+const CHUNK = DEFAULT_WIRE_CHUNK_BYTES;
+const MAX_LINE = MAX_WIRE_LINE_BYTES;
 const UPSERT_BATCH_DOCS = 500;
 const UPSERT_BATCH_BYTES = 4 << 20;
 const COMMIT_BATCH_DOCS = 4_000;
 const COMMIT_BATCH_BYTES = 16 << 20;
-const BINARY = /data:[^;\s]+;base64,|[A-Za-z0-9+/]{256,}={0,2}/gi;
-const EMPTY_STEP: StepTrackerState = { byUuid: {}, byToolCall: {}, begins: 0 };
-const EMPTY_BRANCH_AGENTS: ReadonlySet<string> = new Set();
-
-interface TurnOpenerEntry {
-  readonly idx: number;
-  readonly turn: number;
-  readonly anchor: boolean;
-}
 
 interface SessionManifestEntry {
   workspaceId: string;
@@ -69,7 +72,7 @@ interface FileManifestEntry {
   tailHash: string | null;
   turnNext: number;
   turnHas: boolean;
-  turnOpeners: TurnOpenerEntry[];
+  turnOpeners: WireTurnOpener[];
   stepState: StepTrackerState;
   policy: 'full' | 'skip' | 'quarantined';
   docCount: number;
@@ -89,22 +92,44 @@ interface TantivyManifest {
   fileFailures: Record<string, FileFailureEntry>;
 }
 
-export interface TantivySearchResult {
-  readonly rows: MatchedRow[];
-  readonly hasMore: boolean;
-  readonly pageToken?: string;
-  readonly incomplete?: GlobalSearchIncomplete;
+interface ManifestMetaRow {
+  readonly version: number;
+  readonly published_generation: number;
+  readonly cursor_generation: number;
+  readonly pending_generation: number | null;
+  readonly pending_cursor_generation: number | null;
 }
+
+interface PendingDeltaEntry {
+  readonly kind:
+    | 'clear_all'
+    | 'session_upsert'
+    | 'session_delete'
+    | 'file_upsert'
+    | 'file_delete'
+    | 'failure_upsert'
+    | 'failure_delete';
+  readonly key: string;
+  readonly payload: string | null;
+}
+
+class FlushPersistError extends Error {
+  constructor(cause: unknown) {
+    super(cause instanceof Error ? cause.message : String(cause), { cause });
+    this.name = 'FlushPersistError';
+  }
+}
+
+export type TantivySearchResult = SearchIndexResult;
 
 export interface TantivyIndexOptions {
   readonly indexSubagents?: boolean;
   readonly writerHeapBytes?: number;
+  readonly writerThreads?: number;
+  readonly mergeThreads?: number;
   readonly isStopped?: () => boolean;
+  readonly afterBatch?: () => Promise<void> | void;
   readonly sourceIdentity?: (dir: string) => Promise<string | undefined>;
-}
-
-function toSafeInt(value: number): number {
-  return Number.isFinite(value) ? Math.trunc(value) : 0;
 }
 
 function createEmptyManifest(): TantivyManifest {
@@ -127,112 +152,14 @@ function messageDocId(
   return `${sessionId}/${agentId}/${source}:${lineOffset}:${ord}`;
 }
 
-function subagentPrompt(line: string): ExtractedWireMessage | undefined {
-  let record: unknown;
-  try { record = JSON.parse(line); } catch { return undefined; }
-  if (record === null || typeof record !== 'object' || !('message' in record)) return undefined;
-  const message = record.message;
-  if (message === null || typeof message !== 'object' || !('origin' in message) ||
-    !('content' in message) || !('role' in message) || message.role !== 'user') return undefined;
-  const origin = message.origin;
-  if (origin === null || typeof origin !== 'object' || !('kind' in origin) ||
-    !('name' in origin) || origin.kind !== 'system_trigger' || origin.name !== 'subagent') return undefined;
-  if (!Array.isArray(message.content)) return undefined;
-  const text = message.content.filter((part: unknown): part is { type: 'text'; text: string } =>
-    part !== null && typeof part === 'object' && 'type' in part && part.type === 'text' &&
-    'text' in part && typeof part.text === 'string' && matchSingleMediaPathTag(part.text) === undefined)
-    .map((part: { text: string }) => part.text).join('').trim();
-  if (!text) return undefined;
-  const timestamp = 'time' in record ? record.time : undefined;
-  const time = typeof timestamp === 'number' && Number.isFinite(timestamp) && timestamp > 0
-    ? timestamp > 1e12 ? Math.floor(timestamp) : Math.floor(timestamp * 1000) : undefined;
-  return { role: 'user', text, time };
-}
-
-async function identityOfDir(dir: string): Promise<string | undefined> {
-  try {
-    const st = await stat(dir, { bigint: true });
-    return st.isDirectory() && st.ino > 0n && st.birthtimeNs > 0n
-      ? `${st.dev}:${st.ino}:${st.birthtimeNs}` : undefined;
-  } catch (error) {
-    if (['ENOENT', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? '')) return undefined;
-    throw error;
-  }
-}
-
-async function sessionMetaInfo(dir: string, includeBranchAgents: boolean): Promise<{ title: string; branchAgents: ReadonlySet<string> }> {
-  for (const path of [join(dir, 'state.json'), join(dir, 'session-meta', 'state.json')]) {
-    try {
-      const value: unknown = JSON.parse(await readFile(path, 'utf8'));
-      if (typeof value !== 'object' || value === null) return { title: '', branchAgents: EMPTY_BRANCH_AGENTS };
-      const title = 'title' in value && typeof value.title === 'string' ? value.title : '';
-      if (!includeBranchAgents) return { title, branchAgents: EMPTY_BRANCH_AGENTS };
-      const branchAgents = new Set<string>();
-      if ('agents' in value && typeof value.agents === 'object' && value.agents !== null) {
-        for (const [agentId, raw] of Object.entries(value.agents as Record<string, unknown>)) {
-          if (typeof raw === 'object' && raw !== null && 'labels' in raw &&
-            typeof raw.labels === 'object' && raw.labels !== null &&
-            (raw.labels as Record<string, unknown>)['branch'] === 'true') {
-            branchAgents.add(agentId);
-          }
-        }
-      }
-      return { title, branchAgents };
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return { title: '', branchAgents: EMPTY_BRANCH_AGENTS };
-    }
-  }
-  return { title: '', branchAgents: EMPTY_BRANCH_AGENTS };
-}
-
-async function wireFiles(dir: string, indexSubagents: boolean): Promise<{ path: string; agentId: string }[]> {
-  const files: { path: string; agentId: string }[] = [];
-  try { if ((await stat(join(dir, 'wire.jsonl'))).isFile()) files.push({ path: join(dir, 'wire.jsonl'), agentId: 'main' }); } catch {}
-  if (!indexSubagents) {
-    const candidate = join(dir, 'agents', 'main', 'wire.jsonl');
-    try { if ((await stat(candidate)).isFile()) files.push({ path: candidate, agentId: 'main' }); } catch {}
-    return files;
-  }
-  let entries;
-  try { entries = await readdir(join(dir, 'agents'), { withFileTypes: true }); } catch { return files; }
-  for (const entry of entries) {
-    if (!entry.isDirectory()) continue;
-    const candidate = join(dir, 'agents', entry.name, 'wire.jsonl');
-    try { if ((await stat(candidate)).isFile()) files.push({ path: candidate, agentId: entry.name }); } catch {}
-  }
-  return files;
-}
-
 function isLockBusyError(error: unknown): boolean {
   const text = error instanceof Error ? error.message : String(error);
-  return /LockBusy|Failed to acquire Lockfile/i.test(text);
+  return /^LOCK_BUSY:|LockBusy|Failed to acquire Lockfile/i.test(text);
 }
 
-function parseManifestPayload(raw: string | null | undefined): TantivyManifest | undefined {
-  if (typeof raw !== 'string' || raw.length === 0) return undefined;
-  try {
-    const parsed = JSON.parse(raw) as Partial<TantivyManifest>;
-    if (
-      parsed.version !== MANIFEST_VERSION ||
-      typeof parsed.generation !== 'number' ||
-      typeof parsed.sessions !== 'object' ||
-      parsed.sessions === null ||
-      typeof parsed.files !== 'object' ||
-      parsed.files === null
-    ) {
-      return undefined;
-    }
-    return {
-      version: MANIFEST_VERSION,
-      generation: parsed.generation,
-      cursorGeneration: typeof parsed.cursorGeneration === 'number' ? parsed.cursorGeneration : parsed.generation,
-      sessions: parsed.sessions,
-      files: parsed.files,
-      fileFailures: typeof parsed.fileFailures === 'object' && parsed.fileFailures !== null ? parsed.fileFailures : {},
-    };
-  } catch {
-    return undefined;
-  }
+function isSchemaUpgradeError(error: unknown): boolean {
+  const text = error instanceof Error ? error.message : String(error);
+  return text.includes('SCHEMA_UPGRADE_REQUIRED:');
 }
 
 function parseCommitGeneration(payload: string | null): number | undefined {
@@ -241,11 +168,8 @@ function parseCommitGeneration(payload: string | null): number | undefined {
   return Number.isSafeInteger(value) && value >= 0 ? value : undefined;
 }
 
-interface ManifestDbRow {
-  readonly published_generation: number;
-  readonly published_json: string;
-  readonly pending_generation: number | null;
-  readonly pending_json: string | null;
+function parseJsonSafe<T>(raw: string, fallback: T): T {
+  try { return JSON.parse(raw) as T; } catch { return fallback; }
 }
 
 class ManifestStore {
@@ -254,76 +178,328 @@ class ManifestStore {
 
   constructor(path: string, readonly readOnly: boolean) {
     this.db = readOnly ? new DatabaseSync(path, { readOnly: true }) : new DatabaseSync(path);
-    this.db.exec('PRAGMA busy_timeout=5000');
+    this.db.exec('PRAGMA busy_timeout=500');
     if (!readOnly) {
       this.db.exec('PRAGMA journal_mode=WAL');
       this.db.exec('PRAGMA synchronous=NORMAL');
       this.db.exec(
-        'CREATE TABLE IF NOT EXISTS manifest_state (' +
+        'CREATE TABLE IF NOT EXISTS manifest_meta (' +
         'id INTEGER PRIMARY KEY CHECK (id = 1), ' +
+        'version INTEGER NOT NULL, ' +
         'published_generation INTEGER NOT NULL, ' +
-        'published_json TEXT NOT NULL, ' +
+        'cursor_generation INTEGER NOT NULL, ' +
         'pending_generation INTEGER, ' +
-        'pending_json TEXT' +
+        'pending_cursor_generation INTEGER' +
+        ')',
+      );
+      this.db.exec(
+        'CREATE TABLE IF NOT EXISTS manifest_sessions (' +
+        'session_id TEXT PRIMARY KEY, ' +
+        'workspace_id TEXT NOT NULL, ' +
+        'title TEXT NOT NULL, ' +
+        'dir TEXT NOT NULL, ' +
+        'identity TEXT NOT NULL, ' +
+        'updated_at INTEGER NOT NULL, ' +
+        'has_title_doc INTEGER NOT NULL' +
+        ')',
+      );
+      this.db.exec(
+        'CREATE TABLE IF NOT EXISTS manifest_files (' +
+        'path TEXT PRIMARY KEY, ' +
+        'session_id TEXT NOT NULL, ' +
+        'agent_id TEXT NOT NULL, ' +
+        'ino TEXT NOT NULL, ' +
+        'size INTEGER NOT NULL, ' +
+        'mtime_ms REAL NOT NULL, ' +
+        'offset INTEGER NOT NULL, ' +
+        'tail_hash TEXT, ' +
+        'turn_next INTEGER NOT NULL, ' +
+        'turn_has INTEGER NOT NULL, ' +
+        'turn_openers TEXT NOT NULL, ' +
+        'step_state TEXT NOT NULL, ' +
+        'policy TEXT NOT NULL, ' +
+        'doc_count INTEGER NOT NULL' +
+        ')',
+      );
+      this.db.exec(
+        'CREATE TABLE IF NOT EXISTS manifest_file_failures (' +
+        'path TEXT PRIMARY KEY, ' +
+        'strikes INTEGER NOT NULL, ' +
+        'error TEXT NOT NULL' +
+        ')',
+      );
+      this.db.exec(
+        'CREATE TABLE IF NOT EXISTS manifest_pending_deltas (' +
+        'generation INTEGER NOT NULL, ' +
+        'seq INTEGER PRIMARY KEY AUTOINCREMENT, ' +
+        'kind TEXT NOT NULL, ' +
+        'key TEXT NOT NULL, ' +
+        'payload TEXT' +
         ')',
       );
     }
   }
 
-  readRow(): ManifestDbRow | undefined {
+  readMeta(): ManifestMetaRow | undefined {
     try {
       const row = this.db.prepare(
-        'SELECT published_generation, published_json, pending_generation, pending_json FROM manifest_state WHERE id = 1',
-      ).get() as ManifestDbRow | undefined;
+        'SELECT version, published_generation, cursor_generation, pending_generation, pending_cursor_generation ' +
+        'FROM manifest_meta WHERE id = 1',
+      ).get() as ManifestMetaRow | undefined;
+      if (row === undefined || row.version !== MANIFEST_VERSION) return undefined;
       return row;
     } catch {
       return undefined;
     }
   }
 
-  writePublished(manifest: TantivyManifest): void {
-    const json = JSON.stringify(manifest);
-    this.db.prepare(
-      'INSERT INTO manifest_state(id, published_generation, published_json, pending_generation, pending_json) ' +
-      'VALUES(1, ?, ?, NULL, NULL) ' +
-      'ON CONFLICT(id) DO UPDATE SET ' +
-      'published_generation = excluded.published_generation, ' +
-      'published_json = excluded.published_json, ' +
-      'pending_generation = NULL, ' +
-      'pending_json = NULL',
-    ).run(manifest.generation, json);
+  loadPublished(): TantivyManifest | undefined {
+    const meta = this.readMeta();
+    if (meta === undefined) return undefined;
+    const manifest: TantivyManifest = {
+      version: MANIFEST_VERSION,
+      generation: meta.published_generation,
+      cursorGeneration: meta.cursor_generation,
+      sessions: {},
+      files: {},
+      fileFailures: {},
+    };
+    const sessions = this.db.prepare(
+      'SELECT session_id, workspace_id, title, dir, identity, updated_at, has_title_doc FROM manifest_sessions',
+    ).all() as Array<{
+      session_id: string; workspace_id: string; title: string; dir: string;
+      identity: string; updated_at: number; has_title_doc: number;
+    }>;
+    for (const row of sessions) {
+      manifest.sessions[row.session_id] = {
+        workspaceId: row.workspace_id,
+        title: row.title,
+        dir: row.dir,
+        identity: row.identity,
+        updatedAt: row.updated_at,
+        hasTitleDoc: row.has_title_doc !== 0,
+      };
+    }
+    const files = this.db.prepare(
+      'SELECT path, session_id, agent_id, ino, size, mtime_ms, offset, tail_hash, turn_next, turn_has, ' +
+      'turn_openers, step_state, policy, doc_count FROM manifest_files',
+    ).all() as Array<{
+      path: string; session_id: string; agent_id: string; ino: string; size: number; mtime_ms: number;
+      offset: number; tail_hash: string | null; turn_next: number; turn_has: number;
+      turn_openers: string; step_state: string; policy: 'full' | 'skip' | 'quarantined'; doc_count: number;
+    }>;
+    for (const row of files) {
+      manifest.files[row.path] = {
+        sessionId: row.session_id,
+        agentId: row.agent_id,
+        path: row.path,
+        ino: row.ino,
+        size: row.size,
+        mtimeMs: row.mtime_ms,
+        offset: row.offset,
+        tailHash: row.tail_hash,
+        turnNext: row.turn_next,
+        turnHas: row.turn_has !== 0,
+        turnOpeners: parseJsonSafe<WireTurnOpener[]>(row.turn_openers, []),
+        stepState: parseJsonSafe(row.step_state, EMPTY_STEP),
+        policy: row.policy,
+        docCount: row.doc_count,
+      };
+    }
+    const failures = this.db.prepare(
+      'SELECT path, strikes, error FROM manifest_file_failures',
+    ).all() as Array<{ path: string; strikes: number; error: string }>;
+    for (const row of failures) {
+      manifest.fileFailures[row.path] = { strikes: row.strikes, error: row.error };
+    }
+    return manifest;
   }
 
-  stagePending(manifest: TantivyManifest): void {
-    const json = JSON.stringify(manifest);
-    const current = this.readRow();
-    if (current === undefined) {
-      this.db.prepare(
-        'INSERT INTO manifest_state(id, published_generation, published_json, pending_generation, pending_json) ' +
-        'VALUES(1, 0, ?, ?, ?)',
-      ).run(JSON.stringify(createEmptyManifest()), manifest.generation, json);
-      return;
+  loadWithPending(pendingGeneration: number): TantivyManifest | undefined {
+    const manifest = this.loadPublished();
+    if (manifest === undefined) return undefined;
+    const meta = this.readMeta();
+    if (meta === undefined || meta.pending_generation !== pendingGeneration) return undefined;
+    const rawDeltas = this.db.prepare(
+      'SELECT kind, key, payload FROM manifest_pending_deltas WHERE generation = ? ORDER BY seq ASC',
+    ).all(pendingGeneration);
+    const deltas: PendingDeltaEntry[] = rawDeltas.map((row) => ({
+      kind: String(row['kind']) as PendingDeltaEntry['kind'],
+      key: String(row['key']),
+      payload: row['payload'] === null || row['payload'] === undefined ? null : String(row['payload']),
+    }));
+    for (const delta of deltas) {
+      if (delta.kind === 'clear_all') {
+        manifest.sessions = {};
+        manifest.files = {};
+        manifest.fileFailures = {};
+      } else if (delta.kind === 'session_upsert' && delta.payload !== null) {
+        manifest.sessions[delta.key] = JSON.parse(delta.payload) as SessionManifestEntry;
+      } else if (delta.kind === 'session_delete') {
+        delete manifest.sessions[delta.key];
+      } else if (delta.kind === 'file_upsert' && delta.payload !== null) {
+        manifest.files[delta.key] = JSON.parse(delta.payload) as FileManifestEntry;
+      } else if (delta.kind === 'file_delete') {
+        delete manifest.files[delta.key];
+      } else if (delta.kind === 'failure_upsert' && delta.payload !== null) {
+        manifest.fileFailures[delta.key] = JSON.parse(delta.payload) as FileFailureEntry;
+      } else if (delta.kind === 'failure_delete') {
+        delete manifest.fileFailures[delta.key];
+      }
     }
-    this.db.prepare(
-      'UPDATE manifest_state SET pending_generation = ?, pending_json = ? WHERE id = 1',
-    ).run(manifest.generation, json);
+    manifest.generation = pendingGeneration;
+    manifest.cursorGeneration = meta.pending_cursor_generation ?? manifest.cursorGeneration;
+    return manifest;
+  }
+
+  resetPublished(generation: number, cursorGeneration: number): void {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db.exec('DELETE FROM manifest_sessions');
+      this.db.exec('DELETE FROM manifest_files');
+      this.db.exec('DELETE FROM manifest_file_failures');
+      this.db.exec('DELETE FROM manifest_pending_deltas');
+      this.db.prepare(
+        'INSERT INTO manifest_meta(id, version, published_generation, cursor_generation, pending_generation, pending_cursor_generation) ' +
+        'VALUES(1, ?, ?, ?, NULL, NULL) ' +
+        'ON CONFLICT(id) DO UPDATE SET ' +
+        'version = excluded.version, ' +
+        'published_generation = excluded.published_generation, ' +
+        'cursor_generation = excluded.cursor_generation, ' +
+        'pending_generation = NULL, ' +
+        'pending_cursor_generation = NULL',
+      ).run(MANIFEST_VERSION, generation, cursorGeneration);
+      this.db.exec('COMMIT');
+    } catch (error) {
+      try { this.db.exec('ROLLBACK'); } catch {}
+      throw error;
+    }
+  }
+
+  stagePending(generation: number, cursorGeneration: number, deltas: readonly PendingDeltaEntry[]): void {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const existing = this.readMeta();
+      if (existing === undefined) {
+        this.db.prepare(
+          'INSERT INTO manifest_meta(id, version, published_generation, cursor_generation, pending_generation, pending_cursor_generation) ' +
+          'VALUES(1, ?, 0, 0, ?, ?)',
+        ).run(MANIFEST_VERSION, generation, cursorGeneration);
+      } else {
+        this.db.prepare(
+          'UPDATE manifest_meta SET pending_generation = ?, pending_cursor_generation = ? WHERE id = 1',
+        ).run(generation, cursorGeneration);
+      }
+      this.db.exec('DELETE FROM manifest_pending_deltas');
+      const insertDelta = this.db.prepare(
+        'INSERT INTO manifest_pending_deltas(generation, kind, key, payload) VALUES(?, ?, ?, ?)',
+      );
+      for (const delta of deltas) {
+        insertDelta.run(generation, delta.kind, delta.key, delta.payload);
+      }
+      this.db.exec('COMMIT');
+    } catch (error) {
+      try { this.db.exec('ROLLBACK'); } catch {}
+      throw error;
+    }
   }
 
   promotePending(generation: number): void {
-    this.db.prepare(
-      'UPDATE manifest_state SET ' +
-      'published_generation = pending_generation, ' +
-      'published_json = pending_json, ' +
-      'pending_generation = NULL, ' +
-      'pending_json = NULL ' +
-      'WHERE id = 1 AND pending_generation = ? AND pending_json IS NOT NULL',
-    ).run(generation);
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const meta = this.readMeta();
+      if (meta === undefined || meta.pending_generation !== generation) {
+        this.db.exec('ROLLBACK');
+        return;
+      }
+      const rawDeltas = this.db.prepare(
+        'SELECT kind, key, payload FROM manifest_pending_deltas WHERE generation = ? ORDER BY seq ASC',
+      ).all(generation);
+      const deltas: PendingDeltaEntry[] = rawDeltas.map((row) => ({
+        kind: String(row['kind']) as PendingDeltaEntry['kind'],
+        key: String(row['key']),
+        payload: row['payload'] === null || row['payload'] === undefined ? null : String(row['payload']),
+      }));
+      const upsertSession = this.db.prepare(
+        'INSERT INTO manifest_sessions(session_id, workspace_id, title, dir, identity, updated_at, has_title_doc) ' +
+        'VALUES(?, ?, ?, ?, ?, ?, ?) ' +
+        'ON CONFLICT(session_id) DO UPDATE SET ' +
+        'workspace_id = excluded.workspace_id, title = excluded.title, dir = excluded.dir, ' +
+        'identity = excluded.identity, updated_at = excluded.updated_at, has_title_doc = excluded.has_title_doc',
+      );
+      const deleteSession = this.db.prepare('DELETE FROM manifest_sessions WHERE session_id = ?');
+      const upsertFile = this.db.prepare(
+        'INSERT INTO manifest_files(path, session_id, agent_id, ino, size, mtime_ms, offset, tail_hash, ' +
+        'turn_next, turn_has, turn_openers, step_state, policy, doc_count) ' +
+        'VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ' +
+        'ON CONFLICT(path) DO UPDATE SET ' +
+        'session_id = excluded.session_id, agent_id = excluded.agent_id, ino = excluded.ino, ' +
+        'size = excluded.size, mtime_ms = excluded.mtime_ms, offset = excluded.offset, ' +
+        'tail_hash = excluded.tail_hash, turn_next = excluded.turn_next, turn_has = excluded.turn_has, ' +
+        'turn_openers = excluded.turn_openers, step_state = excluded.step_state, policy = excluded.policy, ' +
+        'doc_count = excluded.doc_count',
+      );
+      const deleteFile = this.db.prepare('DELETE FROM manifest_files WHERE path = ?');
+      const upsertFailure = this.db.prepare(
+        'INSERT INTO manifest_file_failures(path, strikes, error) VALUES(?, ?, ?) ' +
+        'ON CONFLICT(path) DO UPDATE SET strikes = excluded.strikes, error = excluded.error',
+      );
+      const deleteFailure = this.db.prepare('DELETE FROM manifest_file_failures WHERE path = ?');
+
+      for (const delta of deltas) {
+        if (delta.kind === 'clear_all') {
+          this.db.exec('DELETE FROM manifest_sessions');
+          this.db.exec('DELETE FROM manifest_files');
+          this.db.exec('DELETE FROM manifest_file_failures');
+        } else if (delta.kind === 'session_upsert' && delta.payload !== null) {
+          const s = JSON.parse(delta.payload) as SessionManifestEntry;
+          upsertSession.run(delta.key, s.workspaceId, s.title, s.dir, s.identity, s.updatedAt, s.hasTitleDoc ? 1 : 0);
+        } else if (delta.kind === 'session_delete') {
+          deleteSession.run(delta.key);
+        } else if (delta.kind === 'file_upsert' && delta.payload !== null) {
+          const f = JSON.parse(delta.payload) as FileManifestEntry;
+          upsertFile.run(
+            f.path, f.sessionId, f.agentId, f.ino, f.size, f.mtimeMs, f.offset, f.tailHash,
+            f.turnNext, f.turnHas ? 1 : 0, JSON.stringify(f.turnOpeners), JSON.stringify(f.stepState),
+            f.policy, f.docCount,
+          );
+        } else if (delta.kind === 'file_delete') {
+          deleteFile.run(delta.key);
+        } else if (delta.kind === 'failure_upsert' && delta.payload !== null) {
+          const fail = JSON.parse(delta.payload) as FileFailureEntry;
+          upsertFailure.run(delta.key, fail.strikes, fail.error);
+        } else if (delta.kind === 'failure_delete') {
+          deleteFailure.run(delta.key);
+        }
+      }
+      this.db.prepare(
+        'UPDATE manifest_meta SET ' +
+        'published_generation = ?, ' +
+        'cursor_generation = COALESCE(pending_cursor_generation, cursor_generation), ' +
+        'pending_generation = NULL, ' +
+        'pending_cursor_generation = NULL ' +
+        'WHERE id = 1',
+      ).run(generation);
+      this.db.exec('DELETE FROM manifest_pending_deltas');
+      this.db.exec('COMMIT');
+    } catch (error) {
+      try { this.db.exec('ROLLBACK'); } catch {}
+      throw error;
+    }
   }
 
   clearPending(): void {
-    this.db.prepare(
-      'UPDATE manifest_state SET pending_generation = NULL, pending_json = NULL WHERE id = 1',
-    ).run();
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db.prepare(
+        'UPDATE manifest_meta SET pending_generation = NULL, pending_cursor_generation = NULL WHERE id = 1',
+      ).run();
+      this.db.exec('DELETE FROM manifest_pending_deltas');
+      this.db.exec('COMMIT');
+    } catch (error) {
+      try { this.db.exec('ROLLBACK'); } catch {}
+      throw error;
+    }
   }
 
   close(): void {
@@ -333,24 +509,25 @@ class ManifestStore {
   }
 }
 
-function toMatchedRow(hit: TantivySearchHit): MatchedRow {
+function toMatchedRow(hit: TantivySearchHit, liveSessionTitle?: string): MatchedRow {
+  const sessionTitle = liveSessionTitle ?? hit.sessionTitle;
   const value: MessageDoc | TitleDoc = hit.role === 'title'
     ? {
         kind: 'title',
         sessionId: hit.sessionId,
         workspaceId: hit.workspaceId,
-        sessionTitle: hit.sessionTitle,
+        sessionTitle,
         sessionIdentity: hit.sessionIdentity,
         agentId: '',
         role: 'title',
-        text: hit.text,
+        text: liveSessionTitle !== undefined && liveSessionTitle.length > 0 ? liveSessionTitle : hit.text,
         time: hit.time,
       }
     : {
         kind: 'message',
         sessionId: hit.sessionId,
         workspaceId: hit.workspaceId,
-        sessionTitle: hit.sessionTitle,
+        sessionTitle,
         sessionIdentity: hit.sessionIdentity,
         agentId: hit.agentId,
         role: hit.role,
@@ -367,13 +544,64 @@ function toMatchedRow(hit: TantivySearchHit): MatchedRow {
   };
 }
 
+async function reconcileStoreWithHandle(
+  handle: TantivyIndexHandle,
+  manifestStore: ManifestStore | undefined,
+  readOnly: boolean,
+): Promise<{ manifest: TantivyManifest; storeBytes: number; numDocs: number }> {
+  const stats = await handle.stats();
+  const tantivyGen = parseCommitGeneration(await handle.commitPayload());
+  const meta = manifestStore?.readMeta();
+  let manifest: TantivyManifest | undefined;
+
+  if (meta !== undefined) {
+    if (meta.pending_generation !== null && tantivyGen === meta.pending_generation) {
+      if (!readOnly) {
+        manifestStore?.promotePending(meta.pending_generation);
+        manifest = manifestStore?.loadPublished();
+      } else {
+        manifest = manifestStore?.loadWithPending(meta.pending_generation);
+      }
+    } else if (
+      tantivyGen === meta.published_generation ||
+      (tantivyGen === undefined && stats.numDocs === 0 && meta.published_generation === 0)
+    ) {
+      manifest = manifestStore?.loadPublished();
+      if (!readOnly && meta.pending_generation !== null) {
+        manifestStore?.clearPending();
+      }
+    }
+  }
+
+  if (manifest === undefined) {
+    manifest = createEmptyManifest();
+    if (!readOnly) {
+      if (stats.numDocs > 0 || tantivyGen !== undefined) {
+        await handle.clearAll('0');
+      }
+      manifestStore?.resetPublished(0, 0);
+    }
+  }
+
+  const freshStats = !readOnly && manifest.generation === 0 && stats.numDocs > 0 ? await handle.stats() : stats;
+  return { manifest, storeBytes: freshStats.storeBytes, numDocs: freshStats.numDocs };
+}
+
 export class TantivySearchIndex {
   private readonly bootSalt: string;
   private readonly manifestDbPath: string;
   private manifestStore?: ManifestStore;
   private readonly indexSubagents: boolean;
   private manifest: TantivyManifest;
+  private _readOnly: boolean;
   private dirty = false;
+  private clearedAll = false;
+  private readonly dirtySessions = new Set<string>();
+  private readonly deletedSessions = new Set<string>();
+  private readonly dirtyFiles = new Set<string>();
+  private readonly deletedFiles = new Set<string>();
+  private readonly dirtyFailures = new Set<string>();
+  private readonly deletedFailures = new Set<string>();
   private pendingBatch: TantivyDocInput[] = [];
   private pendingBatchBytes = 0;
   private uncommittedDocs = 0;
@@ -388,7 +616,7 @@ export class TantivySearchIndex {
   private constructor(
     readonly dir: string,
     private readonly handle: TantivyIndexHandle,
-    readonly readOnly: boolean,
+    readOnly: boolean,
     manifest: TantivyManifest,
     manifestStore: ManifestStore | undefined,
     private readonly options: TantivyIndexOptions,
@@ -398,7 +626,12 @@ export class TantivySearchIndex {
     this.manifestStore = manifestStore;
     this.indexSubagents = options.indexSubagents ?? false;
     this.manifest = manifest;
+    this._readOnly = readOnly;
     this.bootSalt = bootSalt;
+  }
+
+  get readOnly(): boolean {
+    return this._readOnly;
   }
 
   static async open(dir: string, options: TantivyIndexOptions = {}): Promise<TantivySearchIndex> {
@@ -408,59 +641,38 @@ export class TantivySearchIndex {
     const manifestDbPath = join(dir, 'manifest.sqlite');
     let readOnly = false;
     let handle: TantivyIndexHandle;
+    const openOpts = {
+      writerHeapBytes: options.writerHeapBytes,
+      writerThreads: options.writerThreads,
+      mergeThreads: options.mergeThreads,
+    };
     try {
-      handle = await tantivy.openIndex(tantivyDir, {
-        writerHeapBytes: options.writerHeapBytes,
-        readOnly: false,
-      });
+      handle = await tantivy.openIndex(tantivyDir, { ...openOpts, readOnly: false });
     } catch (error) {
-      if (!isLockBusyError(error)) throw error;
-      readOnly = true;
-      handle = await tantivy.openIndex(tantivyDir, { readOnly: true });
+      if (isSchemaUpgradeError(error)) {
+        await rm(tantivyDir, { recursive: true, force: true });
+        for (const ext of ['', '-wal', '-shm']) {
+          await rm(`${manifestDbPath}${ext}`, { force: true });
+        }
+        handle = await tantivy.openIndex(tantivyDir, { ...openOpts, readOnly: false });
+      } else if (isLockBusyError(error)) {
+        readOnly = true;
+        handle = await tantivy.openIndex(tantivyDir, { ...openOpts, readOnly: true });
+      } else {
+        throw error;
+      }
     }
     let manifestStore: ManifestStore | undefined;
     try {
-      const stats = await handle.stats();
-      const tantivyGen = parseCommitGeneration(await handle.commitPayload());
       if (!readOnly || existsSync(manifestDbPath)) {
         manifestStore = new ManifestStore(manifestDbPath, readOnly);
       }
-      const row = manifestStore?.readRow();
-      let manifest: TantivyManifest | undefined;
-
-      if (row !== undefined) {
-        const published = parseManifestPayload(row.published_json);
-        const pending = parseManifestPayload(row.pending_json);
-        if (
-          row.pending_generation !== null &&
-          pending !== undefined &&
-          tantivyGen === row.pending_generation
-        ) {
-          manifest = pending;
-          if (!readOnly) manifestStore?.promotePending(row.pending_generation);
-        } else if (
-          published !== undefined &&
-          (tantivyGen === row.published_generation || (tantivyGen === undefined && stats.numDocs === 0 && row.published_generation === 0))
-        ) {
-          manifest = published;
-          if (!readOnly && row.pending_generation !== null) manifestStore?.clearPending();
-        }
-      }
-
-      if (manifest === undefined) {
-        manifest = createEmptyManifest();
-        if (!readOnly) {
-          if (stats.numDocs > 0 || tantivyGen !== undefined) {
-            await handle.clearAll('0');
-          }
-          manifestStore?.writePublished(manifest);
-        }
-      }
-
-      const freshStats = !readOnly && manifest.generation === 0 && stats.numDocs > 0 ? await handle.stats() : stats;
-      const instance = new TantivySearchIndex(dir, handle, readOnly, manifest, manifestStore, options, randomUUID());
-      instance.storeBytes = freshStats.storeBytes;
-      instance.liveDocCount = freshStats.numDocs;
+      const reconciled = await reconcileStoreWithHandle(handle, manifestStore, readOnly);
+      const instance = new TantivySearchIndex(
+        dir, handle, readOnly, reconciled.manifest, manifestStore, options, randomUUID(),
+      );
+      instance.storeBytes = reconciled.storeBytes;
+      instance.liveDocCount = reconciled.numDocs;
       return instance;
     } catch (error) {
       manifestStore?.close();
@@ -469,8 +681,31 @@ export class TantivySearchIndex {
     }
   }
 
+  async tryAcquireWriter(): Promise<boolean> {
+    if (this.closed) return false;
+    if (!this._readOnly) return true;
+    const acquired = await this.handle.acquireWriter();
+    if (!acquired) return false;
+    this.manifestStore?.close();
+    this.manifestStore = new ManifestStore(this.manifestDbPath, false);
+    const reconciled = await reconcileStoreWithHandle(this.handle, this.manifestStore, false);
+    this.manifest = reconciled.manifest;
+    this.storeBytes = reconciled.storeBytes;
+    this.liveDocCount = reconciled.numDocs;
+    this.clearDirtyTrackers();
+    this._readOnly = false;
+    return true;
+  }
+
   get generation(): string {
-    return `${this.bootSalt}:${this.manifest.cursorGeneration}`;
+    return `${this.bootSalt}:c${this.manifest.cursorGeneration}`;
+  }
+
+  private generationFor(q: NormalizedQuery): string {
+    const effectiveSort = q.mode === 'literal' ? 'time_desc' : q.sort;
+    return effectiveSort === 'score'
+      ? `${this.bootSalt}:g${this.manifest.generation}`
+      : `${this.bootSalt}:c${this.manifest.cursorGeneration}`;
   }
 
   get lastError(): string | undefined {
@@ -489,8 +724,6 @@ export class TantivySearchIndex {
       : this.estimatedDocCount();
     return {
       state: 'ready',
-      walBytes: 0,
-      peakWalBytes: 0,
       wireBytesRead: this.readBytes,
       wireFilesRead: this.readFiles.size,
       hasQuarantinedFiles,
@@ -514,6 +747,92 @@ export class TantivySearchIndex {
     return total;
   }
 
+  private clearDirtyTrackers(): void {
+    this.dirty = false;
+    this.clearedAll = false;
+    this.dirtySessions.clear();
+    this.deletedSessions.clear();
+    this.dirtyFiles.clear();
+    this.deletedFiles.clear();
+    this.dirtyFailures.clear();
+    this.deletedFailures.clear();
+    this.pendingBatch = [];
+    this.pendingBatchBytes = 0;
+    this.uncommittedDocs = 0;
+    this.uncommittedBytes = 0;
+  }
+
+  private markSessionDirty(sessionId: string): void {
+    this.deletedSessions.delete(sessionId);
+    this.dirtySessions.add(sessionId);
+    this.dirty = true;
+  }
+
+  private markSessionDeleted(sessionId: string): void {
+    this.dirtySessions.delete(sessionId);
+    this.deletedSessions.add(sessionId);
+    this.dirty = true;
+  }
+
+  private markFileDirty(path: string): void {
+    this.deletedFiles.delete(path);
+    this.dirtyFiles.add(path);
+    this.dirty = true;
+  }
+
+  private markFileDeleted(path: string): void {
+    this.dirtyFiles.delete(path);
+    this.deletedFiles.add(path);
+    this.dirty = true;
+  }
+
+  private markFailureDirty(path: string): void {
+    this.deletedFailures.delete(path);
+    this.dirtyFailures.add(path);
+    this.dirty = true;
+  }
+
+  private markFailureDeleted(path: string): void {
+    this.dirtyFailures.delete(path);
+    this.deletedFailures.add(path);
+    this.dirty = true;
+  }
+
+  private buildPendingDeltas(): PendingDeltaEntry[] {
+    const deltas: PendingDeltaEntry[] = [];
+    if (this.clearedAll) {
+      deltas.push({ kind: 'clear_all', key: '*', payload: null });
+    }
+    for (const id of this.deletedSessions) {
+      deltas.push({ kind: 'session_delete', key: id, payload: null });
+    }
+    for (const id of this.dirtySessions) {
+      const entry = this.manifest.sessions[id];
+      if (entry !== undefined) {
+        deltas.push({ kind: 'session_upsert', key: id, payload: JSON.stringify(entry) });
+      }
+    }
+    for (const path of this.deletedFiles) {
+      deltas.push({ kind: 'file_delete', key: path, payload: null });
+    }
+    for (const path of this.dirtyFiles) {
+      const entry = this.manifest.files[path];
+      if (entry !== undefined) {
+        deltas.push({ kind: 'file_upsert', key: path, payload: JSON.stringify(entry) });
+      }
+    }
+    for (const path of this.deletedFailures) {
+      deltas.push({ kind: 'failure_delete', key: path, payload: null });
+    }
+    for (const path of this.dirtyFailures) {
+      const entry = this.manifest.fileFailures[path];
+      if (entry !== undefined) {
+        deltas.push({ kind: 'failure_upsert', key: path, payload: JSON.stringify(entry) });
+      }
+    }
+    return deltas;
+  }
+
   private bumpGeneration(): void {
     this.manifest.cursorGeneration += 1;
   }
@@ -526,30 +845,51 @@ export class TantivySearchIndex {
     await this.handle.upsertBatch(docs);
   }
 
-  async flush(): Promise<void> {
-    if (this.closed || this.readOnly) return;
-    await this.flushUpsertBuffer();
-    if (!this.dirty) return;
-    const nextGeneration = this.manifest.generation + 1;
-    const staged: TantivyManifest = { ...this.manifest, generation: nextGeneration };
-    this.manifestStore?.stagePending(staged);
-    const commitStats = await this.handle.commit(String(nextGeneration));
-    this.manifest.generation = nextGeneration;
-    this.manifestStore?.promotePending(nextGeneration);
-    this.storeBytes = commitStats.storeBytes;
-    this.liveDocCount = commitStats.numDocs;
-    this.uncommittedDocs = 0;
-    this.uncommittedBytes = 0;
-    this.dirty = false;
+  private rollbackMemoryToPublished(): void {
+    const published = this.manifestStore?.loadPublished();
+    if (published !== undefined) {
+      this.manifest = published;
+    }
+    this.clearDirtyTrackers();
   }
 
-  private async maybeFlushCommit(): Promise<void> {
+  async flush(): Promise<void> {
+    if (this.closed || this._readOnly) return;
+    let committedNative = false;
+    try {
+      await this.flushUpsertBuffer();
+      if (!this.dirty) return;
+      const nextGeneration = this.manifest.generation + 1;
+      const deltas = this.buildPendingDeltas();
+      this.manifestStore?.stagePending(nextGeneration, this.manifest.cursorGeneration, deltas);
+      const commitStats = await this.handle.commit(String(nextGeneration));
+      committedNative = true;
+      this.manifest.generation = nextGeneration;
+      this.manifestStore?.promotePending(nextGeneration);
+      this.storeBytes = commitStats.storeBytes;
+      this.liveDocCount = commitStats.numDocs;
+      this.clearDirtyTrackers();
+    } catch (error) {
+      if (!committedNative) {
+        this.rollbackMemoryToPublished();
+      } else {
+        this.pendingBatch = [];
+        this.pendingBatchBytes = 0;
+        this.uncommittedDocs = 0;
+        this.uncommittedBytes = 0;
+      }
+      throw new FlushPersistError(error);
+    }
+  }
+
+  private async maybeFlushUpsertBuffer(): Promise<void> {
     if (this.pendingBatch.length >= UPSERT_BATCH_DOCS || this.pendingBatchBytes >= UPSERT_BATCH_BYTES) {
       await this.flushUpsertBuffer();
     }
-    if (this.uncommittedDocs >= COMMIT_BATCH_DOCS || this.uncommittedBytes >= COMMIT_BATCH_BYTES) {
-      await this.flush();
-    }
+  }
+
+  private shouldCommitBatch(): boolean {
+    return this.uncommittedDocs >= COMMIT_BATCH_DOCS || this.uncommittedBytes >= COMMIT_BATCH_BYTES;
   }
 
   private queueDoc(doc: TantivyDocInput): void {
@@ -562,25 +902,21 @@ export class TantivySearchIndex {
   }
 
   async reloadIfReadOnly(): Promise<void> {
-    if (this.closed || !this.readOnly) return;
+    if (this.closed || !this._readOnly) return;
     const stats = await this.handle.reload();
     this.storeBytes = stats.storeBytes;
     this.liveDocCount = stats.numDocs;
     if (this.manifestStore === undefined && existsSync(this.manifestDbPath)) {
       this.manifestStore = new ManifestStore(this.manifestDbPath, true);
     }
-    const row = this.manifestStore?.readRow();
-    const diskManifest = parseManifestPayload(row?.published_json);
+    const diskManifest = this.manifestStore?.loadPublished();
     if (diskManifest !== undefined) this.manifest = diskManifest;
   }
 
   async clearForReindex(): Promise<void> {
     if (this.closed) throw new Error('search index is closed');
-    if (this.readOnly) throw new Error('another process owns the search index');
-    this.pendingBatch = [];
-    this.pendingBatchBytes = 0;
-    this.uncommittedDocs = 0;
-    this.uncommittedBytes = 0;
+    if (this._readOnly) throw new Error('another process owns the search index');
+    this.clearDirtyTrackers();
     const nextGeneration = this.manifest.generation + 1;
     const nextCursorGeneration = this.manifest.cursorGeneration + 1;
     const nextManifest: TantivyManifest = {
@@ -588,34 +924,44 @@ export class TantivySearchIndex {
       generation: nextGeneration,
       cursorGeneration: nextCursorGeneration,
     };
-    this.manifestStore?.stagePending(nextManifest);
-    await this.handle.clearAll(String(nextGeneration));
-    this.manifest = nextManifest;
-    this.manifestStore?.promotePending(nextGeneration);
-    this.liveDocCount = 0;
-    this.dirty = false;
-    this.lastFileError = undefined;
+    try {
+      this.manifestStore?.stagePending(nextGeneration, nextCursorGeneration, [
+        { kind: 'clear_all', key: '*', payload: null },
+      ]);
+      await this.handle.clearAll(String(nextGeneration));
+      this.manifest = nextManifest;
+      this.manifestStore?.promotePending(nextGeneration);
+      this.liveDocCount = 0;
+      this.lastFileError = undefined;
+    } catch (error) {
+      this.rollbackMemoryToPublished();
+      throw new FlushPersistError(error);
+    }
   }
 
   async removeSession(sessionId: string): Promise<boolean> {
-    if (this.closed || this.readOnly || this.options.isStopped?.()) return false;
+    if (this.closed || this._readOnly || this.options.isStopped?.()) return false;
     await this.flushUpsertBuffer();
     const hadSession = Object.hasOwn(this.manifest.sessions, sessionId);
     const sessionFiles = Object.values(this.manifest.files).filter((file) => file.sessionId === sessionId);
     if (!hadSession && sessionFiles.length === 0) return true;
     await this.handle.deleteBySession(sessionId);
     delete this.manifest.sessions[sessionId];
+    this.markSessionDeleted(sessionId);
     for (const file of sessionFiles) {
       delete this.manifest.files[file.path];
-      delete this.manifest.fileFailures[file.path];
+      this.markFileDeleted(file.path);
+      if (Object.hasOwn(this.manifest.fileFailures, file.path)) {
+        delete this.manifest.fileFailures[file.path];
+        this.markFailureDeleted(file.path);
+      }
     }
     this.bumpGeneration();
-    this.dirty = true;
     return true;
   }
 
   async reconcileSessions(current: ReadonlySet<string>): Promise<boolean> {
-    if (this.closed || this.readOnly) return false;
+    if (this.closed || this._readOnly) return false;
     for (const sessionId of Object.keys(this.manifest.sessions)) {
       if (this.closed || this.options.isStopped?.()) return false;
       if (!current.has(sessionId)) {
@@ -629,34 +975,20 @@ export class TantivySearchIndex {
     await this.flushUpsertBuffer();
     await this.handle.deleteByFileKey(filePath);
     delete this.manifest.files[filePath];
+    this.markFileDeleted(filePath);
     this.bumpGeneration();
-    this.dirty = true;
   }
 
   private async tailHash(path: string, offset: number, pinned?: PinnedLogicalRead): Promise<string> {
-    const length = Math.min(4096, offset);
-    if (length <= 0) return createHash('sha1').digest('hex');
-    if (pinned?.sealed) {
-      const buf = await readPinnedRange(pinned, offset - length, length);
-      this.readBytes += buf.byteLength;
-      if (buf.byteLength) this.readFiles.add(path);
-      return createHash('sha1').update(buf).digest('hex');
-    }
-    const fd = await open(path, 'r');
-    try {
-      const buf = Buffer.allocUnsafe(length);
-      const { bytesRead } = await fd.read(buf, 0, length, offset - length);
-      this.readBytes += bytesRead;
-      if (bytesRead) this.readFiles.add(path);
-      return createHash('sha1').update(buf.subarray(0, bytesRead)).digest('hex');
-    } finally {
-      await fd.close();
-    }
+    const { hash, bytesRead } = await readTailHash(path, offset, pinned);
+    this.readBytes += bytesRead;
+    if (bytesRead > 0) this.readFiles.add(path);
+    return hash;
   }
 
   async syncSession(session: SearchSessionInput): Promise<boolean> {
     if (this.closed) throw new Error('search index is closed');
-    if (this.readOnly || this.options.isStopped?.()) return false;
+    if (this._readOnly || this.options.isStopped?.()) return false;
     const id = await (this.options.sourceIdentity ?? identityOfDir)(session.dir);
     if (id === undefined) {
       await this.removeSession(session.id);
@@ -691,12 +1023,14 @@ export class TantivySearchIndex {
       existing.title === title;
 
     if (!rowUnchanged) {
-      const titleChanged = existing === undefined || existing.title !== title || existing.identity !== id;
-      if (existing !== undefined && titleChanged) {
+      const titleTextChanged = existing === undefined || existing.title !== title || existing.identity !== id;
+      const titleMetaChanged =
+        titleTextChanged ||
+        (existing !== undefined && (existing.updatedAt !== updatedAt || existing.workspaceId !== session.workspaceId));
+      if (existing !== undefined && existing.hasTitleDoc && titleTextChanged) {
         await this.flushUpsertBuffer();
         await this.handle.deleteByDocId(titleDocId(session.id));
         this.bumpGeneration();
-        this.dirty = true;
       }
       this.manifest.sessions[session.id] = {
         workspaceId: session.workspaceId,
@@ -706,7 +1040,8 @@ export class TantivySearchIndex {
         updatedAt,
         hasTitleDoc: title.length > 0,
       };
-      if (titleChanged && title.length > 0) {
+      this.markSessionDirty(session.id);
+      if (titleMetaChanged && title.length > 0) {
         this.queueDoc({
           docId: titleDocId(session.id),
           sessionId: session.id,
@@ -719,10 +1054,11 @@ export class TantivySearchIndex {
           time: updatedAt,
           text: title,
         });
-      } else {
-        this.dirty = true;
       }
-      await this.maybeFlushCommit();
+      await this.maybeFlushUpsertBuffer();
+      if (this.shouldCommitBatch()) {
+        await this.flush();
+      }
     }
 
     const sessionMeta = this.manifest.sessions[session.id]!;
@@ -732,12 +1068,15 @@ export class TantivySearchIndex {
       if (this.options.isStopped?.()) return false;
       try {
         await this.syncFile(normalizedSession, sessionMeta, file.path, file.agentId, branchAgents.has(file.agentId));
+        if (this.options.isStopped?.()) return false;
       } catch (error) {
+        if (error instanceof FlushPersistError) throw error;
         const message = error instanceof Error ? error.message : String(error);
         this.lastFileError = message;
         const previous = this.manifest.fileFailures[file.path];
         const strikes = (previous?.strikes ?? 0) + 1;
         this.manifest.fileFailures[file.path] = { strikes, error: message };
+        this.markFailureDirty(file.path);
         if (strikes >= QUARANTINE_STRIKES) {
           const existingFile = this.manifest.files[file.path];
           if (existingFile !== undefined) {
@@ -760,8 +1099,8 @@ export class TantivySearchIndex {
               docCount: 0,
             };
           }
+          this.markFileDirty(file.path);
         }
-        this.dirty = true;
       }
     }
 
@@ -775,8 +1114,8 @@ export class TantivySearchIndex {
             await this.flushUpsertBuffer();
             await this.handle.deleteByFileKey(stored.path);
             stored.docCount = 0;
+            this.markFileDirty(stored.path);
             this.bumpGeneration();
-            this.dirty = true;
           }
           continue;
         }
@@ -808,8 +1147,8 @@ export class TantivySearchIndex {
           await this.flushUpsertBuffer();
           await this.handle.deleteByFileKey(path);
           file.docCount = 0;
+          this.markFileDirty(path);
           this.bumpGeneration();
-          this.dirty = true;
         }
       } else if (file?.policy !== 'skip') {
         if (file !== undefined) await this.removeFile(path);
@@ -829,12 +1168,12 @@ export class TantivySearchIndex {
           policy: 'skip',
           docCount: 0,
         };
-        this.dirty = true;
+        this.markFileDirty(path);
       } else if (file.size !== fileSize || file.mtimeMs !== st.mtimeMs || file.ino !== String(st.ino)) {
         file.ino = String(st.ino);
         file.size = fileSize;
         file.mtimeMs = st.mtimeMs;
-        this.dirty = true;
+        this.markFileDirty(path);
       }
       return;
     }
@@ -861,7 +1200,7 @@ export class TantivySearchIndex {
       } else {
         file.policy = 'quarantined';
       }
-      this.dirty = true;
+      this.markFileDirty(path);
       return;
     }
 
@@ -889,6 +1228,7 @@ export class TantivySearchIndex {
       const replace = file !== undefined && (
         fileSize < file.offset ||
         file.policy !== policy ||
+        (file.offset === 0 && file.docCount > 0) ||
         (changed && file.offset > 0 && (
           file.ino !== String(st.ino) ||
           (fileSize === file.size && st.mtimeMs !== file.mtimeMs) ||
@@ -899,7 +1239,7 @@ export class TantivySearchIndex {
         if (changed) {
           file.size = fileSize;
           file.mtimeMs = st.mtimeMs;
-          this.dirty = true;
+          this.markFileDirty(path);
         }
         return;
       }
@@ -926,6 +1266,7 @@ export class TantivySearchIndex {
           docCount: 0,
         };
         this.manifest.files[path] = file;
+        this.markFileDirty(path);
       }
 
       if (!pinned?.sealed) fd = await open(path, 'r');
@@ -933,13 +1274,29 @@ export class TantivySearchIndex {
       let position = offset;
       let pending = Buffer.alloc(0);
       let dropping = false;
-      let next = file.turnNext;
-      let hasTurn = file.turnHas;
-      const openers: TurnOpenerEntry[] = [...file.turnOpeners];
-      let step: { begins: number; byUuid: Record<string, number>; byToolCall: Record<string, number> } = {
+      const turnState = { next: file.turnNext, hasTurn: file.turnHas };
+      const openers: WireTurnOpener[] = [...file.turnOpeners];
+      const step: MutableStepState = {
         begins: file.stepState.begins,
         byUuid: { ...file.stepState.byUuid },
         byToolCall: { ...file.stepState.byToolCall },
+      };
+
+      const syncFileCheckpoint = async (): Promise<void> => {
+        file!.ino = String(st.ino);
+        file!.size = fileSize;
+        file!.mtimeMs = st.mtimeMs;
+        file!.offset = toSafeInt(offset);
+        file!.tailHash = await this.tailHash(path, offset, pinned);
+        file!.turnNext = toSafeInt(turnState.next);
+        file!.turnHas = turnState.hasTurn;
+        file!.turnOpeners = [...openers];
+        file!.stepState = {
+          begins: step.begins,
+          byUuid: { ...step.byUuid },
+          byToolCall: { ...step.byToolCall },
+        };
+        this.markFileDirty(path);
       };
 
       const consumeChunk = async (chunk: Uint8Array, bytesRead: number): Promise<void> => {
@@ -961,95 +1318,67 @@ export class TantivySearchIndex {
           offset = position - bytesRead + nl + 1;
           if (pending.length > 0 && !dropping) {
             const line = pending.toString('utf8');
-            if (
-              line.includes('"type":"context.append_') ||
-              line.includes('"type":"context.undo"') ||
-              line.includes('"type":"branch.base"')
-            ) {
-              const analysis = analyzeWireLine(line);
-              if (
-                analysis.turn.kind === 'open' ||
-                (analysis.turn.kind === 'ensure' && !hasTurn) ||
-                analysis.turn.kind === 'undo' ||
-                analysis.turn.kind === 'reset'
-              ) {
-                step = { begins: 0, byUuid: {}, byToolCall: {} };
-              }
-              if (analysis.turn.kind === 'open') {
-                openers.push({ idx: next, turn: next, anchor: analysis.turn.anchor });
-                next += 1;
-                hasTurn = true;
-              } else if (analysis.turn.kind === 'ensure' && !hasTurn) {
-                next += 1;
-                hasTurn = true;
-              } else if (analysis.turn.kind === 'undo') {
+            const folded = foldWireLine(
+              line,
+              agentId,
+              isBranch,
+              turnState,
+              step,
+              (count) => {
                 let anchorHits = 0;
                 let cutIndex = -1;
                 for (let idx = openers.length - 1; idx >= 0; idx -= 1) {
                   if (openers[idx]!.anchor) {
                     anchorHits += 1;
-                    if (anchorHits === analysis.turn.count) {
+                    if (anchorHits === count) {
                       cutIndex = idx;
                       break;
                     }
                   }
                 }
                 if (cutIndex >= 0) {
-                  next = openers[cutIndex]!.turn;
+                  turnState.next = openers[cutIndex]!.turn;
                   openers.length = cutIndex;
-                  hasTurn = openers.length > 0;
+                  turnState.hasTurn = openers.length > 0;
                 }
-              } else if (analysis.turn.kind === 'reset') {
-                await this.flushUpsertBuffer();
-                await this.handle.deleteByFileKey(path);
-                file!.docCount = 0;
-                this.bumpGeneration();
-                openers.length = 0;
-                next = 0;
-                hasTurn = false;
-                this.dirty = true;
+              },
+              (opened) => {
+                openers.push(opened);
+              },
+            );
+            if (folded.reset) {
+              await this.flushUpsertBuffer();
+              await this.handle.deleteByFileKey(path);
+              file!.docCount = 0;
+              this.bumpGeneration();
+              openers.length = 0;
+              this.markFileDirty(path);
+            }
+            for (const message of folded.messages) {
+              this.queueDoc({
+                docId: messageDocId(session.id, agentId, session.dir, path, lineOffset, message.ord),
+                sessionId: session.id,
+                fileKey: path,
+                workspaceId: session.workspaceId,
+                agentId,
+                role: message.role,
+                sessionTitle: sessionMeta.title,
+                sessionIdentity: sessionMeta.identity,
+                time: toSafeInt(message.time ?? session.updatedAt),
+                turn: message.turn,
+                stepId: message.stepId,
+                text: message.text,
+              });
+              file!.docCount += 1;
+            }
+            if (folded.relevant) {
+              await this.maybeFlushUpsertBuffer();
+              if (this.shouldCommitBatch()) {
+                await syncFileCheckpoint();
+                await this.flush();
+                if (this.options.afterBatch !== undefined) await this.options.afterBatch();
+                if (this.options.isStopped?.()) return;
               }
-
-              if (analysis.step.kind === 'begin') {
-                step.begins += 1;
-                step.byUuid[analysis.step.uuid] = analysis.step.ordinal ?? step.begins;
-              } else if (analysis.step.kind === 'call') {
-                const ordinal = step.byUuid[analysis.step.uuid];
-                if (ordinal !== undefined) step.byToolCall[analysis.step.toolCallId] = ordinal;
-              }
-
-              const prompt = agentId === 'main' || analysis.messages.length > 0 ? undefined : subagentPrompt(line);
-              const messages = prompt === undefined ? analysis.messages : [prompt];
-              for (let i = 0; i < messages.length; i += 1) {
-                const message = messages[i]!;
-                const text = message.text.replace(BINARY, '[binary]').slice(
-                  0,
-                  (!isBranch && agentId !== 'main') || message.role === 'tool' ? 4096 : MAX_DOC_TEXT_CHARS,
-                );
-                if (!text) continue;
-                const ordinal = message.stepUuid !== undefined
-                  ? step.byUuid[message.stepUuid]
-                  : message.toolCallId !== undefined
-                    ? step.byToolCall[message.toolCallId]
-                    : undefined;
-                const turn = hasTurn ? next - 1 : undefined;
-                this.queueDoc({
-                  docId: messageDocId(session.id, agentId, session.dir, path, lineOffset, i),
-                  sessionId: session.id,
-                  fileKey: path,
-                  workspaceId: session.workspaceId,
-                  agentId,
-                  role: message.role,
-                  sessionTitle: sessionMeta.title,
-                  sessionIdentity: sessionMeta.identity,
-                  time: toSafeInt(message.time ?? session.updatedAt),
-                  turn,
-                  stepId: turn !== undefined && ordinal !== undefined ? `t${turn}.${ordinal}` : undefined,
-                  text,
-                });
-                file!.docCount += 1;
-              }
-              await this.maybeFlushCommit();
             }
           }
           pending = Buffer.alloc(0);
@@ -1080,19 +1409,11 @@ export class TantivySearchIndex {
       }
 
       if (offset !== file.offset || file.size !== fileSize || file.mtimeMs !== st.mtimeMs) {
-        file.ino = String(st.ino);
-        file.size = fileSize;
-        file.mtimeMs = st.mtimeMs;
-        file.offset = toSafeInt(offset);
-        file.tailHash = await this.tailHash(path, offset, pinned);
-        file.turnNext = toSafeInt(next);
-        file.turnHas = hasTurn;
-        file.turnOpeners = openers;
-        file.stepState = step;
-        this.dirty = true;
+        await syncFileCheckpoint();
       }
-      if (file.offset === fileSize) {
+      if (file.offset === fileSize && Object.hasOwn(this.manifest.fileFailures, path)) {
         delete this.manifest.fileFailures[path];
+        this.markFailureDeleted(path);
       }
     } finally {
       await fd?.close();
@@ -1108,9 +1429,9 @@ export class TantivySearchIndex {
     budget: SqliteQueryBudget = queryBudget(budgets),
   ): Promise<TantivySearchResult> {
     if (this.closed) throw new Error('search index is closed');
-    const generation = this.generation;
+    const generation = this.generationFor(q);
     const page = decodePageToken(q, 'index', pageToken, generation);
-    if (Date.now() >= budget.deadlineAt) {
+    if (Number.isFinite(budget.deadlineAt) && Date.now() >= budget.deadlineAt) {
       return { rows: [], hasMore: false, incomplete: 'deadline' };
     }
     if (q.mode === 'terms' && (q.termsQuery?.length ?? 0) === 0 && q.historyPlan === undefined) {
@@ -1125,8 +1446,10 @@ export class TantivySearchIndex {
     let nativeHasMore = false;
 
     for (let attempt = 0; attempt < 4; attempt += 1) {
-      const remainingMs = budget.deadlineAt - Date.now();
-      if (remainingMs <= 0) {
+      const remainingMs = Number.isFinite(budget.deadlineAt)
+        ? budget.deadlineAt - Date.now()
+        : 0;
+      if (Number.isFinite(budget.deadlineAt) && remainingMs <= 0) {
         incomplete = 'deadline';
         break;
       }
@@ -1139,7 +1462,7 @@ export class TantivySearchIndex {
         incomplete ??= response.incomplete;
       }
       nativeHasMore = response.hasMore;
-      const rows = response.hits.map(toMatchedRow);
+      const rows = response.hits.map((hit) => toMatchedRow(hit, this.manifest.sessions[hit.sessionId]?.title));
       if (rows.length === 0) break;
 
       const verified = await this.verifySources(rows, budget, identities);
@@ -1175,7 +1498,7 @@ export class TantivySearchIndex {
     budget: SqliteQueryBudget,
     identities: Map<string, Promise<string | undefined>>,
   ): Promise<boolean[] | undefined> {
-    if (Date.now() >= budget.deadlineAt) return undefined;
+    if (Number.isFinite(budget.deadlineAt) && Date.now() >= budget.deadlineAt) return undefined;
     const checks = rows.map((row) => {
       const source = this.manifest.sessions[row.value.sessionId];
       if (source === undefined || source.identity !== row.value.sessionIdentity) {
@@ -1194,7 +1517,7 @@ export class TantivySearchIndex {
   async close(): Promise<void> {
     if (this.closed) return;
     try {
-      if (!this.readOnly && this.dirty) {
+      if (!this._readOnly && this.dirty) {
         await this.flush();
       }
     } catch {
@@ -1218,6 +1541,7 @@ function buildTantivyRequest(
     ? q.historyPlan.mode
     : undefined;
   const isScoreBoundary = boundary !== undefined && boundary.length === 3;
+  const rawCap = q.mode === 'literal' ? budgets.literalCandidateCap : budgets.maxTextHits;
   return {
     query: q.query,
     mode: q.mode,
@@ -1239,7 +1563,7 @@ function buildTantivyRequest(
     boundaryTime: boundary === undefined ? undefined : (boundary[isScoreBoundary ? 1 : 0] as number),
     boundaryDocId: boundary === undefined ? undefined : (boundary.at(-1) as string),
     legacySkip,
-    maxCandidates: q.mode === 'literal' ? budgets.literalCandidateCap : budgets.maxTextHits,
-    deadlineMs: Math.max(1, remainingMs),
+    maxCandidates: Math.max(rawCap, 0),
+    deadlineMs: budgets.queryDeadlineMs > 0 ? Math.max(1, remainingMs) : 0,
   };
 }

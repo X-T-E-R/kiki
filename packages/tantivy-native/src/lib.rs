@@ -11,12 +11,14 @@ use napi_derive::napi;
 
 use crate::engine::{
     CommitOutput, DocInput, IndexStatsOutput, SearchHitOutput, SearchOutput, SearchQueryInput,
-    TantivyEngine,
+    TantivyEngine, WriterConfig,
 };
 
 #[napi(object)]
 pub struct TantivyOpenOptions {
-    pub writer_heap_bytes: Option<u32>,
+    pub writer_heap_bytes: Option<f64>,
+    pub writer_threads: Option<u32>,
+    pub merge_threads: Option<u32>,
     pub read_only: Option<bool>,
 }
 
@@ -115,6 +117,14 @@ fn to_i64_trunc(value: f64) -> i64 {
     }
 }
 
+fn to_positive_usize(value: f64) -> Option<usize> {
+    if value.is_finite() && value >= 1.0 {
+        Some(value.trunc() as usize)
+    } else {
+        None
+    }
+}
+
 impl From<TantivyDocInput> for DocInput {
     fn from(d: TantivyDocInput) -> Self {
         Self {
@@ -160,8 +170,8 @@ impl From<TantivySearchRequest> for SearchQueryInput {
             boundary_time: r.boundary_time.map(to_i64_trunc),
             boundary_doc_id: r.boundary_doc_id,
             legacy_skip: r.legacy_skip.map(|v| v as usize),
-            max_candidates: r.max_candidates.unwrap_or(10_000) as usize,
-            deadline_ms: r.deadline_ms.unwrap_or(500) as u64,
+            max_candidates: r.max_candidates.unwrap_or(0) as usize,
+            deadline_ms: r.deadline_ms.unwrap_or(0) as u64,
         }
     }
 }
@@ -221,7 +231,7 @@ impl From<CommitOutput> for TantivyCommitStats {
 
 pub struct OpenIndexTask {
     dir: PathBuf,
-    writer_heap_bytes: Option<usize>,
+    writer_cfg: WriterConfig,
     read_only: bool,
 }
 
@@ -230,7 +240,7 @@ impl Task for OpenIndexTask {
     type JsValue = TantivyIndexHandle;
 
     fn compute(&mut self) -> Result<Self::Output> {
-        TantivyEngine::open(self.dir.clone(), self.writer_heap_bytes, self.read_only)
+        TantivyEngine::open(self.dir.clone(), self.writer_cfg, self.read_only)
             .map(Arc::new)
             .map_err(Error::from_reason)
     }
@@ -245,16 +255,45 @@ pub fn open_index(
     dir: String,
     options: Option<TantivyOpenOptions>,
 ) -> AsyncTask<OpenIndexTask> {
-    let writer_heap_bytes = options
-        .as_ref()
-        .and_then(|o| o.writer_heap_bytes)
-        .map(|v| v as usize);
+    let writer_cfg = WriterConfig {
+        heap_bytes: options
+            .as_ref()
+            .and_then(|o| o.writer_heap_bytes)
+            .and_then(to_positive_usize),
+        writer_threads: options
+            .as_ref()
+            .and_then(|o| o.writer_threads)
+            .filter(|&v| v > 0)
+            .map(|v| v as usize),
+        merge_threads: options
+            .as_ref()
+            .and_then(|o| o.merge_threads)
+            .filter(|&v| v > 0)
+            .map(|v| v as usize),
+    };
     let read_only = options.as_ref().and_then(|o| o.read_only).unwrap_or(false);
     AsyncTask::new(OpenIndexTask {
         dir: PathBuf::from(dir),
-        writer_heap_bytes,
+        writer_cfg,
         read_only,
     })
+}
+
+pub struct AcquireWriterTask {
+    engine: Arc<TantivyEngine>,
+}
+
+impl Task for AcquireWriterTask {
+    type Output = bool;
+    type JsValue = bool;
+
+    fn compute(&mut self) -> Result<bool> {
+        self.engine.acquire_writer().map_err(Error::from_reason)
+    }
+
+    fn resolve(&mut self, _env: Env, output: bool) -> Result<bool> {
+        Ok(output)
+    }
 }
 
 pub struct UpsertBatchTask {
@@ -438,6 +477,13 @@ pub struct TantivyIndexHandle {
 
 #[napi]
 impl TantivyIndexHandle {
+    #[napi]
+    pub fn acquire_writer(&self) -> AsyncTask<AcquireWriterTask> {
+        AsyncTask::new(AcquireWriterTask {
+            engine: Arc::clone(&self.engine),
+        })
+    }
+
     #[napi]
     pub fn upsert_batch(&self, docs: Vec<TantivyDocInput>) -> AsyncTask<UpsertBatchTask> {
         AsyncTask::new(UpsertBatchTask {

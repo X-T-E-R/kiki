@@ -1,57 +1,30 @@
 use std::collections::HashSet;
-use tantivy::tokenizer::{Token, TokenStream, Tokenizer};
+use std::hash::Hasher;
+
+use fnv::FnvHasher;
+use tantivy::tokenizer::{NgramTokenizer, Token, TokenStream, Tokenizer, MAX_TOKEN_LEN};
+use unicode_normalization::char::canonical_combining_class;
 use unicode_normalization::UnicodeNormalization;
 
 pub const KIKI_TERMS_TOKENIZER: &str = "kiki_terms";
+pub const KIKI_NORM_TOKENIZER: &str = "kiki_norm";
 pub const KIKI_SUB_TOKENIZER: &str = "kiki_sub";
 const MAX_TERM_CHARS: usize = 0xffff;
-const SAFE_TANTIVY_TOKEN_BYTES: usize = 60_000;
-
-fn fnv1a_64(bytes: &[u8], basis: u64, prime: u64) -> u64 {
-    let mut hash = basis;
-    for &b in bytes {
-        hash ^= b as u64;
-        hash = hash.wrapping_mul(prime);
-    }
-    hash
-}
-
-fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
-    if max_bytes >= s.len() {
-        return s.len();
-    }
-    let mut idx = max_bytes;
-    while idx > 0 && !s.is_char_boundary(idx) {
-        idx -= 1;
-    }
-    idx
-}
-
-fn ceil_char_boundary(s: &str, min_bytes: usize) -> usize {
-    if min_bytes == 0 {
-        return 0;
-    }
-    let mut idx = min_bytes.min(s.len());
-    while idx < s.len() && !s.is_char_boundary(idx) {
-        idx += 1;
-    }
-    idx
-}
 
 pub fn encode_token_for_tantivy(word: String) -> String {
-    if word.len() <= SAFE_TANTIVY_TOKEN_BYTES {
+    if word.len() <= MAX_TOKEN_LEN {
         return word;
     }
     let bytes = word.as_bytes();
-    let h1 = fnv1a_64(bytes, 0xcbf29ce484222325, 0x00000100000001b3);
-    let h2 = fnv1a_64(bytes, 0x84222325cbf29ce4, 0x9e3779b185ebca87);
-    let head_end = floor_char_boundary(&word, 32);
-    let tail_start = ceil_char_boundary(&word, word.len().saturating_sub(32));
+    let mut hasher = FnvHasher::default();
+    hasher.write(bytes);
+    let digest = hasher.finish();
+    let head_end = word.floor_char_boundary(32);
+    let tail_start = word.ceil_char_boundary(word.len().saturating_sub(32));
     format!(
-        "\x01h:{}:{:016x}:{:016x}:{}:{}",
+        "\x01h:{}:{:016x}:{}:{}",
         bytes.len(),
-        h1,
-        h2,
+        digest,
         &word[..head_end],
         &word[tail_start..]
     )
@@ -66,8 +39,19 @@ pub fn is_cjk_char(ch: char) -> bool {
 }
 
 #[inline]
+pub fn is_norm_cjk_char(ch: char) -> bool {
+    let cp = ch as u32;
+    (0x3400..=0x9FFF).contains(&cp) || (0x3040..=0x30FF).contains(&cp)
+}
+
+#[inline]
 pub fn is_ascii_word_char(ch: char) -> bool {
     ch.is_ascii_lowercase() || ch.is_ascii_digit()
+}
+
+#[inline]
+pub fn is_ascii_ident_char(ch: char) -> bool {
+    ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_'
 }
 
 pub fn normalize_literal(text: &str) -> String {
@@ -76,6 +60,39 @@ pub fn normalize_literal(text: &str) -> String {
     } else {
         text.nfkc().collect::<String>().to_lowercase()
     }
+}
+
+pub fn original_utf16_anchor(text: &str, norm_byte_start: usize) -> u32 {
+    if text.is_ascii() {
+        return norm_byte_start.min(text.len()) as u32;
+    }
+    let mut norm_bytes = 0usize;
+    let mut orig_utf16 = 0usize;
+    let mut chars = text.char_indices().peekable();
+
+    while let Some((cluster_start, first_ch)) = chars.next() {
+        let mut cluster_end = cluster_start + first_ch.len_utf8();
+        let mut cluster_utf16 = first_ch.len_utf16();
+
+        while let Some(&(next_idx, next_ch)) = chars.peek() {
+            if canonical_combining_class(next_ch) == 0 {
+                break;
+            }
+            chars.next();
+            cluster_end = next_idx + next_ch.len_utf8();
+            cluster_utf16 += next_ch.len_utf16();
+        }
+
+        let cluster = &text[cluster_start..cluster_end];
+        let next_norm_bytes = norm_bytes + normalize_literal(cluster).len();
+        if norm_bytes <= norm_byte_start && norm_byte_start < next_norm_bytes {
+            return orig_utf16 as u32;
+        }
+        norm_bytes = next_norm_bytes;
+        orig_utf16 += cluster_utf16;
+    }
+
+    orig_utf16 as u32
 }
 
 fn push_cjk_index_tokens(run: &[(usize, usize, char)], tokens: &mut Vec<Token>) {
@@ -178,6 +195,54 @@ pub fn tokenize_terms_for_index(text: &str) -> Vec<Token> {
     tokens
 }
 
+pub fn tokenize_norm_for_index(text: &str) -> Vec<Token> {
+    let norm = normalize_literal(text);
+    let mut tokens: Vec<Token> = Vec::new();
+    let mut iter = norm.char_indices().peekable();
+
+    while let Some(&(start, ch)) = iter.peek() {
+        if is_ascii_ident_char(ch) {
+            let mut end = start;
+            let mut word = String::new();
+            let mut len = 0usize;
+            while let Some(&(idx, c)) = iter.peek() {
+                if !is_ascii_ident_char(c) {
+                    break;
+                }
+                iter.next();
+                end = idx + c.len_utf8();
+                if len < MAX_TERM_CHARS {
+                    word.push(c);
+                }
+                len += 1;
+            }
+            if len > 0 && len <= MAX_TERM_CHARS {
+                tokens.push(Token {
+                    offset_from: start,
+                    offset_to: end,
+                    position: tokens.len(),
+                    text: encode_token_for_tantivy(word),
+                    position_length: 1,
+                });
+            }
+        } else if is_norm_cjk_char(ch) {
+            let mut run: Vec<(usize, usize, char)> = Vec::new();
+            while let Some(&(idx, c)) = iter.peek() {
+                if !is_norm_cjk_char(c) {
+                    break;
+                }
+                iter.next();
+                run.push((idx, idx + c.len_utf8(), c));
+            }
+            push_cjk_index_tokens(&run, &mut tokens);
+        } else {
+            iter.next();
+        }
+    }
+
+    tokens
+}
+
 pub fn query_terms_for_text(text: &str) -> Vec<String> {
     let lower = text.to_lowercase();
     let mut terms: Vec<String> = Vec::new();
@@ -250,88 +315,60 @@ pub fn query_terms_for_text(text: &str) -> Vec<String> {
     terms
 }
 
-pub fn tokenize_sub_for_index(text: &str) -> Vec<Token> {
-    let norm = normalize_literal(text);
-    let chars: Vec<(usize, char)> = norm.char_indices().collect();
-    let n = chars.len();
-    if n < 2 {
+pub fn norm_cjk_query_terms(norm: &str) -> Vec<String> {
+    let chars: Vec<char> = norm.chars().collect();
+    if chars.is_empty() {
         return Vec::new();
     }
-    if n == 2 {
-        return vec![Token {
-            offset_from: 0,
-            offset_to: norm.len(),
-            position: 0,
-            text: norm,
-            position_length: 1,
-        }];
+    if chars.len() == 1 {
+        return vec![chars[0].to_string()];
     }
-    let mut tokens = Vec::with_capacity(n - 1);
-    for i in 0..=(n - 3) {
-        let start = chars[i].0;
-        let end = if i + 3 < n { chars[i + 3].0 } else { norm.len() };
-        tokens.push(Token {
-            offset_from: start,
-            offset_to: end,
-            position: tokens.len(),
-            text: norm[start..end].to_owned(),
-            position_length: 1,
-        });
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for pair in chars.windows(2) {
+        let mut bi = String::with_capacity(8);
+        bi.push(pair[0]);
+        bi.push(pair[1]);
+        if seen.insert(bi.clone()) {
+            out.push(bi);
+        }
     }
-    let tail_start = chars[n - 2].0;
-    tokens.push(Token {
-        offset_from: tail_start,
-        offset_to: norm.len(),
-        position: tokens.len(),
-        text: norm[tail_start..].to_owned(),
-        position_length: 1,
-    });
-    tokens
+    out
 }
 
 pub fn sample_trigrams(normalized: &str, max_count: usize) -> Vec<String> {
-    let chars: Vec<(usize, char)> = normalized.char_indices().collect();
-    let n = chars.len();
-    if n < 3 {
+    let mut tokenizer = NgramTokenizer::new(3, 3, false).expect("valid 3-gram bounds");
+    let mut stream = tokenizer.token_stream(normalized);
+    let mut all: Vec<String> = Vec::new();
+    while stream.advance() {
+        all.push(stream.token().text.clone());
+    }
+    let total = all.len();
+    if total == 0 {
         return Vec::new();
     }
-    let total = n - 2;
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     if total <= max_count {
-        for i in 0..total {
-            let start = chars[i].0;
-            let end = if i + 3 < n {
-                chars[i + 3].0
-            } else {
-                normalized.len()
-            };
-            let slice = &normalized[start..end];
-            if seen.insert(slice.to_owned()) {
-                out.push(slice.to_owned());
+        for tri in all {
+            if seen.insert(tri.clone()) {
+                out.push(tri);
             }
         }
         return out;
     }
     let step = (total as f64) / (max_count as f64);
     for k in 0..max_count {
-        let i = ((k as f64) * step).floor() as usize;
-        let i = i.min(total - 1);
-        let start = chars[i].0;
-        let end = if i + 3 < n {
-            chars[i + 3].0
-        } else {
-            normalized.len()
-        };
-        let slice = &normalized[start..end];
-        if seen.insert(slice.to_owned()) {
-            out.push(slice.to_owned());
+        let i = (((k as f64) * step).floor() as usize).min(total - 1);
+        let tri = &all[i];
+        if seen.insert(tri.clone()) {
+            out.push(tri.clone());
         }
     }
-    let last_start = chars[total - 1].0;
-    let last_slice = &normalized[last_start..];
-    if seen.insert(last_slice.to_owned()) {
-        out.push(last_slice.to_owned());
+    if let Some(last) = all.last() {
+        if seen.insert(last.clone()) {
+            out.push(last.clone());
+        }
     }
     out
 }
@@ -375,15 +412,103 @@ impl Tokenizer for KikiTermsTokenizer {
 }
 
 #[derive(Clone)]
-pub struct KikiSubTokenizer;
+pub struct KikiNormTokenizer;
 
-impl Tokenizer for KikiSubTokenizer {
+impl Tokenizer for KikiNormTokenizer {
     type TokenStream<'a> = VecTokenStream;
 
     fn token_stream<'a>(&'a mut self, text: &'a str) -> Self::TokenStream<'a> {
         VecTokenStream {
-            tokens: tokenize_sub_for_index(text),
+            tokens: tokenize_norm_for_index(text),
             index: 0,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct KikiSubTokenizer {
+    ngram: NgramTokenizer,
+    buf: String,
+    tail: Token,
+}
+
+impl KikiSubTokenizer {
+    pub fn new() -> Self {
+        Self {
+            ngram: NgramTokenizer::new(3, 3, false).expect("valid 3-gram bounds"),
+            buf: String::new(),
+            tail: Token::default(),
+        }
+    }
+}
+
+pub struct KikiSubTokenStream<'a> {
+    inner: <NgramTokenizer as Tokenizer>::TokenStream<'a>,
+    tail: &'a mut Token,
+    has_tail: bool,
+    emitted_tail: bool,
+    in_tail: bool,
+}
+
+impl TokenStream for KikiSubTokenStream<'_> {
+    fn advance(&mut self) -> bool {
+        if !self.in_tail && self.inner.advance() {
+            return true;
+        }
+        if self.has_tail && !self.emitted_tail {
+            self.in_tail = true;
+            self.emitted_tail = true;
+            return true;
+        }
+        false
+    }
+
+    fn token(&self) -> &Token {
+        if self.in_tail {
+            self.tail
+        } else {
+            self.inner.token()
+        }
+    }
+
+    fn token_mut(&mut self) -> &mut Token {
+        if self.in_tail {
+            self.tail
+        } else {
+            self.inner.token_mut()
+        }
+    }
+}
+
+impl Tokenizer for KikiSubTokenizer {
+    type TokenStream<'a> = KikiSubTokenStream<'a>;
+
+    fn token_stream<'a>(&'a mut self, text: &'a str) -> Self::TokenStream<'a> {
+        self.buf = normalize_literal(text);
+        self.tail.reset();
+
+        let mut rev = self.buf.char_indices().rev();
+        let last = rev.next();
+        let second_last = rev.next();
+        let has_tail = if let (Some(_), Some((tail_start, _))) = (last, second_last) {
+            self.tail.position = 0;
+            self.tail.offset_from = tail_start;
+            self.tail.offset_to = self.buf.len();
+            self.tail.position_length = 1;
+            self.tail.text.clear();
+            self.tail.text.push_str(&self.buf[tail_start..]);
+            true
+        } else {
+            false
+        };
+
+        let inner = self.ngram.token_stream(self.buf.as_str());
+        KikiSubTokenStream {
+            inner,
+            tail: &mut self.tail,
+            has_tail,
+            emitted_tail: false,
+            in_tail: false,
         }
     }
 }
@@ -396,8 +521,7 @@ pub fn clause_position(normalized_text: &str, clause: &str, literal: bool) -> Op
     if clause.is_empty() {
         return None;
     }
-    let needs_word_boundary =
-        !literal && clause.bytes().all(is_ascii_ident_byte);
+    let needs_word_boundary = !literal && clause.bytes().all(is_ascii_ident_byte);
     let bytes = normalized_text.as_bytes();
     let mut offset = 0usize;
     while offset <= normalized_text.len() {
@@ -493,13 +617,40 @@ mod tests {
     }
 
     #[test]
-    fn literal_nfkc_and_sub_tokens() {
+    fn literal_nfkc_sub_tokens_and_original_anchor() {
         assert_eq!(normalize_literal("ＡＢ C++"), "ab c++");
-        let sub: Vec<String> = tokenize_sub_for_index("苹果 ＡＢ")
+        let mut sub_tok = KikiSubTokenizer::new();
+        let mut stream = sub_tok.token_stream("苹果 ＡＢ");
+        let mut sub = Vec::new();
+        while stream.advance() {
+            sub.push(stream.token().text.clone());
+        }
+        assert!(sub.iter().any(|t| t.starts_with("ab")));
+
+        let combining = format!("{}needle", "e\u{0301}".repeat(110));
+        let norm = normalize_literal(&combining);
+        let pos = norm.find("needle").unwrap();
+        assert_eq!(original_utf16_anchor(&combining, pos), 220);
+
+        let ligatures = "ﬃ".repeat(100);
+        let lig_norm = normalize_literal(&ligatures);
+        let last_ffi = lig_norm.len() - 3;
+        assert_eq!(original_utf16_anchor(&ligatures, last_ffi), 99);
+    }
+
+    #[test]
+    fn norm_tokenizer_handles_fullwidth_and_halfwidth_katakana() {
+        let ab: Vec<String> = tokenize_norm_for_index("ＡＢ")
             .into_iter()
             .map(|t| t.text)
             .collect();
-        assert!(sub.iter().any(|t| t.starts_with("ab")));
+        assert_eq!(ab, vec!["ab"]);
+
+        let kata: Vec<String> = tokenize_norm_for_index("ｶﾀｶﾅ")
+            .into_iter()
+            .map(|t| t.text)
+            .collect();
+        assert!(kata.contains(&"カタ".to_owned()));
     }
 
     #[test]

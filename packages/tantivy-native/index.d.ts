@@ -2,6 +2,8 @@
 
 export interface TantivyOpenOptions {
   readonly writerHeapBytes?: number;
+  readonly writerThreads?: number;
+  readonly mergeThreads?: number;
   readonly readOnly?: boolean;
 }
 
@@ -83,6 +85,7 @@ export interface TantivyCommitStats extends TantivyStats {
 }
 
 export interface TantivyIndexHandle {
+  acquireWriter(): Promise<boolean>;
   upsertBatch(docs: readonly TantivyDocInput[]): Promise<number>;
   deleteBySession(sessionId: string): Promise<void>;
   deleteByFileKey(fileKey: string): Promise<void>;

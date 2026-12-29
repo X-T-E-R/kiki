@@ -36,7 +36,7 @@ import {
 import { decodePageToken, type MatchedRow, type NormalizedQuery, type SearchBudgets } from './match';
 import { makeSnippet } from './snippet';
 import { SearchIndexStateChanged } from './events';
-import { planHistoryQuery } from '../services/history/historyQuery';
+import { originalRange, planHistoryQuery } from '../services/history/historyQuery';
 import { SEARCH_BACKEND_SECTION, type SearchConfig } from './searchConfig';
 import type { SearchHost, SearchHostSnapshot, SearchSessionInput } from './searchHost';
 import { SqliteSearchHost } from './sqlite/host';
@@ -73,7 +73,7 @@ function errorMessage(error: unknown): string {
 registerFlagDefinition({
   id: 'desktop_search',
   title: 'desktop content search',
-  description: 'Enable the SQLite content search index in the desktop runtime after its selfcheck.',
+  description: 'Enable the content search index in the desktop runtime.',
   env: 'KIKI_EXPERIMENTAL_DESKTOP_SEARCH',
   default: true,
   surface: 'core',
@@ -271,6 +271,11 @@ export class GlobalSearchService implements IGlobalSearchService {
   ) {
     const search = this.config?.get<SearchConfig>('search');
     this.indexSubagents = search?.index_subagents === true;
+    if (search?.query_deadline_ms !== undefined) this.queryDeadlineMs = search.query_deadline_ms;
+    if (search?.max_candidates !== undefined) {
+      this.literalCandidateCap = search.max_candidates;
+      this.maxTextHits = search.max_candidates;
+    }
     const configuredBackend = process.env['KIKI_SEARCH_BACKEND'] ?? this.config?.get<string>(SEARCH_BACKEND_SECTION);
     this.sqliteDisabled = search?.enabled === false || process.env['KIKI_SEARCH_DISABLED'] === '1' ||
       (process.env['KIKI_DESKTOP_BUNDLED'] === '1' && !this.flags.enabled('desktop_search'));
@@ -301,6 +306,11 @@ export class GlobalSearchService implements IGlobalSearchService {
       ? new TantivySearchHost({
           directory: join(this.bootstrap.homeDir, 'search-index-tantivy-v1'),
           indexSubagents: this.indexSubagents,
+          writerHeapBytes: search?.writer_heap_mb !== undefined && search.writer_heap_mb > 0
+            ? Math.trunc(search.writer_heap_mb * 1024 * 1024)
+            : undefined,
+          writerThreads: search?.writer_threads,
+          mergeThreads: search?.merge_threads,
           onStateChange,
         })
       : new SqliteSearchHost({
@@ -913,7 +923,8 @@ export class GlobalSearchService implements IGlobalSearchService {
         indexState: { state: snapshot.state, reason: snapshot.reason,
           indexedSessions: snapshot.indexedSessions, totalSessions: snapshot.totalSessions,
           documents: snapshot.documents, stale: result.stale || undefined,
-          hasQuarantinedFiles: snapshot.indexerStatus?.hasQuarantinedFiles },
+          hasQuarantinedFiles: snapshot.indexerStatus?.hasQuarantinedFiles,
+          degraded: snapshot.degraded ?? this.lastRefreshError?.message },
         unavailable: snapshot.state === 'unavailable' || undefined,
         source: 'index',
       };
@@ -935,18 +946,30 @@ export class GlobalSearchService implements IGlobalSearchService {
 
   private projectHit(q: NormalizedQuery, row: MatchedRow): GlobalSearchHit {
     const doc = row.value;
+    let snippet: string;
+    if (doc.kind === 'title') {
+      snippet = doc.text;
+    } else if (q.literalQuery !== undefined) {
+      const normalized = normalizeLiteral(doc.text);
+      const normAt = normalized.indexOf(q.literalQuery);
+      if (normAt >= 0) {
+        const [origStart, origEnd] = originalRange(doc.text, normAt, normAt + q.literalQuery.length);
+        snippet = makeSnippet(doc.text, q.query, 80, { at: origStart, len: Math.max(1, origEnd - origStart) });
+      } else if (row.anchor !== undefined) {
+        snippet = makeSnippet(doc.text, q.query, 80, { at: row.anchor, len: q.literalQuery.length });
+      } else {
+        snippet = makeSnippet(doc.text, q.query);
+      }
+    } else {
+      snippet = makeSnippet(doc.text, q.query);
+    }
     return {
       sessionId: doc.sessionId,
       workspaceId: doc.workspaceId,
       sessionTitle: doc.sessionTitle,
       agentId: doc.agentId,
       role: doc.role,
-      snippet:
-        doc.kind === 'title'
-          ? doc.text
-          : row.anchor !== undefined && q.literalQuery !== undefined
-            ? makeSnippet(doc.text, q.query, 80, { at: row.anchor, len: q.literalQuery.length })
-            : makeSnippet(doc.text, q.query),
+      snippet,
       time: doc.time,
       turn: doc.kind === 'message' ? doc.turn : undefined,
       stepId: doc.kind === 'message' ? doc.stepId : undefined,
@@ -1026,7 +1049,7 @@ export class GlobalSearchService implements IGlobalSearchService {
     this.requestSync();
     const indexer = this.searchHost.snapshot();
     return { sessions: indexer.indexedSessions, documents: indexer.documents,
-      lastIndexedAt: null, generation: 0, indexer, degraded: this.lastRefreshError?.message,
+      lastIndexedAt: null, generation: 0, indexer, degraded: indexer.degraded ?? this.lastRefreshError?.message,
       lifecycle: this.lifecycleReport() };
   }
 

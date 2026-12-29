@@ -267,7 +267,7 @@ export function stageNativeCandidate({
     copyDescribedFile(packagedBinary, outputDir, `native/${binaryName}`, 'native-executable'),
     copyDescribedFile(`${packagedBinary}.sha256`, outputDir, `native/${binaryName}.sha256`, 'native-checksum'),
   ];
-  for (const directory of [`auth-native/${target}`, `windows-process-helper/${target}`]) {
+  for (const directory of [`auth-native/${target}`, `tantivy-native/${target}`, `windows-process-helper/${target}`]) {
     const sourceRoot = join(artifactsRoot, directory);
     for (const name of walkFiles(sourceRoot)) {
       files.push(copyDescribedFile(join(sourceRoot, name), outputDir, `native/${directory}/${name}`, 'native-support'));

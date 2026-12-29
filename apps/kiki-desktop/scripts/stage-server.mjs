@@ -236,6 +236,15 @@ export async function stageDesktopServer({ skipGuiBuild = false, env = process.e
     });
   }
 
+  const tantivyPrebuild = resolve(repoRoot, 'packages/tantivy-native/prebuilds', target, 'tantivy-native.node');
+  if (!existsSync(tantivyPrebuild) && target === `${process.platform}-${process.arch}`) {
+    console.log(`[stage-server] Building @kiki/tantivy-native for ${target}...`);
+    runChecked(pnpm.command, [...pnpm.args, '--filter', '@kiki/tantivy-native', 'build'], {
+      cwd: repoRoot,
+      env,
+    });
+  }
+
   const guiDistIndex = resolve(guiRoot, 'dist/index.html');
   if (!skipGuiBuild || !existsSync(guiDistIndex)) {
     console.log(

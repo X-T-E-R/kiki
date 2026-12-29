@@ -166,6 +166,7 @@ export async function runSqliteIndexerCommand(path: string): Promise<void> {
             if (/SQLITE_CORRUPT|SQLITE_NOTADB|database disk image is malformed|file is not a database/i.test(String(error))) throw error;
             lastDrainError = error instanceof Error ? error.message : String(error);
             report({ type: 'error', message: lastDrainError });
+            break;
           }
           if (targeted.get(id) === work) targeted.delete(id);
           const missing = !index.db.prepare('SELECT 1 FROM sessions WHERE id=?').get(id);
@@ -199,6 +200,7 @@ export async function runSqliteIndexerCommand(path: string): Promise<void> {
           if (/SQLITE_CORRUPT|SQLITE_NOTADB|database disk image is malformed|file is not a database/i.test(String(error))) throw error;
           lastDrainError = error instanceof Error ? error.message : String(error);
           report({ type: 'error', message: lastDrainError });
+          break;
         }
         if (pending.get(id) === work) pending.delete(id);
         lastBatchMs = Date.now() - started;
@@ -207,7 +209,7 @@ export async function runSqliteIndexerCommand(path: string): Promise<void> {
         maybeStatus(500);
         if (pending.size > 0 || targeted.size > 0) await new Promise<void>((resolve) => setImmediate(resolve));
       }
-      if (targeted.size === 0 && pending.size === 0 && !inventory && activeRevision > completedRevision) {
+      if (lastDrainError === undefined && targeted.size === 0 && pending.size === 0 && !inventory && activeRevision > completedRevision) {
         completedRevision = activeRevision;
         status();
         report({ type: 'inventory_synced', revision: completedRevision });

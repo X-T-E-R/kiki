@@ -11,6 +11,8 @@ import { reportUnexpectedWorkerFailure, workerErrorFields } from '@kiki/agent-co
 
 import { GlobalSearchError, type GlobalSearchUnavailableReason } from '../contract';
 import type { NormalizedQuery, SearchBudgets } from '../match';
+import type { SearchHostSnapshot } from '../searchHost';
+import { uniquePendingCount } from '../sourceScan';
 import type { SqliteSearchResult, SqliteSessionInput, SqliteSyncStatus } from './index';
 import { INDEXER_COMMAND, MEMORY_BUDGET_EXIT, type IndexerEvent, type IndexerRequest, type QueryEvent, type QueryRequest } from './processProtocol';
 
@@ -31,27 +33,12 @@ export interface SqliteHostOptions {
   readonly scheduleRestart?: (callback: () => void, delay: number) => NodeJS.Timeout;
 }
 
-export interface SqliteHostSnapshot {
-  readonly state: 'building' | 'ready' | 'readonly' | 'unavailable';
-  readonly reason?: GlobalSearchUnavailableReason;
-  readonly stale: boolean;
-  readonly indexedSessions: number;
-  readonly totalSessions: number;
-  readonly documents: number;
-  readonly retryAfterMs?: number;
+export type SqliteHostSnapshot = SearchHostSnapshot & {
   readonly indexerTerminal: boolean;
-  readonly indexerPid?: number;
-  readonly indexerRss?: number;
-  readonly indexerHeapLimit?: number;
-  readonly dbBytes?: number;
-  readonly filesPending?: number;
-  readonly lastBatchMs?: number;
   readonly indexerStatus?: SqliteSyncStatus;
-  readonly inflight?: string;
-  readonly pendingSessions: number;
   readonly queryWorkers: number;
   readonly watchdogTimeouts: number;
-}
+};
 
 const INDEXER_BACKOFF = [1000, 10_000, 60_000, 600_000];
 const MEMORY_BACKOFF = [1000, 10_000, 60_000];
@@ -120,14 +107,6 @@ export class SqliteSearchHost {
 
   constructor(private readonly options: SqliteHostOptions) {}
 
-  private uniquePendingCount(): number {
-    let count = this.pending.size;
-    for (const id of this.targeted.keys()) {
-      if (!this.pending.has(id)) count += 1;
-    }
-    return count;
-  }
-
   snapshot(): SqliteHostSnapshot {
     const indexedSessions = this.status?.indexedSessions ?? 0;
     const totalSessions = Math.max(indexedSessions, this.known.size);
@@ -138,7 +117,7 @@ export class SqliteSearchHost {
       retryAfterMs: this.retryAt > Date.now() ? this.retryAt - Date.now() : undefined,
       indexerTerminal: this.terminal, indexerPid: this.child?.pid, indexerRss: this.rss, indexerHeapLimit: this.heapLimit, indexerStatus: this.status,
       dbBytes: this.dbBytes, filesPending: this.filesPending, lastBatchMs: this.lastBatchMs,
-      inflight: this.inflight, pendingSessions: this.uniquePendingCount(),
+      inflight: this.inflight, pendingSessions: uniquePendingCount(this.pending, this.targeted),
       queryWorkers: this.readers.length, watchdogTimeouts: this.timeouts };
   }
 

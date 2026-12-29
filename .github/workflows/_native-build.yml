@@ -474,5 +474,6 @@ jobs:
             apps/kimi-code/dist-native/artifacts/kiki-${{ matrix.target }}${{ matrix.extension }}
             apps/kimi-code/dist-native/artifacts/kiki-${{ matrix.target }}${{ matrix.extension }}.sha256
             apps/kimi-code/dist-native/artifacts/auth-native/${{ matrix.target }}/
+            apps/kimi-code/dist-native/artifacts/tantivy-native/${{ matrix.target }}/
             apps/kimi-code/dist-native/artifacts/windows-process-helper/${{ matrix.target }}/
           if-no-files-found: error

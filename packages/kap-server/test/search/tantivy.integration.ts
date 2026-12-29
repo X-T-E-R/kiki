@@ -1,4 +1,5 @@
-import { appendFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { appendFile, cp, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -10,11 +11,13 @@ import type {
   ISessionIndex,
   SessionSummary,
 } from '@kiki/agent-core-v2';
-import { normalizeLiteral, tokenize } from '@kiki/lexical';
 import { Event } from '@kiki/agent-core-v2/_base/event';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { normalizeLiteral, tokenize } from '@kiki/lexical';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { GlobalSearchError } from '../../src/search/contract';
 import type { NormalizedQuery } from '../../src/search/match';
+import { DEFAULT_SEARCH_BUDGETS } from '../../src/search/sqlite/queryBudget';
 import { drainGlobalSearchDisposals, GlobalSearchService } from '../../src/search/searchService';
 import { TantivySearchHost } from '../../src/search/tantivy/host';
 import { TantivySearchIndex } from '../../src/search/tantivy/index';
@@ -144,6 +147,7 @@ describe('Tantivy primary search backend', () => {
   });
 
   afterEach(async () => {
+    vi.restoreAllMocks();
     for (const service of openServices.splice(0)) service.dispose();
     await drainGlobalSearchDisposals();
     for (const host of openHosts.splice(0)) await host.close();
@@ -151,7 +155,9 @@ describe('Tantivy primary search backend', () => {
     await rm(home, { recursive: true, force: true, maxRetries: 6, retryDelay: 50 });
   });
 
-  it('handles mixed 6-word query with filtered Block-Max WAND, CJK/literal/fullwidth/65535-char parity, and clean deletion', async () => {
+  it('handles mixed 6-word query with filtered Block-Max WAND, F5 Unicode/snippet parity, 65535-char boundary, and clean deletion', async () => {
+    const accentedPrefix = 'e\u0301'.repeat(110);
+    const ligatureRun = '\uFB03'.repeat(100);
     await writeWire(home, WS_A, 's-target', [
       userLine('我们正在做 Bun Deno Node 替换 调查 调研 方案对比', T1),
       assistantLine('并发锁与限流报错分析，排查内存泄漏根因', T2),
@@ -159,6 +165,9 @@ describe('Tantivy primary search backend', () => {
       userLine('CommandCodeSessionId 与 xrequestIdentity/requestY 路由测试', T2 + 2),
       userLine('你好，世界', T2 + 3),
       userLine('你好世界', T2 + 4),
+      userLine('ｶﾀｶﾅ 与 ＡＢ 兼容性校验', T2 + 5),
+      userLine(`${accentedPrefix}needle-anchor-check`, T2 + 6),
+      userLine(`${ligatureRun}ligature-tail`, T2 + 7),
     ]);
     await writeWire(home, WS_A, 's-weak', [
       userLine('只提到了一次 Node 替换', T1 + 5),
@@ -175,6 +184,9 @@ describe('Tantivy primary search backend', () => {
     const service = new GlobalSearchService(makeSessionIndex(items), makeBootstrap(home), noopLog, makeFlags());
     openServices.push(service);
     await service.reindex();
+
+    expect(existsSync(join(home, 'search-index-tantivy-v1', 'manifest.sqlite'))).toBe(true);
+    expect(existsSync(join(home, 'search-index-v2'))).toBe(false);
 
     const started = performance.now();
     const page1 = await service.search({
@@ -210,6 +222,20 @@ describe('Tantivy primary search backend', () => {
     expect((await service.search({ query: '内存泄漏', workspaceId: WS_A, indexOnly: true })).items).toHaveLength(1);
     expect((await service.search({ query: 'SessionId', mode: 'literal', workspaceId: WS_A, indexOnly: true })).items).toHaveLength(1);
     expect((await service.search({ query: 'requestIdentity/request', mode: 'literal', workspaceId: WS_A, indexOnly: true })).items).toHaveLength(1);
+    expect((await service.search({ query: 'requestIdentity/request', historyMode: 'auto', workspaceId: WS_A, indexOnly: true })).items).toHaveLength(1);
+
+    const katakana = await service.search({ query: 'カタ', mode: 'literal', workspaceId: WS_A, indexOnly: true });
+    expect(katakana.items).toHaveLength(1);
+    const fullwidthAuto = await service.search({ query: 'ab', historyMode: 'auto', workspaceId: WS_A, indexOnly: true });
+    expect(fullwidthAuto.items).toHaveLength(1);
+
+    const accentHit = await service.search({ query: 'needle-anchor-check', mode: 'literal', workspaceId: WS_A, indexOnly: true });
+    expect(accentHit.items).toHaveLength(1);
+    expect(accentHit.items[0]?.snippet).toContain('needle-anchor-check');
+
+    const ligatureHit = await service.search({ query: 'ligature-tail', mode: 'literal', workspaceId: WS_A, indexOnly: true });
+    expect(ligatureHit.items).toHaveLength(1);
+    expect(ligatureHit.items[0]?.snippet).toContain('ligature-tail');
 
     const punct = await service.search({ query: '你好，世界', workspaceId: WS_A, indexOnly: true });
     expect(punct.items.map((h) => h.time)).toEqual([T2 + 3]);
@@ -275,7 +301,7 @@ describe('Tantivy primary search backend', () => {
     expect(afterDelete.items).toEqual([]);
   });
 
-  it('reconciles two-phase SQLite manifest with Tantivy commit payload after interrupted commit', async () => {
+  it('reconciles two-phase per-session SQLite manifest with Tantivy commit payload after interrupted commit', async () => {
     const dir = join(home, 'tantivy-crash-test');
     await writeWire(home, WS_A, 's1', [userLine('atomic recovery alpha', T1)]);
     const s1 = {
@@ -296,14 +322,22 @@ describe('Tantivy primary search backend', () => {
 
     const db = new DatabaseSync(join(dir, 'manifest.sqlite'));
     try {
-      const row = db.prepare('SELECT published_generation, published_json FROM manifest_state WHERE id = 1').get() as {
+      const meta = db.prepare('SELECT published_generation, cursor_generation FROM manifest_meta WHERE id = 1').get() as {
         published_generation: number;
-        published_json: string;
+        cursor_generation: number;
       };
-      const fakePending = JSON.parse(row.published_json) as { generation: number };
-      fakePending.generation = row.published_generation + 99;
-      db.prepare('UPDATE manifest_state SET pending_generation = ?, pending_json = ? WHERE id = 1')
-        .run(fakePending.generation, JSON.stringify(fakePending));
+      const fakeGen = meta.published_generation + 99;
+      db.prepare('UPDATE manifest_meta SET pending_generation = ?, pending_cursor_generation = ? WHERE id = 1')
+        .run(fakeGen, meta.cursor_generation);
+      db.prepare('INSERT INTO manifest_pending_deltas(generation, kind, key, payload) VALUES(?, ?, ?, ?)')
+        .run(fakeGen, 'session_upsert', 'ghost-session', JSON.stringify({
+          workspaceId: WS_A,
+          title: 'ghost',
+          dir: join(home, 'sessions', WS_A, 'ghost-session'),
+          identity: 'ghost',
+          updatedAt: T2,
+          hasTitleDoc: false,
+        }));
     } finally {
       db.close();
     }
@@ -317,10 +351,12 @@ describe('Tantivy primary search backend', () => {
 
     const db2 = new DatabaseSync(join(dir, 'manifest.sqlite'), { readOnly: true });
     try {
-      const row = db2.prepare('SELECT pending_generation FROM manifest_state WHERE id = 1').get() as {
+      const meta = db2.prepare('SELECT pending_generation FROM manifest_meta WHERE id = 1').get() as {
         pending_generation: number | null;
       };
-      expect(row.pending_generation).toBeNull();
+      const pendingCount = (db2.prepare('SELECT count(*) AS n FROM manifest_pending_deltas').get() as { n: number }).n;
+      expect(meta.pending_generation).toBeNull();
+      expect(pendingCount).toBe(0);
     } finally {
       db2.close();
     }
@@ -358,11 +394,31 @@ describe('Tantivy primary search backend', () => {
     await rm(dir, { recursive: true, force: false });
   });
 
-  it('deduplicates pendingSessions, preserves counts on query error, and supports KIKI_SEARCH_BACKEND=sqlite fallback', async () => {
-    const dir = join(home, 'tantivy-status');
+  it('deduplicates pendingSessions, preserves real counts on injected query failure, and isolates KIKI_SEARCH_BACKEND=sqlite', async () => {
+    await writeWire(home, WS_A, 's1', [userLine('status preservation needle', T1)]);
+    const items = [makeSummary(WS_A, 's1', 's1', T1)];
+    const service = new GlobalSearchService(makeSessionIndex(items), makeBootstrap(home), noopLog, makeFlags());
+    openServices.push(service);
+    await service.reindex();
+
+    const searchSpy = vi.spyOn(TantivySearchHost.prototype, 'search').mockRejectedValueOnce(new Error('injected_search_boom'));
+    const failedPage = await service.search({ query: 'needle', indexOnly: true });
+    expect(searchSpy).toHaveBeenCalledOnce();
+    expect(failedPage.unavailable).toBe(true);
+    expect(failedPage.indexState.state).toBe('unavailable');
+    expect(failedPage.indexState.degraded).toContain('injected_search_boom');
+    expect(failedPage.items).toEqual([]);
+    expect(failedPage.indexState.indexedSessions).toBe(1);
+    expect(failedPage.indexState.totalSessions).toBe(1);
+    expect(failedPage.indexState.documents).toBeGreaterThanOrEqual(1);
+
+    const recoveredPage = await service.search({ query: 'needle', indexOnly: true });
+    expect(recoveredPage.incomplete).toBeUndefined();
+    expect(recoveredPage.items).toHaveLength(1);
+
+    const dir = join(home, 'tantivy-pending-dedupe');
     const host = new TantivySearchHost({ directory: dir });
     openHosts.push(host);
-    await writeWire(home, WS_A, 's1', [userLine('status preservation needle', T1)]);
     const input = {
       id: 's1',
       workspaceId: WS_A,
@@ -374,8 +430,6 @@ describe('Tantivy primary search backend', () => {
     host.syncSession(input);
     expect(host.snapshot().pendingSessions).toBeLessThanOrEqual(1);
     await expect.poll(() => host.snapshot().state, { timeout: 10_000 }).toBe('ready');
-    expect(host.snapshot().indexedSessions).toBe(1);
-    expect(host.snapshot().documents).toBeGreaterThanOrEqual(1);
     await host.close();
     openHosts.pop();
 
@@ -393,6 +447,8 @@ describe('Tantivy primary search backend', () => {
         );
         openServices.push(svc);
         await svc.reindex();
+        expect(existsSync(join(sqliteHome, 'search-index-v2', 'index.sqlite'))).toBe(true);
+        expect(existsSync(join(sqliteHome, 'search-index-tantivy-v1'))).toBe(false);
         const res = await svc.search({ query: 'fallback', indexOnly: true });
         expect(res.items).toHaveLength(1);
         expect(res.items[0]?.sessionId).toBe('s-fb');
@@ -406,5 +462,242 @@ describe('Tantivy primary search backend', () => {
       if (prev === undefined) delete process.env['KIKI_SEARCH_BACKEND'];
       else process.env['KIKI_SEARCH_BACKEND'] = prev;
     }
+  });
+
+  it('F2: leaves zero ghost documents when a multi-batch wire file stops mid-sync and is later replaced', async () => {
+    const dir = join(home, 'tantivy-f2');
+    const lines = Array.from({ length: 4000 }, (_, i) => userLine(`alpha ghostline ${i}`, T1 + i));
+    const filePath = await writeWire(home, WS_A, 's-f2', lines);
+    const session = {
+      id: 's-f2',
+      workspaceId: WS_A,
+      title: 'f2',
+      dir: join(home, 'sessions', WS_A, 's-f2'),
+      updatedAt: T2,
+    };
+
+    let batches = 0;
+    const idx1 = await TantivySearchIndex.open(dir, {
+      isStopped: () => batches >= 1,
+      afterBatch: async () => { batches += 1; },
+    });
+    openIndexes.push(idx1);
+    const finished = await idx1.syncSession(session);
+    expect(finished).toBe(false);
+    expect(batches).toBeGreaterThanOrEqual(1);
+    expect((await idx1.search(makeQuery('alpha'))).rows.length).toBeGreaterThan(0);
+    await idx1.close();
+    openIndexes.pop();
+
+    const snapshotDir = join(home, 'tantivy-f2-copy');
+    await cp(dir, snapshotDir, { recursive: true });
+    await writeFile(filePath, `${userLine('replacement cleanbody', T3)}\n`, 'utf8');
+
+    const idx2 = await TantivySearchIndex.open(snapshotDir);
+    openIndexes.push(idx2);
+    await idx2.syncSession({ ...session, updatedAt: T3 });
+    await idx2.flush();
+    expect((await idx2.search(makeQuery('alpha'))).rows).toEqual([]);
+    expect((await idx2.search(makeQuery('replacement'))).rows).toHaveLength(1);
+    await idx2.close();
+    openIndexes.pop();
+  });
+
+  it('F3a & F3b: paginates 330 equal-timestamp docs completely across all modes and guards score cursor against BM25 drift', async () => {
+    const lines = Array.from({ length: 330 }, (_, i) => userLine(`tie samebody item${i}`, T1));
+    const filePath = await writeWire(home, WS_A, 's-f3', lines);
+    const items = [makeSummary(WS_A, 's-f3', 'f3', T1)];
+    const service = new GlobalSearchService(makeSessionIndex(items), makeBootstrap(home), noopLog, makeFlags());
+    openServices.push(service);
+    await service.reindex();
+
+    for (const spec of [
+      { label: 'score', params: { query: 'tie', sort: 'score' as const } },
+      { label: 'time_asc', params: { query: 'tie', sort: 'time_asc' as const } },
+      { label: 'literal', params: { query: 'tie', mode: 'literal' as const, sort: 'time_desc' as const } },
+      { label: 'history_auto', params: { query: 'tie', historyMode: 'auto' as const, workspaceId: WS_A, sort: 'score' as const } },
+    ]) {
+      const seen = new Set<string>();
+      let token: string | undefined;
+      for (let guard = 0; guard < 50; guard += 1) {
+        const page = await service.search({ ...spec.params, pageSize: 10, pageToken: token, indexOnly: true });
+        for (const hit of page.items) {
+          seen.add(`${hit.sessionId}:${hit.turn}:${hit.snippet}`);
+        }
+        if (!page.hasMore) break;
+        token = page.pageToken;
+        expect(token).toBeDefined();
+      }
+      expect(seen.size, spec.label).toBe(330);
+    }
+
+    const scorePage1 = await service.search({ query: 'tie', sort: 'score', pageSize: 5, indexOnly: true });
+    expect(scorePage1.pageToken).toBeDefined();
+    const timePage1 = await service.search({ query: 'tie', sort: 'time_asc', pageSize: 5, indexOnly: true });
+    expect(timePage1.pageToken).toBeDefined();
+
+    service.syncDebounceMs = 0;
+    await appendFile(filePath, `${userLine('tie beta drift', T2)}\n`, 'utf8');
+    items[0] = makeSummary(WS_A, 's-f3', 'f3', T2);
+    await expect.poll(async () => (await service.search({ query: 'beta', indexOnly: true })).items.length, { timeout: 10_000 }).toBe(1);
+
+    await expect(
+      service.search({ query: 'tie', sort: 'score', pageSize: 5, pageToken: scorePage1.pageToken, indexOnly: true }),
+    ).rejects.toMatchObject({ reason: 'invalid_page_token' });
+
+    const timePage2 = await service.search({ query: 'tie', sort: 'time_asc', pageSize: 5, pageToken: timePage1.pageToken, indexOnly: true });
+    expect(timePage2.items).toHaveLength(5);
+  });
+
+  it('F4: keeps failed sessions pending with honest unavailable status and recovers on retryIndexer', async () => {
+    const dir = join(home, 'tantivy-f4');
+    const filePath = await writeWire(home, WS_A, 's-f4', [userLine('seed f4 initial', T1)]);
+    const input = {
+      id: 's-f4',
+      workspaceId: WS_A,
+      title: 'f4',
+      dir: join(home, 'sessions', WS_A, 's-f4'),
+      updatedAt: T1,
+    };
+    const host = new TantivySearchHost({ directory: dir });
+    openHosts.push(host);
+    host.sync([input]);
+    await expect.poll(() => host.snapshot().state, { timeout: 10_000 }).toBe('ready');
+
+    const db = new DatabaseSync(join(dir, 'manifest.sqlite'));
+    try {
+      db.exec(`CREATE TRIGGER fail_manifest_pending BEFORE INSERT ON manifest_pending_deltas BEGIN SELECT RAISE(ABORT, 'injected_manifest_fail'); END;`);
+    } finally {
+      db.close();
+    }
+
+    await appendFile(filePath, `${userLine('afterfail recoveredword', T2)}\n`, 'utf8');
+    host.syncSession({ ...input, updatedAt: T2 });
+    await expect.poll(() => host.snapshot().state, { timeout: 10_000 }).toBe('unavailable');
+    const broken = host.snapshot();
+    expect(broken.stale).toBe(true);
+    expect(broken.pendingSessions).toBeGreaterThan(0);
+    expect(broken.degraded).toContain('injected_manifest_fail');
+
+    const db2 = new DatabaseSync(join(dir, 'manifest.sqlite'));
+    try {
+      db2.exec('DROP TRIGGER fail_manifest_pending');
+    } finally {
+      db2.close();
+    }
+
+    host.retryIndexer();
+    await expect.poll(() => host.snapshot().state === 'ready' && host.snapshot().pendingSessions === 0, { timeout: 10_000 }).toBe(true);
+    expect(host.snapshot().degraded).toBeUndefined();
+    expect((await host.search(makeQuery('recoveredword'))).rows).toHaveLength(1);
+  });
+
+  it('F6: projects live session title on untouched body hits and refreshes title doc timestamp on updatedAt change', async () => {
+    const dir = join(home, 'tantivy-f6');
+    const sessionDir = join(home, 'sessions', WS_A, 's-f6');
+    await writeWire(home, WS_A, 's-f6', [userLine('unchanged body marker', T1)]);
+    await writeFile(join(sessionDir, 'state.json'), JSON.stringify({ title: 'OldTitleAlpha' }), 'utf8');
+    const idx = await TantivySearchIndex.open(dir);
+    openIndexes.push(idx);
+    const base = {
+      id: 's-f6',
+      workspaceId: WS_A,
+      dir: sessionDir,
+    };
+    await idx.syncSession({ ...base, title: 'OldTitleAlpha', updatedAt: T1 });
+    await idx.flush();
+
+    await writeFile(join(sessionDir, 'state.json'), JSON.stringify({ title: 'NewTitleBeta' }), 'utf8');
+    await idx.syncSession({ ...base, title: 'NewTitleBeta', updatedAt: T2 });
+    await idx.flush();
+
+    const bodyHit = await idx.search(makeQuery('unchanged'));
+    expect(bodyHit.rows).toHaveLength(1);
+    expect(bodyHit.rows[0]?.value.sessionTitle).toBe('NewTitleBeta');
+
+    const titleHit = await idx.search(makeQuery('NewTitleBeta'));
+    expect(titleHit.rows).toHaveLength(1);
+    expect(titleHit.rows[0]?.value.time).toBe(T2);
+    expect((await idx.search(makeQuery('OldTitleAlpha'))).rows).toEqual([]);
+
+    await idx.syncSession({ ...base, title: 'NewTitleBeta', updatedAt: T3 });
+    await idx.flush();
+    const refreshedTitle = await idx.search(makeQuery('NewTitleBeta'));
+    expect(refreshedTitle.rows).toHaveLength(1);
+    expect(refreshedTitle.rows[0]?.value.time).toBe(T3);
+  });
+
+  it('F7: promotes readonly host to writer via retryIndexer after primary closes and indexes queued updates', async () => {
+    const dir = join(home, 'tantivy-f7');
+    const filePath = await writeWire(home, WS_A, 's-f7', [userLine('lease primary seed', T1)]);
+    const input = {
+      id: 's-f7',
+      workspaceId: WS_A,
+      title: 'f7',
+      dir: join(home, 'sessions', WS_A, 's-f7'),
+      updatedAt: T1,
+    };
+
+    const host1 = new TantivySearchHost({ directory: dir });
+    openHosts.push(host1);
+    host1.sync([input]);
+    await expect.poll(() => host1.snapshot().state, { timeout: 10_000 }).toBe('ready');
+
+    const host2 = new TantivySearchHost({ directory: dir });
+    openHosts.push(host2);
+    await host2.open();
+    expect(host2.snapshot().state).toBe('readonly');
+    expect((await host2.search(makeQuery('seed'))).rows).toHaveLength(1);
+
+    await appendFile(filePath, `${userLine('pastlease promotedhit', T2)}\n`, 'utf8');
+    host2.syncSession({ ...input, updatedAt: T2 });
+    expect(host2.snapshot().state).toBe('readonly');
+
+    await host1.close();
+    openHosts.splice(openHosts.indexOf(host1), 1);
+
+    host2.retryIndexer();
+    await expect.poll(() => host2.snapshot().state === 'ready' && host2.snapshot().pendingSessions === 0, { timeout: 10_000 }).toBe(true);
+    expect((await host2.search(makeQuery('pastlease'))).rows).toHaveLength(1);
+  });
+
+  it('treats zero queryDeadlineMs and maxCandidates as unlimited while reporting candidate_cap honestly when capped', async () => {
+    const dir = join(home, 'tantivy-budget');
+    const lines = Array.from({ length: 30 }, (_, i) => userLine(`capword item${i}`, T1 + i));
+    await writeWire(home, WS_A, 's-cap', lines);
+    const idx = await TantivySearchIndex.open(dir);
+    openIndexes.push(idx);
+    await idx.syncSession({
+      id: 's-cap',
+      workspaceId: WS_A,
+      title: 'cap',
+      dir: join(home, 'sessions', WS_A, 's-cap'),
+      updatedAt: T2,
+    });
+    await idx.flush();
+
+    const capped = await idx.search(makeQuery('capword', 'terms', 'score', 50), undefined, {
+      ...DEFAULT_SEARCH_BUDGETS,
+      maxTextHits: 5,
+      queryDeadlineMs: 0,
+    });
+    expect(capped.incomplete).toBe('candidate_cap');
+    expect(capped.rows.length).toBeLessThanOrEqual(5);
+
+    const unlimited = await idx.search(makeQuery('capword', 'terms', 'score', 50), undefined, {
+      ...DEFAULT_SEARCH_BUDGETS,
+      maxTextHits: 0,
+      queryDeadlineMs: 0,
+    });
+    expect(unlimited.incomplete).toBeUndefined();
+    expect(unlimited.rows).toHaveLength(30);
+  });
+
+  it('rejects malformed page tokens with GlobalSearchError', async () => {
+    const dir = join(home, 'tantivy-bad-token');
+    const idx = await TantivySearchIndex.open(dir);
+    openIndexes.push(idx);
+    await expect(idx.search(makeQuery('anything', 'terms', 'score', 10), 'not-a-token'))
+      .rejects.toBeInstanceOf(GlobalSearchError);
   });
 });

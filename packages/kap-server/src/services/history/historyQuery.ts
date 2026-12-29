@@ -62,7 +62,7 @@ function clausePosition(text: string, clause: string, literal: boolean): number 
   return -1;
 }
 
-function originalRange(text: string, start: number, end: number): [number, number] {
+export function originalRange(text: string, start: number, end: number): [number, number] {
   const segments = new Intl.Segmenter(undefined, { granularity: 'grapheme' }).segment(text);
   let normalizedOffset = 0;
   let originalStart = 0;
@@ -79,7 +79,7 @@ function originalRange(text: string, start: number, end: number): [number, numbe
 export function matchHistoryText(text: string, plan: HistoryQuery): HistoryMatch | undefined {
   if (plan.mode === 'terms') {
     const tokens = new Set(tokenize(text));
-    if (!plan.terms.length || !plan.terms.every((term) => tokens.has(term))) return undefined;
+    if (plan.terms.length === 0 || !plan.terms.every((term) => tokens.has(term))) return undefined;
     return { matched: plan.terms, score: plan.terms.length, start: 0, end: 0 };
   }
   const normalized = normalizeLiteral(text);

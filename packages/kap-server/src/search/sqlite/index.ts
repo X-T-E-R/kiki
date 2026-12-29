@@ -1,71 +1,49 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { statSync } from 'node:fs';
-import { open, readdir, readFile, stat } from 'node:fs/promises';
+import { open, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 
-import { matchSingleMediaPathTag } from '@kiki/agent-core-v2/agent/media/mediaRef';
 import { FileStorageService } from '@kiki/agent-core-v2/persistence/backends/node-fs/fileStorageService';
 import { openPinnedLogicalRead, type PinnedLogicalRead } from '@kiki/agent-core-v2/persistence/coldSegmentLog';
-import { readPinnedRange, wireFileAddress } from '@kiki/agent-core-v2/persistence/logicalWireFile';
+import { wireFileAddress } from '@kiki/agent-core-v2/persistence/logicalWireFile';
 import { normalizeLiteral, tokenize } from '@kiki/lexical';
 
 import type { GlobalSearchIncomplete } from '../contract';
-import { MAX_DOC_TEXT_CHARS, type MessageDoc, type StepTrackerState, type TitleDoc } from '../docs';
+import type { MessageDoc, StepTrackerState, TitleDoc } from '../docs';
 import { decodePageToken, encodePageToken, boundaryOf, matchDocs, paginateRows, type MatchedRow, type NormalizedQuery, type SearchBudgets } from '../match';
-import { analyzeWireLine, type ExtractedWireMessage } from '../wireExtract';
+import type { SearchIndexResult, SearchSessionInput, SearchSyncStatus } from '../searchHost';
+import {
+  DEFAULT_WIRE_CHUNK_BYTES,
+  EMPTY_BRANCH_AGENTS,
+  EMPTY_STEP,
+  foldWireLine,
+  identityOfDir,
+  MAX_WIRE_LINE_BYTES,
+  QUARANTINE_STRIKES,
+  readTailHash,
+  sessionMetaInfo,
+  toSafeInt,
+  wireFiles,
+} from '../sourceScan';
 import { openSearchDatabase } from './schema';
 import { beforeDeadline, DEFAULT_SEARCH_BUDGETS, queryBudget, type SqliteQueryBudget } from './queryBudget';
 import { encodeTerm, encodeTerms } from './terms';
 
-const CHUNK = 1 << 20;
-const MAX_LINE = 8 << 20;
-const QUARANTINE_STRIKES = 2;
+const CHUNK = DEFAULT_WIRE_CHUNK_BYTES;
+const MAX_LINE = MAX_WIRE_LINE_BYTES;
 const MAX_BATCH_DOCS = 500;
 const MAX_BATCH_CHARS = 4 << 20;
-const BINARY = /data:[^;\s]+;base64,|[A-Za-z0-9+/]{256,}={0,2}/gi;
-const EMPTY_STEP: StepTrackerState = { byUuid: {}, byToolCall: {}, begins: 0 };
 
-function toSqliteInt(value: number): number {
-  return Number.isFinite(value) ? Math.trunc(value) : 0;
-}
+const toSqliteInt = toSafeInt;
+const identity = identityOfDir;
 
-function subagentPrompt(line: string): ExtractedWireMessage | undefined {
-  let record: unknown;
-  try { record = JSON.parse(line); } catch { return undefined; }
-  if (record === null || typeof record !== 'object' || !('message' in record)) return undefined;
-  const message = record.message;
-  if (message === null || typeof message !== 'object' || !('origin' in message) ||
-    !('content' in message) || !('role' in message) || message.role !== 'user') return undefined;
-  const origin = message.origin;
-  if (origin === null || typeof origin !== 'object' || !('kind' in origin) ||
-    !('name' in origin) || origin.kind !== 'system_trigger' || origin.name !== 'subagent') return undefined;
-  if (!Array.isArray(message.content)) return undefined;
-  const text = message.content.filter((part: unknown): part is { type: 'text'; text: string } =>
-    part !== null && typeof part === 'object' && 'type' in part && part.type === 'text' &&
-    'text' in part && typeof part.text === 'string' && matchSingleMediaPathTag(part.text) === undefined)
-    .map((part: { text: string }) => part.text).join('').trim();
-  if (!text) return undefined;
-  const timestamp = 'time' in record ? record.time : undefined;
-  const time = typeof timestamp === 'number' && Number.isFinite(timestamp) && timestamp > 0
-    ? timestamp > 1e12 ? Math.floor(timestamp) : Math.floor(timestamp * 1000) : undefined;
-  return { role: 'user', text, time };
-}
-
-export interface SqliteSessionInput {
-  readonly id: string;
-  readonly workspaceId: string;
-  readonly dir: string;
-  readonly updatedAt: number;
-  readonly title?: string;
-}
-
-export interface SqliteSearchResult {
-  readonly rows: MatchedRow[];
-  readonly hasMore: boolean;
-  readonly pageToken?: string;
-  readonly incomplete?: GlobalSearchIncomplete;
-}
+export type SqliteSessionInput = SearchSessionInput;
+export type SqliteSearchResult = SearchIndexResult;
+export type SqliteSyncStatus = SearchSyncStatus & {
+  readonly walBytes: number;
+  readonly peakWalBytes: number;
+};
 
 export interface SqliteIndexOptions {
   readonly indexSubagents?: boolean;
@@ -79,17 +57,6 @@ export interface SqliteIndexOptions {
   readonly sourceIdentity?: (dir: string) => Promise<string | undefined>;
 }
 
-export interface SqliteSyncStatus {
-  readonly state: 'ready' | 'wal_stuck';
-  readonly walBytes: number;
-  readonly peakWalBytes: number;
-  readonly wireBytesRead: number;
-  readonly wireFilesRead: number;
-  readonly hasQuarantinedFiles?: boolean;
-  readonly indexedSessions?: number;
-  readonly documents?: number;
-}
-
 interface FileRow {
   id: number; ino: string | null; size: number; mtime_ms: number; offset: number;
   tail_hash: string | null; turn_next: number; turn_has: number; step_state: string; policy: string;
@@ -97,62 +64,6 @@ interface FileRow {
 
 function quoteTerm(term: string): string {
   return `"${term.replaceAll('"', '""')}"`;
-}
-
-async function identity(dir: string): Promise<string | undefined> {
-  try {
-    const st = await stat(dir, { bigint: true });
-    return st.isDirectory() && st.ino > 0n && st.birthtimeNs > 0n
-      ? `${st.dev}:${st.ino}:${st.birthtimeNs}` : undefined;
-  } catch (error) {
-    if (['ENOENT', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? '')) return undefined;
-    throw error;
-  }
-}
-
-const EMPTY_BRANCH_AGENTS: ReadonlySet<string> = new Set();
-
-async function sessionMetaInfo(dir: string, includeBranchAgents: boolean): Promise<{ title: string; branchAgents: ReadonlySet<string> }> {
-  for (const path of [join(dir, 'state.json'), join(dir, 'session-meta', 'state.json')]) {
-    try {
-      const value: unknown = JSON.parse(await readFile(path, 'utf8'));
-      if (typeof value !== 'object' || value === null) return { title: '', branchAgents: EMPTY_BRANCH_AGENTS };
-      const title = 'title' in value && typeof value.title === 'string' ? value.title : '';
-      if (!includeBranchAgents) return { title, branchAgents: EMPTY_BRANCH_AGENTS };
-      const branchAgents = new Set<string>();
-      if ('agents' in value && typeof value.agents === 'object' && value.agents !== null) {
-        for (const [agentId, raw] of Object.entries(value.agents as Record<string, unknown>)) {
-          if (typeof raw === 'object' && raw !== null && 'labels' in raw &&
-              typeof raw.labels === 'object' && raw.labels !== null &&
-              (raw.labels as Record<string, unknown>)['branch'] === 'true') {
-            branchAgents.add(agentId);
-          }
-        }
-      }
-      return { title, branchAgents };
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return { title: '', branchAgents: EMPTY_BRANCH_AGENTS };
-    }
-  }
-  return { title: '', branchAgents: EMPTY_BRANCH_AGENTS };
-}
-
-async function wireFiles(dir: string, indexSubagents: boolean): Promise<{ path: string; agentId: string }[]> {
-  const files: { path: string; agentId: string }[] = [];
-  try { if ((await stat(join(dir, 'wire.jsonl'))).isFile()) files.push({ path: join(dir, 'wire.jsonl'), agentId: 'main' }); } catch {}
-  if (!indexSubagents) {
-    const candidate = join(dir, 'agents', 'main', 'wire.jsonl');
-    try { if ((await stat(candidate)).isFile()) files.push({ path: candidate, agentId: 'main' }); } catch {}
-    return files;
-  }
-  let entries;
-  try { entries = await readdir(join(dir, 'agents'), { withFileTypes: true }); } catch { return files; }
-  for (const entry of entries) {
-    if (!entry.isDirectory()) continue;
-    const candidate = join(dir, 'agents', entry.name, 'wire.jsonl');
-    try { if ((await stat(candidate)).isFile()) files.push({ path: candidate, agentId: entry.name }); } catch {}
-  }
-  return files;
 }
 
 export class SqliteSearchIndex {
@@ -372,22 +283,10 @@ export class SqliteSearchIndex {
   }
 
   private async tailHash(path: string, offset: number, pinned?: PinnedLogicalRead): Promise<string> {
-    const length = Math.min(4096, offset);
-    if (length <= 0) return createHash('sha1').digest('hex');
-    if (pinned?.sealed) {
-      const buf = await readPinnedRange(pinned, offset - length, length);
-      this.readBytes += buf.byteLength;
-      if (buf.byteLength) this.readFiles.add(path);
-      return createHash('sha1').update(buf).digest('hex');
-    }
-    const fd = await open(path, 'r');
-    try {
-      const buf = Buffer.allocUnsafe(length);
-      const { bytesRead } = await fd.read(buf, 0, length, offset - length);
-      this.readBytes += bytesRead;
-      if (bytesRead) this.readFiles.add(path);
-      return createHash('sha1').update(buf.subarray(0, bytesRead)).digest('hex');
-    } finally { await fd.close(); }
+    const { hash, bytesRead } = await readTailHash(path, offset, pinned);
+    this.readBytes += bytesRead;
+    if (bytesRead > 0) this.readFiles.add(path);
+    return hash;
   }
 
   reconcileSessions(current: ReadonlySet<string>): Promise<boolean> {
@@ -669,65 +568,50 @@ export class SqliteSearchIndex {
           offset = position - bytesRead + nl + 1;
           if (pending.length > 0 && !dropping) {
             const line = pending.toString('utf8');
-            if (line.includes('"type":"context.append_') || line.includes('"type":"context.undo"') || line.includes('"type":"branch.base"')) {
-              const analysis = analyzeWireLine(line);
-              if (analysis.turn.kind === 'open' || (analysis.turn.kind === 'ensure' && !hasTurn) || analysis.turn.kind === 'undo' || analysis.turn.kind === 'reset') {
-                step = { begins: 0, byUuid: {}, byToolCall: {} };
-              }
-              if (analysis.turn.kind === 'open') {
-                db.prepare('INSERT INTO turn_openers(file_id,idx,turn,anchor) VALUES(?,?,?,?)')
-                  .run(file!.id, next, next, Number(analysis.turn.anchor));
-                next++;
-                hasTurn = true;
-              } else if (analysis.turn.kind === 'ensure' && !hasTurn) {
-                next++;
-                hasTurn = true;
-              } else if (analysis.turn.kind === 'undo') {
+            const turnState = { next, hasTurn };
+            const folded = foldWireLine(
+              line,
+              agentId,
+              isBranch,
+              turnState,
+              step,
+              (count) => {
                 const opener = db.prepare('SELECT idx,turn FROM turn_openers WHERE file_id=? AND anchor=1 ORDER BY idx DESC LIMIT 1 OFFSET ?')
-                  .get(file!.id, analysis.turn.count - 1) as { idx: number; turn: number } | undefined;
+                  .get(file!.id, count - 1) as { idx: number; turn: number } | undefined;
                 if (opener) {
                   db.prepare('DELETE FROM turn_openers WHERE file_id=? AND idx>=?').run(file!.id, opener.idx);
-                  next = opener.turn;
-                  hasTurn = !!(db.prepare('SELECT 1 FROM turn_openers WHERE file_id=? LIMIT 1').get(file!.id));
+                  turnState.next = opener.turn;
+                  turnState.hasTurn = !!(db.prepare('SELECT 1 FROM turn_openers WHERE file_id=? LIMIT 1').get(file!.id));
                 }
-              } else if (analysis.turn.kind === 'reset') {
-                db.exec('ROLLBACK');
-                this.countsDirty = true;
-                const deleted = await this.deleteDocsBatched('file_id', file!.id);
-                if (!deleted) {
-                  resetAborted = true;
-                  break;
-                }
-                db.exec('BEGIN');
-                db.prepare('DELETE FROM turn_openers WHERE file_id=?').run(file!.id);
-                this.bumpGeneration();
-                next = 0;
-                hasTurn = false;
-                docs = 0;
-                textBytes = 0;
+              },
+              (opened) => {
+                db.prepare('INSERT INTO turn_openers(file_id,idx,turn,anchor) VALUES(?,?,?,?)')
+                  .run(file!.id, opened.idx, opened.turn, Number(opened.anchor));
+              },
+            );
+            next = turnState.next;
+            hasTurn = turnState.hasTurn;
+            if (folded.reset) {
+              db.exec('ROLLBACK');
+              this.countsDirty = true;
+              const deleted = await this.deleteDocsBatched('file_id', file!.id);
+              if (!deleted) {
+                resetAborted = true;
+                break;
               }
-              if (analysis.step.kind === 'begin') {
-                step.begins += 1;
-                step.byUuid[analysis.step.uuid] = analysis.step.ordinal ?? step.begins;
-              } else if (analysis.step.kind === 'call') {
-                const ordinal = step.byUuid[analysis.step.uuid];
-                if (ordinal !== undefined) step.byToolCall[analysis.step.toolCallId] = ordinal;
-              }
-              const prompt = agentId === 'main' || analysis.messages.length > 0 ? undefined : subagentPrompt(line);
-              const messages = prompt === undefined ? analysis.messages : [prompt];
-              for (let i = 0; i < messages.length; i++) {
-                const message = messages[i]!;
-                const text = message.text.replace(BINARY, '[binary]').slice(0,
-                  (!isBranch && agentId !== 'main') || message.role === 'tool' ? 4096 : MAX_DOC_TEXT_CHARS);
-                if (!text) continue;
-                const ordinal = message.stepUuid !== undefined ? step.byUuid[message.stepUuid] :
-                  message.toolCallId !== undefined ? step.byToolCall[message.toolCallId] : undefined;
-                const turn = hasTurn ? next - 1 : undefined;
-                this.insertDoc(file!.id, session.id, lineOffset, i, message.role, message.time ?? session.updatedAt,
-                  turn, turn !== undefined && ordinal !== undefined ? `t${turn}.${ordinal}` : undefined, text);
-                docs++;
-                textBytes += Buffer.byteLength(text);
-              }
+              db.exec('BEGIN');
+              db.prepare('DELETE FROM turn_openers WHERE file_id=?').run(file!.id);
+              this.bumpGeneration();
+              next = 0;
+              hasTurn = false;
+              docs = 0;
+              textBytes = 0;
+            }
+            for (const message of folded.messages) {
+              this.insertDoc(file!.id, session.id, lineOffset, message.ord, message.role, message.time ?? session.updatedAt,
+                message.turn, message.stepId, message.text);
+              docs++;
+              textBytes += Buffer.byteLength(message.text);
             }
           }
           pending = Buffer.alloc(0);

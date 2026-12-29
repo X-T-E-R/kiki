@@ -170,24 +170,40 @@ describe('auth-native loading unit', () => {
 });
 
 describe('tantivy-native optional loading unit', () => {
-  it('registers as optional for all targets, collects host prebuild when present, and returns null when missing', async () => {
+  it('registers as optional for all targets, collects matching prebuild, and returns null when missing', async () => {
     for (const target of SUPPORTED_TARGETS) {
       expect(resolveTargetDeps(target).find((dep) => dep.id === 'tantivy-native')).toMatchObject({
         collect: 'tantivy-native', resolvedName: '@kiki/tantivy-native', parentName: null, optional: true,
       });
     }
-    const packageRoot = resolve(import.meta.dirname, '../../../../../packages/tantivy-native');
-    const target = `${process.platform}-${process.arch}`;
-    const collected = await collectTantivyNativePackage({ packageRoot, target });
-    expect(collected).not.toBeNull();
-    const paths = collected!.packageManifest.files.map((file: { relativePath: string }) => file.relativePath);
-    expect(paths).toContain(`node_modules/@kiki/tantivy-native/prebuilds/${target}/tantivy-native.node`);
-    expect(paths).toContain('node_modules/@kiki/tantivy-native/index.cjs');
-    expect(paths).toContain('node_modules/@kiki/tantivy-native/LICENSE');
-    expect(paths.filter((path: string) => path.endsWith('.node'))).toHaveLength(1);
-    const foreign = SUPPORTED_TARGETS.find((candidate) => candidate !== target)!;
-    const missing = await collectTantivyNativePackage({ packageRoot, target: foreign });
-    expect(missing).toBeNull();
+    const hostTarget = `${process.platform}-${process.arch}`;
+    const foreignTarget = SUPPORTED_TARGETS.find((candidate) => candidate !== hostTarget)!;
+    const otherForeign = SUPPORTED_TARGETS.find((candidate) => candidate !== hostTarget && candidate !== foreignTarget)!;
+    mkdirSync(resolve('.tmp'), { recursive: true });
+    const fixtureRoot = mkdtempSync(resolve('.tmp', 'tantivy-native-fixture-'));
+    try {
+      writeFileSync(join(fixtureRoot, 'package.json'), '{"name":"@kiki/tantivy-native","main":"index.cjs"}');
+      writeFileSync(join(fixtureRoot, 'index.cjs'), 'module.exports = {};');
+      writeFileSync(join(fixtureRoot, 'LICENSE'), 'Apache-2.0\n');
+      mkdirSync(join(fixtureRoot, 'prebuilds', foreignTarget), { recursive: true });
+      writeFileSync(join(fixtureRoot, 'prebuilds', foreignTarget, 'tantivy-native.node'), 'fixture-binary');
+      const collected = await collectTantivyNativePackage({ packageRoot: fixtureRoot, target: foreignTarget });
+      expect(collected).not.toBeNull();
+      const paths = collected!.packageManifest.files.map((file: { relativePath: string }) => file.relativePath);
+      expect(paths).toContain(`node_modules/@kiki/tantivy-native/prebuilds/${foreignTarget}/tantivy-native.node`);
+      expect(paths).toContain('node_modules/@kiki/tantivy-native/index.cjs');
+      expect(paths).toContain('node_modules/@kiki/tantivy-native/LICENSE');
+      expect(paths.filter((path: string) => path.endsWith('.node'))).toHaveLength(1);
+      expect(await collectTantivyNativePackage({ packageRoot: fixtureRoot, target: otherForeign })).toBeNull();
+    } finally {
+      rmSync(fixtureRoot, { recursive: true, force: true });
+    }
+    const realRoot = resolve(import.meta.dirname, '../../../../../packages/tantivy-native');
+    const realCollected = await collectTantivyNativePackage({ packageRoot: realRoot, target: hostTarget });
+    if (realCollected !== null) {
+      const realPaths = realCollected.packageManifest.files.map((file: { relativePath: string }) => file.relativePath);
+      expect(realPaths).toContain(`node_modules/@kiki/tantivy-native/prebuilds/${hostTarget}/tantivy-native.node`);
+    }
   });
 });
 

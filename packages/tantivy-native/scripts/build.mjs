@@ -4,6 +4,10 @@ import { resolve } from 'node:path';
 
 const packageRoot = resolve(import.meta.dirname, '..');
 const repoRoot = resolve(packageRoot, '../..');
+if (process.env.KIKI_TANTIVY_NATIVE_ARTIFACT_ROOT || process.env.KIKI_AUTH_NATIVE_ARTIFACT_ROOT) {
+  console.log('Skipping host tantivy-native rebuild during multi-lane artifact assembly');
+  process.exit(0);
+}
 const target = process.env.KIKI_BUILD_TARGET ?? `${process.platform}-${process.arch}`;
 const triples = {
   'darwin-arm64': 'aarch64-apple-darwin',

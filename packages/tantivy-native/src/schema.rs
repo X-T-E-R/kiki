@@ -1,15 +1,16 @@
 use tantivy::schema::{
     Field, IndexRecordOption, NumericOptions, Schema, TextFieldIndexing, TextOptions, FAST,
-    INDEXED, STORED, STRING,
+    STORED, STRING,
 };
 use tantivy::store::{Compressor, ZstdCompressor};
 use tantivy::{Index, IndexSettings};
 
 use crate::tokenizer::{
-    KikiSubTokenizer, KikiTermsTokenizer, KIKI_SUB_TOKENIZER, KIKI_TERMS_TOKENIZER,
+    KikiNormTokenizer, KikiSubTokenizer, KikiTermsTokenizer, KIKI_NORM_TOKENIZER,
+    KIKI_SUB_TOKENIZER, KIKI_TERMS_TOKENIZER,
 };
 
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
 #[derive(Clone, Copy)]
 pub struct IndexFields {
@@ -25,13 +26,14 @@ pub struct IndexFields {
     pub turn: Field,
     pub step_id: Field,
     pub body: Field,
+    pub body_norm: Field,
     pub body_sub: Field,
 }
 
 pub fn build_schema() -> (Schema, IndexFields) {
     let mut builder = Schema::builder();
 
-    let doc_id = builder.add_text_field("doc_id", STRING | STORED);
+    let doc_id = builder.add_text_field("doc_id", STRING | FAST | STORED);
     let session_id = builder.add_text_field("session_id", STRING | FAST | STORED);
     let file_key = builder.add_text_field("file_key", STRING | STORED);
     let workspace_id = builder.add_text_field("workspace_id", STRING | FAST | STORED);
@@ -50,11 +52,17 @@ pub fn build_schema() -> (Schema, IndexFields) {
 
     let body_indexing = TextFieldIndexing::default()
         .set_tokenizer(KIKI_TERMS_TOKENIZER)
-        .set_index_option(IndexRecordOption::WithFreqsAndPositions);
+        .set_index_option(IndexRecordOption::WithFreqs);
     let body_opts = TextOptions::default()
         .set_indexing_options(body_indexing)
         .set_stored();
     let body = builder.add_text_field("body", body_opts);
+
+    let norm_indexing = TextFieldIndexing::default()
+        .set_tokenizer(KIKI_NORM_TOKENIZER)
+        .set_index_option(IndexRecordOption::WithFreqs);
+    let norm_opts = TextOptions::default().set_indexing_options(norm_indexing);
+    let body_norm = builder.add_text_field("body_norm", norm_opts);
 
     let sub_indexing = TextFieldIndexing::default()
         .set_tokenizer(KIKI_SUB_TOKENIZER)
@@ -76,10 +84,10 @@ pub fn build_schema() -> (Schema, IndexFields) {
         turn,
         step_id,
         body,
+        body_norm,
         body_sub,
     };
 
-    let _ = (FAST, INDEXED);
     (schema, fields)
 }
 
@@ -92,5 +100,6 @@ pub fn index_settings() -> IndexSettings {
 pub fn register_tokenizers(index: &Index) {
     let manager = index.tokenizers();
     manager.register(KIKI_TERMS_TOKENIZER, KikiTermsTokenizer);
-    manager.register(KIKI_SUB_TOKENIZER, KikiSubTokenizer);
+    manager.register(KIKI_NORM_TOKENIZER, KikiNormTokenizer);
+    manager.register(KIKI_SUB_TOKENIZER, KikiSubTokenizer::new());
 }

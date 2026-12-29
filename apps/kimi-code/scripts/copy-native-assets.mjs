@@ -1,5 +1,6 @@
-import { cp, mkdir, rm, stat } from 'node:fs/promises';
-import { collectAuthNativePackage } from './native/assets.mjs';
+import { existsSync } from 'node:fs';
+import { cp, mkdir, readdir, rm, stat } from 'node:fs/promises';
+import { collectAuthNativePackage, collectTantivyNativePackage } from './native/assets.mjs';
 import { copyHistoryImportAssets } from './native/history-assets.mjs';
 import { copySourceOwnedAdapterAssets } from './native/external-harness-assets.mjs';
 import { mergeAuthNativeLanes } from '@kiki/auth-native/build/lane-assets';
@@ -55,6 +56,40 @@ if (process.env.KIKI_AUTH_NATIVE_ARTIFACT_ROOT) {
     const destination = resolve(target, 'auth-native', relativePath);
     await mkdir(dirname(destination), { recursive: true });
     await cp(authAssets.assets[file.assetKey], destination);
+  }
+}
+
+const tantivyPackageRoot = resolve(repoRoot, 'packages/tantivy-native');
+if (process.env.KIKI_TANTIVY_NATIVE_ARTIFACT_ROOT) {
+  const artifactRoot = resolve(process.env.KIKI_TANTIVY_NATIVE_ARTIFACT_ROOT);
+  const tantivyDest = resolve(target, 'tantivy-native');
+  await mkdir(tantivyDest, { recursive: true });
+  for (const name of ['package.json', 'index.cjs', 'index.d.ts', 'LICENSE']) {
+    const src = resolve(tantivyPackageRoot, name);
+    if (existsSync(src)) await cp(src, resolve(tantivyDest, name));
+  }
+  for (const entry of await readdir(artifactRoot, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const direct = resolve(artifactRoot, entry.name, 'tantivy-native.node');
+    const nested = resolve(artifactRoot, entry.name, 'prebuilds', entry.name, 'tantivy-native.node');
+    const src = existsSync(direct) ? direct : existsSync(nested) ? nested : null;
+    if (!src) continue;
+    const dst = resolve(tantivyDest, 'prebuilds', entry.name, 'tantivy-native.node');
+    await mkdir(dirname(dst), { recursive: true });
+    await cp(src, dst);
+  }
+} else {
+  const tantivyAssets = await collectTantivyNativePackage({
+    packageRoot: tantivyPackageRoot,
+    target: process.env.KIKI_BUILD_TARGET ?? `${process.platform}-${process.arch}`,
+  });
+  if (tantivyAssets !== null) {
+    for (const file of tantivyAssets.packageManifest.files) {
+      const relativePath = file.relativePath.slice('node_modules/@kiki/tantivy-native/'.length);
+      const destination = resolve(target, 'tantivy-native', relativePath);
+      await mkdir(dirname(destination), { recursive: true });
+      await cp(tantivyAssets.assets[file.assetKey], destination);
+    }
   }
 }
 

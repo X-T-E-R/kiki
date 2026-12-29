@@ -437,10 +437,12 @@ dependencies = [
 name = "kiki-tantivy-native"
 version = "0.1.0"
 dependencies = [
+ "fnv",
  "napi",
  "napi-build",
  "napi-derive",
  "tantivy",
+ "tempfile",
  "unicode-normalization",
 ]
 

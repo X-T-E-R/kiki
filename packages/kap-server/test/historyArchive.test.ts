@@ -295,4 +295,125 @@ describe('history archive', () => {
     expect(listMessages.mock.calls.length).toBeLessThanOrEqual(4);
     expect(listMessages.mock.calls.every((call) => (call[0]?.limit ?? 0) > 1)).toBe(true);
   });
+
+  it('F8: preserves v2 mailbox cursor semantics across mid-pagination visibility changes and rejects generation drift', async () => {
+    let generation = 1;
+    const visibleSessions = new Set(['s3', 's2', 's1']);
+    const messages = [
+      {
+        messageId: 'm3',
+        acceptedAt: 1_700_000_003_000,
+        content: 'shared needle m3',
+        source: { kind: 'external' as const },
+        target: { ref: { hostId: 'host-local', workspaceId: 'ws-a', sessionId: 's3' } },
+      },
+      {
+        messageId: 'm2',
+        acceptedAt: 1_700_000_002_000,
+        content: 'shared needle m2',
+        source: { kind: 'external' as const },
+        target: { ref: { hostId: 'host-local', workspaceId: 'ws-a', sessionId: 's2' } },
+      },
+      {
+        messageId: 'm1',
+        acceptedAt: 1_700_000_001_000,
+        content: 'shared needle m1',
+        source: { kind: 'external' as const },
+        target: { ref: { hostId: 'host-local', workspaceId: 'ws-a', sessionId: 's1' } },
+      },
+    ];
+    const orderOf = (m: { acceptedAt: number; messageId: string }) =>
+      `${m.acceptedAt.toString().padStart(16, '0')}/${m.messageId}`;
+    const listMessages = vi.fn(async (req: { cursor?: string; limit?: number }) => {
+      let before: string | undefined;
+      if (req.cursor !== undefined) {
+        const parsed = JSON.parse(Buffer.from(req.cursor, 'base64url').toString('utf8')) as {
+          v: number;
+          kind: string;
+          before: string;
+          generation: number;
+        };
+        if (parsed.generation !== generation) {
+          throw new Error('Stale thread communication cursor');
+        }
+        before = parsed.before;
+      }
+      const filtered = messages.filter((m) =>
+        visibleSessions.has(m.target.ref.sessionId) && (before === undefined || orderOf(m) < before),
+      );
+      const limit = req.limit ?? 20;
+      const slice = filtered.slice(0, limit);
+      const nextCursor = filtered.length > slice.length && slice.length > 0
+        ? Buffer.from(JSON.stringify({
+          v: 2,
+          kind: 'messages',
+          conditions: { hostId: 'host-local', workspaceId: 'ws-a' },
+          before: orderOf(slice.at(-1)!),
+          generation,
+        })).toString('base64url')
+        : undefined;
+      return {
+        items: slice,
+        nextCursor,
+        history: { generation, total: filtered.length },
+      };
+    });
+    const core = {
+      accessor: {
+        get: (id: unknown) => {
+          if (id === ISessionIndex) return { get: async () => undefined };
+          if (id === IThreadCommunicationService) return { hostId: 'host-local', listMessages };
+          throw new Error(`unexpected token ${String(id)}`);
+        },
+      },
+    } as unknown as Scope;
+    const { transcript } = fixture(false);
+    const archive = historyArchiveSeed(() => core, () => transcript)[0]![1] as {
+      search(input: unknown): Promise<HistorySearchPage>;
+    };
+
+    const page1 = await archive.search({
+      query: 'needle',
+      mode: 'literal',
+      peer: true,
+      workspaceId: 'ws-a',
+      pageSize: 1,
+    });
+    expect(page1.items.map((h) => h.communication?.messageId)).toEqual(['m3']);
+    expect(page1.hasMore).toBe(true);
+    expect(page1.pageToken).toBeDefined();
+
+    visibleSessions.delete('s3');
+    const page2 = await archive.search({
+      query: 'needle',
+      mode: 'literal',
+      peer: true,
+      workspaceId: 'ws-a',
+      pageSize: 1,
+      pageToken: page1.pageToken,
+    });
+    expect(page2.items.map((h) => h.communication?.messageId)).toEqual(['m2']);
+    expect(page2.hasMore).toBe(true);
+
+    const page3 = await archive.search({
+      query: 'needle',
+      mode: 'literal',
+      peer: true,
+      workspaceId: 'ws-a',
+      pageSize: 1,
+      pageToken: page2.pageToken,
+    });
+    expect(page3.items.map((h) => h.communication?.messageId)).toEqual(['m1']);
+    expect(page3.hasMore).toBe(false);
+
+    generation = 2;
+    await expect(archive.search({
+      query: 'needle',
+      mode: 'literal',
+      peer: true,
+      workspaceId: 'ws-a',
+      pageSize: 1,
+      pageToken: page1.pageToken,
+    })).rejects.toThrow(/Stale|invalid_page_token/i);
+  });
 });
