@@ -16,7 +16,9 @@ export class MemoryDatabase {
   private readonly db: DatabaseSync;
   private readonly statements = new Map<string, StatementSync>();
   private reconciliation!: MemoryReconciliation;
-  constructor(readonly path: string) {
+  readonly path: string;
+  constructor(path: string) {
+    this.path = path;
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
     this.db = new DatabaseSync(path);
     this.db.function('kiki_lower', { deterministic: true }, (value) => typeof value === 'string' ? value.toLowerCase() : '');

@@ -44,7 +44,7 @@ export class UsageParserWorker {
       unavailableMessage: 'Usage parser worker entry is unavailable',
     });
     this.ready = new Promise((resolve, reject) => { this.resolveReady = resolve; this.rejectReady = reject; });
-    this.worker = new Worker(source, { name: 'kiki-usage-parser', execArgv: source.pathname.endsWith('.ts') ? ['--experimental-transform-types', '--disable-warning=ExperimentalWarning'] : [], resourceLimits: workerResourceLimits(RESOURCE_DEFAULTS.workerHeapMb) });
+    this.worker = new Worker(source, { name: 'kiki-usage-parser', execArgv: [], resourceLimits: workerResourceLimits(RESOURCE_DEFAULTS.workerHeapMb) });
     const threadId = this.worker.threadId;
     this.openingTimer = setTimeout(() => { this.fail(new Error('Usage parser worker did not become ready')); }, 5000);
     this.openingTimer.unref?.();

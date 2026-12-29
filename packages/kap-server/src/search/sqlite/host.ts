@@ -407,7 +407,7 @@ export class SqliteSearchHost {
       fileURLToPath(new URL('./indexerDev.ts', import.meta.url));
     const source = entry.endsWith('.ts');
     const args = sea ? seaIndexerArgs(this.options.database, process.execArgv) :
-      [`--max-old-space-size=${RESOURCE_DEFAULTS.workerHeapMb}`, ...(source ? ['--experimental-transform-types', '--import', 'tsx',
+      [`--max-old-space-size=${RESOURCE_DEFAULTS.workerHeapMb}`, ...(source ? ['--import', 'tsx',
         '--import', new URL('./register-dev-hooks.mjs', import.meta.url).href] : []),
       entry, this.options.database];
     const child = spawn(process.execPath, args, {
@@ -699,7 +699,7 @@ export class SqliteSearchHost {
     const source = entry.endsWith('.ts');
     return new Promise<void>((resolve, reject) => {
       const worker = new Worker(pathToFileURL(entry), { name: 'kiki-search-query', workerData: { database: this.options.database, bootSalt: this.bootSalt },
-        execArgv: source ? ['--experimental-transform-types', '--import', 'tsx', '--import',
+        execArgv: source ? ['--import', 'tsx', '--import',
           new URL('./register-dev-hooks.mjs', import.meta.url).href] : [],
         resourceLimits: workerResourceLimits(RESOURCE_DEFAULTS.workerHeapMb, 32) });
       const threadId = worker.threadId;

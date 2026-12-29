@@ -9,6 +9,7 @@ import {
   KIKI_APP_CSP,
   resolveKikiAppAssetPath,
 } from '#/main/appProtocol';
+import { shouldSkipOsRegistration } from '#/main/autostart';
 import { parseWindowsCfHdropBuffer } from '#/main/clipboardDropFiles';
 import { DaemonSupervisor } from '#/main/daemonSupervisor';
 import {
@@ -579,6 +580,48 @@ describe('save sink, notifications, prefs, updates, IPC Zod validation, and Elec
     // Autostart uses Electron loginItemController (and Windows registry when configured)
     expect(service.setAutostart(true).enabled).toBe(true);
     expect(service.getAutostart().command).toBe('"C:/Kiki/active/kiki-desktop.exe" --autostart');
+
+    // OS registration isolation: default env allows refresh; KIKI_SKIP_AUTOSTART_SYNC=1 skips it
+    expect(shouldSkipOsRegistration({})).toBe(false);
+    expect(shouldSkipOsRegistration({ KIKI_SKIP_AUTOSTART_SYNC: '1' })).toBe(true);
+    expect(shouldSkipOsRegistration({ KIKI_SKIP_OS_INTEGRATION: '1' })).toBe(true);
+
+    const regOps: string[] = [];
+    const makeRegRunner = (value: string) => ({
+      queryValue: (_key: string, valueName: string) => {
+        regOps.push(`query:${valueName}`);
+        return valueName === 'Kiki' ? value : null;
+      },
+      setValue: (_key: string, valueName: string, data: string) => {
+        regOps.push(`set:${valueName}=${data}`);
+      },
+      deleteValue: (_key: string, valueName: string) => {
+        regOps.push(`delete:${valueName}`);
+      },
+    });
+    const refreshHome = join(root, 'autostart-refresh');
+    const enabledRefreshSvc = new PrefsAndUpdateService({
+      mainHome: refreshHome,
+      getActiveHome: () => refreshHome,
+      resolveLaunchExecutable: () => 'C:/Kiki/candidate/kiki-desktop.exe',
+      platform: 'win32',
+      windowsRegistry: makeRegRunner('"C:/Kiki/active/kiki-desktop.exe" --autostart'),
+      skipAutostartSync: false,
+    });
+    await enabledRefreshSvc.refreshAutostartIfEnabled();
+    expect(regOps.some((op) => op.startsWith('set:Kiki='))).toBe(true);
+
+    regOps.length = 0;
+    const skippedRefreshSvc = new PrefsAndUpdateService({
+      mainHome: refreshHome,
+      getActiveHome: () => refreshHome,
+      resolveLaunchExecutable: () => 'C:/Kiki/candidate/kiki-desktop.exe',
+      platform: 'win32',
+      windowsRegistry: makeRegRunner('"C:/Kiki/active/kiki-desktop.exe" --autostart'),
+      skipAutostartSync: true,
+    });
+    await skippedRefreshSvc.refreshAutostartIfEnabled();
+    expect(regOps).toEqual([]);
 
     const desktopDir = join(root, 'Desktop');
     await import('node:fs/promises').then((fs) => fs.mkdir(desktopDir, { recursive: true }));

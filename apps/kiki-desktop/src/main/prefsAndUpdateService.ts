@@ -487,6 +487,7 @@ export interface PrefsAndUpdateServiceDeps {
   readonly resolveLaunchExecutable: () => string;
   readonly loginItemController?: LoginItemController;
   readonly windowsRegistry?: WindowsRegistryRunner;
+  readonly skipAutostartSync?: boolean;
   readonly linuxDesktopEntryPath?: string;
   readonly shortcutWriter?: ShortcutWriter;
   readonly desktopDir?: string;
@@ -886,6 +887,7 @@ export class PrefsAndUpdateService {
   }
 
   async refreshAutostartIfEnabled(): Promise<void> {
+    if (this.deps.skipAutostartSync === true) return;
     try {
       const raw = await this.readRawPrefsObject(this.deps.mainHome);
       if (raw?.['autostart'] === false) return;

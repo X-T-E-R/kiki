@@ -23,7 +23,11 @@ export class UsageDatabase {
   private readonly insertStageRequestKind;
   private readonly hourTotalsAvailable;
   private readonly requestKindAvailable;
-  constructor(path: string, private readonly writable: boolean, private readonly check: () => void = () => {}) {
+  private readonly writable: boolean;
+  private readonly check: () => void;
+  constructor(path: string, writable: boolean, check: () => void = () => {}) {
+    this.writable = writable;
+    this.check = check;
     if (writable) mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
     this.db = new DatabaseSync(path, { readOnly: !writable });
     try {

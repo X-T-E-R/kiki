@@ -29,7 +29,7 @@ export class MemoryWorker {
       configuredEntry: memoryWorkerEntry(),
       unavailableMessage: 'Memory SQLite worker asset is unavailable',
     });
-    this.worker = new Worker(entry, { name: 'kiki-memory', workerData: { database }, execArgv: entry.pathname.endsWith('.ts') ? ['--experimental-transform-types', '--disable-warning=ExperimentalWarning'] : [], resourceLimits: workerResourceLimits(RESOURCE_DEFAULTS.workerHeapMb) });
+    this.worker = new Worker(entry, { name: 'kiki-memory', workerData: { database }, execArgv: [], resourceLimits: workerResourceLimits(RESOURCE_DEFAULTS.workerHeapMb) });
     const threadId = this.worker.threadId;
     this.worker.unref();
     this.exited = new Promise((resolve) => { this.worker.once('exit', () => { resolve(); }); });

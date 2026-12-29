@@ -54,7 +54,7 @@ export class UsageReadModelWorker {
       unavailableMessage: 'Usage read-model worker asset is unavailable',
     });
     const workerName = writable ? 'kiki-usage-writer' : 'kiki-usage-reader';
-    this.worker = new Worker(entry, { name: workerName, workerData: { database, writable }, execArgv: entry.pathname.endsWith('.ts') ? ['--experimental-transform-types', '--disable-warning=ExperimentalWarning'] : [], resourceLimits: workerResourceLimits(RESOURCE_DEFAULTS.workerHeapMb) });
+    this.worker = new Worker(entry, { name: workerName, workerData: { database, writable }, execArgv: [], resourceLimits: workerResourceLimits(RESOURCE_DEFAULTS.workerHeapMb) });
     const threadId = this.worker.threadId;
     this.worker.unref();
     this.exited = new Promise((resolve) => { this.worker.once('exit', () => resolve()); });

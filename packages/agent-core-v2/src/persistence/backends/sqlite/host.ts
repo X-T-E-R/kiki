@@ -82,7 +82,7 @@ export class QueryStoreWorker {
     });
     this.worker = new Worker(entry, {
       name: 'kiki-query-store', workerData: { database },
-      execArgv: entry.pathname.endsWith('.ts') ? ['--experimental-transform-types', '--disable-warning=ExperimentalWarning'] : [],
+      execArgv: [],
       resourceLimits: workerResourceLimits(RESOURCE_DEFAULTS.workerHeapMb),
     });
     const threadId = this.worker.threadId;
