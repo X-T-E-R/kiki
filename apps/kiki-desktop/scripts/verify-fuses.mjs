@@ -17,7 +17,7 @@ export function verifyFuseConfig(
   const failures = [];
   if (fuseWire[FuseV1Options.RunAsNode] !== FuseState.DISABLE) {
     failures.push(
-      'Fuse RunAsNode MUST be disabled (Kiki backend runs under bundled standalone Node 24, never ELECTRON_RUN_AS_NODE).',
+      'Fuse RunAsNode MUST be disabled (Kiki backend runs under bundled standalone Node, never ELECTRON_RUN_AS_NODE).',
     );
   }
   if (fuseWire[FuseV1Options.GrantFileProtocolExtraPrivileges] !== FuseState.DISABLE) {

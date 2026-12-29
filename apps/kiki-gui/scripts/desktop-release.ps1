@@ -1169,7 +1169,7 @@ function Assert-ReceiptFiles([object]$Receipt, [object]$Desktop, [object]$Server
         Assert-ReceiptFile $addonsRecord $NativeAddons 'Kiki native addon manifest'
         if ($SchemaVersion -eq 3) {
             $nodeRecord = Get-ObjectProperty $files $NodePosixRel
-            Assert-ReceiptFile $nodeRecord $BundledNode 'Kiki bundled Node 24 runtime'
+            Assert-ReceiptFile $nodeRecord $BundledNode 'Kiki bundled Node runtime'
         }
         if ($null -ne $AppAsar) {
             $asarRecord = Get-ObjectProperty $files 'resources/app.asar'
@@ -1206,7 +1206,7 @@ function Read-PromotionCandidate([string]$Candidate, [string]$ExpectedCommit) {
         $nativeAddons = Get-ArtifactInfo (Join-Path $path $v2Layout.NativeAddonsRel) 'Kiki native addon manifest build artifact'
         $appAsar = if ($v2Layout.IsUnpacked) { Get-ArtifactInfo (Join-Path $path $v2Layout.AppAsarRel) 'Kiki app.asar build artifact' } else { $null }
         $nodeRelObj = if ($schemaVersion -eq 3) { Resolve-BundledNodeRelativePath $receipt } else { $null }
-        $bundledNode = if ($schemaVersion -eq 3) { Get-ArtifactInfo (Join-Path $path $nodeRelObj.WinRel) 'Kiki bundled Node 24 runtime build artifact' } else { $null }
+        $bundledNode = if ($schemaVersion -eq 3) { Get-ArtifactInfo (Join-Path $path $nodeRelObj.WinRel) 'Kiki bundled Node runtime build artifact' } else { $null }
         Assert-ReceiptFiles $receipt $desktop $null $schemaVersion $serverEntry $nativeAddons $appAsar $bundledNode ($(if ($null -ne $nodeRelObj) { $nodeRelObj.PosixRel } else { 'resources/runtime/node/node.exe' }))
         return [pscustomobject]@{
             SchemaVersion = $schemaVersion

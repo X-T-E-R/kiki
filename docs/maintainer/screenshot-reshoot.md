@@ -4,7 +4,7 @@ All public screenshots live in `docs/public/shots/**` and serve `README.md`, `RE
 
 ## Prerequisites
 
-1. Use **Node.js 24 LTS** (`.nvmrc`: `24.22.1`) and **pnpm 10.33.0**.
+1. Use **Node.js 26 LTS** (`.nvmrc`: `26.15.1`) and **pnpm 10.33.0**.
 2. Build `@kiki/session-core` before launching GUI capture scripts when workspace sources changed:
    ```sh
    pnpm --filter @kiki/session-core build

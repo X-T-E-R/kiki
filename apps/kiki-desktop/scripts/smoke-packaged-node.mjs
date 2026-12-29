@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-/* eslint-disable no-console -- Layer 1 real-binary bundled Node 24 smoke suite. */
+/* eslint-disable no-console -- Layer 1 real-binary bundled Node smoke suite. */
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -107,7 +107,7 @@ function runBundledNodeChild(nodeExe, args, envOverrides, timeoutMs = 60_000) {
 
 const { exe, nodeExe, serverDir } = resolveUnpackedPaths();
 assert.ok(existsSync(exe), `Unpacked Electron binary missing: ${exe}`);
-assert.ok(existsSync(nodeExe), `Unpacked bundled Node 24 binary missing: ${nodeExe}`);
+assert.ok(existsSync(nodeExe), `Unpacked bundled Node binary missing: ${nodeExe}`);
 const serverEntry = join(serverDir, 'server-entry.mjs');
 assert.ok(existsSync(serverEntry), `Unpacked server-entry.mjs missing: ${serverEntry}`);
 
@@ -122,7 +122,7 @@ try {
     stdio: 'inherit',
   });
 
-  console.log('[smoke:node] 2/5 Running KIKI_NATIVE_ASSET_SMOKE=1 + node-pty spawn + uncaged 8GiB heap probe under bundled Node 24...');
+  console.log('[smoke:node] 2/5 Running KIKI_NATIVE_ASSET_SMOKE=1 + node-pty spawn + uncaged 8GiB heap probe under bundled Node...');
   const nativeSmoke = await runBundledNodeChild(
     nodeExe,
     [serverEntry],
@@ -176,7 +176,7 @@ try {
   );
   assert.match(ptyProbeRes.stdout, /UNCAGED_PTY_AND_ADDONS_OK/);
 
-  console.log('[smoke:node] 3/5 Verifying node:sqlite WAL+FTS5, cpu-worker, and bundled toolchain under bundled Node 24...');
+  console.log('[smoke:node] 3/5 Verifying node:sqlite WAL+FTS5, cpu-worker, and bundled toolchain under bundled Node...');
   const requiredServerAssets = [
     'sqlite-indexer.mjs',
     'sqlite-query-worker.mjs',
@@ -282,7 +282,7 @@ try {
   assert.doesNotMatch(probeRes.stderr, /KIKI_WORKER_HEAP_LIMIT/);
   assert.match(probeRes.stdout, /SQLITE_AND_WORKERS_OK/);
 
-  console.log('[smoke:node] 4/5 Booting live bundled Node 24 server-entry.mjs serve --port 0 in isolated KIKI_HOME...');
+  console.log('[smoke:node] 4/5 Booting live bundled Node server-entry.mjs serve --port 0 in isolated KIKI_HOME...');
   const liveHome = join(scratchRoot, 'live-home');
   const serverProc = spawn(nodeExe, ['--use-system-ca', serverEntry, 'serve', '--port', '0'], {
     env: buildCleanNodeEnv({

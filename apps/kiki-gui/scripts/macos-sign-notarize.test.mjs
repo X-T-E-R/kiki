@@ -203,7 +203,7 @@ test('notarytool output helpers extract submission ID and acceptance status', ()
   assert.equal(isNotaryAccepted(rejected), false);
 });
 
-test('discoverNestedBinaries detects extensionless Mach-O helpers while reserving bundled Node 24 for entitlements.node.plist', async () => {
+test('discoverNestedBinaries detects extensionless Mach-O helpers while reserving bundled Node for entitlements.node.plist', async () => {
   const root = mkdtempSync(join(tmpdir(), 'kiki-macos-node24-sign-'));
   try {
     const appPath = join(root, 'Kiki.app');
@@ -228,7 +228,7 @@ test('discoverNestedBinaries detects extensionless Mach-O helpers while reservin
 
     const discovered = discoverNestedBinaries(appPath);
     assert.deepEqual(discovered, [p2pHelper, spawnHelper]);
-    assert.ok(!discovered.includes(bundledNode), 'bundled Node 24 must be signed with entitlements.node.plist, not generic null entitlements');
+    assert.ok(!discovered.includes(bundledNode), 'bundled Node must be signed with entitlements.node.plist, not generic null entitlements');
 
     const plan = buildBundleCodesignPlan({
       appPath,

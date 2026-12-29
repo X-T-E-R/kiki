@@ -10,7 +10,7 @@ import { evaluateCcpRunVerdict, EXIT_HARNESS_FAIL } from './verify/verdict.mjs';
 
 const REPO_ROOT = path.resolve(import.meta.dirname, '..', '..');
 const DEFAULT_MANIFEST_PATH = path.join(import.meta.dirname, 'corpus-manifest.json');
-const NODE_TARGET_VERSION = '24.22.1';
+const NODE_TARGET_VERSION = '26.15.1';
 const PNPM_TARGET_VERSION = '10.33.0';
 
 export function resolveManifestPath(env = process.env) {
@@ -561,7 +561,7 @@ export async function runChaosOnCcp(options = {}) {
       log(
         syncCodeOnly
           ? 'Syncing updated code onto warm CCP Linux runtime and running incremental package build...'
-          : 'Bootstrapping Node 24.22.1 + pnpm + deps + Playwright Chromium on CCP Linux...',
+          : `Bootstrapping Node ${NODE_TARGET_VERSION} + pnpm + deps + Playwright Chromium on CCP Linux...`,
       );
       const prepOut = await runSshCommandWithSentinel(sshSessionId, 'chmod +x /tmp/prep-remote.sh && /tmp/prep-remote.sh', {
         timeoutMs: 900_000,
