@@ -33,13 +33,15 @@ import {
   type GlobalSearchUnavailableReason,
   type GlobalSearchQuery,
 } from './contract';
-import type { SqliteSessionInput } from './sqlite/index';
 import { decodePageToken, type MatchedRow, type NormalizedQuery, type SearchBudgets } from './match';
 import { makeSnippet } from './snippet';
 import { SearchIndexStateChanged } from './events';
 import { planHistoryQuery } from '../services/history/historyQuery';
 import { SEARCH_BACKEND_SECTION, type SearchConfig } from './searchConfig';
+import type { SearchHost, SearchHostSnapshot, SearchSessionInput } from './searchHost';
 import { SqliteSearchHost } from './sqlite/host';
+import { TantivySearchHost } from './tantivy/host';
+import { isTantivyAvailable, tantivyLoadError } from './tantivy/loader';
 
 export { GlobalSearchError } from './contract';
 export type { GlobalSearchErrorReason } from './contract';
@@ -110,7 +112,7 @@ export interface IGlobalSearchService {
     /** Last background refresh/sync/reindex failure, if serving stale. */
     degraded?: string;
     lifecycle: SearchLifecycleReport;
-    indexer?: ReturnType<SqliteSearchHost['snapshot']>;
+    indexer?: SearchHostSnapshot;
   }>;
   /**
    * Synchronous local lifecycle report (stage 5): never kicks an open, never
@@ -216,7 +218,8 @@ export class GlobalSearchService implements IGlobalSearchService {
   maxQueryTerms = MAX_QUERY_TERMS;
 
   private lastEmittedIndexState = '';
-  private readonly sqliteHost: SqliteSearchHost;
+  private readonly searchHost: SearchHost;
+  private readonly searchBackend: 'tantivy' | 'sqlite';
   private readonly sqliteDisabled: boolean;
   private readonly indexSubagents: boolean;
   private syncPromise: Promise<void> | null = null;
@@ -268,28 +271,43 @@ export class GlobalSearchService implements IGlobalSearchService {
   ) {
     const search = this.config?.get<SearchConfig>('search');
     this.indexSubagents = search?.index_subagents === true;
-    const backend = process.env['KIKI_SEARCH_BACKEND'] ?? this.config?.get<string>(SEARCH_BACKEND_SECTION) ?? 'sqlite';
+    const configuredBackend = process.env['KIKI_SEARCH_BACKEND'] ?? this.config?.get<string>(SEARCH_BACKEND_SECTION);
     this.sqliteDisabled = search?.enabled === false || process.env['KIKI_SEARCH_DISABLED'] === '1' ||
       (process.env['KIKI_DESKTOP_BUNDLED'] === '1' && !this.flags.enabled('desktop_search'));
-    if (backend === 'minidb') {
+    if (configuredBackend === 'minidb') {
       this.log.warn('global search: minidb is a deprecated alias for sqlite; remove search_backend or set it to sqlite, and unset KIKI_SEARCH_BACKEND=minidb before 0.6. The old search-index directory is preserved; SQLite uses search-index-v2 or rebuilds from canonical sessions. Explicit search disable settings remain in effect.');
     }
-    this.sqliteHost = new SqliteSearchHost({
-      database: join(this.bootstrap.homeDir, 'search-index-v2', 'index.sqlite'),
-      indexSubagents: this.indexSubagents,
-      onStateChange: (snapshot) => {
-        if (this.disposed) return;
-        const state: SearchMessagesResponse['index_state'] = {
-          state: snapshot.state, reason: snapshot.reason,
-          indexed_sessions: snapshot.indexedSessions, total_sessions: snapshot.totalSessions,
-          documents: snapshot.documents, stale: snapshot.stale,
-        };
-        const key = JSON.stringify(state);
-        if (key === this.lastEmittedIndexState) return;
-        this.lastEmittedIndexState = key;
-        this.events?.publish(new SearchIndexStateChanged({ payload: state }));
-      },
-    });
+    const onStateChange = (snapshot: SearchHostSnapshot): void => {
+      if (this.disposed) return;
+      const state: SearchMessagesResponse['index_state'] = {
+        state: snapshot.state, reason: snapshot.reason,
+        indexed_sessions: snapshot.indexedSessions, total_sessions: snapshot.totalSessions,
+        documents: snapshot.documents, stale: snapshot.stale,
+      };
+      const key = JSON.stringify(state);
+      if (key === this.lastEmittedIndexState) return;
+      this.lastEmittedIndexState = key;
+      this.events?.publish(new SearchIndexStateChanged({ payload: state }));
+    };
+    const wantsSqlite = configuredBackend === 'sqlite' || configuredBackend === 'minidb';
+    const useTantivy = !wantsSqlite && isTantivyAvailable();
+    if (!wantsSqlite && !useTantivy && !this.sqliteDisabled) {
+      this.log.info('global search: tantivy-native unavailable on this host; falling back to sqlite', {
+        reason: tantivyLoadError() ?? 'unavailable',
+      });
+    }
+    this.searchBackend = useTantivy ? 'tantivy' : 'sqlite';
+    this.searchHost = useTantivy
+      ? new TantivySearchHost({
+          directory: join(this.bootstrap.homeDir, 'search-index-tantivy-v1'),
+          indexSubagents: this.indexSubagents,
+          onStateChange,
+        })
+      : new SqliteSearchHost({
+          database: join(this.bootstrap.homeDir, 'search-index-v2', 'index.sqlite'),
+          indexSubagents: this.indexSubagents,
+          onStateChange,
+        });
     this.mirrorSubscription = this.mirror?.onDidChange(({ id, private: isPrivate }) => { this.handleSessionMirrorChange(id, isPrivate); });
   }
 
@@ -413,8 +431,8 @@ export class GlobalSearchService implements IGlobalSearchService {
       this.sessionSourceMtimes.delete(sessionId);
       this.liveSearch.clearSession(sessionId);
       if (!this.sqliteDisabled) {
-        this.sqliteHost.invalidateQueryCache();
-        this.sqliteHost.retireSession(sessionId);
+        this.searchHost.invalidateQueryCache();
+        this.searchHost.retireSession(sessionId);
         this.requestSync();
       }
       return;
@@ -438,8 +456,8 @@ export class GlobalSearchService implements IGlobalSearchService {
       this.sessionSourceMtimes.delete(sessionId);
       this.dirtySessions.set(sessionId, { workspaceId: currentSummary.workspaceId });
       if (!this.sqliteDisabled) {
-        this.sqliteHost.invalidateQueryCache();
-        this.sqliteHost.syncSession(this.toSyncInput(currentSummary));
+        this.searchHost.invalidateQueryCache();
+        this.searchHost.syncSession(this.toSyncInput(currentSummary));
         this.requestSync();
       }
     }
@@ -451,13 +469,13 @@ export class GlobalSearchService implements IGlobalSearchService {
     this.dirtySessions.set(sessionId, { workspaceId: this.dirtySessions.get(sessionId)?.workspaceId });
     this.liveSearch.clearSession(sessionId);
     if (!this.sqliteDisabled) {
-      this.sqliteHost.invalidateQueryCache();
-      this.sqliteHost.retireSession(sessionId);
+      this.searchHost.invalidateQueryCache();
+      this.searchHost.retireSession(sessionId);
       this.requestSync();
     }
   }
 
-  private toSyncInput(summary: SessionSummary): SqliteSessionInput {
+  private toSyncInput(summary: SessionSummary): SearchSessionInput {
     return {
       id: summary.id,
       workspaceId: summary.workspaceId,
@@ -487,7 +505,7 @@ export class GlobalSearchService implements IGlobalSearchService {
       clearTimeout(this.syncTimer);
       this.syncTimer = null;
     }
-    const closing = this.sqliteHost.close();
+    const closing = this.searchHost.close();
     const pending = (async () => {
       await this.syncPromise?.catch(() => {});
       await closing;
@@ -629,10 +647,10 @@ export class GlobalSearchService implements IGlobalSearchService {
     this.summaries = nextIndexable;
     this.lastSyncStartedAt = Date.now();
     if (fullSync) {
-      this.sqliteHost.sync(indexable.map((summary) => this.toSyncInput(summary)));
+      this.searchHost.sync(indexable.map((summary) => this.toSyncInput(summary)));
     } else {
       for (const id of previousIndexable.keys()) {
-        if (!nextIndexable.has(id)) this.sqliteHost.retireSession(id);
+        if (!nextIndexable.has(id)) this.searchHost.retireSession(id);
       }
       for (const [id, summary] of nextIndexable) {
         const prev = previousIndexable.get(id);
@@ -642,7 +660,7 @@ export class GlobalSearchService implements IGlobalSearchService {
           prev.title !== summary.title ||
           prev.workspaceId !== summary.workspaceId
         ) {
-          this.sqliteHost.syncSession(this.toSyncInput(summary));
+          this.searchHost.syncSession(this.toSyncInput(summary));
         }
       }
     }
@@ -876,12 +894,12 @@ export class GlobalSearchService implements IGlobalSearchService {
   private async searchSqlite(q: NormalizedQuery, pageToken?: string, signal?: AbortSignal): Promise<GlobalSearchPage> {
     if (pageToken !== undefined) decodePageToken(q, 'index', pageToken, undefined);
     if (this.sqliteDisabled) return this.unavailablePage('disabled');
-    const host = this.sqliteHost!;
+    const host = this.searchHost;
     this.requestSync();
     const before = host.snapshot();
     if (before.reason === 'corrupt_rebuilding') return this.sqliteBuildingPage(before);
-    if (process.env['KIKI_DESKTOP_BUNDLED'] === '1' && before.indexerStatus === undefined) {
-      return before.reason ? this.unavailablePage(before.reason) : this.sqliteBuildingPage(before);
+    if (process.env['KIKI_DESKTOP_BUNDLED'] === '1' && this.searchBackend === 'sqlite' && before.indexerStatus === undefined) {
+      return before.reason ? this.unavailablePage(before.reason, undefined, before) : this.sqliteBuildingPage(before);
     }
     try {
       const result = await host.search(q, pageToken, this.budgets());
@@ -904,11 +922,11 @@ export class GlobalSearchService implements IGlobalSearchService {
       if (error instanceof GlobalSearchError && error.reason === 'invalid_page_token') throw error;
       const snapshot = host.snapshot();
       if (snapshot.reason === 'corrupt_rebuilding' || snapshot.state === 'building') return this.sqliteBuildingPage(snapshot);
-      return this.unavailablePage(snapshot.reason ?? 'sqlite_unavailable', errorMessage(error));
+      return this.unavailablePage(snapshot.reason ?? 'sqlite_unavailable', errorMessage(error), snapshot);
     }
   }
 
-  private sqliteBuildingPage(snapshot: ReturnType<SqliteSearchHost['snapshot']>): GlobalSearchPage {
+  private sqliteBuildingPage(snapshot: SearchHostSnapshot): GlobalSearchPage {
     return { items: [], hasMore: false, source: 'index', indexState: {
       state: 'building', indexedSessions: snapshot.indexedSessions,
       totalSessions: snapshot.totalSessions, documents: snapshot.documents, stale: true,
@@ -939,6 +957,7 @@ export class GlobalSearchService implements IGlobalSearchService {
   private unavailablePage(
     reason: GlobalSearchUnavailableReason,
     detail?: string,
+    snapshot?: SearchHostSnapshot,
   ): GlobalSearchPage {
     return {
       items: [],
@@ -947,9 +966,9 @@ export class GlobalSearchService implements IGlobalSearchService {
       incomplete: undefined,
       indexState: {
         state: 'unavailable',
-        indexedSessions: 0,
-        totalSessions: this.summaries.size,
-        documents: 0,
+        indexedSessions: snapshot?.indexedSessions ?? 0,
+        totalSessions: snapshot !== undefined ? Math.max(snapshot.totalSessions, this.summaries.size) : this.summaries.size,
+        documents: snapshot?.documents ?? 0,
         stale: true,
         reason,
         degraded: detail ?? this.lastRefreshError?.message,
@@ -961,12 +980,12 @@ export class GlobalSearchService implements IGlobalSearchService {
 
   retryIndexer(): void {
     if (this.sqliteDisabled || this.disposed) return;
-    this.sqliteHost.retryIndexer();
+    this.searchHost.retryIndexer();
     this.requestSync();
   }
 
   async reindex(): Promise<{ sessions: number; documents: number }> {
-    if (this.sqliteDisabled || this.disposed) throw new GlobalSearchError('index_unavailable', 'SQLite search is disabled or closed');
+    if (this.sqliteDisabled || this.disposed) throw new GlobalSearchError('index_unavailable', 'Search index is disabled or closed');
     this.reindexing = true;
     try {
       await this.syncPromise?.catch(() => {});
@@ -981,7 +1000,7 @@ export class GlobalSearchService implements IGlobalSearchService {
       this.lastFullSessionScanAt = Date.now();
       this.inventoryDirty = false;
       this.ensureSourceWatcher();
-      const stats = await this.sqliteHost.reindex(indexable.map((summary) => this.toSyncInput(summary)));
+      const stats = await this.searchHost.reindex(indexable.map((summary) => this.toSyncInput(summary)));
       this.lastRefreshError = null;
       return stats;
     } catch (error) {
@@ -1000,12 +1019,12 @@ export class GlobalSearchService implements IGlobalSearchService {
     generation: number;
     degraded?: string;
     lifecycle: SearchLifecycleReport;
-    indexer?: ReturnType<SqliteSearchHost['snapshot']>;
+    indexer?: SearchHostSnapshot;
   }> {
     if (this.disposed) return { sessions: 0, documents: 0, lastIndexedAt: null, generation: 0,
       lifecycle: this.lifecycleReport() };
     this.requestSync();
-    const indexer = this.sqliteHost.snapshot();
+    const indexer = this.searchHost.snapshot();
     return { sessions: indexer.indexedSessions, documents: indexer.documents,
       lastIndexedAt: null, generation: 0, indexer, degraded: this.lastRefreshError?.message,
       lifecycle: this.lifecycleReport() };
@@ -1013,7 +1032,7 @@ export class GlobalSearchService implements IGlobalSearchService {
 
   lifecycleReport(): SearchLifecycleReport {
     if (this.disposed) return { state: this.drainSettled ? 'stopped' : 'closing' };
-    const snapshot = this.sqliteHost.snapshot();
+    const snapshot = this.searchHost.snapshot();
     return this.sqliteDisabled ? { state: 'degraded', detail: 'disabled' } :
       { state: snapshot.state === 'ready' || snapshot.state === 'readonly' ? 'ready' :
         snapshot.state === 'unavailable' ? 'degraded' : 'building', detail: snapshot.reason };

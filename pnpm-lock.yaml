@@ -394,6 +394,9 @@ importers:
       '@kiki/shell-quoting':
         specifier: workspace:^
         version: link:../../packages/shell-quoting
+      '@kiki/tantivy-native':
+        specifier: workspace:*
+        version: link:../../packages/tantivy-native
       '@types/diff':
         specifier: ^8.0.0
         version: 8.0.0
@@ -809,6 +812,9 @@ importers:
       '@kiki/protocol':
         specifier: workspace:^
         version: link:../protocol
+      '@kiki/tantivy-native':
+        specifier: workspace:*
+        version: link:../tantivy-native
       '@kiki/transcript':
         specifier: workspace:^
         version: link:../transcript
@@ -1053,6 +1059,8 @@ importers:
         version: 8.0.4
 
   packages/shell-quoting: {}
+
+  packages/tantivy-native: {}
 
   packages/transcript:
     dependencies:

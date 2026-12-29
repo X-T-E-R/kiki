@@ -97,6 +97,7 @@
     "@kiki/oauth": "workspace:^",
     "@kiki/pi-tui": "workspace:^",
     "@kiki/shell-quoting": "workspace:^",
+    "@kiki/tantivy-native": "workspace:*",
     "@types/diff": "^8.0.0",
     "@types/semver": "^7.7.0",
     "@types/ws": "^8.18.1",

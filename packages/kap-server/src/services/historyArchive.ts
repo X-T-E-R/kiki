@@ -483,6 +483,40 @@ async function withoutPrivateSessions(page: HistorySearchPage, sessions: ISessio
   return items.length === page.items.length ? page : { ...page, items };
 }
 
+interface PeerBatchCursor {
+  readonly v: 'peer1';
+  readonly c?: string;
+  readonly skip: number;
+  readonly lastId?: string;
+}
+
+function decodePeerCursor(token: string | undefined): { readonly cursor?: string; readonly skip: number; readonly lastId?: string } {
+  if (token === undefined) return { cursor: undefined, skip: 0 };
+  try {
+    const parsed = JSON.parse(Buffer.from(token, 'base64url').toString('utf8')) as Partial<PeerBatchCursor>;
+    if (
+      parsed !== null &&
+      typeof parsed === 'object' &&
+      parsed.v === 'peer1' &&
+      typeof parsed.skip === 'number' &&
+      Number.isInteger(parsed.skip) &&
+      parsed.skip >= 0 &&
+      (parsed.c === undefined || typeof parsed.c === 'string') &&
+      (parsed.lastId === undefined || typeof parsed.lastId === 'string')
+    ) {
+      return { cursor: parsed.c, skip: parsed.skip, lastId: parsed.lastId };
+    }
+  } catch {
+  }
+  return { cursor: token, skip: 0 };
+}
+
+function encodePeerCursor(batchStartCursor: string | undefined, skip: number, lastId: string): string {
+  return Buffer.from(
+    JSON.stringify({ v: 'peer1', c: batchStartCursor, skip, lastId } satisfies PeerBatchCursor),
+  ).toString('base64url');
+}
+
 async function peerSearch(
   service: IThreadCommunicationService,
   sessions: ISessionIndex,
@@ -495,7 +529,10 @@ async function peerSearch(
 ): Promise<HistorySearchPage> {
   const plan = planHistoryQuery(input.query, input.mode ?? 'auto');
   const items: HistoryHit[] = [];
-  let cursor = input.pageToken;
+  const decoded = decodePeerCursor(input.pageToken);
+  let cursor = decoded.cursor;
+  let pendingSkip = decoded.skip;
+  let pendingLastId = decoded.lastId;
   let scanned = 0;
   let bytes = 0;
   let more = false;
@@ -516,28 +553,73 @@ async function peerSearch(
     privateEndpoints.set(key, value);
     return value;
   };
-  while (items.length < input.pageSize && scanned < 200 && bytes < (2 << 20)) {
+  const PEER_BATCH_SIZE = 50;
+  const PEER_MAX_SCAN = 200;
+  const PEER_MAX_BYTES = 2 << 20;
+  while (items.length < input.pageSize && scanned < PEER_MAX_SCAN && bytes < PEER_MAX_BYTES) {
     input.signal?.throwIfAborted();
-    const page = await service.listMessages({ workspaceId: input.workspaceId, sessionId: input.sessionId, cursor, limit: 1 });
-    scanned++;
-    cursor = page.nextCursor;
-    more = cursor !== undefined;
+    const batchStartCursor = cursor;
+    const remaining = PEER_MAX_SCAN - scanned;
+    const requestLimit = Math.min(100, pendingSkip + Math.min(PEER_BATCH_SIZE, remaining));
+    const page = await service.listMessages({
+      workspaceId: input.workspaceId,
+      sessionId: input.sessionId,
+      cursor: batchStartCursor,
+      limit: requestLimit,
+    });
     preparing = page.incomplete === 'history_preparing';
-    for (const message of page.items) {
+    let startIndex = 0;
+    if (pendingSkip > 0 || pendingLastId !== undefined) {
+      if (pendingLastId !== undefined) {
+        const targetLastId = pendingLastId;
+        const lastIdx = page.items.findIndex((msg) => msg.messageId === targetLastId);
+        startIndex = lastIdx >= 0 ? lastIdx + 1 : Math.min(pendingSkip, page.items.length);
+      } else {
+        startIndex = Math.min(pendingSkip, page.items.length);
+      }
+      pendingSkip = 0;
+      pendingLastId = undefined;
+    }
+    let stoppedMidBatch = false;
+    for (let index = startIndex; index < page.items.length; index += 1) {
+      const message = page.items[index]!;
+      scanned += 1;
       bytes += Buffer.byteLength(message.content);
       const refs = message.source.kind === 'thread' ? [message.source.thread.ref, message.target.ref] : [message.target.ref];
-      if (await Promise.all(refs.map(isPrivate)).then((values) => values.some(Boolean))) continue;
-      if (input.role !== undefined && input.role !== 'user' ||
-          input.after !== undefined && message.acceptedAt < input.after ||
-          input.before !== undefined && message.acceptedAt >= input.before) continue;
-      const match = matchHistoryText(message.content, plan);
-      if (match === undefined) continue;
-      const { content, ...communication } = message;
-      items.push({ sessionId: message.target.ref.sessionId, agentId: 'main', role: 'user',
-        time: message.acceptedAt, snippet: makeSnippet(content, match.matched[0] ?? input.query),
-        matched: match.matched, communication });
+      if (!await Promise.all(refs.map(isPrivate)).then((values) => values.some(Boolean))) {
+        if (
+          (input.role === undefined || input.role === 'user') &&
+          (input.after === undefined || message.acceptedAt >= input.after) &&
+          (input.before === undefined || message.acceptedAt < input.before)
+        ) {
+          const match = matchHistoryText(message.content, plan);
+          if (match !== undefined) {
+            const { content, ...communication } = message;
+            items.push({
+              sessionId: message.target.ref.sessionId,
+              agentId: 'main',
+              role: 'user',
+              time: message.acceptedAt,
+              snippet: makeSnippet(content, match.matched[0] ?? input.query),
+              matched: match.matched,
+              communication,
+            });
+          }
+        }
+      }
+      if (items.length >= input.pageSize || scanned >= PEER_MAX_SCAN || bytes >= PEER_MAX_BYTES) {
+        if (index + 1 < page.items.length) {
+          cursor = encodePeerCursor(batchStartCursor, index + 1, message.messageId);
+          more = true;
+          stoppedMidBatch = true;
+        }
+        break;
+      }
     }
-    if (!more || page.incomplete !== undefined) break;
+    if (stoppedMidBatch) break;
+    cursor = page.nextCursor;
+    more = cursor !== undefined;
+    if (!more || page.incomplete !== undefined || page.items.length === 0) break;
   }
   const incomplete = preparing ? 'history_preparing' : more && items.length < input.pageSize ? 'scan_budget' : undefined;
   return { items, hasMore: more, pageToken: cursor, incomplete, source: 'mailbox',

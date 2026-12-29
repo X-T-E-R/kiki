@@ -153,14 +153,20 @@ export async function runSqliteIndexerCommand(path: string): Promise<void> {
     syncing = true;
     lastDrainError = undefined;
     try {
-      while ((targeted.size || pending.size || inventory) && !stopped) {
-        if (targeted.size) {
+      while ((targeted.size > 0 || pending.size > 0 || inventory) && !stopped) {
+        if (targeted.size > 0) {
           const entry = targeted.entries().next().value as [string, { readonly revision: number; readonly session?: SqliteSessionInput }] | undefined;
           if (entry === undefined) break;
           const [id, work] = entry;
-          if (work.session === undefined) {
-            if (!await index.retireSession(id)) break;
-          } else if (!await index.syncSession(work.session, false)) break;
+          try {
+            if (work.session === undefined) {
+              if (!await index.retireSession(id)) break;
+            } else if (!await index.syncSession(work.session, false)) break;
+          } catch (error) {
+            if (/SQLITE_CORRUPT|SQLITE_NOTADB|database disk image is malformed|file is not a database/i.test(String(error))) throw error;
+            lastDrainError = error instanceof Error ? error.message : String(error);
+            report({ type: 'error', message: lastDrainError });
+          }
           if (targeted.get(id) === work) targeted.delete(id);
           const missing = !index.db.prepare('SELECT 1 FROM sessions WHERE id=?').get(id);
           status();
@@ -187,15 +193,21 @@ export async function runSqliteIndexerCommand(path: string): Promise<void> {
           break;
         }
         const started = Date.now();
-        if (!await index.syncSession(work.session, false)) break;
+        try {
+          if (!await index.syncSession(work.session, false)) break;
+        } catch (error) {
+          if (/SQLITE_CORRUPT|SQLITE_NOTADB|database disk image is malformed|file is not a database/i.test(String(error))) throw error;
+          lastDrainError = error instanceof Error ? error.message : String(error);
+          report({ type: 'error', message: lastDrainError });
+        }
         if (pending.get(id) === work) pending.delete(id);
         lastBatchMs = Date.now() - started;
         const missing = !index.db.prepare('SELECT 1 FROM sessions WHERE id=?').get(id);
         report({ type: 'synced', sessionId: id, revision: work.revision, missing });
         maybeStatus(500);
-        if (pending.size || targeted.size) await new Promise<void>((resolve) => setImmediate(resolve));
+        if (pending.size > 0 || targeted.size > 0) await new Promise<void>((resolve) => setImmediate(resolve));
       }
-      if (!targeted.size && !pending.size && !inventory && activeRevision > completedRevision) {
+      if (targeted.size === 0 && pending.size === 0 && !inventory && activeRevision > completedRevision) {
         completedRevision = activeRevision;
         status();
         report({ type: 'inventory_synced', revision: completedRevision });
@@ -205,7 +217,7 @@ export async function runSqliteIndexerCommand(path: string): Promise<void> {
       report({ type: 'error', message: lastDrainError });
     } finally {
       syncing = false;
-      if (!stopped && index && !targeted.size && !pending.size && !inventory) status();
+      if (!stopped && index && targeted.size === 0 && pending.size === 0 && !inventory) status();
     }
   };
   const openOptions = {
@@ -229,7 +241,7 @@ export async function runSqliteIndexerCommand(path: string): Promise<void> {
     const suffix = `.corrupt-${Date.now()}`;
     for (const extension of ['', '-wal', '-shm']) {
       try { await rename(`${path}${extension}`, `${path}${suffix}${extension}`); }
-      catch (failure) { if ((failure as NodeJS.ErrnoException).code !== 'ENOENT') throw failure; }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
     }
     report({ type: 'error', message: 'corrupt_rebuilding' });
     index = await SqliteSearchIndex.open(path, { ...openOptions,
@@ -277,7 +289,7 @@ export async function runSqliteIndexerCommand(path: string): Promise<void> {
     index = opened;
   } catch (error) {
     try { await recover(error); }
-    catch (failure) {
+    catch (error) {
       if (stopped) { releaseLease(); return; }
       if (process.memoryUsage().rss > hardMb * MiB) {
         releaseLease();
@@ -285,7 +297,7 @@ export async function runSqliteIndexerCommand(path: string): Promise<void> {
         process.exit(MEMORY_BUDGET_EXIT);
       }
       releaseLease();
-      throw failure;
+      throw error;
     }
   } finally { if (openWatch) process.off('message', openWatch); }
   if (stopped || index === undefined) {
@@ -308,8 +320,8 @@ export async function runSqliteIndexerCommand(path: string): Promise<void> {
       } catch (error) {
         index.close();
         index = undefined;
-        void recover(error).then(() => drain()).catch((failure: unknown) => {
-          report({ type: 'error', message: String(failure) });
+        void recover(error).then(() => drain()).catch((error: unknown) => {
+          report({ type: 'error', message: String(error) });
         });
       }
     });
@@ -322,7 +334,7 @@ export async function runSqliteIndexerCommand(path: string): Promise<void> {
     const busy = syncing || rebuilding || targeted.size > 0 || pending.size > 0 || inventory !== undefined;
     if (busy) {
       maybeStatus(1_000);
-      if ((targeted.size || pending.size || inventory) && !syncing && !rebuilding) void drain();
+      if ((targeted.size > 0 || pending.size > 0 || inventory) && !syncing && !rebuilding) void drain();
     } else if (Date.now() - lastStatusAt >= 60_000) {
       status();
     } else {
@@ -362,11 +374,11 @@ export async function runSqliteIndexerCommand(path: string): Promise<void> {
             if (!index || stopped) throw new Error('indexer stopped during reindex');
             await index.reindex();
             if (activeRevision <= message.revision) setInventory(message.revision, new Map(message.sessions.map((session) => [session.id, session])), false);
-            while ((targeted.size || pending.size || inventory) && !stopped) {
+            while ((targeted.size > 0 || pending.size > 0 || inventory) && !stopped) {
               await drain();
               if (lastDrainError || index.syncStatus.state === 'wal_stuck')
                 throw new Error(lastDrainError ?? 'reindex paused at WAL checkpoint');
-              if (pending.size || targeted.size) await new Promise((done) => setTimeout(done, 100));
+              if (pending.size > 0 || targeted.size > 0) await new Promise((done) => setTimeout(done, 100));
             }
             if (stopped) throw new Error('indexer stopped during reindex');
             completedRevision = activeRevision;
@@ -376,7 +388,7 @@ export async function runSqliteIndexerCommand(path: string): Promise<void> {
               documents: result.documents ?? 0 });
           })().catch((error: unknown) => report({ type: 'reindexed', id: message.id, sessions: 0,
             documents: 0, error: error instanceof Error ? error.message : String(error) }))
-            .finally(() => { rebuilding = false; if ((targeted.size || pending.size) && !syncing) void drain(); });
+            .finally(() => { rebuilding = false; if ((targeted.size > 0 || pending.size > 0) && !syncing) void drain(); });
         }
       } else if (message.type === 'close') {
         stopped = true;

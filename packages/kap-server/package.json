@@ -74,6 +74,7 @@
     "@kiki/lexical": "workspace:^",
     "@kiki/oauth": "workspace:^",
     "@kiki/protocol": "workspace:^",
+    "@kiki/tantivy-native": "workspace:*",
     "@kiki/transcript": "workspace:^",
     "@kiki/transcript-live": "workspace:^",
     "@modelcontextprotocol/sdk": "1.32.0",

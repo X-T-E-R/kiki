@@ -241,4 +241,58 @@ describe('history archive', () => {
     await expect(archive.search({ query: 'needle', mode: 'literal', workspaceId: 'ws-a', sessionId: 'current', agentId: 'main', pageSize: 5 }))
       .rejects.toMatchObject({ reason: 'invalid_page_token' });
   });
+
+  it('batches peerSearch listMessages calls and resumes mid-batch without skipping or duplicating messages', async () => {
+    const messages = Array.from({ length: 12 }, (_, idx) => ({
+      messageId: `msg-${idx}`,
+      acceptedAt: 1_700_000_000_000 + (12 - idx) * 1000,
+      content: idx % 2 === 0 ? `peer batch needle #${idx}` : `unrelated chatter #${idx}`,
+      source: { kind: 'external' as const },
+      target: { ref: { hostId: 'host-local', workspaceId: 'ws-a', sessionId: 'current' } },
+    }));
+    const listMessages = vi.fn(async (req: { cursor?: string; limit?: number }) => {
+      const start = req.cursor === undefined ? 0 : Number(req.cursor);
+      const limit = req.limit ?? 20;
+      const slice = messages.slice(start, start + limit);
+      const next = start + slice.length < messages.length ? String(start + slice.length) : undefined;
+      return { items: slice, nextCursor: next };
+    });
+    const core = {
+      accessor: {
+        get: (id: unknown) => {
+          if (id === ISessionIndex) return { get: async () => undefined };
+          if (id === IThreadCommunicationService) return { hostId: 'host-local', listMessages };
+          throw new Error(`unexpected token ${String(id)}`);
+        },
+      },
+    } as unknown as Scope;
+    const { transcript } = fixture(false);
+    const archive = historyArchiveSeed(() => core, () => transcript)[0]![1] as {
+      search(input: unknown): Promise<HistorySearchPage>;
+    };
+
+    const collected: string[] = [];
+    let token: string | undefined;
+    for (let guard = 0; guard < 10; guard += 1) {
+      const page = await archive.search({
+        query: 'needle',
+        mode: 'literal',
+        peer: true,
+        workspaceId: 'ws-a',
+        pageSize: 2,
+        pageToken: token,
+      });
+      expect(page.source).toBe('mailbox');
+      for (const hit of page.items) {
+        collected.push(hit.communication!.messageId);
+      }
+      if (!page.hasMore) break;
+      token = page.pageToken;
+      expect(token).toBeDefined();
+    }
+
+    expect(collected).toEqual(['msg-0', 'msg-2', 'msg-4', 'msg-6', 'msg-8', 'msg-10']);
+    expect(listMessages.mock.calls.length).toBeLessThanOrEqual(4);
+    expect(listMessages.mock.calls.every((call) => (call[0]?.limit ?? 0) > 1)).toBe(true);
+  });
 });

@@ -120,6 +120,14 @@ export class SqliteSearchHost {
 
   constructor(private readonly options: SqliteHostOptions) {}
 
+  private uniquePendingCount(): number {
+    let count = this.pending.size;
+    for (const id of this.targeted.keys()) {
+      if (!this.pending.has(id)) count += 1;
+    }
+    return count;
+  }
+
   snapshot(): SqliteHostSnapshot {
     const indexedSessions = this.status?.indexedSessions ?? 0;
     const totalSessions = Math.max(indexedSessions, this.known.size);
@@ -130,7 +138,7 @@ export class SqliteSearchHost {
       retryAfterMs: this.retryAt > Date.now() ? this.retryAt - Date.now() : undefined,
       indexerTerminal: this.terminal, indexerPid: this.child?.pid, indexerRss: this.rss, indexerHeapLimit: this.heapLimit, indexerStatus: this.status,
       dbBytes: this.dbBytes, filesPending: this.filesPending, lastBatchMs: this.lastBatchMs,
-      inflight: this.inflight, pendingSessions: this.pending.size + this.targeted.size,
+      inflight: this.inflight, pendingSessions: this.uniquePendingCount(),
       queryWorkers: this.readers.length, watchdogTimeouts: this.timeouts };
   }
 

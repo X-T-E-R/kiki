@@ -8,4 +8,4 @@ export const SearchConfigSchema = z.object({
 export type SearchConfig = z.infer<typeof SearchConfigSchema>;
 export const SEARCH_BACKEND_SECTION = 'search_backend';
 registerConfigSection('search', SearchConfigSchema);
-registerConfigSection(SEARCH_BACKEND_SECTION, z.enum(['sqlite', 'minidb']));
+registerConfigSection(SEARCH_BACKEND_SECTION, z.enum(['tantivy', 'sqlite', 'minidb']));

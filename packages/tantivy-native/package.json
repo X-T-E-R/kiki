@@ -1,0 +1,31 @@
+{
+  "name": "@kiki/tantivy-native",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Native Tantivy full-text search index binding for Kiki history and global search (Rust N-API)",
+  "license": "MIT",
+  "main": "index.cjs",
+  "types": "index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./index.cjs"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.cjs",
+    "index.d.ts",
+    "prebuilds",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test": "node --test tests/tantivy-native.test.cjs",
+    "typecheck": "node --check index.cjs",
+    "clean": "node scripts/clean.mjs"
+  },
+  "engines": {
+    "node": ">=24.22.1 <25 || >=26.12.1"
+  }
+}

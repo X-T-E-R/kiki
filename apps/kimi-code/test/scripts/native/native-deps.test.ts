@@ -7,7 +7,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { buildWindowsProcessHelper, collectWindowsProcessAssets } from '../../../scripts/native/windows-process-assets.mjs';
-import { collectAuthNativePackage, collectNodePtyPackage } from '../../../scripts/native/assets.mjs';
+import { collectAuthNativePackage, collectNodePtyPackage, collectTantivyNativePackage } from '../../../scripts/native/assets.mjs';
 
 import {
   nativeDeps,
@@ -166,6 +166,28 @@ describe('auth-native loading unit', () => {
     } finally {
       rmSync(missingRoot, { recursive: true, force: true });
     }
+  });
+});
+
+describe('tantivy-native optional loading unit', () => {
+  it('registers as optional for all targets, collects host prebuild when present, and returns null when missing', async () => {
+    for (const target of SUPPORTED_TARGETS) {
+      expect(resolveTargetDeps(target).find((dep) => dep.id === 'tantivy-native')).toMatchObject({
+        collect: 'tantivy-native', resolvedName: '@kiki/tantivy-native', parentName: null, optional: true,
+      });
+    }
+    const packageRoot = resolve(import.meta.dirname, '../../../../../packages/tantivy-native');
+    const target = `${process.platform}-${process.arch}`;
+    const collected = await collectTantivyNativePackage({ packageRoot, target });
+    expect(collected).not.toBeNull();
+    const paths = collected!.packageManifest.files.map((file: { relativePath: string }) => file.relativePath);
+    expect(paths).toContain(`node_modules/@kiki/tantivy-native/prebuilds/${target}/tantivy-native.node`);
+    expect(paths).toContain('node_modules/@kiki/tantivy-native/index.cjs');
+    expect(paths).toContain('node_modules/@kiki/tantivy-native/LICENSE');
+    expect(paths.filter((path: string) => path.endsWith('.node'))).toHaveLength(1);
+    const foreign = SUPPORTED_TARGETS.find((candidate) => candidate !== target)!;
+    const missing = await collectTantivyNativePackage({ packageRoot, target: foreign });
+    expect(missing).toBeNull();
   });
 });
 

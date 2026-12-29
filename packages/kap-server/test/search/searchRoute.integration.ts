@@ -337,7 +337,11 @@ describe('server-v2 session routes with the global search DB unavailable', () =>
   let home: string | undefined;
   let base: string;
 
+  let prevBackend: string | undefined;
+
   beforeEach(async () => {
+    prevBackend = process.env['KIKI_SEARCH_BACKEND'];
+    process.env['KIKI_SEARCH_BACKEND'] = 'sqlite';
     home = await mkdtemp(join(tmpdir(), 'kimi-server-v2-search-down-'));
     const directory = join(home, 'search-index-v2');
     await mkdir(directory);
@@ -347,6 +351,8 @@ describe('server-v2 session routes with the global search DB unavailable', () =>
   });
 
   afterEach(async () => {
+    if (prevBackend === undefined) delete process.env['KIKI_SEARCH_BACKEND'];
+    else process.env['KIKI_SEARCH_BACKEND'] = prevBackend;
     if (server !== undefined) {
       await server.close();
       server = undefined;

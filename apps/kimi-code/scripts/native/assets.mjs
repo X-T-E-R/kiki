@@ -248,6 +248,25 @@ export async function collectAuthNativePackage({ packageRoot, target }) {
   return packageManifestEntries({ packageName: '@kiki/auth-native', packageRoot, files: [...new Set(files)].sort(), target });
 }
 
+export async function collectTantivyNativePackage({ packageRoot, target }) {
+  if (!SUPPORTED_TARGETS.includes(target)) fail(`Unsupported tantivy-native target: ${target}`);
+  const nativeRel = `prebuilds/${target}/tantivy-native.node`;
+  if (!existsSync(join(packageRoot, nativeRel))) return null;
+  const files = await collectPackageFiles({
+    packageName: '@kiki/tantivy-native',
+    packageRoot,
+    includeNativeFiles: false,
+    nativeFileRelatives: [nativeRel, 'LICENSE'],
+  });
+  if (target === `${process.platform}-${process.arch}`) {
+    const binding = createRequire(join(packageRoot, 'package.json'))(packageRoot);
+    if (typeof binding.isAvailable !== 'function' || !binding.isAvailable() || typeof binding.openIndex !== 'function') {
+      fail(`tantivy-native binding failed availability probe for ${target}: ${typeof binding.loadError === 'function' ? binding.loadError() : 'unknown error'}`);
+    }
+  }
+  return packageManifestEntries({ packageName: '@kiki/tantivy-native', packageRoot, files: [...new Set(files)].sort(), target });
+}
+
 export async function collectNodePtyPackage({ packageRoot, target }) {
   if (!SUPPORTED_TARGETS.includes(target)) fail(`Unsupported node-pty target: ${target}`);
   const nativeDir = target === `${process.platform}-${process.arch}` &&
@@ -356,7 +375,9 @@ export async function collectNativeAssets({ appRoot, target }) {
       ? await collectNodePtyPackage({ packageRoot, target })
       : dep.collect === 'auth-native'
         ? await collectAuthNativePackage({ packageRoot, target })
-        : await packageManifestEntries({
+        : dep.collect === 'tantivy-native'
+          ? await collectTantivyNativePackage({ packageRoot, target })
+          : await packageManifestEntries({
         packageName: dep.resolvedName, packageRoot, target,
         files: await collectPackageFiles({
           packageName: dep.resolvedName,
@@ -366,6 +387,7 @@ export async function collectNativeAssets({ appRoot, target }) {
           nativeFileRelatives: dep.nativeFileRelatives,
         }),
       });
+    if (result === null && dep.optional) continue;
     manifestPackages.push(result.packageManifest);
     Object.assign(assets, result.assets);
   }

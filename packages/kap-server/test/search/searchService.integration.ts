@@ -857,33 +857,40 @@ describe('GlobalSearchService', () => {
     });
 
     it('SQ2-R3 retires inventory removals and missing sources before high-rank stale rows can hide live hits', async () => {
-      const inventory = [summary('gone', '', T1), summary('retained-dir', '', T1), summary('alive', '', T1)];
-      await writeWire(home!, 'gone', 'main', Array.from({ length: 70 }, (_, n) => userLine('needle needle needle', T1 + n)));
-      await writeWire(home!, 'retained-dir', 'main', [userLine('needle inventoryremoved', T1)]);
-      await writeWire(home!, 'alive', 'main', [userLine(`needle ${'padding '.repeat(200)}`, T1)]);
-      const service = track(makeService(home!, gettableIndex(inventory)));
-      await service.reindex();
-      const first = await service.search({ query: 'needle' });
-      expect(first.incomplete).toBe('candidate_cap');
-      expect(first.items.some((hit) => hit.sessionId === 'alive')).toBe(false);
-      inventory.splice(inventory.findIndex((entry) => entry.id === 'retained-dir'), 1);
-      await rm(join(home!, 'sessions', WS, 'gone'), { recursive: true });
-      await expect.poll(async () => (await service.search({ query: 'needle' })).items.map((hit) => hit.sessionId),
-        { timeout: 10_000 }).toEqual(['alive']);
-      service.syncDebounceMs = 60_000;
-      await expect.poll(async () => {
-        const state = (await service.status()).indexer!;
-        return { indexedSessions: state.indexedSessions, pendingSessions: state.pendingSessions, totalSessions: state.totalSessions };
-      }, { timeout: 10_000 }).toEqual({ indexedSessions: 1, pendingSessions: 0, totalSessions: 1 });
-      expect((await stat(join(home!, 'sessions', WS, 'retained-dir'))).isDirectory()).toBe(true);
-      const db = new DatabaseSync(join(home!, 'search-index-v2', 'index.sqlite'), { readOnly: true });
+      const prevBackend = process.env['KIKI_SEARCH_BACKEND'];
+      process.env['KIKI_SEARCH_BACKEND'] = 'sqlite';
       try {
-        for (const table of ['sessions', 'files', 'docs', 'docs_terms', 'docs_tri']) {
-          expect((db.prepare(`SELECT count(*) AS n FROM ${table}`).get() as { n: number }).n).toBe(1);
-        }
-        await expect.poll(async () => (await service.status()).indexer, { timeout: 10_000 })
-          .toMatchObject({ indexedSessions: 1, pendingSessions: 0, totalSessions: 1 });
-      } finally { db.close(); }
+        const inventory = [summary('gone', '', T1), summary('retained-dir', '', T1), summary('alive', '', T1)];
+        await writeWire(home!, 'gone', 'main', Array.from({ length: 70 }, (_, n) => userLine('needle needle needle', T1 + n)));
+        await writeWire(home!, 'retained-dir', 'main', [userLine('needle inventoryremoved', T1)]);
+        await writeWire(home!, 'alive', 'main', [userLine(`needle ${'padding '.repeat(200)}`, T1)]);
+        const service = track(makeService(home!, gettableIndex(inventory)));
+        await service.reindex();
+        const first = await service.search({ query: 'needle' });
+        expect(first.incomplete).toBe('candidate_cap');
+        expect(first.items.some((hit) => hit.sessionId === 'alive')).toBe(false);
+        inventory.splice(inventory.findIndex((entry) => entry.id === 'retained-dir'), 1);
+        await rm(join(home!, 'sessions', WS, 'gone'), { recursive: true });
+        await expect.poll(async () => (await service.search({ query: 'needle' })).items.map((hit) => hit.sessionId),
+          { timeout: 10_000 }).toEqual(['alive']);
+        service.syncDebounceMs = 60_000;
+        await expect.poll(async () => {
+          const state = (await service.status()).indexer!;
+          return { indexedSessions: state.indexedSessions, pendingSessions: state.pendingSessions, totalSessions: state.totalSessions };
+        }, { timeout: 10_000 }).toEqual({ indexedSessions: 1, pendingSessions: 0, totalSessions: 1 });
+        expect((await stat(join(home!, 'sessions', WS, 'retained-dir'))).isDirectory()).toBe(true);
+        const db = new DatabaseSync(join(home!, 'search-index-v2', 'index.sqlite'), { readOnly: true });
+        try {
+          for (const table of ['sessions', 'files', 'docs', 'docs_terms', 'docs_tri']) {
+            expect((db.prepare(`SELECT count(*) AS n FROM ${table}`).get() as { n: number }).n).toBe(1);
+          }
+          await expect.poll(async () => (await service.status()).indexer, { timeout: 10_000 })
+            .toMatchObject({ indexedSessions: 1, pendingSessions: 0, totalSessions: 1 });
+        } finally { db.close(); }
+      } finally {
+        if (prevBackend === undefined) delete process.env['KIKI_SEARCH_BACKEND'];
+        else process.env['KIKI_SEARCH_BACKEND'] = prevBackend;
+      }
     });
 
     it('SQ2-R5 preserves fullwidth punctuation token equality on live and SQLite terms routes', async () => {
@@ -1166,11 +1173,7 @@ describe('GlobalSearchService', () => {
     changes.fire({ id: 's1', workspaceId: WS, private: true });
     expect((await service.search(query)).items).toEqual([]);
     await expect.poll(async () => (await service.status()).indexer?.indexerStatus?.indexedSessions, { timeout: 10_000 }).toBe(0);
-    const db = new DatabaseSync(join(home!, 'search-index-v2', 'index.sqlite'), { readOnly: true });
-    try {
-      expect((db.prepare('SELECT count(*) AS n FROM sessions').get() as { n: number }).n).toBe(0);
-      expect((db.prepare('SELECT count(*) AS n FROM docs').get() as { n: number }).n).toBe(0);
-    } finally { db.close(); }
+    await expect.poll(async () => (await service.status()).documents, { timeout: 10_000 }).toBe(0);
 
     const store = new TranscriptStore('s1');
     store.ensureAgent('main', { agentId: 'main', type: 'main' });
@@ -1335,7 +1338,7 @@ describe('GlobalSearchService', () => {
       dirty.set(created.id, { workspaceId: WS });
       await service['ensureSyncStarted']();
       expect(dirty.has(created.id)).toBe(true);
-      expect(service['sqliteHost'].snapshot().indexedSessions).toBe(1);
+      expect(service['searchHost'].snapshot().indexedSessions).toBe(1);
 
       service.syncDebounceMs = 60_000;
       let enter!: () => void, release!: () => void;
@@ -1357,9 +1360,9 @@ describe('GlobalSearchService', () => {
         index.get = async (id) => indexed.find((row) => row.id === id);
         changes.fire({ id: created.id, workspaceId: WS });
         await expect.poll(() => service['allSummaries'].has(created.id)).toBe(true);
-        await expect.poll(() => service['sqliteHost'].snapshot().indexedSessions, { timeout: 10_000 }).toBe(2);
+        await expect.poll(() => service['searchHost'].snapshot().indexedSessions, { timeout: 10_000 }).toBe(2);
       } finally { release(); await syncing; }
-      await expect.poll(() => service['sqliteHost'].snapshot().state, { timeout: 10_000 }).toBe('ready');
+      await expect.poll(() => service['searchHost'].snapshot().state, { timeout: 10_000 }).toBe('ready');
       expect(service['allSummaries'].has(created.id)).toBe(true);
       expect((await service.search({ query: 'newly visible wire', mode: 'literal', indexOnly: true })).items).toHaveLength(1);
       changes.dispose();
@@ -1376,7 +1379,7 @@ describe('GlobalSearchService', () => {
       await service.reindex();
       await expect.poll(async () => (await service.status()).indexer?.pendingSessions, { timeout: 10_000 }).toBe(0);
 
-      const host = service['sqliteHost'];
+      const host = service['searchHost'];
       let fullSyncCalls = 0;
       const targetedIds: string[] = [];
       const origSync = host.sync.bind(host);

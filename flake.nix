@@ -146,6 +146,7 @@
         ./packages/protocol
         ./packages/session-core
         ./packages/shell-quoting
+        ./packages/tantivy-native
         ./packages/transcript
         ./packages/transcript-live
         ./packages/tree-sitter-bash
@@ -175,6 +176,7 @@
         "@kiki/protocol"
         "@kiki/session-core"
         "@kiki/shell-quoting"
+        "@kiki/tantivy-native"
         "@kiki/transcript"
         "@kiki/transcript-live"
         "@kiki/tree-sitter-bash"
