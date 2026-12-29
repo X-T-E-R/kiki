@@ -7,7 +7,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { buildWindowsProcessHelper, collectWindowsProcessAssets } from '../../../scripts/native/windows-process-assets.mjs';
-import { collectAuthNativePackage, collectNodePtyPackage } from '../../../scripts/native/assets.mjs';
+import { collectAuthNativePackage, collectNodePtyPackage, collectSearchNativePackage } from '../../../scripts/native/assets.mjs';
 
 import {
   nativeDeps,
@@ -166,6 +166,33 @@ describe('auth-native loading unit', () => {
     } finally {
       rmSync(missingRoot, { recursive: true, force: true });
     }
+  });
+});
+
+describe('search-native loading unit', () => {
+  it('registers all six targets, collects host prebuild when present, and degrades gracefully without prebuild', async () => {
+    for (const target of SUPPORTED_TARGETS) {
+      expect(resolveTargetDeps(target).find((dep) => dep.id === 'search-native')).toMatchObject({
+        collect: 'search-native',
+        resolvedName: '@kiki/search-native',
+        parentName: '@kiki/agent-core-v2',
+      });
+    }
+    const packageRoot = resolve(import.meta.dirname, '../../../../../packages/search-native');
+    const hostTarget = `${process.platform}-${process.arch}`;
+    const hostCollected = await collectSearchNativePackage({ packageRoot, target: hostTarget });
+    const hostPaths = hostCollected.packageManifest.files.map((file: { relativePath: string }) => file.relativePath);
+    expect(hostPaths).toContain('node_modules/@kiki/search-native/index.cjs');
+    expect(hostPaths).toContain('node_modules/@kiki/search-native/LICENSE');
+    if (hostTarget === 'win32-x64') {
+      expect(hostPaths).toContain('node_modules/@kiki/search-native/prebuilds/win32-x64/search-native.node');
+    }
+    const foreignTarget = SUPPORTED_TARGETS.find((candidate) => candidate !== hostTarget)!;
+    const foreignCollected = await collectSearchNativePackage({ packageRoot, target: foreignTarget });
+    const foreignPaths = foreignCollected.packageManifest.files.map((file: { relativePath: string }) => file.relativePath);
+    expect(foreignPaths).toContain('node_modules/@kiki/search-native/index.cjs');
+    expect(foreignPaths).toContain('node_modules/@kiki/search-native/LICENSE');
+    expect(foreignPaths.filter((p: string) => p.endsWith('.node'))).toHaveLength(0);
   });
 });
 

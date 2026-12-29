@@ -125,6 +125,7 @@ export const BOUNDARY_RULES = [
       '@kiki/oauth',
       '@kiki/plugin-sdk',
       '@kiki/protocol',
+      '@kiki/search-native',
       '@kiki/tree-sitter-bash',
     ]),
     forbiddenInternal: new Set(['@kiki/transcript-live', '@kiki/kap-server', '@kiki/session-core']),

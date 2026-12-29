@@ -1,4 +1,4 @@
-import { mkdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, rm, utimes, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { Readable, type Writable } from 'node:stream';
 
@@ -55,6 +55,7 @@ import { GrepTool as ProductionGrepTool } from '#/agent/tools/os/grep/grepTool';
 import { IAgentRuntimeService } from '#/agent/runtimeBinding/agentRuntime';
 import { FakeRuntime } from '#/runtime/fakeRuntime';
 import { ensureRgPath } from '#/os/backends/node-local/tools/rgLocator';
+import { setSearchNativeLoaderForTest } from '#/os/backends/node-local/tools/searchNative';
 import { stubWorkspaceContext } from '../../../../session/workspaceContext/stub-workspace-context';
 import { recordingTelemetry, type TelemetryRecord } from '../../../../app/telemetry/stubs';
 import { registerStateServices } from '../../../../state/stubs';
@@ -74,6 +75,7 @@ import { registerTestAgentWireServices } from '../../../../wire/stubs';
 
 vi.mock('#/os/backends/node-local/tools/rgLocator', () => ({
   ensureRgPath: vi.fn(async () => ({ path: '/mock/rg', source: 'system-path' })),
+  invalidateRgPathCache: vi.fn(),
   rgUnavailableMessage: (cause: unknown) =>
     `rg unavailable: ${cause instanceof Error ? cause.message : String(cause)}`,
 }));
@@ -2440,5 +2442,113 @@ describe('GrepTool with real ripgrep', () => {
 
     expect(result.isError).not.toBe(true);
     expect(toolContentString(result).split('\n').toSorted()).toEqual(['other/b.ts:1:foo(2)', 'pkg/src/a.ts:1:foo(1)']);
+  });
+});
+
+describe('GrepTool native search engine integration', () => {
+  let dir: string | undefined;
+
+  afterEach(async () => {
+    setSearchNativeLoaderForTest(undefined);
+    vi.restoreAllMocks();
+    if (dir !== undefined) await rm(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
+    dir = undefined;
+  });
+
+  function createNativeLocalTool(rootDir: string): {
+    readonly tool: ProductionGrepTool;
+    readonly processService: HostProcessService;
+  } {
+    const hostFs = new HostFileSystem();
+    const processService = new HostProcessService();
+    const environment: IHostEnvironment = {
+      _serviceBrand: undefined,
+      osKind: process.platform === 'win32' ? 'Windows' : 'Linux',
+      osArch: process.arch,
+      osVersion: 'test',
+      shellName: 'bash',
+      shellPath: '/bin/bash',
+      pathClass: process.platform === 'win32' ? 'win32' : 'posix',
+      homeDir: rootDir,
+      ready: Promise.resolve(),
+    };
+    const wrappedFs = Object.create(hostFs) as IHostFileSystem;
+    const backend = Object.assign(
+      new FakeRuntime(
+        { workspaceId: 'workspace', runtimeId: 'local', generation: 'test' },
+        { capabilities: ['fs', 'process'], pathClass: environment.pathClass },
+      ),
+      {
+        fs: wrappedFs,
+        process: processService,
+        environment,
+      },
+    );
+    const runtime: IAgentRuntimeService = {
+      _serviceBrand: undefined,
+      onDidChange: () => ({ dispose: () => {} }),
+      isAvailable: () => true,
+      inspect: () => backend,
+      acquire: () => ({ runtime: backend, track: (resource) => resource, dispose: () => {} }),
+    };
+    return {
+      tool: new ProductionGrepTool(runtime, stubWorkspaceContext(rootDir), noopTelemetryService),
+      processService,
+    };
+  }
+
+  it('executes in-process without spawning rg, preserves mtime/count/context/.env.example semantics, and never falls back on invalid regex', async () => {
+    dir = await createTestTempDir();
+    await mkdir(join(dir, 'src'), { recursive: true });
+    await writeFile(join(dir, 'src', 'older.ts'), 'alpha\nneedle needle\nomega\n');
+    await utimes(join(dir, 'src', 'older.ts'), 1_700_000_010, 1_700_000_010);
+    await writeFile(join(dir, 'src', 'newer.ts'), 'needle\n');
+    await utimes(join(dir, 'src', 'newer.ts'), 1_700_000_090, 1_700_000_090);
+    await writeFile(join(dir, '.env'), 'needle\n');
+    await writeFile(join(dir, '.env.example'), 'needle\n');
+    await utimes(join(dir, '.env.example'), 1_700_000_050, 1_700_000_050);
+
+    const { tool, processService } = createNativeLocalTool(dir);
+    const spawnSpy = vi.spyOn(processService, 'spawn');
+
+    const filesRes = await executeTool(tool, context({ pattern: 'needle', output_mode: 'files_with_matches' }));
+    expect(filesRes.isError).not.toBe(true);
+    expect(filesRes.output).toBe(['src/newer.ts', '.env.example', 'src/older.ts'].join('\n'));
+    expect(spawnSpy).not.toHaveBeenCalled();
+
+    const countRes = await executeTool(tool, context({ pattern: 'needle', output_mode: 'count_matches' }));
+    expect(countRes.isError).not.toBe(true);
+    expect(toolContentString(countRes)).toContain('Found 4 total occurrences across 3 files.');
+
+    const contextZero = await executeTool(tool, context({ pattern: 'needle', path: 'src/older.ts', output_mode: 'content', '-C': 0 }));
+    expect(contextZero.output).toBe('src/older.ts:2:needle needle');
+
+    const contextOne = await executeTool(tool, context({ pattern: 'needle', path: 'src/older.ts', output_mode: 'content', '-C': 1 }));
+    expect(contextOne.output).toBe([
+      'src/older.ts-1-alpha',
+      'src/older.ts:2:needle needle',
+      'src/older.ts-3-omega',
+    ].join('\n'));
+
+    const invalidRegex = await executeTool(tool, context({ pattern: '(unclosed', output_mode: 'files_with_matches' }));
+    expect(invalidRegex.isError).toBe(true);
+    expect(toolContentString(invalidRegex)).toContain('Failed to grep:');
+    expect(spawnSpy).not.toHaveBeenCalled();
+  });
+
+  it('falls back transparently to rg when the native binding is unavailable', async () => {
+    dir = await createTestTempDir();
+    await writeFile(join(dir, 'sample.ts'), 'fallback_marker\n');
+    setSearchNativeLoaderForTest(() => undefined);
+
+    const { tool, processService } = createNativeLocalTool(dir);
+    const spawnSpy = vi.spyOn(processService, 'spawn').mockResolvedValue(
+      processWithOutput(nullRecord(join(dir, 'sample.ts'))),
+    );
+
+    const result = await executeTool(tool, context({ pattern: 'fallback_marker', output_mode: 'files_with_matches' }));
+    expect(result.isError).not.toBe(true);
+    expect(result.output).toBe('sample.ts');
+    expect(spawnSpy).toHaveBeenCalledTimes(1);
   });
 });

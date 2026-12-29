@@ -6,6 +6,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 
 import { createTestTempDir } from '../../../../helpers/temp';
 import { ensureRgPath, type RgProbe } from '#/os/backends/node-local/tools/rgLocator';
+import { setSearchNativeLoaderForTest } from '#/os/backends/node-local/tools/searchNative';
 import { PathSecurityError, type PathClass } from '#/tool/path-access';
 import { noopTelemetryService } from '#/app/telemetry/telemetry';
 import type { ISessionWorkspaceContext } from '#/session/workspaceContext/workspaceContext';
@@ -33,6 +34,7 @@ vi.mock('#/os/backends/node-local/tools/rgLocator', () => ({
     path: 'rg',
     source: 'system-path',
   })),
+  invalidateRgPathCache: vi.fn(),
   rgUnavailableMessage: (cause: unknown) =>
     `rg unavailable: ${cause instanceof Error ? cause.message : String(cause)}`,
 }));
@@ -1185,5 +1187,34 @@ describe('GlobTool integration (real ripgrep)', () => {
     }
     const external = await execute(normal, { pattern: '/top.ts', path: longRoot });
     expect(external.output).toBe(path.join(longRoot, 'top.ts').replaceAll('\\', '/'));
+  });
+
+  it('uses @kiki/search-native in-process with zero rg spawns and falls back cleanly when native is unavailable', async () => {
+    await fs.writeFile(path.join(tmpDir!, '.gitignore'), 'ignored.ts\n');
+    await fs.writeFile(path.join(tmpDir!, 'ignored.ts'), '');
+    await fs.writeFile(path.join(tmpDir!, 'older.ts'), '');
+    await fs.utimes(path.join(tmpDir!, 'older.ts'), 1_700_000_010, 1_700_000_010);
+    await fs.writeFile(path.join(tmpDir!, 'newer.ts'), '');
+    await fs.utimes(path.join(tmpDir!, 'newer.ts'), 1_700_000_090, 1_700_000_090);
+
+    const localProcess = new HostProcessService();
+    const spawnSpy = vi.spyOn(localProcess, 'spawn');
+    const tool = new GlobTool(createRuntime(realFs, realEnv, localProcess), stubWorkspaceContext(tmpDir!), noopTelemetryService);
+
+    const nativeResult = await execute(tool, { pattern: '*.ts' });
+    expect(nativeResult.isError).not.toBe(true);
+    expect(nativeResult.output).toBe(['newer.ts', 'older.ts'].join('\n'));
+    expect(spawnSpy).not.toHaveBeenCalled();
+
+    try {
+      setSearchNativeLoaderForTest(() => undefined);
+      const fallbackResult = await execute(tool, { pattern: '*.ts' });
+      expect(fallbackResult.isError).not.toBe(true);
+      expect(fallbackResult.output).toBe(nativeResult.output);
+      expect(spawnSpy).toHaveBeenCalled();
+    } finally {
+      setSearchNativeLoaderForTest(undefined);
+      spawnSpy.mockRestore();
+    }
   });
 });

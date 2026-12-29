@@ -22,7 +22,7 @@ import { stageWindowsToolchain } from '../../kiki-gui/scripts/stage-windows-tool
 import { stageWebBundle } from '../../kiki-gui/scripts/web-bundle-integrity.mjs';
 import { copyKikiDocs } from '../../kimi-code/scripts/local-docs.mjs';
 import { resolvePnpmInvocation } from '../../kimi-code/scripts/native/01-bundle.mjs';
-import { collectAuthNativePackage, collectNodePtyPackage } from '../../kimi-code/scripts/native/assets.mjs';
+import { collectAuthNativePackage, collectNodePtyPackage, collectSearchNativePackage } from '../../kimi-code/scripts/native/assets.mjs';
 import { stageNodeRuntime } from './stage-node-runtime.mjs';
 import { checkBundle } from '../../kimi-code/scripts/native/check-bundle.mjs';
 import { copySourceOwnedAdapterAssets } from '../../kimi-code/scripts/native/external-harness-assets.mjs';
@@ -61,6 +61,7 @@ const builtins = new Set([
 const optionalNativeDependencies = new Set([
   '@napi-rs/keyring',
   '@kiki/auth-native',
+  '@kiki/search-native',
   'node-pty',
   '@mariozechner/clipboard',
   'cpu-features',
@@ -226,6 +227,15 @@ export async function stageDesktopServer({ skipGuiBuild = false, env = process.e
   if (!existsSync(authPrebuild)) {
     console.log(`[stage-server] Building @kiki/auth-native for ${target}...`);
     runChecked(pnpm.command, [...pnpm.args, '--filter', '@kiki/auth-native', 'build'], {
+      cwd: repoRoot,
+      env,
+    });
+  }
+
+  const searchPrebuild = resolve(repoRoot, 'packages/search-native/prebuilds', target, 'search-native.node');
+  if (!existsSync(searchPrebuild) && target === `${process.platform}-${process.arch}`) {
+    console.log(`[stage-server] Building @kiki/search-native for ${target}...`);
+    runChecked(pnpm.command, [...pnpm.args, '--filter', '@kiki/search-native', 'build'], {
       cwd: repoRoot,
       env,
     });
@@ -442,6 +452,9 @@ export async function stageDesktopServer({ skipGuiBuild = false, env = process.e
     } else if (dep.collect === 'auth-native') {
       const collected = await collectAuthNativePackage({ packageRoot: sourceRoot, target });
       sourceFiles = Object.values(collected.assets);
+    } else if (dep.collect === 'search-native') {
+      const collected = await collectSearchNativePackage({ packageRoot: sourceRoot, target });
+      sourceFiles = Object.values(collected.assets);
     } else {
       sourceFiles = await collectJsAndNativePackageFiles(sourceRoot, {
         includeNativeFiles: dep.collect === 'native-files',
@@ -576,6 +589,8 @@ export async function stageDesktopServer({ skipGuiBuild = false, env = process.e
       `const req = createRequire(${JSON.stringify(join(nativeModulesDir, '.kimi-native-entry.cjs'))});`,
       "const auth = req('@kiki/auth-native');",
       "if (typeof auth.ageEncrypt !== 'function') throw new Error('auth-native failed');",
+      "const searchNative = req('@kiki/search-native');",
+      "if (typeof searchNative.grepNative !== 'function' || typeof searchNative.globNative !== 'function') throw new Error('search-native failed');",
       "const keyring = req('@napi-rs/keyring');",
       "if (typeof keyring.AsyncEntry !== 'function') throw new Error('keyring failed');",
       "const clip = req('@mariozechner/clipboard');",

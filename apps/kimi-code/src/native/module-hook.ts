@@ -1,7 +1,6 @@
 import { existsSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { join } from 'node:path';
 
 import { getBundledDiskAssetManifest, getNativePackageRoot, getSeaAssetSource } from './native-assets';
 import { loadNativePackage } from './native-require';
@@ -31,6 +30,7 @@ const NATIVE_HOOK_SPECIFIERS = new Set([
   '@mariozechner/clipboard',
   'node-pty',
   '@kiki/auth-native',
+  '@kiki/search-native',
 ]);
 
 const nodeRequire = createRequire(import.meta.url);
@@ -80,7 +80,13 @@ export function installNativeModuleHook(): void {
       }
     }
     if (request === '@kiki/auth-native' && getSeaAssetSource() === null) {
-      const packagedRoot = join(dirname(fileURLToPath(import.meta.url)), '..', 'native', 'auth-native');
+      const packagedRoot = join(import.meta.dirname, '..', 'native', 'auth-native');
+      if (existsSync(join(packagedRoot, 'package.json'))) {
+        return originalLoad.call(this, packagedRoot, parent, isMain);
+      }
+    }
+    if (request === '@kiki/search-native' && getSeaAssetSource() === null) {
+      const packagedRoot = join(import.meta.dirname, '..', 'native', 'search-native');
       if (existsSync(join(packagedRoot, 'package.json'))) {
         return originalLoad.call(this, packagedRoot, parent, isMain);
       }

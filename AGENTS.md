@@ -46,6 +46,7 @@ Kiki maintains **two UI codebases** across all client surfaces:
 | `packages/pi-tui` | `@kiki/pi-tui` | Vendored differential-rendering terminal UI library (runs on `node --test`); see `packages/pi-tui/AGENTS.md`. |
 | `packages/plugin-sdk` | `@kiki/plugin-sdk` | Public authoring contracts and media/panel schemas for Kiki plugins. |
 | `packages/protocol` | `@kiki/protocol` | Shared browser-safe Zod wire schemas, REST/WS contracts, pairing helpers, and error envelopes. |
+| `packages/search-native` | `@kiki/search-native` | In-process multi-threaded ripgrep search and file globbing engine (Rust N-API over `ignore`, `grep-matcher`, `grep-searcher`, `grep-regex`). |
 | `packages/session-core` | `@kiki/session-core` | Framework-free client session controller, settings models (`packages/session-core/src/settings/settings.test.ts`), composer helpers, and i18n; see `packages/session-core/AGENTS.md`. |
 | `packages/shell-quoting` | `@kiki/shell-quoting` | Dependency-free POSIX `shlex.quote` and Windows `cmd` shell argument quoting utilities. |
 | `packages/transcript` | `@kiki/transcript` | Pure-TS isomorphic transcript data layer (L1–L4) and op-batch sequencing contract; see `packages/transcript/AGENTS.md`. |

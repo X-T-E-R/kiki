@@ -16,6 +16,8 @@ import { registerAgentToolService } from '#/agent/toolRegistry/toolContribution'
 import type { IHostEnvironment } from '#/os/interface/hostEnvironment';
 import type { IHostFileSystem } from '#/os/interface/hostFileSystem';
 import type { IHostProcessService } from '#/os/interface/hostProcess';
+import { HostFileSystem } from '#/os/backends/node-local/hostFsService';
+import { HostProcessService } from '#/os/backends/node-local/hostProcessService';
 import { SshHostProcessService } from '#/os/backends/ssh/sshHostServices';
 import { IAgentRuntimeService, inspectAgentWorkspaceRoots } from '#/agent/runtimeBinding/agentRuntime';
 import { RuntimeWorkspaceView, runtimeShellPathBridge } from '#/runtime/runtimeWorkspaceView';
@@ -34,6 +36,7 @@ import {
 import { matchesStringRuleSubject } from '#/tool/rule-match';
 import {
   ensureRgPath,
+  invalidateRgPathCache,
   rgUnavailableMessage,
   type EnsureRgPathOptions,
   type RgProbe,
@@ -42,10 +45,15 @@ import {
   DEFAULT_TIMEOUT_MS,
   MAX_OUTPUT_BYTES,
   formatRgSpawnError,
+  rgErrorCode,
   runRgOnce,
   shouldRetryRipgrepEagain,
   type RunRgResult,
 } from '#/os/backends/node-local/tools/runRg';
+import {
+  getSearchNative,
+  isSearchNativeUnavailableError,
+} from '#/os/backends/node-local/tools/searchNative';
 import GREP_DESCRIPTION from './grep.md?raw';
 import { type GrepInput, GrepInputSchema, IGrepTool } from './grep';
 
@@ -190,14 +198,98 @@ export class GrepTool implements IGrepTool {
 
     const pathClass = env.pathClass;
     const searchesDirectory = args.path === undefined || await isDirectoryPath(fs, searchRoot);
+    const nativeMod =
+      fs instanceof HostFileSystem && processService instanceof HostProcessService
+        ? getSearchNative()
+        : undefined;
     await pathIndex?.whenSettled();
     const snapshot = pathIndex?.snapshot();
     let candidates = searchesDirectory && args.include_ignored !== true && args.glob === undefined && args.type === undefined &&
       (pathClass === 'win32' ? normalize(searchRoot).toLowerCase() === normalize(pathIndex?.root ?? '').toLowerCase()
         : normalize(searchRoot) === normalize(pathIndex?.root ?? '')) && snapshot !== undefined
       ? await pathIndex?.trigram?.candidates(snapshot, args.pattern, args.literal === true, args['-i'] === true) : undefined;
-    if (candidates !== undefined && candidates.reduce((length, path) => length + path.length + 3, 0) > 16_000) candidates = undefined;
+    if (nativeMod === undefined && candidates !== undefined && candidates.reduce((length, path) => length + path.length + 3, 0) > 16_000) {
+      candidates = undefined;
+    }
     if (candidates?.length === 0) return { output: 'No matches found' };
+
+    const mode = args.output_mode ?? 'files_with_matches';
+    if (nativeMod !== undefined) {
+      try {
+        const nativeRes = await this.withGrepPhase(toolCallId, 'rg_execute', () =>
+          nativeMod.grepNative(
+            {
+              root: searchRoot,
+              pattern: args.pattern,
+              literal: args.literal === true,
+              caseInsensitive: args['-i'] === true,
+              multiline: args.multiline === true,
+              outputMode: mode,
+              lineNumbers: args['-n'] !== false,
+              afterContext: args['-A'],
+              beforeContext: args['-B'],
+              context: args['-C'],
+              glob:
+                args.glob === undefined
+                  ? undefined
+                  : searchesDirectory
+                    ? globUnderRoot(args.glob, searchRoot, pathClass)
+                    : args.glob,
+              fileType: args.type,
+              includeIgnored: args.include_ignored === true,
+              excludeGlobs: [...SENSITIVE_GLOBS_TO_EXCLUDE],
+              vcsDirs: [...VCS_DIRECTORIES_TO_EXCLUDE],
+              candidates: candidates === undefined ? undefined : [...candidates],
+              timeoutMs: DEFAULT_TIMEOUT_MS,
+              maxOutputBytes: MAX_OUTPUT_BYTES,
+            },
+            signal,
+          ),
+        );
+        if (nativeRes.aborted || signal.aborted) {
+          return { isError: true, output: 'Grep aborted' };
+        }
+        if (nativeRes.error !== undefined) {
+          return {
+            isError: true,
+            output: formatRipgrepError(2, nativeRes.error, false),
+          };
+        }
+        const nativeRawLines = nativeResultToParsedLines(nativeRes, mode);
+        if (nativeRes.timedOut && nativeRawLines.length === 0) {
+          return {
+            isError: true,
+            output: `Grep timed out after ${String(DEFAULT_TIMEOUT_MS / 1000)}s. Try a more specific path or pattern.`,
+          };
+        }
+        return await this.postprocessGrepLines({
+          toolCallId,
+          fs,
+          processService,
+          workspace,
+          pathClass,
+          args,
+          mode,
+          rawLines: nativeRawLines,
+          bufferTruncated: nativeRes.bufferTruncated,
+          timedOut: nativeRes.timedOut,
+          alreadySorted: mode === 'files_with_matches',
+          signal,
+          pathIndex,
+        });
+      } catch (error) {
+        if (signal.aborted) {
+          return { isError: true, output: 'Grep aborted' };
+        }
+        if (!isSearchNativeUnavailableError(error)) {
+          return { isError: true, output: formatRgSpawnError(error) };
+        }
+      }
+      if (candidates !== undefined && candidates.reduce((length, path) => length + path.length + 3, 0) > 16_000) {
+        candidates = undefined;
+      }
+    }
+
     const plan: RgSearchPlan = {
       target: searchesDirectory ? '.' : searchRoot,
       cwd: searchesDirectory ? searchRoot : undefined,
@@ -205,25 +297,26 @@ export class GrepTool implements IGrepTool {
       escapeLiteral: processService instanceof SshHostProcessService && pathClass === 'win32',
       candidates,
     };
+    const resolveRg = async (): Promise<string> => {
+      if (processService instanceof SshHostProcessService) {
+        return 'rg';
+      }
+      const resolution = await ensureRgPath(this.createRgProbe(processService, signal), {
+        signal,
+        allowCachedFallback: true,
+        ...this.rgShareOptions(),
+      });
+      if (resolution.source !== 'system-path') {
+        this.telemetry.track2('grep_tool_rg_fallback', {
+          source: resolution.source,
+          outcome: 'resolved',
+        });
+      }
+      return resolution.path;
+    };
     let rgPath: string;
     try {
-      rgPath = await this.withGrepPhase(toolCallId, 'rg_resolve', async () => {
-        if (processService instanceof SshHostProcessService) {
-          return 'rg';
-        }
-        const resolution = await ensureRgPath(this.createRgProbe(processService, signal), {
-          signal,
-          allowCachedFallback: true,
-          ...this.rgShareOptions(),
-        });
-        if (resolution.source !== 'system-path') {
-          this.telemetry.track2('grep_tool_rg_fallback', {
-            source: resolution.source,
-            outcome: 'resolved',
-          });
-        }
-        return resolution.path;
-      });
+      rgPath = await this.withGrepPhase(toolCallId, 'rg_resolve', resolveRg);
     } catch (error) {
       if (signal.aborted) {
         return { isError: true, output: 'Grep aborted' };
@@ -239,12 +332,28 @@ export class GrepTool implements IGrepTool {
         toolCallId,
         'rg_execute',
         async () => {
-          const firstRun = await runRgOnce(
-            processService,
-            buildRgArgs(rgPath, args, plan),
-            signal,
-            { cwd: plan.cwd },
-          );
+          let firstRun;
+          try {
+            firstRun = await runRgOnce(
+              processService,
+              buildRgArgs(rgPath, args, plan),
+              signal,
+              { cwd: plan.cwd },
+            );
+          } catch (error) {
+            if (rgErrorCode(error) === 'ENOENT' && !(processService instanceof SshHostProcessService)) {
+              invalidateRgPathCache(rgPath);
+              rgPath = await resolveRg();
+              firstRun = await runRgOnce(
+                processService,
+                buildRgArgs(rgPath, args, plan),
+                signal,
+                { cwd: plan.cwd },
+              );
+            } else {
+              throw error;
+            }
+          }
           if (firstRun.kind === 'aborted') return firstRun;
           if (!shouldRetryRipgrepEagain(firstRun)) return firstRun;
           retryCount += 1;
@@ -280,7 +389,6 @@ export class GrepTool implements IGrepTool {
           };
         }
 
-        const mode = args.output_mode ?? 'files_with_matches';
         if (bufferTruncated || timedOut) {
           stdoutText = omitIncompleteTrailingRecord(stdoutText, mode);
         }
@@ -300,87 +408,170 @@ export class GrepTool implements IGrepTool {
           ? parsedLines
           : parsedLines.map((line) => rebaseParsedLine(line, mode, searchCwd, pathClass));
 
-        const filteredSensitive = new Set<string>();
-        const keptLines = filterSensitiveLines(rawLines, mode, filteredSensitive, pathClass);
-        let orderedLines: ParsedGrepLine[];
-        try {
-          orderedLines =
-            mode === 'files_with_matches' && !timedOut
-              ? await this.sortFilesWithMatchesByMtime(fs, keptLines, signal, pathIndex)
-              : keptLines;
-        } catch (error) {
-          if (error instanceof GrepAbortedError) {
-            return { isError: true, output: 'Grep aborted' };
-          }
-          throw error;
-        }
-
-        const offset = args.offset ?? 0;
-        const headLimit = args.head_limit ?? DEFAULT_HEAD_LIMIT;
-        const afterOffset = offset > 0 ? orderedLines.slice(offset) : orderedLines;
-        const limitActive = headLimit > 0;
-        const limited = limitActive ? afterOffset.slice(0, headLimit) : afterOffset;
-        const paginationTruncated = limitActive && afterOffset.length > headLimit;
-
-        const headerLines: string[] = [];
-        const messages: string[] = [];
-        if (filteredSensitive.size > 0) {
-          const displayedFilteredPaths = [...filteredSensitive].map((path) =>
-            relativizeIfUnder(path, workspace.workspaceDir, pathClass),
-          );
-          messages.push(
-            `Filtered ${String(filteredSensitive.size)} sensitive file(s): ${displayedFilteredPaths.join(', ')}`,
-          );
-        }
-        if (mode === 'count_matches' && orderedLines.length > 0) {
-          headerLines.push(formatCountSummary(orderedLines, filteredSensitive.size > 0));
-        }
-        if (paginationTruncated) {
-          const total = afterOffset.length + offset;
-          const nextOffset = offset + headLimit;
-          const partialResult = bufferTruncated || timedOut ? ' of a partial result set' : '';
-          const paginationNotice =
-            `Results truncated to ${String(headLimit)} lines (total: ${String(total)}${partialResult}). ` +
-            `Use offset=${String(nextOffset)} to see more.`;
-          if (mode === 'count_matches') {
-            headerLines.push(paginationNotice);
-          } else {
-            messages.push(paginationNotice);
-          }
-        }
-        if (bufferTruncated) {
-          messages.push(
-            `[Output truncated at ${String(MAX_OUTPUT_BYTES)} bytes of rg output; the result set is incomplete.]`,
-          );
-        }
-        if (timedOut) {
-          messages.push(
-            `Grep timed out after ${String(DEFAULT_TIMEOUT_MS / 1000)}s; partial results returned.`,
-          );
-        }
-
-        const contentIncludesLineNumbers = mode === 'content' && args['-n'] !== false;
-        const displayBase = processService instanceof SshHostProcessService ? '/__ssh_display_absolute__' : workspace.workspaceDir;
-        const displayedLines = limited.map((line) =>
-          formatDisplayLine(
-            line,
-            mode,
-            displayBase,
-            pathClass,
-            contentIncludesLineNumbers,
-          ),
-        );
-        postprocessResultCount = displayedLines.length;
-        const contentBody = displayedLines.join('\n');
-        const body = contentBody === '' ? 'No matches found' : contentBody;
-        const combined = [...headerLines, body, ...messages].filter((part) => part !== '').join('\n');
-
-        const builder = new ToolOutputAccumulator();
-        builder.write(combined);
-        return builder.ok();
+        return this.formatGrepLines({
+          fs,
+          processService,
+          workspace,
+          pathClass,
+          args,
+          mode,
+          rawLines,
+          bufferTruncated,
+          timedOut,
+          alreadySorted: false,
+          signal,
+          pathIndex,
+          onResultCount: (count) => {
+            postprocessResultCount = count;
+          },
+        });
       },
       () => ({ result_count: postprocessResultCount }),
     );
+  }
+
+  private async postprocessGrepLines(params: {
+    readonly toolCallId: string;
+    readonly fs: IHostFileSystem;
+    readonly processService: IHostProcessService;
+    readonly workspace: WorkspaceConfig;
+    readonly pathClass: PathClass;
+    readonly args: GrepInput;
+    readonly mode: GrepMode;
+    readonly rawLines: readonly ParsedGrepLine[];
+    readonly bufferTruncated: boolean;
+    readonly timedOut: boolean;
+    readonly alreadySorted: boolean;
+    readonly signal: AbortSignal;
+    readonly pathIndex?: WorkspacePathIndex;
+  }): Promise<ExecutableToolResult> {
+    let postprocessResultCount = 0;
+    return this.withGrepPhase(
+      params.toolCallId,
+      'postprocess',
+      () =>
+        this.formatGrepLines({
+          ...params,
+          onResultCount: (count) => {
+            postprocessResultCount = count;
+          },
+        }),
+      () => ({ result_count: postprocessResultCount }),
+    );
+  }
+
+  private async formatGrepLines(params: {
+    readonly fs: IHostFileSystem;
+    readonly processService: IHostProcessService;
+    readonly workspace: WorkspaceConfig;
+    readonly pathClass: PathClass;
+    readonly args: GrepInput;
+    readonly mode: GrepMode;
+    readonly rawLines: readonly ParsedGrepLine[];
+    readonly bufferTruncated: boolean;
+    readonly timedOut: boolean;
+    readonly alreadySorted: boolean;
+    readonly signal: AbortSignal;
+    readonly pathIndex?: WorkspacePathIndex;
+    readonly onResultCount: (count: number) => void;
+  }): Promise<ExecutableToolResult> {
+    const {
+      fs,
+      processService,
+      workspace,
+      pathClass,
+      args,
+      mode,
+      rawLines,
+      bufferTruncated,
+      timedOut,
+      alreadySorted,
+      signal,
+      pathIndex,
+      onResultCount,
+    } = params;
+    if (signal.aborted) {
+      return { isError: true, output: 'Grep aborted' };
+    }
+
+    const filteredSensitive = new Set<string>();
+    const keptLines = filterSensitiveLines(rawLines, mode, filteredSensitive, pathClass);
+    let orderedLines: ParsedGrepLine[];
+    try {
+      orderedLines =
+        mode === 'files_with_matches' && !timedOut && !alreadySorted
+          ? await this.sortFilesWithMatchesByMtime(fs, keptLines, signal, pathIndex)
+          : keptLines;
+    } catch (error) {
+      if (error instanceof GrepAbortedError) {
+        return { isError: true, output: 'Grep aborted' };
+      }
+      throw error;
+    }
+
+    const offset = args.offset ?? 0;
+    const headLimit = args.head_limit ?? DEFAULT_HEAD_LIMIT;
+    const afterOffset = offset > 0 ? orderedLines.slice(offset) : orderedLines;
+    const limitActive = headLimit > 0;
+    const limited = limitActive ? afterOffset.slice(0, headLimit) : afterOffset;
+    const paginationTruncated = limitActive && afterOffset.length > headLimit;
+
+    const headerLines: string[] = [];
+    const messages: string[] = [];
+    if (filteredSensitive.size > 0) {
+      const displayedFilteredPaths = [...filteredSensitive].map((path) =>
+        relativizeIfUnder(path, workspace.workspaceDir, pathClass),
+      );
+      messages.push(
+        `Filtered ${String(filteredSensitive.size)} sensitive file(s): ${displayedFilteredPaths.join(', ')}`,
+      );
+    }
+    if (mode === 'count_matches' && orderedLines.length > 0) {
+      headerLines.push(formatCountSummary(orderedLines, filteredSensitive.size > 0));
+    }
+    if (paginationTruncated) {
+      const total = afterOffset.length + offset;
+      const nextOffset = offset + headLimit;
+      const partialResult = bufferTruncated || timedOut ? ' of a partial result set' : '';
+      const paginationNotice =
+        `Results truncated to ${String(headLimit)} lines (total: ${String(total)}${partialResult}). ` +
+        `Use offset=${String(nextOffset)} to see more.`;
+      if (mode === 'count_matches') {
+        headerLines.push(paginationNotice);
+      } else {
+        messages.push(paginationNotice);
+      }
+    }
+    if (bufferTruncated) {
+      messages.push(
+        `[Output truncated at ${String(MAX_OUTPUT_BYTES)} bytes of rg output; the result set is incomplete.]`,
+      );
+    }
+    if (timedOut) {
+      messages.push(
+        `Grep timed out after ${String(DEFAULT_TIMEOUT_MS / 1000)}s; partial results returned.`,
+      );
+    }
+
+    const contentIncludesLineNumbers = mode === 'content' && args['-n'] !== false;
+    const displayBase = processService instanceof SshHostProcessService ? '/__ssh_display_absolute__' : workspace.workspaceDir;
+    const displayedLines = limited.map((line) =>
+      formatDisplayLine(
+        line,
+        mode,
+        displayBase,
+        pathClass,
+        contentIncludesLineNumbers,
+      ),
+    );
+    onResultCount(displayedLines.length);
+    const contentBody = displayedLines.join('\n');
+    const body = contentBody === '' ? 'No matches found' : contentBody;
+    const combined = [...headerLines, body, ...messages].filter((part) => part !== '').join('\n');
+
+    const builder = new ToolOutputAccumulator();
+    builder.write(combined);
+    return builder.ok();
   }
 
   private async withGrepPhase<T>(
@@ -891,6 +1082,53 @@ function formatCountSummary(lines: readonly ParsedGrepLine[], redactedSensitive:
   const fileWord = totalFiles === 1 ? 'file' : 'files';
   const scope = redactedSensitive ? 'total non-sensitive' : 'total';
   return `Found ${String(totalMatches)} ${scope} ${occurrenceWord} across ${String(totalFiles)} ${fileWord}.`;
+}
+
+function nativeResultToParsedLines(
+  result: {
+    readonly files?: ReadonlyArray<{ readonly path: string }>;
+    readonly counts?: ReadonlyArray<{ readonly path: string; readonly count: number }>;
+    readonly matches?: ReadonlyArray<{
+      readonly kind: 'match' | 'context' | 'separator';
+      readonly path?: string;
+      readonly lineNumber?: number;
+      readonly text?: string;
+    }>;
+  },
+  mode: GrepMode,
+): ParsedGrepLine[] {
+  if (mode === 'files_with_matches') {
+    return (result.files ?? []).map((entry) => ({
+      kind: 'record',
+      filePath: entry.path,
+      payload: '',
+    }));
+  }
+  if (mode === 'count_matches') {
+    return (result.counts ?? []).map((entry) => ({
+      kind: 'record',
+      filePath: entry.path,
+      payload: String(entry.count),
+    }));
+  }
+  const lines: ParsedGrepLine[] = [];
+  for (const record of result.matches ?? []) {
+    if (record.kind === 'separator') {
+      lines.push({ kind: 'separator' });
+      continue;
+    }
+    const text = record.text ?? '';
+    const payload =
+      record.lineNumber !== undefined
+        ? `${String(record.lineNumber)}${record.kind === 'context' ? '-' : ':'}${text}`
+        : text;
+    lines.push({
+      kind: 'record',
+      filePath: record.path ?? '',
+      payload,
+    });
+  }
+  return lines;
 }
 
 function countPayloadFromLegacyLine(line: string): string | undefined {

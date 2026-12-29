@@ -21,6 +21,7 @@ const optionalNativeDependencies = new Set([
   '@napi-rs/keyring',
   'node-pty',
   '@kiki/auth-native',
+  '@kiki/search-native',
   // Discord's SDK catches a missing zlib-sync and works without stream compression.
   'zlib-sync',
 ]);
