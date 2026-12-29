@@ -2551,4 +2551,71 @@ describe('GrepTool native search engine integration', () => {
     expect(result.output).toBe('sample.ts');
     expect(spawnSpy).toHaveBeenCalledTimes(1);
   });
+
+  it('matches ripgrep glob + .gitignore + sensitive exclusion semantics across whitelist and negated globs', async () => {
+    dir = await createTestTempDir();
+    await mkdir(join(dir, '.git'), { recursive: true });
+    await mkdir(join(dir, 'node_modules', 'pkg'), { recursive: true });
+    await mkdir(join(dir, 'dist'), { recursive: true });
+    await mkdir(join(dir, 'src'), { recursive: true });
+    await writeFile(join(dir, '.git', 'HEAD'), 'ref: refs/heads/main\n');
+    await writeFile(join(dir, '.gitignore'), 'node_modules/\ndist\nignored.ts\n');
+    await writeFile(join(dir, 'node_modules', 'pkg', 'a.ts'), 'GLOB_IGN_NEEDLE\n');
+    await writeFile(join(dir, 'dist', 'bundle.ts'), 'GLOB_IGN_NEEDLE\n');
+    await writeFile(join(dir, 'ignored.ts'), 'GLOB_IGN_NEEDLE\n');
+    await writeFile(join(dir, 'src', 'keep.ts'), 'GLOB_IGN_NEEDLE\n');
+    await writeFile(join(dir, 'src', 'other.js'), 'GLOB_IGN_NEEDLE\n');
+    await writeFile(join(dir, '.env'), 'GLOB_IGN_NEEDLE\n');
+    await writeFile(join(dir, '.env.example'), 'GLOB_IGN_NEEDLE\n');
+
+    const { tool, processService } = createNativeLocalTool(dir);
+    let realRg: string | undefined;
+    try {
+      const actual = await vi.importActual<typeof import('#/os/backends/node-local/tools/rgLocator')>(
+        '#/os/backends/node-local/tools/rgLocator',
+      );
+      realRg = (await actual.ensureRgPath({
+        exec: async ([command, ...rest]) => {
+          const proc = await processService.spawn(command!, rest);
+          proc.stdin.end();
+          proc.stdout.resume();
+          proc.stderr.resume();
+          const exitCode = await proc.wait();
+          void proc.dispose();
+          return { exitCode };
+        },
+      }, { allowCachedFallback: false })).path;
+    } catch {
+      realRg = undefined;
+    }
+
+    const cases: ReadonlyArray<readonly [string, readonly string[]]> = [
+      ['*.ts', ['ignored.ts', 'src/keep.ts']],
+      ['**/*.ts', ['ignored.ts', 'src/keep.ts']],
+      ['src/**/*.ts', ['src/keep.ts']],
+      ['!*.js', ['.env.example', 'src/keep.ts']],
+      ['**/.env', ['No matches found']],
+      ['node_modules/**/*.ts', ['No matches found']],
+    ];
+    for (const [glob, expected] of cases) {
+      setSearchNativeLoaderForTest(undefined);
+      const nativeRes = await executeTool(tool, context({ pattern: 'GLOB_IGN_NEEDLE', glob, output_mode: 'files_with_matches' }));
+      expect(nativeRes.isError).not.toBe(true);
+      const nativeLines = toolContentString(nativeRes).split('\n').toSorted();
+      expect(nativeLines).toEqual([...expected].toSorted());
+      expect(nativeLines).not.toContain('node_modules/pkg/a.ts');
+      expect(nativeLines).not.toContain('dist/bundle.ts');
+      expect(nativeLines).not.toContain('.env');
+
+      if (realRg !== undefined) {
+        vi.mocked(ensureRgPath).mockResolvedValueOnce({ path: realRg, source: 'system-path' });
+        setSearchNativeLoaderForTest(() => undefined);
+        const rgRes = await executeTool(tool, context({ pattern: 'GLOB_IGN_NEEDLE', glob, output_mode: 'files_with_matches' }));
+        setSearchNativeLoaderForTest(undefined);
+        expect(rgRes.isError).not.toBe(true);
+        const rgLines = toolContentString(rgRes).split('\n').toSorted();
+        expect(nativeLines).toEqual(rgLines);
+      }
+    }
+  });
 });

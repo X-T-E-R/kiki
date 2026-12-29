@@ -19,6 +19,7 @@ use crate::{
 };
 
 const MULTILINE_HEAP_LIMIT_BYTES: usize = 128 * 1024 * 1024;
+const SMALL_MULTILINE_FILE_BYTES: u64 = 256 * 1024;
 
 #[napi(object)]
 pub struct NativeGrepOptions {
@@ -178,11 +179,11 @@ impl Sink for CountMatchesSink<'_> {
     type Error = io::Error;
 
     fn begin(&mut self, _searcher: &Searcher) -> Result<bool, io::Error> {
-        Ok(!self.cancel.is_stopped())
+        Ok(!self.cancel.is_stopped_fast())
     }
 
     fn matched(&mut self, _searcher: &Searcher, mat: &SinkMatch<'_>) -> Result<bool, io::Error> {
-        if self.cancel.is_stopped() {
+        if self.cancel.is_stopped_fast() {
             return Ok(false);
         }
         let mut found = 0u64;
@@ -234,7 +235,7 @@ impl<'a> ContentSink<'a> {
     }
 
     fn push_line(&mut self, kind: &str, line_number: Option<u64>, raw: &[u8]) -> bool {
-        if self.cancel.is_stopped() {
+        if self.cancel.is_stopped_fast() {
             return false;
         }
         let text = String::from_utf8_lossy(strip_line_ending(raw)).into_owned();
@@ -259,7 +260,7 @@ impl Sink for ContentSink<'_> {
     type Error = io::Error;
 
     fn begin(&mut self, _searcher: &Searcher) -> Result<bool, io::Error> {
-        Ok(!self.cancel.is_stopped())
+        Ok(!self.cancel.is_stopped_fast())
     }
 
     fn matched(&mut self, _searcher: &Searcher, mat: &SinkMatch<'_>) -> Result<bool, io::Error> {
@@ -282,7 +283,7 @@ impl Sink for ContentSink<'_> {
     }
 
     fn context_break(&mut self, _searcher: &Searcher) -> Result<bool, io::Error> {
-        if self.cancel.is_stopped() {
+        if self.cancel.is_stopped_fast() {
             return Ok(false);
         }
         if self.used_bytes.saturating_add(3) > self.remaining_budget {
@@ -411,6 +412,27 @@ impl SharedCollector {
     }
 }
 
+fn run_search_sink<S: Sink<Error = io::Error>>(
+    searcher: &mut Searcher,
+    matcher: &RegexMatcher,
+    file: File,
+    entry: Option<&ignore::DirEntry>,
+    multiline: bool,
+    cancel: &CancelState,
+    sink: &mut S,
+) -> Result<(), io::Error> {
+    if multiline {
+        let small = entry
+            .and_then(|e| e.metadata().ok())
+            .map_or(false, |md| md.len() <= SMALL_MULTILINE_FILE_BYTES);
+        if small {
+            return searcher.search_file(matcher, &file, sink);
+        }
+    }
+    let reader = CancellableReader::new(file, cancel);
+    searcher.search_reader(matcher, reader, sink)
+}
+
 fn search_one_file(
     searcher: &mut Searcher,
     matcher: &RegexMatcher,
@@ -418,10 +440,11 @@ fn search_one_file(
     display_root: &str,
     file_path: &Path,
     entry: Option<&ignore::DirEntry>,
+    multiline: bool,
     collector: &SharedCollector,
     cancel: &CancelState,
 ) {
-    if cancel.is_stopped() {
+    if cancel.is_stopped_fast() {
         return;
     }
     let file = match File::open(file_path) {
@@ -432,11 +455,10 @@ fn search_one_file(
             return;
         }
     };
-    let reader = CancellableReader::new(file, cancel);
     match collector.mode {
         OutputMode::FilesWithMatches => {
             let mut sink = QuietSink { matched: false };
-            match searcher.search_reader(matcher, reader, &mut sink) {
+            match run_search_sink(searcher, matcher, file, entry, multiline, cancel, &mut sink) {
                 Ok(()) => {
                     if sink.matched {
                         let mtime_secs = if let Some(e) = entry {
@@ -467,7 +489,7 @@ fn search_one_file(
                 cancel,
                 count: 0,
             };
-            match searcher.search_reader(matcher, reader, &mut sink) {
+            match run_search_sink(searcher, matcher, file, entry, multiline, cancel, &mut sink) {
                 Ok(()) => {
                     if sink.count > 0 && !cancel.is_cancelled() {
                         let disp = format_entry_path(walk_root, display_root, file_path);
@@ -488,7 +510,7 @@ fn search_one_file(
                 return;
             }
             let mut sink = ContentSink::new(walk_root, display_root, file_path, cancel, budget);
-            match searcher.search_reader(matcher, reader, &mut sink) {
+            match run_search_sink(searcher, matcher, file, entry, multiline, cancel, &mut sink) {
                 Ok(()) => {
                     if !cancel.is_cancelled() && !sink.records.is_empty() {
                         collector.append_matches(sink.records, sink.used_bytes, cancel);
@@ -588,6 +610,7 @@ pub(crate) fn execute_grep(
             &display_root,
             &walk_root,
             None,
+            multiline,
             &collector,
             &cancel,
         );
@@ -605,8 +628,8 @@ pub(crate) fn execute_grep(
                 after_context,
                 false,
             );
-            for rel in candidates {
-                if cancel.is_stopped() {
+            for (i, rel) in candidates.iter().enumerate() {
+                if cancel.is_stopped_fast() || ((i & 63) == 63 && cancel.poll_deadline()) {
                     break;
                 }
                 let abs = walk_root.join(rel);
@@ -617,6 +640,7 @@ pub(crate) fn execute_grep(
                     &display_root,
                     &abs,
                     None,
+                    multiline,
                     &collector,
                     &cancel,
                 );
@@ -640,8 +664,14 @@ pub(crate) fn execute_grep(
                             after_context,
                             false,
                         );
+                        let mut ops: u32 = 0;
                         loop {
-                            if cancel.is_stopped() {
+                            if cancel.is_stopped_fast() {
+                                break;
+                            }
+                            let tick = ops;
+                            ops = tick.wrapping_add(1);
+                            if (tick & 63) == 63 && cancel.poll_deadline() {
                                 break;
                             }
                             let idx = next_idx.fetch_add(1, Ordering::Relaxed);
@@ -656,6 +686,7 @@ pub(crate) fn execute_grep(
                                 display_root,
                                 &abs,
                                 None,
+                                multiline,
                                 &collector,
                                 &cancel,
                             );
@@ -749,8 +780,14 @@ pub(crate) fn execute_grep(
             after_context,
             false,
         );
+        let mut ops: u32 = 0;
         Box::new(move |entry_res| {
-            if cancel.is_stopped() {
+            if cancel.is_stopped_fast() {
+                return WalkState::Quit;
+            }
+            let tick = ops;
+            ops = tick.wrapping_add(1);
+            if (tick & 63) == 63 && cancel.poll_deadline() {
                 return WalkState::Quit;
             }
             let entry = match entry_res {
@@ -770,10 +807,11 @@ pub(crate) fn execute_grep(
                 &display_root,
                 entry.path(),
                 Some(&entry),
+                multiline,
                 &collector,
                 &cancel,
             );
-            if cancel.is_stopped() {
+            if cancel.is_stopped_fast() {
                 WalkState::Quit
             } else {
                 WalkState::Continue

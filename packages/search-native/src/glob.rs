@@ -219,9 +219,16 @@ pub(crate) fn execute_glob(
         let display_root = Arc::clone(&display_root_arc);
         let file_matcher = file_matcher.clone();
         let mut batch = BatchFlusher::new(Arc::clone(&results));
+        let mut ops: u32 = 0;
 
         Box::new(move |entry_res| {
-            if cancel.is_stopped() {
+            if cancel.is_stopped_fast() {
+                batch.flush();
+                return WalkState::Quit;
+            }
+            let tick = ops;
+            ops = tick.wrapping_add(1);
+            if (tick & 63) == 63 && cancel.poll_deadline() {
                 batch.flush();
                 return WalkState::Quit;
             }

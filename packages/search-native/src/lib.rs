@@ -43,6 +43,7 @@ impl SearchCancelToken {
 #[derive(Clone)]
 pub(crate) struct CancelState {
     cancelled: Arc<AtomicBool>,
+    stopped: Arc<AtomicBool>,
     timed_out: Arc<AtomicBool>,
     truncated: Arc<AtomicBool>,
     deadline: Option<Instant>,
@@ -57,6 +58,7 @@ impl CancelState {
         };
         Self {
             cancelled,
+            stopped: Arc::new(AtomicBool::new(false)),
             timed_out: Arc::new(AtomicBool::new(false)),
             truncated: Arc::new(AtomicBool::new(false)),
             deadline: timeout.map(|d| Instant::now() + d),
@@ -69,17 +71,23 @@ impl CancelState {
     }
 
     #[inline]
-    pub(crate) fn is_timed_out(&self) -> bool {
+    pub(crate) fn poll_deadline(&self) -> bool {
         if self.timed_out.load(Ordering::Relaxed) {
             return true;
         }
         if let Some(deadline) = self.deadline {
             if Instant::now() >= deadline {
                 self.timed_out.store(true, Ordering::Relaxed);
+                self.stopped.store(true, Ordering::Relaxed);
                 return true;
             }
         }
         false
+    }
+
+    #[inline]
+    pub(crate) fn is_timed_out(&self) -> bool {
+        self.poll_deadline()
     }
 
     #[inline]
@@ -90,28 +98,39 @@ impl CancelState {
     #[inline]
     pub(crate) fn mark_truncated(&self) {
         self.truncated.store(true, Ordering::Release);
+        self.stopped.store(true, Ordering::Release);
     }
 
     #[inline]
-    pub(crate) fn is_stopped(&self) -> bool {
-        self.is_cancelled() || self.is_truncated() || self.is_timed_out()
+    pub(crate) fn is_stopped_fast(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed) || self.stopped.load(Ordering::Relaxed)
     }
 }
 
 pub(crate) struct CancellableReader<'a, R> {
     inner: R,
     cancel: &'a CancelState,
+    reads: u32,
 }
 
 impl<'a, R> CancellableReader<'a, R> {
     pub(crate) fn new(inner: R, cancel: &'a CancelState) -> Self {
-        Self { inner, cancel }
+        Self {
+            inner,
+            cancel,
+            reads: 0,
+        }
     }
 }
 
 impl<R: Read> Read for CancellableReader<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.cancel.is_stopped() {
+        if self.cancel.is_stopped_fast() {
+            return Err(io::Error::new(io::ErrorKind::Other, CANCEL_ERR_MSG));
+        }
+        let n = self.reads;
+        self.reads = n.wrapping_add(1);
+        if (n & 15) == 15 && self.cancel.poll_deadline() {
             return Err(io::Error::new(io::ErrorKind::Other, CANCEL_ERR_MSG));
         }
         self.inner.read(buf)
