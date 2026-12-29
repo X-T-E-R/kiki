@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-/* eslint-disable no-console -- Build staging script for bundled official Node 24 runtime. */
+/* eslint-disable no-console -- Build staging script for bundled official Node runtime. */
 import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import {
@@ -32,13 +32,13 @@ const REPO_ROOT = resolve(DESKTOP_ROOT, '..', '..');
 const DEFAULT_OUTPUT_DIR = resolve(DESKTOP_ROOT, 'dist', 'runtime', 'node');
 const RUNTIME_MANIFEST_SCHEMA = 1;
 
-export const PINNED_NODE_VERSION = '24.22.1';
+export const PINNED_NODE_VERSION = '26.15.1';
 const NODE_DIST_BASE_URL = `https://nodejs.org/dist/v${PINNED_NODE_VERSION}`;
 
 export const NODE_RUNTIME_TARGETS = Object.freeze({
   'win32-x64': Object.freeze({
     archive: `node-v${PINNED_NODE_VERSION}-win-x64.zip`,
-    sha256: 'd2046d28c2c3dcd211ac5145c0bf30e2047ef9dfb306693c8c6e2eccd8b95fa5',
+    sha256: 'd2547f11d5f9b9d227c73ae32ce7c47ea9acfdf1fe77421268909c5e0c37de1e',
     binaryRel: 'node.exe',
     archiveBinaryRel: `node-v${PINNED_NODE_VERSION}-win-x64/node.exe`,
     archiveLicenseRel: `node-v${PINNED_NODE_VERSION}-win-x64/LICENSE`,
@@ -48,7 +48,7 @@ export const NODE_RUNTIME_TARGETS = Object.freeze({
   }),
   'darwin-x64': Object.freeze({
     archive: `node-v${PINNED_NODE_VERSION}-darwin-x64.tar.xz`,
-    sha256: '65e450f90a6eaacd5000f611861c4ce65fadc87f813795dc4ed0c0e5f2fca2d4',
+    sha256: 'ebe87985d5839d0a8e44eadaab59b7beb8c06e5f76edd492c3f00c4859311fc9',
     binaryRel: 'bin/node',
     archiveBinaryRel: `node-v${PINNED_NODE_VERSION}-darwin-x64/bin/node`,
     archiveLicenseRel: `node-v${PINNED_NODE_VERSION}-darwin-x64/LICENSE`,
@@ -58,7 +58,7 @@ export const NODE_RUNTIME_TARGETS = Object.freeze({
   }),
   'darwin-arm64': Object.freeze({
     archive: `node-v${PINNED_NODE_VERSION}-darwin-arm64.tar.xz`,
-    sha256: '654ba79de6155647e22321932b45f2a1ccb705976cc337c9b8e278beb085a628',
+    sha256: '6c0bb15defe2f5ce840456c1fbb47a9e53a5783ae6a6da0014b73bb81f0d2d20',
     binaryRel: 'bin/node',
     archiveBinaryRel: `node-v${PINNED_NODE_VERSION}-darwin-arm64/bin/node`,
     archiveLicenseRel: `node-v${PINNED_NODE_VERSION}-darwin-arm64/LICENSE`,
@@ -68,7 +68,7 @@ export const NODE_RUNTIME_TARGETS = Object.freeze({
   }),
   'linux-x64': Object.freeze({
     archive: `node-v${PINNED_NODE_VERSION}-linux-x64.tar.xz`,
-    sha256: '6c172a9ab6718f7b801fb5a7bd486af2ee5e32758086a04b84fcce2aa77095e6',
+    sha256: '382e7f8a496c242fcfa2063d23d7904cb5b0629a6cb059e26548f047511e41ae',
     binaryRel: 'bin/node',
     archiveBinaryRel: `node-v${PINNED_NODE_VERSION}-linux-x64/bin/node`,
     archiveLicenseRel: `node-v${PINNED_NODE_VERSION}-linux-x64/LICENSE`,
@@ -363,7 +363,7 @@ function probeHostNodeBinary(binaryPath) {
   );
   if (probe.status !== 0) {
     throw new Error(
-      `Bundled Node 24 runtime probe failed (exit=${probe.status}):\nstdout: ${probe.stdout}\nstderr: ${probe.stderr}`,
+      `Bundled Node ${PINNED_NODE_VERSION} runtime probe failed (exit=${probe.status}):\nstdout: ${probe.stdout}\nstderr: ${probe.stderr}`,
     );
   }
   return JSON.parse(probe.stdout.trim());

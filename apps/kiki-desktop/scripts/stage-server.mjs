@@ -570,7 +570,7 @@ export async function stageDesktopServer({ skipGuiBuild = false, env = process.e
       "import { DatabaseSync } from 'node:sqlite';",
       "import { getHeapStatistics } from 'node:v8';",
       "import { Worker } from 'node:worker_threads';",
-      "assert.equal(process.versions.electron, undefined, 'Expected standalone Node 24, not Electron');",
+      "assert.equal(process.versions.electron, undefined, 'Expected standalone Node, not Electron');",
       "assert.notEqual(process.config?.variables?.v8_enable_pointer_compression, 1, 'Expected uncaged 64-bit V8');",
       "assert.ok(getHeapStatistics().heap_size_limit / 1048576 > 7500, 'Expected uncaged 8GiB heap limit');",
       `const req = createRequire(${JSON.stringify(join(nativeModulesDir, '.kimi-native-entry.cjs'))});`,
@@ -594,8 +594,8 @@ export async function stageDesktopServer({ skipGuiBuild = false, env = process.e
       "if (!ptyOut.includes('PTY_STAGE_OK')) throw new Error('node-pty echo mismatch: ' + ptyOut);",
       "const db = new DatabaseSync(':memory:');",
       "db.exec('CREATE VIRTUAL TABLE t USING fts5(body)');",
-      "db.prepare('INSERT INTO t(body) VALUES (?)').run('bundled node 24');",
-      "assert.equal(db.prepare('SELECT body FROM t WHERE t MATCH ?').get('bundled').body, 'bundled node 24');",
+      "db.prepare('INSERT INTO t(body) VALUES (?)').run('bundled node');",
+      "assert.equal(db.prepare('SELECT body FROM t WHERE t MATCH ?').get('bundled').body, 'bundled node');",
       "db.close();",
       "const w = new Worker('import { parentPort } from \"node:worker_threads\"; parentPort.postMessage(\"WORKER_OK\");', { eval: true });",
       "const [wMsg] = await once(w, 'message');",
@@ -619,7 +619,7 @@ export async function stageDesktopServer({ skipGuiBuild = false, env = process.e
     );
     if (probe.status !== 0 || !probe.stdout.includes('ABI_OK:')) {
       throw new Error(
-        `Bundled Node 24 runtime probe failed (status=${probe.status}):\nstdout: ${probe.stdout}\nstderr: ${probe.stderr}`,
+        `Bundled Node v${stagedNode.nodeVersion} runtime probe failed (status=${probe.status}):\nstdout: ${probe.stdout}\nstderr: ${probe.stderr}`,
       );
     }
     console.log(

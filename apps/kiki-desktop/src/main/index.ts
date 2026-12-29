@@ -28,6 +28,7 @@ import {
   KIKI_APP_ORIGIN,
   KIKI_APP_SCHEME,
 } from '#/main/appProtocol';
+import { shouldSkipOsRegistration } from '#/main/autostart';
 import { parseWindowsCfHdropBuffer } from '#/main/clipboardDropFiles';
 import { DaemonSupervisor, type ManagedQuitPlan } from '#/main/daemonSupervisor';
 import {
@@ -975,10 +976,13 @@ if (!singleInstanceLock) {
     return quitInFlight;
   };
 
+  const skipOsRegistration = shouldSkipOsRegistration(process.env);
+
   const prefsAndUpdates = new PrefsAndUpdateService({
     mainHome,
     getActiveHome: () => spaces.getActiveSpace().path,
     resolveLaunchExecutable: () => resolveLaunchExecutable(process.execPath),
+    skipAutostartSync: skipOsRegistration,
     ...(process.platform === 'win32'
       ? { windowsRegistry: createDefaultWindowsRegistryRunner() }
       : {}),
@@ -1369,14 +1373,14 @@ if (!singleInstanceLock) {
     await Promise.all([
       showWindowPromise,
       notifications.restoreFromDisk(),
-      prefsAndUpdates.refreshAutostartIfEnabled(),
+      skipOsRegistration ? Promise.resolve() : prefsAndUpdates.refreshAutostartIfEnabled(),
     ]);
 
     const isDefaultSwitchInstance =
       instanceIdentity.effectiveWindowMode === 'switch' &&
       instanceIdentity.userDataSuffix === 'default';
 
-    if (isDefaultSwitchInstance) {
+    if (isDefaultSwitchInstance && !skipOsRegistration) {
       if (process.defaultApp && process.argv.length >= 2) {
         app.setAsDefaultProtocolClient('kiki', process.execPath, [resolve(process.argv[1]!)]);
       } else {

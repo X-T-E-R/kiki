@@ -9,6 +9,10 @@ import type { DesktopAutostartStatus } from '#/shared/types';
 export const AUTOSTART_FLAG = '--autostart';
 export const WINDOWS_RUN_KEY = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run';
 export const WINDOWS_RUN_VALUE_NAME = 'Kiki';
+
+export function shouldSkipOsRegistration(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env['KIKI_SKIP_AUTOSTART_SYNC'] === '1' || env['KIKI_SKIP_OS_INTEGRATION'] === '1';
+}
 const STALE_ELECTRON_RUN_VALUE_NAMES = ['electron.app.Kiki', 'electron.app.kiki-desktop'] as const;
 const LINUX_DESKTOP_ENTRY_NAME = 'ai.easyagent.kiki.desktop';
 

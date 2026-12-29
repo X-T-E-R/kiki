@@ -27,7 +27,7 @@ async function tempHome(): Promise<string> {
 
 function spawnIndexer(database: string, hardMb: number): ChildProcess {
   const child = spawn(process.execPath, [
-    '--max-old-space-size=256', '--experimental-transform-types', '--import', 'tsx',
+    '--max-old-space-size=256', '--import', 'tsx',
     '--import', new URL('register-dev-hooks.mjs', indexerRoot).href,
     fileURLToPath(new URL('indexerDev.ts', indexerRoot)), database,
   ], {

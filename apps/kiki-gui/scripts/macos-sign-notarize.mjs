@@ -381,7 +381,7 @@ export function assertNodeRuntimeEntitlements(xmlText, targetLabel) {
   const missing = REQUIRED_NODE_ENTITLEMENTS.filter((key) => !hasTrueKey(key));
   if (missing.length > 0) {
     throw new Error(
-      `${targetLabel} is missing required bundled Node 24 Hardened Runtime entitlements: ${missing.join(', ')}`,
+      `${targetLabel} is missing required bundled Node Hardened Runtime entitlements: ${missing.join(', ')}`,
     );
   }
   const forbidden = FORBIDDEN_NODE_ENTITLEMENTS.filter((key) => hasTrueKey(key));

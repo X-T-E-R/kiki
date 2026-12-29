@@ -960,11 +960,11 @@ if (Test-Path -LiteralPath (Join-Path $activeDir 'kiki-server.exe')) {
     [IO.File]::WriteAllText((Join-Path $v3UnpackedCandidate 'locales\en-US.pak'), 'en-us-pak')
     [IO.File]::WriteAllText((Join-Path $v3UnpackedCandidate 'resources\app.asar'), 'packed-asar-archive')
     [IO.File]::WriteAllText((Join-Path $v3UnpackedCandidate 'resources\icons\icon.ico'), 'tray-icon-bytes')
-    [IO.File]::WriteAllText((Join-Path $v3UnpackedCandidate 'resources\runtime\node\node.exe'), 'bundled-node-24-binary')
+    [IO.File]::WriteAllText((Join-Path $v3UnpackedCandidate 'resources\runtime\node\node.exe'), 'bundled-node-binary')
     [IO.File]::WriteAllText((Join-Path $v3UnpackedCandidate 'resources\app.asar.unpacked\dist\server\server-entry.mjs'), 'export const unpackedServer = true;')
     [IO.File]::WriteAllText((Join-Path $v3UnpackedCandidate 'resources\app.asar.unpacked\dist\server\native-addons.json'), '{"format":1,"packages":["node-pty"]}')
     [IO.File]::WriteAllText((Join-Path $v3UnpackedCandidate 'resources\app.asar.unpacked\dist\server\sqlite-indexer.mjs'), 'export const indexer = true;')
-    [IO.File]::WriteAllText((Join-Path $v3UnpackedCandidate 'resources\app.asar.unpacked\dist\server\native\node_modules\node-pty\build\Release\pty.node'), 'pty-abi-137')
+    [IO.File]::WriteAllText((Join-Path $v3UnpackedCandidate 'resources\app.asar.unpacked\dist\server\native\node_modules\node-pty\build\Release\pty.node'), 'pty-native-addon')
     [IO.File]::WriteAllText((Join-Path $v3UnpackedCandidate 'resources\app.asar.unpacked\dist\server\web\index.html'), '<!doctype html><script type="module" src="/assets/index-v3.js"></script>')
     [IO.File]::WriteAllText((Join-Path $v3UnpackedCandidate 'resources\app.asar.unpacked\dist\server\web\assets\index-v3.js'), 'export const ui = true;')
 
@@ -1006,7 +1006,7 @@ if (Test-Path -LiteralPath (Join-Path $activeDir 'kiki-server.exe')) {
     Assert-True (Test-Path -LiteralPath (Join-Path $cliDir 'kiki.cmd') -PathType Leaf) 'Unpacked v3 Promote did not publish cli\kiki.cmd.'
     Assert-True (Test-Path -LiteralPath (Join-Path $cliDir 'kiki') -PathType Leaf) 'Unpacked v3 Promote did not publish POSIX cli\kiki.'
     $cliCmdText = Get-Content -LiteralPath (Join-Path $cliDir 'kiki.cmd') -Raw
-    Assert-True ((-not $cliCmdText.Contains('ELECTRON_RUN_AS_NODE')) -and $cliCmdText.Contains('resources\runtime\node\node.exe') -and $cliCmdText.Contains('--use-system-ca') -and $cliCmdText.Contains('resources\app.asar.unpacked\dist\server\server-entry.mjs')) 'cli\kiki.cmd did not invoke bundled Node 24 with --use-system-ca.'
+    Assert-True ((-not $cliCmdText.Contains('ELECTRON_RUN_AS_NODE')) -and $cliCmdText.Contains('resources\runtime\node\node.exe') -and $cliCmdText.Contains('--use-system-ca') -and $cliCmdText.Contains('resources\app.asar.unpacked\dist\server\server-entry.mjs')) 'cli\kiki.cmd did not invoke bundled Node with --use-system-ca.'
 
     $v3UnpackedSwitchRunner = Join-Path $testRoot 'v3-unpacked-switch-unit.ps1'
     [IO.File]::WriteAllText($v3UnpackedSwitchRunner, @'

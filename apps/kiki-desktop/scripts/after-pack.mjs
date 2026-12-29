@@ -54,7 +54,7 @@ export default async function afterPack(context) {
       ? join(resourcesDir, 'runtime', 'node', 'node.exe')
       : join(resourcesDir, 'runtime', 'node', 'bin', 'node');
   if (!existsSync(bundledNodePath)) {
-    throw new Error(`Bundled Node 24 runtime missing after pack: ${bundledNodePath}`);
+    throw new Error(`Bundled Node runtime missing after pack: ${bundledNodePath}`);
   }
   const archName =
     typeof context.arch === 'string'
