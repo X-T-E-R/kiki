@@ -331,14 +331,55 @@ async function runSmoke(): Promise<void> {
   );
 }
 
+function formatSingleSmokeError(error: unknown): string {
+  if (error instanceof Error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    const prefix =
+      typeof code === 'string' && code.length > 0 && !error.message.includes(code)
+        ? `[${code}] `
+        : '';
+    return `${prefix}${error.message || error.name}`;
+  }
+  return String(error);
+}
+
+export function formatSmokeError(error: unknown): string {
+  const lines: string[] = [];
+  const seen = new Set<unknown>();
+  const visit = (current: unknown, depth: number): void => {
+    const indent = depth === 0 ? '' : `${'  '.repeat(depth)}Caused by: `;
+    if (typeof current === 'object' && current !== null) {
+      if (seen.has(current)) {
+        lines.push(`${indent}[Circular cause]`);
+        return;
+      }
+      seen.add(current);
+    }
+    lines.push(`${indent}${formatSingleSmokeError(current)}`);
+    if (current instanceof Error) {
+      const aggregate = (current as { readonly errors?: unknown }).errors;
+      if (Array.isArray(aggregate)) {
+        for (const inner of aggregate) visit(inner, depth + 1);
+      }
+      if ('cause' in current && current.cause !== undefined && current.cause !== null) {
+        visit(current.cause, depth + 1);
+      }
+    } else if (typeof current === 'object' && current !== null && 'cause' in current) {
+      const cause = (current as { readonly cause?: unknown }).cause;
+      if (cause !== undefined && cause !== null) visit(cause, depth + 1);
+    }
+  };
+  visit(error, 0);
+  return lines.join('\n');
+}
+
 export function runNativeAssetSmokeIfRequested(): boolean {
   const authOnly = process.env['KIKI_AUTH_NATIVE_SMOKE'] === '1';
   if (!authOnly && process.env['KIKI_NATIVE_ASSET_SMOKE'] !== '1') return false;
   void (authOnly ? smokeAuthNative() : runSmoke()).then(
     () => { process.exitCode = 0; },
     (error: unknown) => {
-      const message = error instanceof Error ? error.message : String(error);
-      process.stderr.write(`Native asset smoke failed: ${message}\n`);
+      process.stderr.write(`Native asset smoke failed: ${formatSmokeError(error)}\n`);
       process.exit(1);
     },
   );

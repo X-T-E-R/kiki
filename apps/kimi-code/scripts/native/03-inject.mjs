@@ -1,6 +1,7 @@
 import { copyFile, mkdir, rm, stat } from 'node:fs/promises';
 import { resolve } from 'node:path';
 
+import { usesBuiltInSeaBuild } from './02-sea-blob.mjs';
 import { fail, run, tryRun } from './exec.mjs';
 import { applyWindowsVersionInfo } from './windows-version-info.mjs';
 import {
@@ -8,6 +9,7 @@ import {
   nativeBinDir,
   nativeBinPath,
   nativeBlobPath,
+  nativeSeaConfigPath,
   SEA_SENTINEL_FUSE,
   targetTriple,
 } from './paths.mjs';
@@ -22,6 +24,24 @@ async function ensureBlobExists() {
     await stat(nativeBlobPath());
   } catch {
     fail(`SEA blob not found at ${nativeBlobPath()}. Run 02-sea-blob.mjs first.`);
+  }
+}
+
+async function ensureSeaConfigExists() {
+  try {
+    await stat(nativeSeaConfigPath());
+  } catch {
+    fail(`SEA config not found at ${nativeSeaConfigPath()}. Run 02-sea-blob.mjs first.`);
+  }
+}
+
+async function buildSeaExecutable(target) {
+  await mkdir(nativeBinDir(target), { recursive: true });
+  const out = nativeBinPath(target);
+  await rm(out, { force: true });
+  await run(process.execPath, ['--build-sea', nativeSeaConfigPath()]);
+  if (process.platform !== 'win32') {
+    await run('chmod', ['755', out]);
   }
 }
 
@@ -56,6 +76,11 @@ async function injectSeaBlob(target) {
 
 export async function runInjectStep() {
   const target = targetTriple();
+  if (usesBuiltInSeaBuild()) {
+    await ensureSeaConfigExists();
+    await buildSeaExecutable(target);
+    return;
+  }
   await ensureBlobExists();
   await copyNodeExecutable(target);
   await removeSignatureIfNeeded(target);

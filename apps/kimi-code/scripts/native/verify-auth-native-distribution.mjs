@@ -2,6 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { cp, mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
+import { usesBuiltInSeaBuild } from './02-sea-blob.mjs';
 import { collectAuthNativePackage, nativeAssetManifestKey } from './assets.mjs';
 import { NATIVE_ASSET_MANIFEST_VERSION } from './manifest.mjs';
 
@@ -63,14 +64,20 @@ const manifest = { version: NATIVE_ASSET_MANIFEST_VERSION, target, packages: [as
 const manifestPath = join(seaRoot, 'manifest.json');
 await writeFile(manifestPath, JSON.stringify(manifest));
 const seaConfig = join(seaRoot, 'sea.json');
-const blob = join(seaRoot, 'auth.blob');
-await writeFile(seaConfig, JSON.stringify({ main: join(seaRoot, 'main.cjs'), output: blob, disableExperimentalSEAWarning: true, useCodeCache: false, useSnapshot: false,
-  assets: { [nativeAssetManifestKey(target)]: manifestPath, ...assets.assets } }));
-run(process.execPath, ['--experimental-sea-config', seaConfig]);
 const executable = join(seaRoot, process.platform === 'win32' ? 'auth-fixture.exe' : 'auth-fixture');
-await cp(process.execPath, executable);
-const { inject } = req('postject');
-await inject(executable, 'NODE_SEA_BLOB', await readFile(blob), { sentinelFuse: 'NODE_SEA_FUSE_fce680ab2cc467b6e072b8b5df1996b2' });
+if (usesBuiltInSeaBuild()) {
+  await writeFile(seaConfig, JSON.stringify({ main: join(seaRoot, 'main.cjs'), output: executable, disableExperimentalSEAWarning: true, useCodeCache: false, useSnapshot: false,
+    assets: { [nativeAssetManifestKey(target)]: manifestPath, ...assets.assets } }));
+  run(process.execPath, ['--build-sea', seaConfig]);
+} else {
+  const blob = join(seaRoot, 'auth.blob');
+  await writeFile(seaConfig, JSON.stringify({ main: join(seaRoot, 'main.cjs'), output: blob, disableExperimentalSEAWarning: true, useCodeCache: false, useSnapshot: false,
+    assets: { [nativeAssetManifestKey(target)]: manifestPath, ...assets.assets } }));
+  run(process.execPath, ['--experimental-sea-config', seaConfig]);
+  await cp(process.execPath, executable);
+  const { inject } = req('postject');
+  await inject(executable, 'NODE_SEA_BLOB', await readFile(blob), { sentinelFuse: 'NODE_SEA_FUSE_fce680ab2cc467b6e072b8b5df1996b2' });
+}
 const seaOutput = run(executable, [], seaRoot);
 if (!seaOutput.includes('AUTH_DISTRIBUTION_OK')) throw new Error(seaOutput);
 console.log(`Isolated SEA: ${seaOutput.trim()}`);

@@ -4,8 +4,16 @@ import { join } from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-import { seaCodeCacheEnabled, seaExecArgv } from '../../scripts/native/02-sea-blob.mjs';
+import {
+  nodeSupportsBuildSea,
+  seaCodeCacheEnabled,
+  seaExecArgv,
+  seaOutputPath,
+  usesBuiltInSeaBuild,
+} from '../../scripts/native/02-sea-blob.mjs';
 import { checkBundle } from '../../scripts/native/check-bundle.mjs';
+import { nativeBinPath, nativeBlobPath } from '../../scripts/native/paths.mjs';
+import { formatSmokeError } from '#/native/smoke';
 
 // Cache blobs are tied to the V8 build host, not a cross-target asset label.
 describe('SEA build options', () => {
@@ -21,6 +29,66 @@ describe('SEA build options', () => {
   it('uses Node hardware sizing and preserves each profile heap override policy', () => {
     expect(seaExecArgv('local')).toEqual([]);
     expect(seaExecArgv('release')).toEqual([]);
+  });
+
+  it('selects built-in --build-sea on Linux Node >= 25.5 with LIEF and preserves legacy postject elsewhere', () => {
+    expect(nodeSupportsBuildSea('24.22.1', { node_use_lief: true })).toBe(false);
+    expect(nodeSupportsBuildSea('25.4.9', { node_use_lief: true })).toBe(false);
+    expect(nodeSupportsBuildSea('25.5.0', { node_use_lief: true })).toBe(true);
+    expect(nodeSupportsBuildSea('26.15.1', { node_use_lief: true })).toBe(true);
+    expect(nodeSupportsBuildSea('v26.15.1', undefined)).toBe(true);
+    expect(nodeSupportsBuildSea('26.15.1', { node_use_lief: false })).toBe(false);
+    expect(nodeSupportsBuildSea('not-a-version', { node_use_lief: true })).toBe(false);
+
+    expect(usesBuiltInSeaBuild({ nodeVersion: '26.15.1', platform: 'linux', configVariables: { node_use_lief: true } })).toBe(true);
+    expect(usesBuiltInSeaBuild({ nodeVersion: '24.22.1', platform: 'linux', configVariables: { node_use_lief: true } })).toBe(false);
+    expect(usesBuiltInSeaBuild({ nodeVersion: '26.15.1', platform: 'linux', configVariables: { node_use_lief: false } })).toBe(false);
+    expect(usesBuiltInSeaBuild({ nodeVersion: '26.15.1', platform: 'darwin', configVariables: { node_use_lief: true } })).toBe(false);
+    expect(usesBuiltInSeaBuild({ nodeVersion: '26.15.1', platform: 'win32', configVariables: { node_use_lief: true } })).toBe(false);
+
+    expect(seaOutputPath('linux-arm64', true, 'linux')).toBe(nativeBinPath('linux-arm64', 'linux'));
+    expect(seaOutputPath('linux-arm64', false, 'linux')).toBe(nativeBlobPath());
+  });
+});
+
+describe('formatSmokeError', () => {
+  it('preserves the full error.cause chain and error codes without printing trailing null causes', () => {
+    const localMissing = Object.assign(new Error("Cannot find module './keyring.linux-arm64-gnu.node'"), {
+      code: 'MODULE_NOT_FOUND',
+      cause: null,
+    });
+    const dlopenFailed = Object.assign(
+      new Error('/cache/keyring.linux-arm64-gnu.node: undefined symbol: napi_create_promise'),
+      { code: 'ERR_DLOPEN_FAILED', cause: localMissing },
+    );
+    const wasiMissing = new Error("Cannot find module '@napi-rs/keyring-wasm32-wasi'", {
+      cause: dlopenFailed,
+    });
+    const outer = new Error('Cannot find native binding.', { cause: wasiMissing });
+
+    const formatted = formatSmokeError(outer);
+    expect(formatted).toBe(
+      [
+        'Cannot find native binding.',
+        "  Caused by: Cannot find module '@napi-rs/keyring-wasm32-wasi'",
+        '    Caused by: [ERR_DLOPEN_FAILED] /cache/keyring.linux-arm64-gnu.node: undefined symbol: napi_create_promise',
+        "      Caused by: [MODULE_NOT_FOUND] Cannot find module './keyring.linux-arm64-gnu.node'",
+      ].join('\n'),
+    );
+    expect(formatted).not.toContain('null');
+  });
+
+  it('formats AggregateError members and terminates on circular causes', () => {
+    const cyclic = new Error('outer cycle');
+    (cyclic as { cause?: unknown }).cause = cyclic;
+    expect(formatSmokeError(cyclic)).toBe('outer cycle\n  Caused by: [Circular cause]');
+
+    const aggregate = new AggregateError([new Error('first failure'), new Error('second failure')], 'multiple failures');
+    expect(formatSmokeError(aggregate)).toBe(
+      ['multiple failures', '  Caused by: first failure', '  Caused by: second failure'].join('\n'),
+    );
+
+    expect(formatSmokeError('plain failure')).toBe('plain failure');
   });
 });
 
