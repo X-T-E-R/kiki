@@ -56,6 +56,7 @@ export interface WriteLivePluginOptions {
   readonly ownedPluginIds?: ReadonlySet<string>;
   readonly installedPluginIdsOut?: Set<string>;
   readonly heldPluginIdsOut?: Set<string>;
+  readonly authorizedProviderEndpointChanges?: ReadonlySet<string>;
 }
 
 export interface SessionLiveServices {
@@ -971,7 +972,20 @@ export async function writeLive(
     const old = object(object(publicBefore['providers'])[id]);
     const { type, base_url } = object(provider);
     const secret = object(credential['providers'])[id];
-    if (Object.keys(old).length > 0 && (old['type'] !== type || old['base_url'] !== base_url) && secret !== undefined && isDeepStrictEqual(secret, object(beforeCredential['providers'])[id])) {
+    const rawProvider = object(object(raw['providers'])[id]);
+    const hasLocalOauth = rawProvider['oauth'] !== undefined && rawProvider['oauth'] !== null;
+    if (
+      Object.keys(old).length > 0
+      && (old['type'] !== type || old['base_url'] !== base_url)
+      && (
+        hasLocalOauth
+        || (
+          secret !== undefined
+          && isDeepStrictEqual(secret, object(beforeCredential['providers'])[id])
+          && pluginOptions?.authorizedProviderEndpointChanges?.has(id) !== true
+        )
+      )
+    ) {
       throw new Error(`Provider ${id} changed its endpoint; replace or remove its existing inline credentials explicitly`);
     }
   }

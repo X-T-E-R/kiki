@@ -52,7 +52,13 @@ import { portableNotFound, portablePreviewExpired, portableValidationError } fro
 import { PREVIEW_SWEEP_INTERVAL_MS, SubscriptionPreviewStore } from './subscriptionPreviewStore';
 import { packTarGz, safePortablePath, unpackTarGz } from './tarArchive';
 import { commonUnits, domainForFile, encodeToml, filesFromUnits, object, parseToml, platformUnits, PLAIN, putUnit, RECIPIENTS, SEALED, selectedUnits, toUnits, type ForkBase, type PortableSpaceTree, type Units } from './treeProjection';
-import { assertNoRemoteExecutableMcp, assertSafeRemoteCredentialBindings, reconcileSubscriptionUnits, sanitizeEtag } from './urlSubscription';
+import {
+  assertNoRemoteExecutableMcp,
+  assertSafeRemoteCredentialBindings,
+  collectAuthorizedProviderEndpointChanges,
+  reconcileSubscriptionUnits,
+  sanitizeEtag,
+} from './urlSubscription';
 
 /** Optional runtime collaborators for Subscription Center persistence and change notifications. */
 export interface PortableSpaceServiceOptions {
@@ -686,10 +692,18 @@ export class PortableSpaceService {
     const liveTree = await this.endpoints.load(liveEndpoint, { includeMemories: false, includeCredentials: true });
     if (signal?.aborted) throw new Error('Subscription sync cancelled');
     const targetUnits = commonUnits(liveTree.units);
+    const localAuthProviderIds = liveTree.localAuthProviderIds;
     const priorBase = await this.loadBase(recordId);
-    const merged = reconcileSubscriptionUnits(upstreamUnits, targetUnits, previousManagedIds, priorBase, isFirstSubscribe);
+    const merged = reconcileSubscriptionUnits(upstreamUnits, targetUnits, previousManagedIds, priorBase, isFirstSubscribe, { localAuthProviderIds });
     assertNoRemoteExecutableMcp(merged.nextUnits, targetUnits, [...merged.appliedIds, ...merged.deletedIds]);
-    assertSafeRemoteCredentialBindings(merged.nextUnits, targetUnits, upstreamUnits, previousManagedIds);
+    assertSafeRemoteCredentialBindings(merged.nextUnits, targetUnits, upstreamUnits, previousManagedIds, { localAuthProviderIds });
+    const authorizedProviderEndpointChanges = collectAuthorizedProviderEndpointChanges(
+      merged.nextUnits,
+      targetUnits,
+      upstreamUnits,
+      previousManagedIds,
+      { localAuthProviderIds },
+    );
     const errors = modelDependencies(merged.nextUnits);
     if (errors.length > 0) throw new Error(errors.join('; '));
     if (signal?.aborted) throw new Error('Subscription sync cancelled');
@@ -725,6 +739,7 @@ export class PortableSpaceService {
         ownedPluginIds,
         installedPluginIdsOut,
         heldPluginIdsOut,
+        authorizedProviderEndpointChanges,
       });
     }
     const pendingUpstreamPlugins = new Map<string, boolean>();

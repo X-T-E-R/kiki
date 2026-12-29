@@ -20,6 +20,7 @@ import { object, type SpaceUnit, type Units } from './treeProjection';
 import {
   assertNoRemoteExecutableMcp,
   assertSafeRemoteCredentialBindings,
+  collectAuthorizedProviderEndpointChanges,
   reconcileSubscriptionUnits,
   USER_KEEP_CONFIG_IDS,
 } from './urlSubscription';
@@ -82,6 +83,7 @@ export interface SubscriptionApplyPlan {
   readonly peerExpectedHashUpdates: Map<string, Record<string, string>>;
   readonly pendingTransfersToRecord: Map<string, PendingTransferRecord[]>;
   readonly newlyPreservedLocalIds: Set<string>;
+  readonly authorizedProviderEndpointChanges: ReadonlySet<string>;
 }
 
 /** Computes an O(S + U) indexed winner and current-owner map across all ordered URL subscriptions for one space. */
@@ -296,8 +298,9 @@ export function planRelinquishment(input: {
   readonly peers: readonly SubscriptionSourcePlanState[];
   readonly hashKey: string;
   readonly deleteUnmodified: boolean;
+  readonly localAuthProviderIds?: ReadonlySet<string>;
 }): RelinquishmentPlan {
-  const { source, relinquishUnitIds, targetUnits, peers, hashKey, deleteUnmodified } = input;
+  const { source, relinquishUnitIds, targetUnits, peers, hashKey, deleteUnmodified, localAuthProviderIds } = input;
   const nextUnits: Units = new Map(targetUnits);
   const remainingManagedBySource = new Map<string, Set<string>>();
   const updatedExpectedHashesBySource = new Map<string, Record<string, string>>();
@@ -455,7 +458,7 @@ export function planRelinquishment(input: {
               if (unit !== undefined) peerOriginCheckUnits.set(id, unit);
             }
             assertNoRemoteExecutableMcp(projectedCandidate, targetUnits, groupIds);
-            assertSafeRemoteCredentialBindings(projectedCandidate, targetUnits, peerOriginCheckUnits, winningPeer.managedIds);
+            assertSafeRemoteCredentialBindings(projectedCandidate, targetUnits, peerOriginCheckUnits, winningPeer.managedIds, { localAuthProviderIds });
             const depErrors = modelDependencies(projectedCandidate);
             if (depErrors.length === 0) {
               for (const id of groupIds) {
@@ -576,6 +579,7 @@ export function planSubscriptionApply(input: {
   readonly isFirstSubscribe: boolean;
   readonly cleanupDeselected: boolean;
   readonly strictBindings?: boolean;
+  readonly localAuthProviderIds?: ReadonlySet<string>;
 }): SubscriptionApplyPlan {
   const {
     source,
@@ -588,6 +592,7 @@ export function planSubscriptionApply(input: {
     isFirstSubscribe,
     cleanupDeselected,
     strictBindings = true,
+    localAuthProviderIds,
   } = input;
 
   const graph = buildSubscriptionDependencyGraph(upstreamUnits, targetUnits);
@@ -686,6 +691,7 @@ export function planSubscriptionApply(input: {
     peers,
     hashKey,
     deleteUnmodified: cleanupDeselected,
+    localAuthProviderIds,
   });
 
   const afterRelinquishUnits = relinqPlan.nextUnits;
@@ -708,6 +714,7 @@ export function planSubscriptionApply(input: {
     remainingManagedForSource,
     priorBaseForReconcile,
     isFirstSubscribe,
+    { localAuthProviderIds },
   );
 
   const nextUnits = new Map(merged.nextUnits);
@@ -772,8 +779,16 @@ export function planSubscriptionApply(input: {
     }
   }
 
+  const effectiveManagedIds = [...new Set([...source.managedIds, ...verifiedTransferIds])];
   assertNoRemoteExecutableMcp(nextUnits, targetUnits, [...finalAppliedIds, ...finalDeletedIds]);
-  assertSafeRemoteCredentialBindings(nextUnits, targetUnits, winningIncomingUnits, [...new Set([...source.managedIds, ...verifiedTransferIds])]);
+  assertSafeRemoteCredentialBindings(nextUnits, targetUnits, winningIncomingUnits, effectiveManagedIds, { localAuthProviderIds });
+  const authorizedProviderEndpointChanges = collectAuthorizedProviderEndpointChanges(
+    nextUnits,
+    targetUnits,
+    winningIncomingUnits,
+    effectiveManagedIds,
+    { localAuthProviderIds },
+  );
   const depErrors = modelDependencies(nextUnits);
   if (depErrors.length > 0) throw new Error(depErrors.join('; '));
 
@@ -820,6 +835,7 @@ export function planSubscriptionApply(input: {
     peerExpectedHashUpdates,
     pendingTransfersToRecord: relinqPlan.pendingTransfersToRecord,
     newlyPreservedLocalIds: new Set([...relinqPlan.newlyPreservedLocalIds, ...preservedFromCreds]),
+    authorizedProviderEndpointChanges,
   };
 }
 
@@ -830,6 +846,7 @@ export function planOnceImport(input: {
   readonly peers: readonly SubscriptionSourcePlanState[];
   readonly selection: PortableSpaceSubscriptionSelection;
   readonly bindingChoices: PortableSpaceBindingChoices;
+  readonly localAuthProviderIds?: ReadonlySet<string>;
 }): {
   readonly nextUnits: Units;
   readonly appliedIds: string[];
@@ -838,8 +855,9 @@ export function planOnceImport(input: {
   readonly impact: PortableSpaceImpact;
   readonly holdsToUpsert: UnboundModelHoldEntry[];
   readonly clearedHoldTargets: { readonly targetKind: 'profile' | 'persona' | 'recipe'; readonly targetName: string; readonly sourceModelId: string }[];
+  readonly authorizedProviderEndpointChanges: ReadonlySet<string>;
 } {
-  const { upstreamUnits, targetUnits, peers, selection, bindingChoices } = input;
+  const { upstreamUnits, targetUnits, peers, selection, bindingChoices, localAuthProviderIds } = input;
   const graph = buildSubscriptionDependencyGraph(upstreamUnits, targetUnits);
   const selected = selectPhysicalUnitsForSelection(upstreamUnits, graph, selection, bindingChoices);
   const projection = projectModelBindingsForSelection({
@@ -865,9 +883,16 @@ export function planOnceImport(input: {
     filteredIncoming.set(id, unit);
   }
 
-  const merged = reconcileSubscriptionUnits(filteredIncoming, targetUnits, [], undefined, true);
+  const merged = reconcileSubscriptionUnits(filteredIncoming, targetUnits, [], undefined, true, { localAuthProviderIds });
   assertNoRemoteExecutableMcp(merged.nextUnits, targetUnits, merged.appliedIds);
-  assertSafeRemoteCredentialBindings(merged.nextUnits, targetUnits, filteredIncoming, []);
+  assertSafeRemoteCredentialBindings(merged.nextUnits, targetUnits, filteredIncoming, [], { localAuthProviderIds });
+  const authorizedProviderEndpointChanges = collectAuthorizedProviderEndpointChanges(
+    merged.nextUnits,
+    targetUnits,
+    filteredIncoming,
+    [],
+    { localAuthProviderIds },
+  );
   const depErrors = modelDependencies(merged.nextUnits);
   if (depErrors.length > 0) throw new Error(depErrors.join('; '));
 
@@ -895,6 +920,7 @@ export function planOnceImport(input: {
     },
     holdsToUpsert: projection.holdsToUpsert,
     clearedHoldTargets: projection.clearedTargets,
+    authorizedProviderEndpointChanges,
   };
 }
 

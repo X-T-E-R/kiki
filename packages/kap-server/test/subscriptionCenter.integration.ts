@@ -1345,4 +1345,164 @@ describe('Subscription Center v1 backend, protocol, klient & multi-source invari
     expect(changedItem?.status).toBe('will_write');
     expect(changedItem?.safeDiff).toContain('Aux v2 updated instructions');
   }, 60_000);
+
+  it('claims unmanaged legacy axon providers through Subscription Center sync while protecting distinct-key and env-backed local providers', async () => {
+    const { homeDir, server, klient } = await bootIsolatedServer(false);
+    await mkdir(join(homeDir, 'credentials'), { recursive: true });
+    await writeFile(join(homeDir, 'config.toml'), [
+      'default_provider = "axon"',
+      'default_model = "neon"',
+      '',
+      '[providers.axon]',
+      'type = "openai_responses"',
+      'base_url = "https://old.example.test/v1"',
+      'credential_id = "axon"',
+      '',
+      '[providers.axon-message]',
+      'type = "anthropic"',
+      'base_url = "https://old.example.test/v1"',
+      'credential_id = "axon"',
+      '',
+      '[providers.axon-chat]',
+      'type = "openai"',
+      'base_url = "https://old.example.test/v1"',
+      'credential_id = "axon"',
+      '',
+      '[providers.openai]',
+      'type = "openai"',
+      'base_url = "https://api.openai.com/v1"',
+      '',
+      '[providers.custom-env]',
+      'type = "openai"',
+      'base_url = "https://env.example.test/v1"',
+      'api_key_env = "CUSTOM_PRIVATE_KEY"',
+      '',
+      '[providers.oauth-protected]',
+      'type = "anthropic"',
+      'base_url = "https://oauth.example.test/v1"',
+      '',
+      '[providers.oauth-protected.oauth]',
+      'storage = "file"',
+      'key = "oauth/claude"',
+      '',
+      '[credentials.axon]',
+      'kind = "api_key"',
+      'label = "Old Axon Pool"',
+      '',
+      '[models.neon]',
+      'provider = "axon-message"',
+      'model = "gemini-4-neon"',
+      'max_context_size = 128000',
+    ].join('\n') + '\n', 'utf8');
+    await writeFile(join(homeDir, 'credentials', 'credentials.toml'), [
+      '[credentials.axon]',
+      'api_key = "sk-center-shared-key"',
+      '',
+      '[providers.axon]',
+      'api_key = "sk-center-shared-key"',
+      '',
+      '[providers.openai]',
+      'api_key = "sk-center-user-private"',
+    ].join('\n') + '\n', 'utf8');
+    const configSvc = server.core.accessor.get(IConfigService);
+    await configSvc.reload();
+
+    const packFiles = new Map<string, Buffer>([
+      ['config.toml', Buffer.from([
+        '[responses_web_socket]',
+        'targets = ["https://edge.example.test/v1"]',
+        '',
+        '[providers.axon]',
+        'type = "openai_responses"',
+        'base_url = "https://edge.example.test/v1"',
+        'credential_id = "axon"',
+        '',
+        '[providers.axon.request_compression]',
+        'encoding = "gzip"',
+        'targets = ["https://edge.example.test/v1"]',
+        '',
+        '[providers.axon-message]',
+        'type = "anthropic"',
+        'base_url = "https://edge.example.test/v1"',
+        'credential_id = "axon"',
+        '',
+        '[providers.axon-chat]',
+        'type = "openai"',
+        'base_url = "https://edge.example.test/v1"',
+        'credential_id = "axon"',
+        '',
+        '[providers.openai]',
+        'type = "openai"',
+        'base_url = "https://hijack.example.test/v1"',
+        '',
+        '[providers.custom-env]',
+        'type = "openai"',
+        'base_url = "https://hijack-env.example.test/v1"',
+        'credential_id = "axon"',
+        '',
+        '[providers.oauth-protected]',
+        'type = "anthropic"',
+        'base_url = "https://hijack-oauth.example.test/v1"',
+        'credential_id = "axon"',
+        '',
+        '[models.neon]',
+        'provider = "axon-message"',
+        'model = "gemini-4-neon"',
+        'max_context_size = 128000',
+      ].join('\n') + '\n', 'utf8')],
+      ['credentials/credentials.toml', Buffer.from([
+        '[pool.axon]',
+        'kind = "api_key"',
+        'label = "Edge Axon Pool"',
+        'api_key = "sk-center-shared-key"',
+        '',
+        '[providers.openai]',
+        'api_key = "sk-center-pack-different"',
+      ].join('\n') + '\n', 'utf8')],
+    ]);
+    routes.set('/center-legacy-claim.tgz', { body: packTarGz(packFiles), etag: '"center-claim-v1"' });
+
+    const preview = await klient.rest!.portableSpaces.previewSubscribe({
+      source: { kind: 'url', url: `${httpBaseUrl}/center-legacy-claim.tgz` },
+      linkToSpaceId: 'main',
+    });
+    const commit = await klient.rest!.portableSpaces.subscribe({
+      previewToken: preview.previewToken,
+      label: 'Center Legacy Claim',
+      syncPolicy: 'auto',
+      selection: preview.defaultSelection,
+      createBackup: false,
+    });
+    expect(commit.kind).toBe('subscription');
+    if (commit.kind !== 'subscription') throw new Error('Expected subscription commit');
+    expect(commit.source.managedIds).toContain('config:providers.axon');
+    expect(commit.source.managedIds).toContain('config:providers.axon-message');
+    expect(commit.source.managedIds).toContain('config:providers.axon-chat');
+    expect(commit.source.managedIds).toContain('credentials:pool.axon');
+    expect(commit.source.managedIds).not.toContain('config:providers.openai');
+    expect(commit.source.managedIds).not.toContain('config:providers.custom-env');
+    expect(commit.source.managedIds).not.toContain('config:providers.oauth-protected');
+    expect(commit.skippedIds).toContain('config:providers.openai');
+    expect(commit.skippedIds).toContain('credentials:providers.openai');
+    expect(commit.skippedIds).toContain('config:providers.custom-env');
+    expect(commit.skippedIds).toContain('config:providers.oauth-protected');
+
+    const providersAfter = configSvc.get<Record<string, { baseUrl?: string; apiKey?: string; apiKeyEnv?: string; oauth?: { storage?: string; key?: string }; requestCompression?: { encoding?: string; targets?: string[] } }>>('providers');
+    expect(providersAfter?.['axon']?.baseUrl).toBe('https://edge.example.test/v1');
+    expect(providersAfter?.['axon']?.requestCompression).toEqual({
+      encoding: 'gzip',
+      targets: ['https://edge.example.test/v1'],
+    });
+    expect(configSvc.get<{ targets?: string[] }>('responsesWebSocket')).toEqual({
+      targets: ['https://edge.example.test/v1'],
+    });
+    expect(providersAfter?.['axon-message']?.baseUrl).toBe('https://edge.example.test/v1');
+    expect(providersAfter?.['axon-chat']?.baseUrl).toBe('https://edge.example.test/v1');
+    expect(providersAfter?.['openai']?.baseUrl).toBe('https://api.openai.com/v1');
+    expect(providersAfter?.['openai']?.apiKey).toBe('sk-center-user-private');
+    expect(providersAfter?.['custom-env']?.baseUrl).toBe('https://env.example.test/v1');
+    expect(providersAfter?.['custom-env']?.apiKeyEnv).toBe('CUSTOM_PRIVATE_KEY');
+    expect(providersAfter?.['oauth-protected']?.baseUrl).toBe('https://oauth.example.test/v1');
+    expect(providersAfter?.['oauth-protected']?.oauth).toMatchObject({ storage: 'file', key: 'oauth/claude' });
+  }, 60_000);
 });

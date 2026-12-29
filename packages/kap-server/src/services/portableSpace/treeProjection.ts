@@ -17,6 +17,7 @@ export interface ForkBase { forkId: string; createdAt: string; unitHashes: Recor
 export interface PortableSpaceTree {
   units: Units;
   excluded?: PortableSpaceExcludedItem[];
+  readonly localAuthProviderIds?: ReadonlySet<string>;
   unset: Set<string>;
   overlay: boolean;
   recipients: ReturnType<typeof parseRecipients>;
@@ -203,13 +204,21 @@ export function toUnitsWithExcluded(
   files: ReadonlyMap<string, Buffer>,
   registry?: RegistryView,
   options?: { unknownSectionScope?: 'portable' | 'machine' },
-): { units: Units; excluded: PortableSpaceExcludedItem[] } {
+): { units: Units; excluded: PortableSpaceExcludedItem[]; localAuthProviderIds: Set<string> } {
   const units: Units = new Map();
+  const localAuthProviderIds = new Set<string>();
   let excluded: PortableSpaceExcludedItem[] = [];
   let secrets: Data = parseToml(files.get(PLAIN));
   for (const filename of ['config.toml', ...platforms.map((platform) => `config.${platform}.toml`)]) {
     const platform = filename.split('.')[1];
-    const split = configProjection(parseToml(files.get(filename)), registry, options);
+    const parsedConfig = parseToml(files.get(filename));
+    if (platform === 'toml') {
+      for (const [id, entry] of Object.entries(object(parsedConfig['providers']))) {
+        const oauth = object(entry)['oauth'];
+        if (oauth !== undefined && oauth !== null) localAuthProviderIds.add(id);
+      }
+    }
+    const split = configProjection(parsedConfig, registry, options);
     if (platform === 'toml') secrets = mergeConfigCredentials(split.credentials, secrets);
     for (const [name, value] of Object.entries(split.config)) {
       const prefix = platform === 'toml' ? [] : [filename];
@@ -294,7 +303,7 @@ export function toUnitsWithExcluded(
       putUnit(units, 'plugins', ['plugins', pluginId], { id: pluginId, enabled: true });
     }
   }
-  return { units, excluded };
+  return { units, excluded, localAuthProviderIds };
 }
 
 export function toUnits(files: ReadonlyMap<string, Buffer>, registry?: RegistryView, options?: { unknownSectionScope?: 'portable' | 'machine' }): Units {

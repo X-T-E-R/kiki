@@ -399,7 +399,7 @@ export class SubscriptionCenterCoordinator {
     return states;
   }
 
-  private async loadTargetUnitsReadOnly(spaceId: string): Promise<Units> {
+  private async loadTargetStateReadOnly(spaceId: string): Promise<{ readonly targetUnits: Units; readonly localAuthProviderIds?: ReadonlySet<string> }> {
     const liveEndpoint: PortableSpaceEndpoint = { kind: 'live', spaceId };
     await this.host.endpoints.assertWritable(liveEndpoint);
     const liveTree = await this.host.endpoints.load(liveEndpoint, {
@@ -407,7 +407,15 @@ export class SubscriptionCenterCoordinator {
       includeCredentials: true,
       readOnly: true,
     });
-    return commonUnits(liveTree.units);
+    return {
+      targetUnits: commonUnits(liveTree.units),
+      localAuthProviderIds: liveTree.localAuthProviderIds,
+    };
+  }
+
+  private async loadTargetUnitsReadOnly(spaceId: string): Promise<Units> {
+    const state = await this.loadTargetStateReadOnly(spaceId);
+    return state.targetUnits;
   }
 
   private buildPreviewManifest(input: {
@@ -683,7 +691,7 @@ export class SubscriptionCenterCoordinator {
       if (cached.sourceId !== record.id) {
         throw portablePreviewStale('Preview token does not belong to this source');
       }
-      const targetUnits = await this.loadTargetUnitsReadOnly(targetSpaceId);
+      const { targetUnits, localAuthProviderIds } = await this.loadTargetStateReadOnly(targetSpaceId);
       const hashKey = (await this.readOptionalHashKey(true)) ?? '';
       const peerStates = await this.buildPlanStatesForSpace(targetSpaceId, records, ledger, true);
       const selfState = peerStates.find((s) => s.id === record.id)!;
@@ -705,6 +713,7 @@ export class SubscriptionCenterCoordinator {
         isFirstSubscribe: false,
         cleanupDeselected: true,
         strictBindings: true,
+        localAuthProviderIds,
       });
       const impactDigest = computeImpactDigest({
         targetSpaceId,
@@ -950,6 +959,7 @@ export class SubscriptionCenterCoordinator {
           peers: peerStates,
           selection: input.selection,
           bindingChoices,
+          localAuthProviderIds: liveTree.localAuthProviderIds,
         });
         let backupPath: string | undefined;
         const wroteLive = !equalUnitMaps(plan.nextUnits, targetUnits);
@@ -963,7 +973,9 @@ export class SubscriptionCenterCoordinator {
             backupPath,
             targetRevision: currentTargetRev,
           });
-          await writeLive(this.host.endpoints.live, plan.nextUnits, targetUnits, 'override');
+          await writeLive(this.host.endpoints.live, plan.nextUnits, targetUnits, 'override', undefined, {
+            authorizedProviderEndpointChanges: plan.authorizedProviderEndpointChanges,
+          });
           await this.commitJournal();
         }
         await this.persistUnboundHolds(plan.holdsToUpsert, plan.clearedHoldTargets);
@@ -1024,6 +1036,7 @@ export class SubscriptionCenterCoordinator {
         isFirstSubscribe,
         cleanupDeselected: false,
         strictBindings: true,
+        localAuthProviderIds: liveTree.localAuthProviderIds,
       });
 
       const pluginErrors: OfficialPluginReconcileError[] = [];
@@ -1049,6 +1062,7 @@ export class SubscriptionCenterCoordinator {
           allowPluginInstall: true,
           ownedPluginIds,
           installedPluginIdsOut,
+          authorizedProviderEndpointChanges: plan.authorizedProviderEndpointChanges,
         });
       }
 
@@ -1193,6 +1207,7 @@ export class SubscriptionCenterCoordinator {
           isFirstSubscribe: false,
           cleanupDeselected: false,
           strictBindings: true,
+          localAuthProviderIds: liveTree.localAuthProviderIds,
         });
 
         const pluginErrors: OfficialPluginReconcileError[] = [];
@@ -1217,6 +1232,7 @@ export class SubscriptionCenterCoordinator {
             allowPluginInstall: true,
             ownedPluginIds,
             installedPluginIdsOut,
+            authorizedProviderEndpointChanges: plan.authorizedProviderEndpointChanges,
           });
         }
 
@@ -1415,6 +1431,7 @@ export class SubscriptionCenterCoordinator {
         isFirstSubscribe: existing.lastSyncedAt === undefined && existing.managedIds === undefined,
         cleanupDeselected: false,
         strictBindings: true,
+        localAuthProviderIds: liveTree.localAuthProviderIds,
       });
 
       const backgroundAutoSync = options?.backgroundAutoSync === true;
@@ -1458,6 +1475,7 @@ export class SubscriptionCenterCoordinator {
           ownedPluginIds,
           installedPluginIdsOut,
           heldPluginIdsOut,
+          authorizedProviderEndpointChanges: plan.authorizedProviderEndpointChanges,
         });
       }
 
@@ -1667,6 +1685,7 @@ export class SubscriptionCenterCoordinator {
         isFirstSubscribe: false,
         cleanupDeselected: input.cleanupDeselected,
         strictBindings: true,
+        localAuthProviderIds: liveTree.localAuthProviderIds,
       });
 
       if (input.cleanupDeselected) {
@@ -1707,6 +1726,7 @@ export class SubscriptionCenterCoordinator {
           allowPluginInstall: true,
           ownedPluginIds,
           installedPluginIdsOut,
+          authorizedProviderEndpointChanges: plan.authorizedProviderEndpointChanges,
         });
       }
 
@@ -1838,7 +1858,7 @@ export class SubscriptionCenterCoordinator {
     const ledger = await this.readLedger();
     const entry = ledger.sources[id] ?? this.defaultLedgerEntry(record);
 
-    const targetUnits = await this.loadTargetUnitsReadOnly(targetSpaceId);
+    const { targetUnits, localAuthProviderIds } = await this.loadTargetStateReadOnly(targetSpaceId);
     const hashKey = (await this.readOptionalHashKey(true)) ?? '';
     const catalog = buildLocalModelCatalog(targetUnits);
     const targetRevision = this.computeTargetRevision(targetUnits, hashKey || undefined);
@@ -1856,6 +1876,7 @@ export class SubscriptionCenterCoordinator {
         peers,
         hashKey,
         deleteUnmodified: true,
+        localAuthProviderIds,
       });
       impact = relinq.impact;
     } else {
@@ -1958,6 +1979,7 @@ export class SubscriptionCenterCoordinator {
           peers,
           hashKey,
           deleteUnmodified: input.purgeManaged,
+          localAuthProviderIds: liveTree.localAuthProviderIds,
         });
         impact = relinq.impact;
         peerManagedUpdates = relinq.remainingManagedBySource;
