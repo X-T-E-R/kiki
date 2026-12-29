@@ -80,6 +80,36 @@ function throwIfAborted(signal: AbortSignal | undefined): void {
   }
 }
 
+const rgResolutionCache = new Map<string, RgResolution>();
+
+function rgCacheKey(shareDir: string, options: EnsureRgPathOptions): string {
+  return JSON.stringify([
+    process.platform,
+    process.arch,
+    process.env['PATH'] ?? '',
+    process.env['KIKI_TOOLCHAIN_DIR'] ?? '',
+    process.env['KIKI_DISABLE_BUNDLED_TOOLCHAIN'] ?? '',
+    shareDir,
+    options.fallbackShareDirs ?? [],
+    options.allowCachedFallback === true,
+  ]);
+}
+
+/**
+ * Invalidates cached `rg` resolutions, either globally or for entries pointing to a specific binary path.
+ */
+export function invalidateRgPathCache(targetPath?: string): void {
+  if (targetPath === undefined) {
+    rgResolutionCache.clear();
+    return;
+  }
+  for (const [key, value] of rgResolutionCache) {
+    if (value.path === targetPath) {
+      rgResolutionCache.delete(key);
+    }
+  }
+}
+
 export async function ensureRgPath(
   probe: RgProbe,
   options: EnsureRgPathOptions = {},
@@ -95,11 +125,28 @@ async function resolveRgPath(
   shareDir: string,
   options: EnsureRgPathOptions,
 ): Promise<RgResolution> {
+  const key = rgCacheKey(shareDir, options);
+  const cached = rgResolutionCache.get(key);
+  if (cached !== undefined) {
+    if (existsSync(cached.path)) {
+      return cached;
+    }
+    rgResolutionCache.delete(key);
+  }
   const existing = await findExistingRg(probe, shareDir, options.allowCachedFallback === true, options.fallbackShareDirs);
-  if (existing) return existing;
   throwIfAborted(options.signal);
+  if (existing) {
+    rgResolutionCache.set(key, existing);
+    return existing;
+  }
   if (options.allowCachedFallback === true) {
-    return downloadRgWithLock(probe, shareDir);
+    const downloaded = await downloadRgWithLock(probe, shareDir);
+    throwIfAborted(options.signal);
+    rgResolutionCache.set(key, {
+      path: downloaded.path,
+      source: downloaded.source === 'share-bin-downloaded' ? 'share-bin-cached' : downloaded.source,
+    });
+    return downloaded;
   }
   throw new Error2(ErrorCodes.OS_FS_UNAVAILABLE, 'ripgrep (rg) is not available on PATH');
 }

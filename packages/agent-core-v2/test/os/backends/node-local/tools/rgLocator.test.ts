@@ -13,6 +13,7 @@ import {
   extractRgFromZip,
   findExistingRg,
   getVendorRgPath,
+  invalidateRgPathCache,
   rgUnavailableMessage,
   verifyArchiveChecksum,
   type RgProbe,
@@ -635,5 +636,91 @@ describe('findExistingRg inherited share dirs', () => {
 
     await expect(extractRgFromZip(badZip, destination)).rejects.toThrow(/Failed to open ripgrep archive/);
     expect(existsSync(destination)).toBe(false);
+  });
+
+  it('caches resolved rg path and automatically re-resolves when binary disappears or cache is invalidated', async () => {
+    invalidateRgPathCache();
+    const binDirA = join(fakeShare, 'path-a');
+    const binDirB = join(fakeShare, 'path-b');
+    mkdirSync(binDirA, { recursive: true });
+    mkdirSync(binDirB, { recursive: true });
+    const rgA = join(binDirA, rgName());
+    const rgB = join(binDirB, rgName());
+    writeFileSync(rgA, 'fake-a');
+    writeFileSync(rgB, 'fake-b');
+
+    const sep = process.platform === 'win32' ? ';' : ':';
+    const savedPath = process.env['PATH'];
+    process.env['PATH'] = `${binDirA}${sep}${binDirB}`;
+    try {
+      const first = await ensureRgPath(noRgProbe(), {
+        shareDir: fakeShare,
+        allowCachedFallback: false,
+      });
+      expect(first).toEqual({ path: rgA, source: 'system-path' });
+
+      const second = await ensureRgPath(noRgProbe(), {
+        shareDir: fakeShare,
+        allowCachedFallback: false,
+      });
+      expect(second).toEqual({ path: rgA, source: 'system-path' });
+
+      rmSync(rgA, { force: true });
+      const afterRemove = await ensureRgPath(noRgProbe(), {
+        shareDir: fakeShare,
+        allowCachedFallback: false,
+      });
+      expect(afterRemove).toEqual({ path: rgB, source: 'system-path' });
+
+      writeFileSync(rgA, 'fake-a-restored');
+      invalidateRgPathCache(rgB);
+      const afterInvalidate = await ensureRgPath(noRgProbe(), {
+        shareDir: fakeShare,
+        allowCachedFallback: false,
+      });
+      expect(afterInvalidate).toEqual({ path: rgA, source: 'system-path' });
+    } finally {
+      invalidateRgPathCache();
+      if (savedPath === undefined) delete process.env['PATH'];
+      else process.env['PATH'] = savedPath;
+    }
+  });
+
+  it('does not publish resolved rg path into cache when caller signal is aborted in flight', async () => {
+    invalidateRgPathCache();
+    const binDirA = join(fakeShare, 'abort-path-a');
+    const binDirB = join(fakeShare, 'abort-path-b');
+    mkdirSync(binDirA, { recursive: true });
+    mkdirSync(binDirB, { recursive: true });
+    const rgA = join(binDirA, rgName());
+    const rgB = join(binDirB, rgName());
+    writeFileSync(rgB, 'fake-b');
+
+    const sep = process.platform === 'win32' ? ';' : ':';
+    const savedPath = process.env['PATH'];
+    process.env['PATH'] = `${binDirA}${sep}${binDirB}`;
+    try {
+      const ac = new AbortController();
+      const pending = ensureRgPath(noRgProbe(), {
+        shareDir: fakeShare,
+        allowCachedFallback: false,
+        signal: ac.signal,
+      });
+      ac.abort();
+      await expect(pending).rejects.toThrow();
+
+      await new Promise((resolve) => setTimeout(resolve, 40));
+
+      writeFileSync(rgA, 'fake-a');
+      const next = await ensureRgPath(noRgProbe(), {
+        shareDir: fakeShare,
+        allowCachedFallback: false,
+      });
+      expect(next).toEqual({ path: rgA, source: 'system-path' });
+    } finally {
+      invalidateRgPathCache();
+      if (savedPath === undefined) delete process.env['PATH'];
+      else process.env['PATH'] = savedPath;
+    }
   });
 });

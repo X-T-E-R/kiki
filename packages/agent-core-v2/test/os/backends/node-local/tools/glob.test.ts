@@ -6,6 +6,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 
 import { createTestTempDir } from '../../../../helpers/temp';
 import { ensureRgPath, type RgProbe } from '#/os/backends/node-local/tools/rgLocator';
+import { setSearchNativeLoaderForTest } from '#/os/backends/node-local/tools/searchNative';
 import { PathSecurityError, type PathClass } from '#/tool/path-access';
 import { noopTelemetryService } from '#/app/telemetry/telemetry';
 import type { ISessionWorkspaceContext } from '#/session/workspaceContext/workspaceContext';
@@ -33,6 +34,7 @@ vi.mock('#/os/backends/node-local/tools/rgLocator', () => ({
     path: 'rg',
     source: 'system-path',
   })),
+  invalidateRgPathCache: vi.fn(),
   rgUnavailableMessage: (cause: unknown) =>
     `rg unavailable: ${cause instanceof Error ? cause.message : String(cause)}`,
 }));
@@ -1186,4 +1188,78 @@ describe('GlobTool integration (real ripgrep)', () => {
     const external = await execute(normal, { pattern: '/top.ts', path: longRoot });
     expect(external.output).toBe(path.join(longRoot, 'top.ts').replaceAll('\\', '/'));
   });
+
+  it('uses @kiki/search-native in-process with zero rg spawns and falls back cleanly when native is unavailable', async () => {
+    await fs.writeFile(path.join(tmpDir!, '.gitignore'), 'ignored.ts\n');
+    await fs.writeFile(path.join(tmpDir!, 'ignored.ts'), '');
+    await fs.writeFile(path.join(tmpDir!, 'older.ts'), '');
+    await fs.utimes(path.join(tmpDir!, 'older.ts'), 1_700_000_010, 1_700_000_010);
+    await fs.writeFile(path.join(tmpDir!, 'newer.ts'), '');
+    await fs.utimes(path.join(tmpDir!, 'newer.ts'), 1_700_000_090, 1_700_000_090);
+
+    const localProcess = new HostProcessService();
+    const spawnSpy = vi.spyOn(localProcess, 'spawn');
+    const tool = new GlobTool(createRuntime(realFs, realEnv, localProcess), stubWorkspaceContext(tmpDir!), noopTelemetryService);
+
+    const nativeResult = await execute(tool, { pattern: '*.ts' });
+    expect(nativeResult.isError).not.toBe(true);
+    expect(nativeResult.output).toBe(['newer.ts', 'older.ts'].join('\n'));
+    expect(spawnSpy).not.toHaveBeenCalled();
+
+    try {
+      setSearchNativeLoaderForTest(() => undefined);
+      const fallbackResult = await execute(tool, { pattern: '*.ts' });
+      expect(fallbackResult.isError).not.toBe(true);
+      expect(fallbackResult.output).toBe(nativeResult.output);
+      expect(spawnSpy).toHaveBeenCalled();
+    } finally {
+      setSearchNativeLoaderForTest(undefined);
+      spawnSpy.mockRestore();
+    }
+  });
+
+  it('honors .rgignore and always excludes explicit .git roots and pointer files across native and rg fallback', async () => {
+    await fs.mkdir(path.join(tmpDir!, '.git'), { recursive: true });
+    await fs.mkdir(path.join(tmpDir!, '.github'), { recursive: true });
+    await fs.mkdir(path.join(tmpDir!, 'sub'), { recursive: true });
+    await fs.mkdir(path.join(tmpDir!, 'cache'), { recursive: true });
+    await fs.writeFile(path.join(tmpDir!, '.git', 'HEAD'), 'ref: refs/heads/main\n');
+    await fs.writeFile(path.join(tmpDir!, '.git', 'inside.ts'), '');
+    await fs.writeFile(path.join(tmpDir!, 'sub', '.git'), 'gitdir: ../.git/modules/sub\n');
+    await fs.writeFile(path.join(tmpDir!, '.github', 'ci.ts'), '');
+    await fs.writeFile(path.join(tmpDir!, '.rgignore'), 'drop_rg.ts\ncache/\n');
+    await fs.writeFile(path.join(tmpDir!, 'drop_rg.ts'), '');
+    await fs.writeFile(path.join(tmpDir!, 'cache', 'build.ts'), '');
+    await fs.writeFile(path.join(tmpDir!, 'keep.ts'), '');
+
+    const localProcess = new HostProcessService();
+    const tool = new GlobTool(createRuntime(realFs, realEnv, localProcess), stubWorkspaceContext(tmpDir!), noopTelemetryService);
+
+    for (const useNative of [true, false]) {
+      setSearchNativeLoaderForTest(useNative ? undefined : () => undefined);
+      try {
+        const defaultRes = await execute(tool, { pattern: '**/*.ts', head_limit: 0 });
+        expect(defaultRes.isError).not.toBe(true);
+        expect(typeof defaultRes.output).toBe('string');
+        const defaultLines = (typeof defaultRes.output === 'string' ? defaultRes.output : '').split('\n').toSorted();
+        expect(defaultLines).toEqual(['.github/ci.ts', 'keep.ts']);
+
+        const vcsRootRes = await execute(tool, { path: '.git', pattern: '*.ts', include_ignored: true });
+        expect(vcsRootRes.isError).not.toBe(true);
+        expect(vcsRootRes.output).toBe('No matches found');
+
+        const allRes = await execute(tool, { pattern: '**', include_ignored: true, head_limit: 0 });
+        expect(allRes.isError).not.toBe(true);
+        expect(typeof allRes.output).toBe('string');
+        const allLines = (typeof allRes.output === 'string' ? allRes.output : '').split('\n');
+        expect(allLines).not.toContain('.git/inside.ts');
+        expect(allLines).not.toContain('sub/.git');
+        expect(allLines).toContain('.github/ci.ts');
+        expect(allLines).toContain('drop_rg.ts');
+        expect(allLines).toContain('cache/build.ts');
+      } finally {
+        setSearchNativeLoaderForTest(undefined);
+      }
+    }
+  }, 15_000);
 });

@@ -2,7 +2,7 @@ import { dirname, normalize, relative, resolve } from 'pathe';
 import { runCpuTask } from '#/app/cpuWorker/runtime';
 import type { WorkspacePathIndex } from '#/os/backends/node-local/workspacePathIndex';
 
-import { ensureRgPath, rgUnavailableMessage, type EnsureRgPathOptions, type RgProbe } from '#/os/backends/node-local/tools/rgLocator';
+import { ensureRgPath, invalidateRgPathCache, rgUnavailableMessage, type EnsureRgPathOptions, type RgProbe } from '#/os/backends/node-local/tools/rgLocator';
 import {
   DEFAULT_TIMEOUT_MS,
   MAX_OUTPUT_BYTES,
@@ -11,9 +11,12 @@ import {
   runRgOnce,
   shouldRetryRipgrepEagain,
 } from '#/os/backends/node-local/tools/runRg';
+import { getSearchNative, isSearchNativeUnavailableError } from '#/os/backends/node-local/tools/searchNative';
 import type { IHostEnvironment } from '#/os/interface/hostEnvironment';
 import type { IHostFileSystem } from '#/os/interface/hostFileSystem';
 import type { IHostProcessService } from '#/os/interface/hostProcess';
+import { HostFileSystem } from '#/os/backends/node-local/hostFsService';
+import { HostProcessService } from '#/os/backends/node-local/hostProcessService';
 import { SshHostProcessService } from '#/os/backends/ssh/sshHostServices';
 import { IAgentRuntimeService, inspectAgentRuntime, inspectAgentWorkspaceRoots } from '#/agent/runtimeBinding/agentRuntime';
 import { RuntimeWorkspaceView, runtimeShellPathBridge } from '#/runtime/runtimeWorkspaceView';
@@ -32,6 +35,10 @@ import {
 } from '#/tool/toolContract';
 import { registerAgentToolService } from '#/agent/toolRegistry/toolContribution';
 import {
+  hasVcsMetadataPathSegment,
+  VCS_METADATA_DIRECTORIES,
+} from '#/_base/security/sensitiveFile';
+import {
   resolveRealPathAccess,
   resolveRealPathAccessPath,
   withDefinitionReadRoots,
@@ -49,7 +56,7 @@ import {
   WINDOWS_PATH_HINT,
 } from './glob';
 
-const VCS_DIRECTORIES_TO_EXCLUDE = ['.git', '.svn', '.hg', '.bzr', '.jj', '.sl'] as const;
+const VCS_DIRECTORIES_TO_EXCLUDE = VCS_METADATA_DIRECTORIES;
 
 interface SharedRgGlobOutcome {
   readonly kind: 'ok';
@@ -230,11 +237,56 @@ export class GlobTool implements IGlobTool {
         const controller = new AbortController();
         const flightSignal = canShareFlight ? controller.signal : signal;
         const runFlight = (async (): Promise<SharedRgGlobOutcome | ExecutableToolResult> => {
-          let rgPath: string;
-          try {
-            if (processService instanceof SshHostProcessService) {
-              rgPath = 'rg';
-            } else {
+          const nativeMod =
+            fs instanceof HostFileSystem && processService instanceof HostProcessService
+              ? getSearchNative()
+              : undefined;
+          let flightPaths: readonly string[] | undefined;
+          let runBufferTruncated = false;
+          let runTimedOut = false;
+          let runTraversalWarning: string | undefined;
+
+          if (nativeMod !== undefined) {
+            try {
+              const nativeRes = await nativeMod.globNative(
+                {
+                  root: searchRoot,
+                  pattern: args.pattern,
+                  includeIgnored: args.include_ignored === true,
+                  caseInsensitive: env.pathClass === 'win32',
+                  vcsDirs: [...VCS_DIRECTORIES_TO_EXCLUDE],
+                  timeoutMs: DEFAULT_TIMEOUT_MS,
+                  requireGit: false,
+                },
+                flightSignal,
+              );
+              if (nativeRes.aborted || flightSignal.aborted) {
+                return { isError: true, output: 'Glob aborted' };
+              }
+              if (nativeRes.error !== undefined) {
+                return { isError: true, output: formatGlobError(searchRoot, nativeRes.error) };
+              }
+              flightPaths = nativeRes.paths;
+              runTimedOut = nativeRes.timedOut;
+              runTraversalWarning =
+                nativeRes.traversalWarning === undefined
+                  ? undefined
+                  : formatGlobWarning(nativeRes.traversalWarning);
+            } catch (error) {
+              if (flightSignal.aborted) {
+                return { isError: true, output: 'Glob aborted' };
+              }
+              if (!isSearchNativeUnavailableError(error)) {
+                return { isError: true, output: formatRgSpawnError(error) };
+              }
+            }
+          }
+
+          if (flightPaths === undefined) {
+            const resolveRg = async (): Promise<string> => {
+              if (processService instanceof SshHostProcessService) {
+                return 'rg';
+              }
               const resolution = await ensureRgPath(
                 createRgProbe(processService, flightSignal, globSearchCwd(workspace.workspaceDir, env.pathClass)),
                 {
@@ -243,92 +295,105 @@ export class GlobTool implements IGlobTool {
                   ...this.rgShareOptions(),
                 },
               );
-              rgPath = resolution.path;
               if (resolution.source !== 'system-path') {
                 this.telemetry.track2('glob_tool_rg_fallback', {
                   source: resolution.source,
                   outcome: 'resolved',
                 });
               }
-            }
-          } catch (error) {
-            if (flightSignal.aborted) {
-              return { isError: true, output: 'Glob aborted' };
-            }
-            this.telemetry.track2('glob_tool_rg_fallback', { outcome: 'failed' });
-            return { isError: true, output: rgUnavailableMessage(error) };
-          }
-
-          const searchCwd = globSearchCwd(searchRoot, env.pathClass);
-          let run;
-          try {
-            run = await runRgOnce(processService, buildRgArgs(rgPath, args, false, env.pathClass === 'win32', searchRoot, searchCwd), flightSignal, { cwd: searchCwd });
-          } catch (error) {
-            return { isError: true, output: formatRgSpawnError(error) };
-          }
-          if (run.kind === 'aborted') {
-            return { isError: true, output: 'Glob aborted' };
-          }
-
-          if (shouldRetryRipgrepEagain(run)) {
+              return resolution.path;
+            };
+            let rgPath: string;
             try {
-              run = await runRgOnce(processService, buildRgArgs(rgPath, args, true, env.pathClass === 'win32', searchRoot, searchCwd), flightSignal, { cwd: searchCwd });
+              rgPath = await resolveRg();
             } catch (error) {
-              return { isError: true, output: formatRgSpawnError(error) };
+              if (flightSignal.aborted) {
+                return { isError: true, output: 'Glob aborted' };
+              }
+              this.telemetry.track2('glob_tool_rg_fallback', { outcome: 'failed' });
+              return { isError: true, output: rgUnavailableMessage(error) };
+            }
+
+            const searchCwd = globSearchCwd(searchRoot, env.pathClass);
+            let run;
+            try {
+              run = await runRgOnce(processService, buildRgArgs(rgPath, args, false, env.pathClass === 'win32', searchRoot, searchCwd), flightSignal, { cwd: searchCwd });
+            } catch (error) {
+              if (rgErrorCode(error) === 'ENOENT' && !(processService instanceof SshHostProcessService)) {
+                try {
+                  invalidateRgPathCache(rgPath);
+                  rgPath = await resolveRg();
+                  run = await runRgOnce(processService, buildRgArgs(rgPath, args, false, env.pathClass === 'win32', searchRoot, searchCwd), flightSignal, { cwd: searchCwd });
+                } catch (retryError) {
+                  return { isError: true, output: formatRgSpawnError(retryError) };
+                }
+              } else {
+                return { isError: true, output: formatRgSpawnError(error) };
+              }
             }
             if (run.kind === 'aborted') {
               return { isError: true, output: 'Glob aborted' };
             }
-          }
 
-          const { exitCode, stdoutText, stderrText } = run;
-          const runBufferTruncated = run.bufferTruncated;
-          const runTimedOut = run.timedOut;
-          let runTraversalWarning: string | undefined;
-          if (!runTimedOut && (exitCode !== 0 && exitCode !== 1 || exitCode === 1 && stderrText.trim() !== '')) {
-            const rawPathsBeforeError = splitCompletePaths(stdoutText, true);
-            if (rawPathsBeforeError.length === 0) {
-              return { isError: true, output: formatGlobError(searchRoot, stderrText) };
+            if (shouldRetryRipgrepEagain(run)) {
+              try {
+                run = await runRgOnce(processService, buildRgArgs(rgPath, args, true, env.pathClass === 'win32', searchRoot, searchCwd), flightSignal, { cwd: searchCwd });
+              } catch (error) {
+                return { isError: true, output: formatRgSpawnError(error) };
+              }
+              if (run.kind === 'aborted') {
+                return { isError: true, output: 'Glob aborted' };
+              }
             }
-            runTraversalWarning = formatGlobWarning(stderrText);
-          }
-          if (flightSignal.aborted) {
-            return { isError: true, output: 'Glob aborted' };
-          }
 
-          const normalizedRoot = resolve(searchRoot);
-          const rootPrefix = normalizedRoot.endsWith('/') ? normalizedRoot : `${normalizedRoot}/`;
-          const splitPaths = splitCompletePaths(stdoutText, runBufferTruncated || runTimedOut);
-          const resolvedPaths: string[] = [];
-          let resolveYieldAt = performance.now();
-          for (let i = 0; i < splitPaths.length; i += 1) {
-            const entry = splitPaths[i]!;
-            const trimmed = entry.startsWith('./') || entry.startsWith('.\\') ? entry.slice(2) : entry;
-            if (
-              trimmed.length > 0 &&
-              trimmed.codePointAt(0) !== 47 &&
-              trimmed.codePointAt(0) !== 92 &&
-              !trimmed.includes(':') &&
-              !trimmed.includes('..')
-            ) {
-              resolvedPaths.push(`${rootPrefix}${trimmed.includes('\\') ? trimmed.replaceAll('\\', '/') : trimmed}`);
-            } else {
-              resolvedPaths.push(resolve(normalizedRoot, entry));
+            const { exitCode, stdoutText, stderrText } = run;
+            runBufferTruncated = run.bufferTruncated;
+            runTimedOut = run.timedOut;
+            if (!runTimedOut && (exitCode !== 0 && exitCode !== 1 || exitCode === 1 && stderrText.trim() !== '')) {
+              const rawPathsBeforeError = splitCompletePaths(stdoutText, true);
+              if (rawPathsBeforeError.length === 0) {
+                return { isError: true, output: formatGlobError(searchRoot, stderrText) };
+              }
+              runTraversalWarning = formatGlobWarning(stderrText);
             }
-            if ((i & 511) === 511 && performance.now() - resolveYieldAt >= 2.5) {
-              await new Promise<void>((resolveYield) => { setImmediate(resolveYield); });
-              if (flightSignal.aborted) return { isError: true, output: 'Glob aborted' };
-              resolveYieldAt = performance.now();
+            if (flightSignal.aborted) {
+              return { isError: true, output: 'Glob aborted' };
             }
-          }
-          let flightPaths: readonly string[] = resolvedPaths;
-          if (args.include_ignored !== true && !(processService instanceof SshHostProcessService) && flightPaths.length > 0) {
-            const filteredText = await runCpuTask<string | null>(
-              { type: 'workspace.pathFilterPacked', root: searchRoot, pathsText: flightPaths.join('\n') },
-              { signal: flightSignal, priority: 'low' },
-            );
-            if (filteredText !== null) {
-              flightPaths = filteredText.length === 0 ? [] : filteredText.split('\n');
+
+            const normalizedRoot = resolve(searchRoot);
+            const rootPrefix = normalizedRoot.endsWith('/') ? normalizedRoot : `${normalizedRoot}/`;
+            const splitPaths = splitCompletePaths(stdoutText, runBufferTruncated || runTimedOut);
+            const resolvedPaths: string[] = [];
+            let resolveYieldAt = performance.now();
+            for (let i = 0; i < splitPaths.length; i += 1) {
+              const entry = splitPaths[i]!;
+              const trimmed = entry.startsWith('./') || entry.startsWith('.\\') ? entry.slice(2) : entry;
+              if (
+                trimmed.length > 0 &&
+                trimmed.codePointAt(0) !== 47 &&
+                trimmed.codePointAt(0) !== 92 &&
+                !trimmed.includes(':') &&
+                !trimmed.includes('..')
+              ) {
+                resolvedPaths.push(`${rootPrefix}${trimmed.includes('\\') ? trimmed.replaceAll('\\', '/') : trimmed}`);
+              } else {
+                resolvedPaths.push(resolve(normalizedRoot, entry));
+              }
+              if ((i & 511) === 511 && performance.now() - resolveYieldAt >= 2.5) {
+                await new Promise<void>((resolveYield) => { setImmediate(resolveYield); });
+                if (flightSignal.aborted) return { isError: true, output: 'Glob aborted' };
+                resolveYieldAt = performance.now();
+              }
+            }
+            flightPaths = resolvedPaths;
+            if (args.include_ignored !== true && !(processService instanceof SshHostProcessService) && flightPaths.length > 0) {
+              const filteredText = await runCpuTask<string | null>(
+                { type: 'workspace.pathFilterPacked', root: searchRoot, pathsText: flightPaths.join('\n') },
+                { signal: flightSignal, priority: 'low' },
+              );
+              if (filteredText !== null) {
+                flightPaths = filteredText.length === 0 ? [] : filteredText.split('\n');
+              }
             }
           }
           const flightKept: string[] = [];
@@ -336,6 +401,9 @@ export class GlobTool implements IGlobTool {
           let filterYieldAt = performance.now();
           for (let i = 0; i < flightPaths.length; i += 1) {
             const candidate = flightPaths[i]!;
+            if (hasVcsMetadataPathSegment(candidate, env.pathClass === 'win32')) {
+              continue;
+            }
             if (isSensitiveFile(candidate)) flightFilteredSensitive++;
             else flightKept.push(candidate);
             if ((i & 511) === 511 && performance.now() - filterYieldAt >= 2.5) {
@@ -420,6 +488,9 @@ export class GlobTool implements IGlobTool {
       let yieldedAt = performance.now();
       for (let i = 0; i < rawPaths.length; i += 1) {
         const candidate = rawPaths[i]!;
+        if (hasVcsMetadataPathSegment(candidate, env.pathClass === 'win32')) {
+          continue;
+        }
         if (isSensitiveFile(candidate)) nextFiltered++;
         else nextKept.push(candidate);
         if ((i & 511) === 511 && performance.now() - yieldedAt >= 2.5) {

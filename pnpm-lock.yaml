@@ -573,6 +573,9 @@ importers:
       '@kiki/protocol':
         specifier: workspace:^
         version: link:../protocol
+      '@kiki/search-native':
+        specifier: workspace:^
+        version: link:../search-native
       '@kiki/tree-sitter-bash':
         specifier: workspace:^
         version: link:../tree-sitter-bash
@@ -1033,6 +1036,8 @@ importers:
       zod:
         specifier: ^4.3.6
         version: 4.3.6
+
+  packages/search-native: {}
 
   packages/session-core:
     dependencies:
