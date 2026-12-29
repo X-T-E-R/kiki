@@ -27,6 +27,7 @@ import { packTarGz, unpackTarGz } from '../src/services/portableSpace/tarArchive
 import {
   assertSafeRemoteCredentialBindings,
   assertSafeSubscriptionUrl,
+  CURRENT_RECONCILE_POLICY_VERSION,
   defaultLabelForSubscriptionUrl,
   fetchSubscriptionArchive,
   findBundledOfficialPlugin,
@@ -760,6 +761,16 @@ sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
           endpoint: { kind: 'url' as const, url: 'https://example.test/fresh.tgz' },
           format: 'tgz' as const,
           autoSync: true,
+          lastSyncedAt: new Date(now - 60 * 60 * 1000).toISOString(),
+          lastCheckedAt: new Date(now - 60 * 60 * 1000).toISOString(),
+        },
+        {
+          id: 'fresh-policy-upgrade',
+          label: 'Fresh Policy Upgrade',
+          endpoint: { kind: 'url' as const, url: 'https://example.test/upgrade.tgz' },
+          format: 'tgz' as const,
+          autoSync: true,
+          lastSyncedAt: new Date(now - 60 * 60 * 1000).toISOString(),
           lastCheckedAt: new Date(now - 60 * 60 * 1000).toISOString(),
         },
         {
@@ -788,6 +799,29 @@ sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
         },
       ];
       await writeFile(join(tmpHome, 'portable-spaces.json'), JSON.stringify(sources), 'utf8');
+      await writeFile(
+        join(tmpHome, 'portable-spaces-center.json'),
+        JSON.stringify({
+          version: 1,
+          orderRevisionBySpace: {},
+          sources: {
+            'fresh-ok': {
+              enabled: true,
+              syncPolicy: 'auto',
+              revision: 'rev-fresh-ok',
+              needsReconcile: false,
+              bindingChoices: {},
+              appliedExpectedHashes: {},
+              declaredUnitIds: [],
+              baseGeneration: 1,
+              pendingTransfers: [],
+              preservedLocalIds: [],
+              reconcilePolicyVersion: CURRENT_RECONCILE_POLICY_VERSION,
+            },
+          },
+        }),
+        'utf8',
+      );
       const svc = new PortableSpaceService({ home: tmpHome } as never);
       const syncSpy = vi.spyOn(svc, 'syncSubscription').mockResolvedValue({
         status: 'not_modified',
@@ -798,11 +832,11 @@ sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
       });
 
       await svc.syncAllAutoSubscriptions(undefined, 12 * 60 * 60 * 1000);
-      expect(syncSpy.mock.calls.map(([id]) => id)).toEqual(['stale-ok', 'fresh-errored']);
+      expect(syncSpy.mock.calls.map(([id]) => id)).toEqual(['fresh-policy-upgrade', 'stale-ok', 'fresh-errored']);
 
       syncSpy.mockClear();
       await svc.syncAllAutoSubscriptions(undefined, undefined);
-      expect(syncSpy.mock.calls.map(([id]) => id)).toEqual(['fresh-ok', 'stale-ok', 'fresh-errored']);
+      expect(syncSpy.mock.calls.map(([id]) => id)).toEqual(['fresh-ok', 'fresh-policy-upgrade', 'stale-ok', 'fresh-errored']);
     } finally {
       await rm(tmpHome, { recursive: true, force: true });
     }
@@ -825,6 +859,29 @@ sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
         pendingOfficialPlugins: ['kiki-office'],
       };
       await writeFile(join(tmpHome, 'portable-spaces.json'), JSON.stringify([sourceRecord]), 'utf8');
+      await writeFile(
+        join(tmpHome, 'portable-spaces-center.json'),
+        JSON.stringify({
+          version: 1,
+          orderRevisionBySpace: {},
+          sources: {
+            'sub-plugin-retry': {
+              enabled: true,
+              syncPolicy: 'auto',
+              revision: 'rev-plugin-retry',
+              needsReconcile: false,
+              bindingChoices: {},
+              appliedExpectedHashes: {},
+              declaredUnitIds: [],
+              baseGeneration: 1,
+              pendingTransfers: [],
+              preservedLocalIds: [],
+              reconcilePolicyVersion: CURRENT_RECONCILE_POLICY_VERSION,
+            },
+          },
+        }),
+        'utf8',
+      );
       const installPlugin = vi.fn(async () => ({ id: 'kiki-office', enabled: true }) as never);
       const loadUrl = vi.fn(async () => ({ status: 'not_modified' as const, etag: '"v1"', finalOrigin: 'https://api.example.test' }));
       const svc = new PortableSpaceService({
@@ -1988,6 +2045,219 @@ cost = "cheap"
         }
       });
       await rm(legacyHome, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
+    }
+  }, 60_000);
+
+  it('re-evaluates cached-ETag legacy subscriptions once on force:false after policy upgrade, retries after 500, and then restores 304', async () => {
+    const upgradeHome = await mkdtemp(join(tmpdir(), 'url-sub-etag-upgrade-'));
+    let upgradeServer: RunningServer | undefined;
+    let packServer: Server | undefined;
+    try {
+      const packEtag = '"legacy-upgrade-v1"';
+      const packBytes = packTarGz(new Map([
+        ['config.toml', Buffer.from([
+          '[providers.axon]',
+          'type = "openai_responses"',
+          'base_url = "https://edge.example.test/v1"',
+          'credential_id = "axon"',
+          '',
+          '[providers.axon-message]',
+          'type = "anthropic"',
+          'base_url = "https://edge.example.test/v1"',
+          'credential_id = "axon"',
+          '',
+          '[providers.axon-chat]',
+          'type = "openai"',
+          'base_url = "https://edge.example.test/v1"',
+          'credential_id = "axon"',
+          '',
+          '[models.gpt-6-luna]',
+          'provider = "axon"',
+          'model = "gpt-6-luna"',
+          'max_context_size = 128000',
+        ].join('\n') + '\n', 'utf8')],
+        ['credentials/credentials.toml', Buffer.from([
+          '[pool.axon]',
+          'kind = "api_key"',
+          'label = "Edge Gateway"',
+          'api_key = "sk-upgrade-shared-key"',
+          '',
+          '[providers.axon]',
+          'api_key = "sk-upgrade-shared-key"',
+        ].join('\n') + '\n', 'utf8')],
+      ]));
+      let failWith500 = true;
+      const requests: { readonly ifNoneMatch?: string; readonly status: number }[] = [];
+
+      packServer = createServer((req, res) => {
+        if (req.url !== '/pack.tgz') {
+          res.writeHead(404);
+          res.end('not found');
+          return;
+        }
+        const ifNoneMatch = typeof req.headers['if-none-match'] === 'string' ? req.headers['if-none-match'] : undefined;
+        if (failWith500) {
+          requests.push({ ifNoneMatch, status: 500 });
+          res.writeHead(500);
+          res.end('temporary upstream failure');
+          return;
+        }
+        if (ifNoneMatch !== undefined && ifNoneMatch.trim() === packEtag) {
+          requests.push({ ifNoneMatch, status: 304 });
+          res.writeHead(304, { etag: packEtag });
+          res.end();
+          return;
+        }
+        requests.push({ ifNoneMatch, status: 200 });
+        res.writeHead(200, { 'content-type': 'application/gzip', etag: packEtag });
+        res.end(packBytes);
+      });
+      await new Promise<void>((resolveListen) => {
+        packServer!.listen(0, '127.0.0.1', () => {
+          resolveListen();
+        });
+      });
+      const packAddr = packServer.address();
+      if (packAddr === null || typeof packAddr === 'string') throw new Error('Expected TCP address');
+      const packOrigin = `http://127.0.0.1:${packAddr.port}`;
+      const packUrl = `${packOrigin}/pack.tgz`;
+
+      const sourceId = 'legacy-cached-etag-source';
+      const syncedAt = new Date(Date.now() - 5 * 60_000).toISOString();
+      await mkdir(join(upgradeHome, 'credentials'), { recursive: true });
+      await writeFile(join(upgradeHome, 'config.toml'), [
+        'default_provider = "axon"',
+        'default_model = "gpt-6-luna"',
+        '',
+        '[providers.axon]',
+        'type = "openai_responses"',
+        'base_url = "https://old.example.test/v1"',
+        'credential_id = "axon"',
+        '',
+        '[providers.axon-message]',
+        'type = "anthropic"',
+        'base_url = "https://old.example.test/v1"',
+        'credential_id = "axon"',
+        '',
+        '[providers.axon-chat]',
+        'type = "openai"',
+        'base_url = "https://old.example.test/v1"',
+        'credential_id = "axon"',
+        '',
+        '[credentials.axon]',
+        'kind = "api_key"',
+        'label = "Legacy Gateway"',
+        '',
+        '[models.gpt-6-luna]',
+        'provider = "axon"',
+        'model = "gpt-6-luna"',
+        'max_context_size = 128000',
+      ].join('\n') + '\n', 'utf8');
+      await writeFile(join(upgradeHome, 'credentials', 'credentials.toml'), [
+        '[credentials.axon]',
+        'api_key = "sk-upgrade-shared-key"',
+        '',
+        '[providers.axon]',
+        'api_key = "sk-upgrade-shared-key"',
+      ].join('\n') + '\n', 'utf8');
+      await writeFile(
+        join(upgradeHome, 'portable-spaces.json'),
+        JSON.stringify([
+          {
+            id: sourceId,
+            endpoint: { kind: 'url', url: packUrl },
+            label: 'Legacy Edge Pack',
+            linkedSpaceId: 'main',
+            format: 'tgz',
+            spaceMode: 'full',
+            secretMode: 'plain',
+            encryptionMode: 'none',
+            updatedAt: syncedAt,
+            lastSyncedAt: syncedAt,
+            lastCheckedAt: syncedAt,
+            autoSync: true,
+            etag: packEtag,
+            etagOrigin: packOrigin,
+            managedIds: ['config:models.gpt-6-luna'],
+          },
+        ]),
+        'utf8',
+      );
+
+      upgradeServer = await startServer({
+        port: 0,
+        host: '127.0.0.1',
+        homeDir: upgradeHome,
+        hostIdentity: TEST_HOST_IDENTITY,
+        allowLoopbackSubscriptions: true,
+      });
+      const upgradeBase = `http://127.0.0.1:${upgradeServer.port}`;
+      const configSvc = upgradeServer.core.accessor.get(IConfigService);
+      await configSvc.ready;
+
+      const failedUpgrade = await postApi(
+        upgradeServer,
+        upgradeBase,
+        `/api/spaces/portable/sources/${encodeURIComponent(sourceId)}/sync`,
+        { force: false, createBackup: false },
+        portableSpaceSubscriptionSyncResultSchema,
+      );
+      expect(failedUpgrade.status).toBe('error');
+      expect(requests).toEqual([{ ifNoneMatch: undefined, status: 500 }]);
+      expect(configSvc.get<Record<string, { baseUrl?: string }>>('providers')?.['axon']?.baseUrl).toBe('https://old.example.test/v1');
+
+      failWith500 = false;
+      const upgraded = await postApi(
+        upgradeServer,
+        upgradeBase,
+        `/api/spaces/portable/sources/${encodeURIComponent(sourceId)}/sync`,
+        { force: false, createBackup: false },
+        portableSpaceSubscriptionSyncResultSchema,
+      );
+      expect(upgraded.status).toBe('updated');
+      expect(requests.at(-1)).toEqual({ ifNoneMatch: undefined, status: 200 });
+      expect(upgraded.source.managedIds).toContain('config:providers.axon');
+      expect(upgraded.source.managedIds).toContain('config:providers.axon-message');
+      expect(upgraded.source.managedIds).toContain('config:providers.axon-chat');
+
+      const providersAfter = configSvc.get<Record<string, { baseUrl?: string }>>('providers');
+      expect(providersAfter?.['axon']?.baseUrl).toBe('https://edge.example.test/v1');
+      expect(providersAfter?.['axon-message']?.baseUrl).toBe('https://edge.example.test/v1');
+      expect(providersAfter?.['axon-chat']?.baseUrl).toBe('https://edge.example.test/v1');
+
+      const diskConfig = parse(await readFile(join(upgradeHome, 'config.toml'), 'utf8')) as {
+        providers?: Record<string, { base_url?: string }>;
+      };
+      expect(diskConfig.providers?.['axon']?.base_url).toBe('https://edge.example.test/v1');
+      expect(diskConfig.providers?.['axon-message']?.base_url).toBe('https://edge.example.test/v1');
+      expect(diskConfig.providers?.['axon-chat']?.base_url).toBe('https://edge.example.test/v1');
+
+      const centerLedger = JSON.parse(await readFile(join(upgradeHome, 'portable-spaces-center.json'), 'utf8')) as {
+        sources?: Record<string, { reconcilePolicyVersion?: number }>;
+      };
+      expect(centerLedger.sources?.[sourceId]?.reconcilePolicyVersion).toBe(CURRENT_RECONCILE_POLICY_VERSION);
+
+      const steadyState = await postApi(
+        upgradeServer,
+        upgradeBase,
+        `/api/spaces/portable/sources/${encodeURIComponent(sourceId)}/sync`,
+        { force: false, createBackup: false },
+        portableSpaceSubscriptionSyncResultSchema,
+      );
+      expect(steadyState.status).toBe('not_modified');
+      expect(requests.at(-1)).toEqual({ ifNoneMatch: packEtag, status: 304 });
+    } finally {
+      await upgradeServer?.close();
+      await new Promise<void>((resolveClose) => {
+        if (packServer) {
+          packServer.close(() => {
+            resolveClose();
+          });
+        } else {
+          resolveClose();
+        }
+      });
+      await rm(upgradeHome, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
     }
   }, 60_000);
 });

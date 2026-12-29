@@ -10,6 +10,7 @@ import { normalizeTelemetryVersion, resolveCoreVersion } from '@kiki/agent-core-
 import type { PortableSpaceDomain, PortableSpaceExcludedItem } from '@kiki/protocol';
 import { resolvePublicHostViaDoH, type ResolvedIpTarget } from '../../lib/dohResolve';
 import { sameUnit, type VerifiedBase } from './mergeEngine';
+import { encodeUnitSegment } from './subscriptionScopes';
 import { encodeToml, domainForFile, hasBundledPluginManifest, isPortablePluginId, object, parseToml, PLAIN, type Data, type Units } from './treeProjection';
 import { safePortablePath } from './tarArchive';
 import { RECIPE_INSTALLATIONS, readRecipeInstallations, installBytes } from './recipeStore';
@@ -24,6 +25,16 @@ const MAX_ETAG_LENGTH = 512;
 
 const BLOCKED_CONFIG_SECTIONS = ['hooks', 'agent_executors', 'agent_executor_instances', 'model_routing_scripts'] as const;
 const ALLOWED_REMOTE_MCP_SECRET_KEYS = new Set(['headers', 'token', 'bearerToken', 'apiKey']);
+
+/** Monotonic policy generation for URL subscription reconciliation; sources synced under an older generation bypass ETag revalidation once to re-evaluate updated claim rules. */
+export const CURRENT_RECONCILE_POLICY_VERSION = 1;
+
+/** Returns whether a persisted subscription record still needs a one-time unconditional re-evaluation under the current reconciliation policy. */
+export function needsReconcilePolicyUpgrade(reconcilePolicyVersion: number | undefined): boolean {
+  return typeof reconcilePolicyVersion !== 'number'
+    || !Number.isFinite(reconcilePolicyVersion)
+    || reconcilePolicyVersion < CURRENT_RECONCILE_POLICY_VERSION;
+}
 
 /** Config unit IDs whose non-empty user values are preserved across remote URL subscriptions. */
 export const USER_KEEP_CONFIG_IDS: ReadonlySet<string> = new Set([
@@ -1051,10 +1062,6 @@ function originOfHttpUrl(rawUrl: unknown): string | undefined {
   return parsed.origin.toLowerCase();
 }
 
-function encodeUnitKeySegment(segment: string): string {
-  return segment.replaceAll('%', '%25').replaceAll('.', '%2E');
-}
-
 const POOL_CREDENTIAL_METADATA_KEYS = new Set(['kind', 'sync_policy', 'label', 'updated_at', 'revision']);
 const POOL_LOCAL_REF_KEYS = new Set(['env_var', 'keyring_service', 'keyring_account']);
 
@@ -1106,12 +1113,12 @@ function collectUpstreamProviderSecretCredentials(
   upstreamUnits: Units,
 ): SubscriptionUnit[] {
   const result: SubscriptionUnit[] = [];
-  const providerCredUnit = upstreamUnits.get(`credentials:providers.${encodeUnitKeySegment(providerId)}`);
+  const providerCredUnit = upstreamUnits.get(`credentials:providers.${encodeUnitSegment(providerId)}`);
   if (providerCredUnit !== undefined && classifyCredentialUnit(providerCredUnit).kind === 'secret') {
     result.push(providerCredUnit);
   }
   const poolKey = nonEmptyTrimmedString(providerObj['credential_id']) ?? providerId;
-  const poolUnit = upstreamUnits.get(`credentials:pool.${encodeUnitKeySegment(poolKey)}`);
+  const poolUnit = upstreamUnits.get(`credentials:pool.${encodeUnitSegment(poolKey)}`);
   if (poolUnit !== undefined && classifyCredentialUnit(poolUnit).kind === 'secret') {
     result.push(poolUnit);
   }
@@ -1143,7 +1150,7 @@ function isUnmanagedPoolCredential(
   previousManagedSet: ReadonlySet<string>,
   matchingUpstreamCandidates?: readonly SubscriptionUnit[],
 ): boolean {
-  const poolUnitId = `credentials:pool.${encodeUnitKeySegment(credId)}`;
+  const poolUnitId = `credentials:pool.${encodeUnitSegment(credId)}`;
   return isUnmanagedDirectCredentialUnit(
     poolUnitId,
     targetUnits,
@@ -1166,7 +1173,7 @@ function hasUnmanagedProviderCredential(
     return true;
   }
   const upstreamProviderCreds = collectUpstreamProviderSecretCredentials(providerId, providerObj, upstreamUnits);
-  const providerCredUnitId = `credentials:providers.${encodeUnitKeySegment(providerId)}`;
+  const providerCredUnitId = `credentials:providers.${encodeUnitSegment(providerId)}`;
   if (
     isUnmanagedDirectCredentialUnit(
       providerCredUnitId,
@@ -1190,7 +1197,7 @@ function hasUnmanagedProviderCredential(
     }
   }
   if (beforeProviderObj !== undefined) {
-    const providerUnitId = `config:providers.${encodeUnitKeySegment(providerId)}`;
+    const providerUnitId = `config:providers.${encodeUnitSegment(providerId)}`;
     const providerWasUnmanaged = !previousManagedSet.has(providerUnitId);
     const beforeApiKeyEnv = nonEmptyTrimmedString(beforeProviderObj['api_key_env']);
     const nextApiKeyEnv = nonEmptyTrimmedString(providerObj['api_key_env']);
@@ -1356,7 +1363,7 @@ export function assertSafeRemoteCredentialBindings(
     }
     const providerName = nonEmptyTrimmedString(nextModel['provider']) ?? nonEmptyTrimmedString(nextModel['provider_id']);
     if (providerName !== undefined) {
-      const providerUnitId = `config:providers.${encodeUnitKeySegment(providerName)}`;
+      const providerUnitId = `config:providers.${encodeUnitSegment(providerName)}`;
       const nextProviderUnit = nextUnits.get(providerUnitId);
       const beforeProviderUnit = targetUnits.get(providerUnitId);
       const nextProviderObj = nextProviderUnit === undefined ? {} : object(nextProviderUnit.value);
@@ -1378,7 +1385,7 @@ export function assertSafeRemoteCredentialBindings(
         }
       }
     }
-    const modelCredUnitId = `credentials:models.${encodeUnitKeySegment(modelId)}`;
+    const modelCredUnitId = `credentials:models.${encodeUnitSegment(modelId)}`;
     if (isUnmanagedDirectCredentialUnit(modelCredUnitId, targetUnits, upstreamUnits, previousManagedSet)) {
       const beforeModelUnit = targetUnits.get(id);
       const beforeOrigin = beforeModelUnit === undefined ? undefined : originOfHttpUrl(object(beforeModelUnit.value)['base_url']);
@@ -1627,7 +1634,7 @@ export function reconcileSubscriptionUnits(
       ) {
         throw new Error(`Remote URL subscription provider "${providerId}" cannot reference unmanaged local credential "${credId}"`);
       }
-      const providerCredUnitId = `credentials:providers.${encodeUnitKeySegment(providerId)}`;
+      const providerCredUnitId = `credentials:providers.${encodeUnitSegment(providerId)}`;
       if (!upstreamUnits.has(providerCredUnitId) && !previousManagedSet.has(providerCredUnitId)) {
         const localInlineCred = targetUnits.get(providerCredUnitId);
         if (localInlineCred !== undefined) {

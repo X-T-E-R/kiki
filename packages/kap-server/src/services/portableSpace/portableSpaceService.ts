@@ -56,6 +56,7 @@ import {
   assertNoRemoteExecutableMcp,
   assertSafeRemoteCredentialBindings,
   collectAuthorizedProviderEndpointChanges,
+  needsReconcilePolicyUpgrade,
   reconcileSubscriptionUnits,
   sanitizeEtag,
 } from './urlSubscription';
@@ -269,8 +270,10 @@ export class PortableSpaceService {
     for (const item of items) {
       if (this.stopped || signal?.aborted) break;
       if (item.endpoint.kind !== 'url' || item.autoSync === false) continue;
-      if (!(await this.center.isSourceAutoPollEligible(item))) continue;
-      if (skipIfFreshMs !== undefined && skipIfFreshMs > 0 && !item.lastSyncError && item.lastCheckedAt !== undefined) {
+      const ledgerEntry = await this.center.readSourceLedgerEntry(item.id, item);
+      if (!ledgerEntry.enabled || ledgerEntry.syncPolicy !== 'auto') continue;
+      const policyUpgradePending = item.lastSyncedAt !== undefined && needsReconcilePolicyUpgrade(ledgerEntry.reconcilePolicyVersion);
+      if (skipIfFreshMs !== undefined && skipIfFreshMs > 0 && !item.lastSyncError && !policyUpgradePending && item.lastCheckedAt !== undefined) {
         const checkedMs = Date.parse(item.lastCheckedAt);
         if (Number.isFinite(checkedMs) && now - checkedMs >= 0 && now - checkedMs < skipIfFreshMs) {
           continue;
@@ -540,7 +543,8 @@ export class PortableSpaceService {
       const backgroundAutoSync = options?.backgroundAutoSync === true;
       const now = new Date().toISOString();
       try {
-        const canRevalidate = input.force !== true && existing.lastSyncedAt !== undefined && existing.etag !== undefined;
+        const policyUpgradePending = needsReconcilePolicyUpgrade(ledgerEntry.reconcilePolicyVersion);
+        const canRevalidate = input.force !== true && !policyUpgradePending && existing.lastSyncedAt !== undefined && existing.etag !== undefined;
         const loaded = await this.endpoints.loadUrl(existing.endpoint, {
           ifNoneMatch: canRevalidate ? sanitizeEtag(existing.etag) : undefined,
           ifNoneMatchOrigin: canRevalidate ? existing.etagOrigin : undefined,

@@ -79,7 +79,12 @@ import {
 } from './subscriptionPreviewStore';
 import { safePortablePath } from './tarArchive';
 import { commonUnits, object, platformUnits, type SpaceUnit, type Units } from './treeProjection';
-import { defaultLabelForSubscriptionUrl, sanitizeEtag } from './urlSubscription';
+import {
+  CURRENT_RECONCILE_POLICY_VERSION,
+  defaultLabelForSubscriptionUrl,
+  needsReconcilePolicyUpgrade,
+  sanitizeEtag,
+} from './urlSubscription';
 
 export interface CenterSourceLedgerEntry {
   enabled: boolean;
@@ -96,6 +101,7 @@ export interface CenterSourceLedgerEntry {
   preservedLocalIds: string[];
   installedPluginIds?: string[];
   pendingPluginReviewIds?: string[];
+  reconcilePolicyVersion?: number;
 }
 
 interface CenterLedgerDocument {
@@ -1127,6 +1133,7 @@ export class SubscriptionCenterCoordinator {
         preservedLocalIds: [...new Set([...selfState.preservedLocalIds, ...plan.newlyPreservedLocalIds])].toSorted(),
         installedPluginIds: [...installedPluginIdsOut].toSorted(),
         pendingPluginReviewIds: [],
+        reconcilePolicyVersion: CURRENT_RECONCILE_POLICY_VERSION,
       };
       this.applyPeerLedgerUpdates(ledger, plan.peerExpectedHashUpdates, plan.pendingTransfersToRecord);
       ledger.orderRevisionBySpace[targetSpaceId] = this.computeOrderRevision(nextRecords, targetSpaceId);
@@ -1294,6 +1301,7 @@ export class SubscriptionCenterCoordinator {
           preservedLocalIds: [...new Set([...entry.preservedLocalIds, ...plan.newlyPreservedLocalIds])].toSorted(),
           installedPluginIds: [...installedPluginIdsOut].toSorted(),
           pendingPluginReviewIds: [],
+          reconcilePolicyVersion: CURRENT_RECONCILE_POLICY_VERSION,
         };
         this.applyPeerLedgerUpdates(ledger, plan.peerExpectedHashUpdates, plan.pendingTransfersToRecord);
         await this.host.saveSources(nextRecords);
@@ -1325,7 +1333,8 @@ export class SubscriptionCenterCoordinator {
     const priorityMap = this.priorityMapForSpace(records, targetSpaceId);
     const now = new Date().toISOString();
 
-    const forceUnconditional = input.force === true || entry.pendingTransfers.length > 0;
+    const policyUpgradePending = needsReconcilePolicyUpgrade(entry.reconcilePolicyVersion);
+    const forceUnconditional = input.force || entry.pendingTransfers.length > 0 || policyUpgradePending;
     const canRevalidate = !forceUnconditional && existing.lastSyncedAt !== undefined && existing.etag !== undefined;
 
     try {
@@ -1337,6 +1346,7 @@ export class SubscriptionCenterCoordinator {
       });
 
       if (loaded.status === 'not_modified') {
+        if (!canRevalidate) throw new Error('Unexpected 304 response without an applied baseline');
         const liveEndpoint: PortableSpaceEndpoint = { kind: 'live', spaceId: targetSpaceId };
         const liveTree = await this.host.endpoints.load(liveEndpoint, { includeMemories: false, includeCredentials: true });
         const targetUnits = commonUnits(liveTree.units);
@@ -1547,6 +1557,7 @@ export class SubscriptionCenterCoordinator {
         preservedLocalIds: [...new Set([...entry.preservedLocalIds, ...plan.newlyPreservedLocalIds])].toSorted(),
         installedPluginIds: [...installedPluginIdsOut].toSorted(),
         pendingPluginReviewIds: heldPluginIds,
+        reconcilePolicyVersion: CURRENT_RECONCILE_POLICY_VERSION,
       };
       this.applyPeerLedgerUpdates(ledger, plan.peerExpectedHashUpdates, plan.pendingTransfersToRecord);
       await this.host.saveSources(nextRecords);
@@ -1787,6 +1798,7 @@ export class SubscriptionCenterCoordinator {
         preservedLocalIds: [...new Set([...entry.preservedLocalIds, ...plan.newlyPreservedLocalIds])].toSorted(),
         installedPluginIds: [...installedPluginIdsOut].toSorted(),
         pendingPluginReviewIds: [],
+        reconcilePolicyVersion: CURRENT_RECONCILE_POLICY_VERSION,
       };
       this.applyPeerLedgerUpdates(ledger, plan.peerExpectedHashUpdates, plan.pendingTransfersToRecord);
       await this.host.saveSources(nextRecords);
@@ -2051,13 +2063,6 @@ export class SubscriptionCenterCoordinator {
     return ledger.sources[id] ?? this.defaultLedgerEntry(record);
   }
 
-  /** Checks whether a URL source should run during automatic background polling. */
-  async isSourceAutoPollEligible(record: PortableSpaceSourceRecord): Promise<boolean> {
-    if (record.endpoint.kind !== 'url') return false;
-    const entry = await this.readSourceLedgerEntry(record.id, record);
-    return entry.enabled && entry.syncPolicy === 'auto';
-  }
-
   /** Syncs Center ledger entry after a legacy subscribe/sync mutation without losing existing selective config. */
   async syncLedgerAfterLegacyApply(input: {
     readonly record: PortableSpaceSourceRecord;
@@ -2097,6 +2102,7 @@ export class SubscriptionCenterCoordinator {
       baseGeneration: existing.baseGeneration + 1,
       installedPluginIds: nextInstalledPlugins,
       pendingPluginReviewIds: [...pendingReview],
+      reconcilePolicyVersion: CURRENT_RECONCILE_POLICY_VERSION,
     };
     ledger.orderRevisionBySpace[input.spaceId] = this.computeOrderRevision(input.records, input.spaceId);
     await this.saveLedger(ledger);

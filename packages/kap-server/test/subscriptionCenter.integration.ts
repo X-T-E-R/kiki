@@ -29,7 +29,7 @@ import {
   type SubscriptionSourcePlanState,
 } from '../src/services/portableSpace/subscriptionPlanner';
 import { packTarGz } from '../src/services/portableSpace/tarArchive';
-import { fetchSubscriptionArchive } from '../src/services/portableSpace/urlSubscription';
+import { CURRENT_RECONCILE_POLICY_VERSION, fetchSubscriptionArchive } from '../src/services/portableSpace/urlSubscription';
 import { type RunningServer, startServer } from '../src/start';
 import { TEST_HOST_IDENTITY } from './helpers/hostIdentity';
 
@@ -144,7 +144,16 @@ describe('Subscription Center v1 backend, protocol, klient & multi-source invari
   let httpServer: Server;
   let httpBaseUrl = '';
 
-  const routes = new Map<string, { body: Buffer; etag: string; unsolicited304?: boolean }>();
+  const routes = new Map<
+    string,
+    {
+      body: Buffer;
+      etag: string;
+      unsolicited304?: boolean;
+      statusCode?: number;
+      onRequest?: (ifNoneMatch: string | undefined, status: number) => void;
+    }
+  >();
 
   beforeAll(async () => {
     httpServer = createServer((req, res) => {
@@ -155,18 +164,27 @@ describe('Subscription Center v1 backend, protocol, klient & multi-source invari
         res.end('not found');
         return;
       }
+      const inm = typeof req.headers['if-none-match'] === 'string' ? req.headers['if-none-match'] : undefined;
+      if (entry.statusCode !== undefined) {
+        entry.onRequest?.(inm, entry.statusCode);
+        res.statusCode = entry.statusCode;
+        res.end('forced error');
+        return;
+      }
       if (entry.unsolicited304) {
+        entry.onRequest?.(inm, 304);
         res.statusCode = 304;
         res.end();
         return;
       }
-      const inm = req.headers['if-none-match'];
-      if (typeof inm === 'string' && inm.trim() === entry.etag) {
+      if (inm !== undefined && inm.trim() === entry.etag) {
+        entry.onRequest?.(inm, 304);
         res.statusCode = 304;
         res.setHeader('etag', entry.etag);
         res.end();
         return;
       }
+      entry.onRequest?.(inm, 200);
       res.statusCode = 200;
       res.setHeader('content-type', 'application/octet-stream');
       res.setHeader('etag', entry.etag);
@@ -1504,5 +1522,213 @@ describe('Subscription Center v1 backend, protocol, klient & multi-source invari
     expect(providersAfter?.['custom-env']?.apiKeyEnv).toBe('CUSTOM_PRIVATE_KEY');
     expect(providersAfter?.['oauth-protected']?.baseUrl).toBe('https://oauth.example.test/v1');
     expect(providersAfter?.['oauth-protected']?.oauth).toMatchObject({ storage: 'file', key: 'oauth/claude' });
+  }, 60_000);
+
+  it('re-evaluates cached-ETag Subscription Center v1 sources once on force:false after policy upgrade, retries after 500, and then restores 304', async () => {
+    const homeDir = await mkdtemp(join(tmpdir(), 'kiki-sub-center-etag-upgrade-'));
+    tempDirs.push(homeDir);
+    const packEtag = '"center-upgrade-v1"';
+    const routePath = '/center-etag-upgrade.tgz';
+    const packUrl = `${httpBaseUrl}${routePath}`;
+    const packBody = packTarGz(new Map<string, Buffer>([
+      ['config.toml', Buffer.from([
+        '[providers.axon]',
+        'type = "openai_responses"',
+        'base_url = "https://edge.example.test/v1"',
+        'credential_id = "axon"',
+        '',
+        '[providers.axon-message]',
+        'type = "anthropic"',
+        'base_url = "https://edge.example.test/v1"',
+        'credential_id = "axon"',
+        '',
+        '[providers.axon-chat]',
+        'type = "openai"',
+        'base_url = "https://edge.example.test/v1"',
+        'credential_id = "axon"',
+        '',
+        '[models.neon]',
+        'provider = "axon-message"',
+        'model = "gemini-4-neon"',
+        'max_context_size = 128000',
+      ].join('\n') + '\n', 'utf8')],
+      ['credentials/credentials.toml', Buffer.from([
+        '[pool.axon]',
+        'kind = "api_key"',
+        'label = "Edge Axon Pool"',
+        'api_key = "sk-center-upgrade-shared"',
+        '',
+        '[providers.axon]',
+        'api_key = "sk-center-upgrade-shared"',
+      ].join('\n') + '\n', 'utf8')],
+    ]));
+
+    const requests: { readonly ifNoneMatch?: string; readonly status: number }[] = [];
+    routes.set(routePath, {
+      body: packBody,
+      etag: packEtag,
+      statusCode: 500,
+      onRequest: (ifNoneMatch, status) => {
+        requests.push({ ifNoneMatch, status });
+      },
+    });
+
+    const sourceId = 'center-cached-etag-source';
+    const syncedAt = new Date(Date.now() - 5 * 60_000).toISOString();
+    await mkdir(join(homeDir, 'credentials'), { recursive: true });
+    await writeFile(join(homeDir, 'config.toml'), [
+      'default_provider = "axon"',
+      'default_model = "neon"',
+      '',
+      '[providers.axon]',
+      'type = "openai_responses"',
+      'base_url = "https://old.example.test/v1"',
+      'credential_id = "axon"',
+      '',
+      '[providers.axon-message]',
+      'type = "anthropic"',
+      'base_url = "https://old.example.test/v1"',
+      'credential_id = "axon"',
+      '',
+      '[providers.axon-chat]',
+      'type = "openai"',
+      'base_url = "https://old.example.test/v1"',
+      'credential_id = "axon"',
+      '',
+      '[credentials.axon]',
+      'kind = "api_key"',
+      'label = "Old Axon Pool"',
+      '',
+      '[models.neon]',
+      'provider = "axon-message"',
+      'model = "gemini-4-neon"',
+      'max_context_size = 128000',
+    ].join('\n') + '\n', 'utf8');
+    await writeFile(join(homeDir, 'credentials', 'credentials.toml'), [
+      '[credentials.axon]',
+      'api_key = "sk-center-upgrade-shared"',
+      '',
+      '[providers.axon]',
+      'api_key = "sk-center-upgrade-shared"',
+    ].join('\n') + '\n', 'utf8');
+    await writeFile(
+      join(homeDir, 'portable-spaces.json'),
+      JSON.stringify([
+        {
+          id: sourceId,
+          endpoint: { kind: 'url', url: packUrl },
+          label: 'Center Legacy Pack',
+          linkedSpaceId: 'main',
+          format: 'tgz',
+          spaceMode: 'full',
+          secretMode: 'plain',
+          encryptionMode: 'none',
+          updatedAt: syncedAt,
+          lastSyncedAt: syncedAt,
+          lastCheckedAt: syncedAt,
+          autoSync: true,
+          etag: packEtag,
+          etagOrigin: httpBaseUrl,
+          managedIds: ['config:models.neon'],
+        },
+      ]),
+      'utf8',
+    );
+    await writeFile(
+      join(homeDir, 'portable-spaces-center.json'),
+      JSON.stringify({
+        version: 1,
+        orderRevisionBySpace: {},
+        sources: {
+          [sourceId]: {
+            enabled: true,
+            syncPolicy: 'auto',
+            selection: {
+              version: 1,
+              enabledScopes: ['models_providers'],
+              excludedIds: [],
+              includedIds: [],
+              includeCredentials: true,
+            },
+            seenScopes: ['models_providers'],
+            revision: 'rev-pre-upgrade',
+            needsReconcile: false,
+            bindingChoices: {},
+            appliedExpectedHashes: {},
+            declaredUnitIds: ['config:models.neon'],
+            baseGeneration: 1,
+            pendingTransfers: [],
+            preservedLocalIds: [],
+          },
+        },
+      }),
+      'utf8',
+    );
+
+    const server = await startServer({
+      host: '127.0.0.1',
+      port: 0,
+      homeDir,
+      hostIdentity: TEST_HOST_IDENTITY,
+      allowLoopbackSubscriptions: true,
+    });
+    runningServers.push(server);
+    const klient = createKlient({ endpoint: `http://127.0.0.1:${server.port}`, token: server.localOwnerToken });
+    const configSvc = server.core.accessor.get(IConfigService);
+    await configSvc.ready;
+
+    const failedSync = await klient.rest!.portableSpaces.syncSubscription(
+      sourceId,
+      { force: false, createBackup: false },
+      { view: 'center-v1' },
+    );
+    expect(failedSync.status).toBe('error');
+    expect(requests).toEqual([{ ifNoneMatch: undefined, status: 500 }]);
+    expect(configSvc.get<Record<string, { baseUrl?: string }>>('providers')?.['axon']?.baseUrl).toBe('https://old.example.test/v1');
+    const ledgerAfterFailure = JSON.parse(await readFile(join(homeDir, 'portable-spaces-center.json'), 'utf8')) as {
+      sources?: Record<string, { reconcilePolicyVersion?: number }>;
+    };
+    expect(ledgerAfterFailure.sources?.[sourceId]?.reconcilePolicyVersion).toBeUndefined();
+
+    routes.set(routePath, {
+      body: packBody,
+      etag: packEtag,
+      onRequest: (ifNoneMatch, status) => {
+        requests.push({ ifNoneMatch, status });
+      },
+    });
+    const upgradedSync = await klient.rest!.portableSpaces.syncSubscription(
+      sourceId,
+      { force: false, createBackup: false },
+      { view: 'center-v1' },
+    );
+    expect(upgradedSync.status).toBe('updated');
+    expect(requests.at(-1)).toEqual({ ifNoneMatch: undefined, status: 200 });
+    expect(upgradedSync.kind).toBe('subscription');
+    if (upgradedSync.kind !== 'subscription') throw new Error('Expected subscription sync');
+    expect(upgradedSync.source.managedIds).toContain('config:providers.axon');
+    expect(upgradedSync.source.managedIds).toContain('config:providers.axon-message');
+    expect(upgradedSync.source.managedIds).toContain('config:providers.axon-chat');
+
+    const providersAfter = configSvc.get<Record<string, { baseUrl?: string }>>('providers');
+    expect(providersAfter?.['axon']?.baseUrl).toBe('https://edge.example.test/v1');
+    expect(providersAfter?.['axon-message']?.baseUrl).toBe('https://edge.example.test/v1');
+    expect(providersAfter?.['axon-chat']?.baseUrl).toBe('https://edge.example.test/v1');
+    const diskConfigRaw = await readFile(join(homeDir, 'config.toml'), 'utf8');
+    expect(diskConfigRaw).not.toContain('https://old.example.test/v1');
+    expect(diskConfigRaw).toContain('https://edge.example.test/v1');
+
+    const ledgerAfterSuccess = JSON.parse(await readFile(join(homeDir, 'portable-spaces-center.json'), 'utf8')) as {
+      sources?: Record<string, { reconcilePolicyVersion?: number }>;
+    };
+    expect(ledgerAfterSuccess.sources?.[sourceId]?.reconcilePolicyVersion).toBe(CURRENT_RECONCILE_POLICY_VERSION);
+
+    const steadyStateSync = await klient.rest!.portableSpaces.syncSubscription(
+      sourceId,
+      { force: false, createBackup: false },
+      { view: 'center-v1' },
+    );
+    expect(steadyStateSync.status).toBe('not_modified');
+    expect(requests.at(-1)).toEqual({ ifNoneMatch: packEtag, status: 304 });
   }, 60_000);
 });
