@@ -1,5 +1,9 @@
 import { cp, mkdir, rm, stat } from 'node:fs/promises';
-import { collectAuthNativePackage, collectSearchNativePackage } from './native/assets.mjs';
+import {
+  collectAuthNativePackage,
+  collectSearchNativePackage,
+  SEARCH_NATIVE_REQUIRED_TARGETS,
+} from './native/assets.mjs';
 import { copyHistoryImportAssets } from './native/history-assets.mjs';
 import { copySourceOwnedAdapterAssets } from './native/external-harness-assets.mjs';
 import { mergeAuthNativeLanes } from '@kiki/auth-native/build/lane-assets';
@@ -58,9 +62,13 @@ if (process.env.KIKI_AUTH_NATIVE_ARTIFACT_ROOT) {
   }
 }
 
+const searchTarget = process.env.KIKI_BUILD_TARGET ?? `${process.platform}-${process.arch}`;
 const searchAssets = await collectSearchNativePackage({
   packageRoot: resolve(repoRoot, 'packages/search-native'),
-  target: process.env.KIKI_BUILD_TARGET ?? `${process.platform}-${process.arch}`,
+  target: searchTarget,
+  requirePrebuild:
+    SEARCH_NATIVE_REQUIRED_TARGETS.has(searchTarget) &&
+    !process.env.KIKI_AUTH_NATIVE_ARTIFACT_ROOT,
 });
 for (const file of searchAssets.packageManifest.files) {
   const relativePath = file.relativePath.slice('node_modules/@kiki/search-native/'.length);

@@ -67,6 +67,8 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - name: Build host auth binding
         run: pnpm --filter @kiki/auth-native run build
+      - name: Build host search binding
+        run: pnpm --filter @kiki/search-native run build
       - name: Rebuild host PTY dependency
         run: |
           printf '["node-pty"]\n' > "$RUNNER_TEMP/ci-native-build-allowlist.json"
@@ -133,6 +135,8 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - name: Build host auth binding
         run: pnpm --filter @kiki/auth-native run build
+      - name: Build host search binding
+        run: pnpm --filter @kiki/search-native run build
       - name: Rebuild host PTY dependency
         run: |
           printf '["node-pty"]\n' > "$RUNNER_TEMP/ci-native-build-allowlist.json"
@@ -177,6 +181,8 @@ jobs:
           pnpm --filter @kiki/gui exec node -e "const { chromium } = require('playwright'); (async () => { const browser = await chromium.launch(); console.log(await browser.version()); await browser.close(); })()"
       - name: Build host auth binding
         run: pnpm --filter @kiki/auth-native run build
+      - name: Build host search binding
+        run: pnpm --filter @kiki/search-native run build
       - name: Rebuild host PTY dependency
         run: |
           printf '["node-pty"]\n' > "$RUNNER_TEMP/ci-native-build-allowlist.json"
@@ -203,6 +209,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: pnpm install --frozen-lockfile
       - run: pnpm --filter @kiki/auth-native run build
+      - run: pnpm --filter @kiki/search-native run build
       - name: Test CI partition contract
         run: |
           node --test scripts/ci-test-partition.test.mjs
@@ -215,6 +222,8 @@ jobs:
           pnpm --filter @kiki/gui run scripts:test
       - name: Test auth-native with its native runner
         run: pnpm --filter @kiki/auth-native test
+      - name: Test search-native with its native runner
+        run: pnpm --filter @kiki/search-native test
       - name: Fetch locked sources for the offline Cargo vendor test
         env:
           CARGO_HOME: ${{ github.workspace }}/.tmp/auth-native-build/cargo-home

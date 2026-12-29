@@ -25,6 +25,10 @@ import { acquireToolRuntime, prepareToolRuntime, resolveSshToolTarget, tagSshRes
 import { ISessionSkillCatalog } from '#/session/sessionSkillCatalog/skillCatalog';
 import { ISessionWorkspaceContext } from '#/session/workspaceContext/workspaceContext';
 import {
+  hasVcsMetadataPathSegment,
+  VCS_METADATA_DIRECTORIES,
+} from '#/_base/security/sensitiveFile';
+import {
   resolveRealPathAccess,
   resolveRealPathAccessPath,
   withDefinitionReadRoots,
@@ -64,7 +68,7 @@ const GREP_SLOW_PHASE_MS = 1000;
 
 type GrepPhase = 'rg_resolve' | 'rg_execute' | 'postprocess';
 
-const VCS_DIRECTORIES_TO_EXCLUDE = ['.git', '.svn', '.hg', '.bzr', '.jj', '.sl'] as const;
+const VCS_DIRECTORIES_TO_EXCLUDE = VCS_METADATA_DIRECTORIES;
 const SENSITIVE_KEY_BASENAMES = ['id_rsa', 'id_ed25519', 'id_ecdsa'] as const;
 const SENSITIVE_KEY_GLOBS_TO_EXCLUDE = SENSITIVE_KEY_BASENAMES.flatMap((name) => [
   `**/${name}`,
@@ -256,10 +260,17 @@ export class GrepTool implements IGrepTool {
           };
         }
         const nativeRawLines = nativeResultToParsedLines(nativeRes, mode);
+        const nativeStderr = nativeRes.stderr?.trim() ?? '';
         if (nativeRes.timedOut && nativeRawLines.length === 0) {
           return {
             isError: true,
             output: `Grep timed out after ${String(DEFAULT_TIMEOUT_MS / 1000)}s. Try a more specific path or pattern.`,
+          };
+        }
+        if (!nativeRes.timedOut && nativeRawLines.length === 0 && nativeStderr !== '') {
+          return {
+            isError: true,
+            output: formatRipgrepError(2, nativeStderr, false),
           };
         }
         return await this.postprocessGrepLines({
@@ -273,6 +284,7 @@ export class GrepTool implements IGrepTool {
           rawLines: nativeRawLines,
           bufferTruncated: nativeRes.bufferTruncated,
           timedOut: nativeRes.timedOut,
+          searchWarning: nativeStderr !== '' ? nativeStderr : undefined,
           alreadySorted: mode === 'files_with_matches',
           signal,
           pathIndex,
@@ -441,6 +453,7 @@ export class GrepTool implements IGrepTool {
     readonly rawLines: readonly ParsedGrepLine[];
     readonly bufferTruncated: boolean;
     readonly timedOut: boolean;
+    readonly searchWarning?: string;
     readonly alreadySorted: boolean;
     readonly signal: AbortSignal;
     readonly pathIndex?: WorkspacePathIndex;
@@ -470,6 +483,7 @@ export class GrepTool implements IGrepTool {
     readonly rawLines: readonly ParsedGrepLine[];
     readonly bufferTruncated: boolean;
     readonly timedOut: boolean;
+    readonly searchWarning?: string;
     readonly alreadySorted: boolean;
     readonly signal: AbortSignal;
     readonly pathIndex?: WorkspacePathIndex;
@@ -485,6 +499,7 @@ export class GrepTool implements IGrepTool {
       rawLines,
       bufferTruncated,
       timedOut,
+      searchWarning,
       alreadySorted,
       signal,
       pathIndex,
@@ -550,6 +565,11 @@ export class GrepTool implements IGrepTool {
     if (timedOut) {
       messages.push(
         `Grep timed out after ${String(DEFAULT_TIMEOUT_MS / 1000)}s; partial results returned.`,
+      );
+    }
+    if (searchWarning !== undefined) {
+      messages.push(
+        `[Some files could not be searched; results may be incomplete: ${summarizeRipgrepStderr(searchWarning)}]`,
       );
     }
 
@@ -990,6 +1010,9 @@ function filterSensitiveLines(
     }
     const rawPath = rawFilePath(line, mode, pathClass);
     if (rawPath !== undefined) {
+      if (hasVcsMetadataPathSegment(rawPath, pathClass === 'win32')) {
+        continue;
+      }
       let sensitivePath = sensitivity.get(rawPath);
       if (!sensitivity.has(rawPath)) {
         const filePath = normalize(rawPath);

@@ -193,6 +193,29 @@ describe('search-native loading unit', () => {
     expect(foreignPaths).toContain('node_modules/@kiki/search-native/index.cjs');
     expect(foreignPaths).toContain('node_modules/@kiki/search-native/LICENSE');
     expect(foreignPaths.filter((p: string) => p.endsWith('.node'))).toHaveLength(0);
+
+    mkdirSync(resolve('.tmp'), { recursive: true });
+    const cleanRoot = mkdtempSync(resolve('.tmp', 'search-native-clean-'));
+    try {
+      writeFileSync(join(cleanRoot, 'package.json'), '{"name":"@kiki/search-native","main":"index.cjs"}');
+      writeFileSync(join(cleanRoot, 'index.cjs'), 'module.exports = { isNativeSearchAvailable: () => false, grepNative() {}, globNative() {} };');
+      writeFileSync(join(cleanRoot, 'LICENSE'), 'MIT');
+      await expect(
+        collectSearchNativePackage({ packageRoot: cleanRoot, target: 'win32-x64', requirePrebuild: true }),
+      ).rejects.toThrow(/prebuild is missing for required target win32-x64/);
+      const optionalShell = await collectSearchNativePackage({
+        packageRoot: cleanRoot,
+        target: 'linux-x64',
+        requirePrebuild: false,
+      });
+      expect(optionalShell.packageManifest.files.map((f: { relativePath: string }) => f.relativePath)).toEqual([
+        'node_modules/@kiki/search-native/LICENSE',
+        'node_modules/@kiki/search-native/index.cjs',
+        'node_modules/@kiki/search-native/package.json',
+      ]);
+    } finally {
+      rmSync(cleanRoot, { recursive: true, force: true });
+    }
   });
 });
 

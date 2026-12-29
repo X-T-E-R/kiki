@@ -22,7 +22,12 @@ import { stageWindowsToolchain } from '../../kiki-gui/scripts/stage-windows-tool
 import { stageWebBundle } from '../../kiki-gui/scripts/web-bundle-integrity.mjs';
 import { copyKikiDocs } from '../../kimi-code/scripts/local-docs.mjs';
 import { resolvePnpmInvocation } from '../../kimi-code/scripts/native/01-bundle.mjs';
-import { collectAuthNativePackage, collectNodePtyPackage, collectSearchNativePackage } from '../../kimi-code/scripts/native/assets.mjs';
+import {
+  collectAuthNativePackage,
+  collectNodePtyPackage,
+  collectSearchNativePackage,
+  SEARCH_NATIVE_REQUIRED_TARGETS,
+} from '../../kimi-code/scripts/native/assets.mjs';
 import { stageNodeRuntime } from './stage-node-runtime.mjs';
 import { checkBundle } from '../../kimi-code/scripts/native/check-bundle.mjs';
 import { copySourceOwnedAdapterAssets } from '../../kimi-code/scripts/native/external-harness-assets.mjs';
@@ -233,12 +238,27 @@ export async function stageDesktopServer({ skipGuiBuild = false, env = process.e
   }
 
   const searchPrebuild = resolve(repoRoot, 'packages/search-native/prebuilds', target, 'search-native.node');
-  if (!existsSync(searchPrebuild) && target === `${process.platform}-${process.arch}`) {
-    console.log(`[stage-server] Building @kiki/search-native for ${target}...`);
-    runChecked(pnpm.command, [...pnpm.args, '--filter', '@kiki/search-native', 'build'], {
-      cwd: repoRoot,
-      env,
-    });
+  const searchNativeRequired = SEARCH_NATIVE_REQUIRED_TARGETS.has(target);
+  if (!existsSync(searchPrebuild)) {
+    if (searchNativeRequired) {
+      console.log(`[stage-server] Building required @kiki/search-native for ${target}...`);
+      runChecked(pnpm.command, [...pnpm.args, '--filter', '@kiki/search-native', 'build'], {
+        cwd: repoRoot,
+        env,
+      });
+    } else if (target === `${process.platform}-${process.arch}`) {
+      console.log(`[stage-server] Attempting optional @kiki/search-native build for ${target}...`);
+      const optionalBuild = spawnSync(
+        pnpm.command,
+        [...pnpm.args, '--filter', '@kiki/search-native', 'build', '--', '--optional'],
+        { cwd: repoRoot, env, stdio: 'inherit' },
+      );
+      if (optionalBuild.error || optionalBuild.status !== 0) {
+        console.warn(
+          `[stage-server] Optional @kiki/search-native build unavailable for ${target}; staging JS fallback shell.`,
+        );
+      }
+    }
   }
 
   const guiDistIndex = resolve(guiRoot, 'dist/index.html');
@@ -453,7 +473,11 @@ export async function stageDesktopServer({ skipGuiBuild = false, env = process.e
       const collected = await collectAuthNativePackage({ packageRoot: sourceRoot, target });
       sourceFiles = Object.values(collected.assets);
     } else if (dep.collect === 'search-native') {
-      const collected = await collectSearchNativePackage({ packageRoot: sourceRoot, target });
+      const collected = await collectSearchNativePackage({
+        packageRoot: sourceRoot,
+        target,
+        requirePrebuild: searchNativeRequired,
+      });
       sourceFiles = Object.values(collected.assets);
     } else {
       sourceFiles = await collectJsAndNativePackageFiles(sourceRoot, {
@@ -590,7 +614,10 @@ export async function stageDesktopServer({ skipGuiBuild = false, env = process.e
       "const auth = req('@kiki/auth-native');",
       "if (typeof auth.ageEncrypt !== 'function') throw new Error('auth-native failed');",
       "const searchNative = req('@kiki/search-native');",
-      "if (typeof searchNative.grepNative !== 'function' || typeof searchNative.globNative !== 'function') throw new Error('search-native failed');",
+      "if (typeof searchNative.isNativeSearchAvailable !== 'function' || typeof searchNative.grepNative !== 'function' || typeof searchNative.globNative !== 'function') throw new Error('search-native failed');",
+      ...(searchNativeRequired || existsSync(searchPrebuild)
+        ? ["if (!searchNative.isNativeSearchAvailable()) throw new Error('search-native native binding unavailable');"]
+        : []),
       "const keyring = req('@napi-rs/keyring');",
       "if (typeof keyring.AsyncEntry !== 'function') throw new Error('keyring failed');",
       "const clip = req('@mariozechner/clipboard');",

@@ -248,10 +248,15 @@ export async function collectAuthNativePackage({ packageRoot, target }) {
   return packageManifestEntries({ packageName: '@kiki/auth-native', packageRoot, files: [...new Set(files)].sort(), target });
 }
 
-export async function collectSearchNativePackage({ packageRoot, target }) {
+export const SEARCH_NATIVE_REQUIRED_TARGETS = new Set(['win32-x64']);
+
+export async function collectSearchNativePackage({ packageRoot, target, requirePrebuild = false }) {
   if (!SUPPORTED_TARGETS.includes(target)) fail(`Unsupported search-native target: ${target}`);
   const prebuildRel = `prebuilds/${target}/search-native.node`;
   const hasPrebuild = existsSync(resolve(packageRoot, prebuildRel));
+  if (requirePrebuild && !hasPrebuild) {
+    fail(`search-native prebuild is missing for required target ${target}: ${prebuildRel}`);
+  }
   const nativeFileRelatives = hasPrebuild ? [prebuildRel, 'LICENSE'] : ['LICENSE'];
   const files = await collectPackageFiles({
     packageName: '@kiki/search-native',
@@ -385,7 +390,13 @@ export async function collectNativeAssets({ appRoot, target }) {
       : dep.collect === 'auth-native'
         ? await collectAuthNativePackage({ packageRoot, target })
         : dep.collect === 'search-native'
-          ? await collectSearchNativePackage({ packageRoot, target })
+          ? await collectSearchNativePackage({
+              packageRoot,
+              target,
+              requirePrebuild:
+                SEARCH_NATIVE_REQUIRED_TARGETS.has(target) &&
+                !process.env.KIKI_AUTH_NATIVE_ARTIFACT_ROOT,
+            })
           : await packageManifestEntries({
         packageName: dep.resolvedName, packageRoot, target,
         files: await collectPackageFiles({

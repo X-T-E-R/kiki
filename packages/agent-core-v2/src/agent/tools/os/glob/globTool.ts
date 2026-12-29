@@ -35,6 +35,10 @@ import {
 } from '#/tool/toolContract';
 import { registerAgentToolService } from '#/agent/toolRegistry/toolContribution';
 import {
+  hasVcsMetadataPathSegment,
+  VCS_METADATA_DIRECTORIES,
+} from '#/_base/security/sensitiveFile';
+import {
   resolveRealPathAccess,
   resolveRealPathAccessPath,
   withDefinitionReadRoots,
@@ -52,7 +56,7 @@ import {
   WINDOWS_PATH_HINT,
 } from './glob';
 
-const VCS_DIRECTORIES_TO_EXCLUDE = ['.git', '.svn', '.hg', '.bzr', '.jj', '.sl'] as const;
+const VCS_DIRECTORIES_TO_EXCLUDE = VCS_METADATA_DIRECTORIES;
 
 interface SharedRgGlobOutcome {
   readonly kind: 'ok';
@@ -397,6 +401,9 @@ export class GlobTool implements IGlobTool {
           let filterYieldAt = performance.now();
           for (let i = 0; i < flightPaths.length; i += 1) {
             const candidate = flightPaths[i]!;
+            if (hasVcsMetadataPathSegment(candidate, env.pathClass === 'win32')) {
+              continue;
+            }
             if (isSensitiveFile(candidate)) flightFilteredSensitive++;
             else flightKept.push(candidate);
             if ((i & 511) === 511 && performance.now() - filterYieldAt >= 2.5) {
@@ -481,6 +488,9 @@ export class GlobTool implements IGlobTool {
       let yieldedAt = performance.now();
       for (let i = 0; i < rawPaths.length; i += 1) {
         const candidate = rawPaths[i]!;
+        if (hasVcsMetadataPathSegment(candidate, env.pathClass === 'win32')) {
+          continue;
+        }
         if (isSensitiveFile(candidate)) nextFiltered++;
         else nextKept.push(candidate);
         if ((i & 511) === 511 && performance.now() - yieldedAt >= 2.5) {

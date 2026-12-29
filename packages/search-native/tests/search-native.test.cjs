@@ -275,30 +275,30 @@ void test('globNative matches pattern matrix, ignores .gitignore without .git, s
     const allTs = await searchNative.globNative({ root, pattern: '*.ts' });
     assert.equal(allTs.error, undefined);
     assert.deepEqual(
-      allTs.paths.map((p) => path.relative(root, p).replaceAll(/\\/g, '/')),
+      allTs.paths.map((p) => path.relative(root, p).replaceAll('\\', '/')),
       ['src/deep/b.ts', 'src/a.ts', 'nested/c.ts', 'top.ts'],
     );
 
     const topOnly = await searchNative.globNative({ root, pattern: '/top.ts' });
     assert.deepEqual(
-      topOnly.paths.map((p) => path.relative(root, p).replaceAll(/\\/g, '/')),
+      topOnly.paths.map((p) => path.relative(root, p).replaceAll('\\', '/')),
       ['top.ts'],
     );
 
     const srcShallow = await searchNative.globNative({ root, pattern: 'src/*.ts' });
     assert.deepEqual(
-      srcShallow.paths.map((p) => path.relative(root, p).replaceAll(/\\/g, '/')),
+      srcShallow.paths.map((p) => path.relative(root, p).replaceAll('\\', '/')),
       ['src/a.ts'],
     );
 
     const brace = await searchNative.globNative({ root, pattern: '{src,nested}/*.ts' });
     assert.deepEqual(
-      brace.paths.map((p) => path.relative(root, p).replaceAll(/\\/g, '/')).toSorted(),
+      brace.paths.map((p) => path.relative(root, p).replaceAll('\\', '/')).toSorted(),
       ['nested/c.ts', 'src/a.ts'],
     );
 
     const negated = await searchNative.globNative({ root, pattern: '!src/*.ts' });
-    const negatedRel = new Set(negated.paths.map((p) => path.relative(root, p).replace(/\\/g, '/')));
+    const negatedRel = new Set(negated.paths.map((p) => path.relative(root, p).replaceAll(/\\/g, '/')));
     assert.equal(negatedRel.has('src/a.ts'), false);
     assert.equal(negatedRel.has('top.ts'), true);
 
@@ -329,6 +329,149 @@ void test('globNative matches pattern matrix, ignores .gitignore without .git, s
       assert.equal(longRes.paths.length, 1);
       assert.equal(path.basename(longRes.paths[0]), 'deep.ts');
     }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+void test('R1 regressions: maxOutputBytes=0 unlimited, count_matches anchors, .rgignore, VCS roots/pointers, single-file validation, deterministic content order', async () => {
+  const root = makeTempDir('kiki-search-r1-');
+  try {
+    writeFile(root, '.git/HEAD', 'ref: refs/heads/main\n');
+    writeFile(root, '.git/inside.ts', 'VCS_SECRET_NEEDLE\n');
+    writeFile(root, 'sub/.git', 'gitdir: ../.git/modules/sub\nVCS_SECRET_NEEDLE\n');
+    writeFile(root, '.github/ci.ts', 'VCS_SECRET_NEEDLE\n');
+    writeFile(root, 'foo.git/ok.ts', 'VCS_SECRET_NEEDLE\n');
+    writeFile(root, '.rgignore', 'drop_rg.ts\ncache/\n');
+    writeFile(root, 'drop_rg.ts', 'RGIGN_NEEDLE\n');
+    writeFile(root, 'cache/build.ts', 'RGIGN_NEEDLE\n');
+    writeFile(root, 'keep.ts', 'RGIGN_NEEDLE\n');
+    writeFile(root, 'anchors_lf.txt', 'foo bar\nfoo foo\n');
+    writeFile(root, 'anchors_crlf.txt', 'foo bar\r\nfoo foo\r\n');
+    writeFile(root, 'anchors_noeof.txt', 'foo bar\nfoo foo');
+
+    const unlimited = await searchNative.grepNative({
+      root,
+      pattern: 'RGIGN_NEEDLE',
+      outputMode: 'content',
+      maxOutputBytes: 0,
+    });
+    assert.equal(unlimited.bufferTruncated, false);
+    assert.equal(unlimited.matches.length, 1);
+
+    const grepRgign = await searchNative.grepNative({
+      root,
+      pattern: 'RGIGN_NEEDLE',
+      outputMode: 'files_with_matches',
+    });
+    assert.deepEqual(
+      grepRgign.files.map((f) => path.relative(root, f.path).replaceAll('\\', '/')),
+      ['keep.ts'],
+    );
+    const globRgign = await searchNative.globNative({ root, pattern: '**/*.ts' });
+    const globRel = new Set(globRgign.paths.map((p) => path.relative(root, p).replaceAll('\\', '/')));
+    assert.equal(globRel.has('keep.ts'), true);
+    assert.equal(globRel.has('drop_rg.ts'), false);
+    assert.equal(globRel.has('cache/build.ts'), false);
+
+    const vcsRootGrep = await searchNative.grepNative({
+      root: path.join(root, '.git'),
+      pattern: 'VCS_SECRET_NEEDLE',
+      includeIgnored: true,
+      outputMode: 'files_with_matches',
+    });
+    assert.deepEqual(vcsRootGrep.files, []);
+    const vcsRootGlob = await searchNative.globNative({
+      root: path.join(root, '.git'),
+      pattern: '*.ts',
+      includeIgnored: true,
+    });
+    assert.deepEqual(vcsRootGlob.paths, []);
+    const vcsAllGrep = await searchNative.grepNative({
+      root,
+      pattern: 'VCS_SECRET_NEEDLE',
+      includeIgnored: true,
+      outputMode: 'files_with_matches',
+    });
+    assert.deepEqual(
+      vcsAllGrep.files.map((f) => path.relative(root, f.path).replaceAll('\\', '/')).toSorted(),
+      ['.github/ci.ts', 'foo.git/ok.ts'],
+    );
+    const vcsAllGlob = await searchNative.globNative({
+      root,
+      pattern: '**',
+      includeIgnored: true,
+    });
+    assert.equal(
+      vcsAllGlob.paths.some((p) => path.relative(root, p).replaceAll('\\', '/') === 'sub/.git'),
+      false,
+    );
+
+    for (const file of ['anchors_lf.txt', 'anchors_crlf.txt', 'anchors_noeof.txt']) {
+      for (const [pattern, expected] of [
+        ['^', 2],
+        ['$', 2],
+        ['.*', 2],
+        ['^.*$', 2],
+        ['foo', 3],
+      ]) {
+        const res = await searchNative.grepNative({
+          root: path.join(root, file),
+          pattern,
+          outputMode: 'count_matches',
+        });
+        assert.equal(res.counts?.[0]?.count, expected, `${file} single-line ${pattern}`);
+      }
+    }
+    const mlNoEofDollar = await searchNative.grepNative({
+      root: path.join(root, 'anchors_noeof.txt'),
+      pattern: '$',
+      multiline: true,
+      outputMode: 'count_matches',
+    });
+    assert.equal(mlNoEofDollar.counts?.[0]?.count, 1);
+
+    const badType = await searchNative.grepNative({
+      root: path.join(root, 'anchors_lf.txt'),
+      pattern: 'foo',
+      fileType: 'nosuchlang',
+    });
+    assert.ok(badType.error && badType.error.includes('nosuchlang'));
+    const badGlob = await searchNative.grepNative({
+      root: path.join(root, 'anchors_lf.txt'),
+      pattern: 'foo',
+      glob: '[abc',
+    });
+    assert.ok(badGlob.error);
+    const validTypeDifferentExt = await searchNative.grepNative({
+      root: path.join(root, 'anchors_lf.txt'),
+      pattern: 'foo',
+      fileType: 'py',
+      outputMode: 'files_with_matches',
+    });
+    assert.equal(validTypeDifferentExt.error, undefined);
+    assert.equal(validTypeDifferentExt.files.length, 1);
+
+    for (let d = 0; d < 10; d++) {
+      for (let f = 0; f < 20; f++) {
+        writeFile(root, `paged/d${String(d).padStart(2, '0')}/f${String(f).padStart(2, '0')}.txt`, `PAGED_TOKEN_${d}_${f}\n`);
+      }
+    }
+    const run1 = await searchNative.grepNative({
+      root: path.join(root, 'paged'),
+      pattern: 'PAGED_TOKEN_',
+      outputMode: 'content',
+    });
+    const run2 = await searchNative.grepNative({
+      root: path.join(root, 'paged'),
+      pattern: 'PAGED_TOKEN_',
+      outputMode: 'content',
+    });
+    assert.equal(run1.matches.length, 200);
+    assert.deepEqual(
+      run1.matches.map((m) => m.path),
+      run2.matches.map((m) => m.path),
+    );
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

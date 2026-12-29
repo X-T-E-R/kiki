@@ -134,13 +134,14 @@ async function resolveRgPath(
     rgResolutionCache.delete(key);
   }
   const existing = await findExistingRg(probe, shareDir, options.allowCachedFallback === true, options.fallbackShareDirs);
+  throwIfAborted(options.signal);
   if (existing) {
     rgResolutionCache.set(key, existing);
     return existing;
   }
-  throwIfAborted(options.signal);
   if (options.allowCachedFallback === true) {
     const downloaded = await downloadRgWithLock(probe, shareDir);
+    throwIfAborted(options.signal);
     rgResolutionCache.set(key, {
       path: downloaded.path,
       source: downloaded.source === 'share-bin-downloaded' ? 'share-bin-cached' : downloaded.source,

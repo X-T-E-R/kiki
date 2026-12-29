@@ -7,7 +7,7 @@ use napi_derive::napi;
 
 use crate::{
     format_entry_path, is_vcs_dir_name, metadata_mtime_parts, normalize_display_root,
-    resolve_threads, resolve_vcs_dirs, to_walk_path, CancelState,
+    path_has_vcs_component, resolve_threads, resolve_vcs_dirs, to_walk_path, CancelState,
 };
 
 #[napi(object)]
@@ -174,6 +174,15 @@ pub(crate) fn execute_glob(
 
     let include_ignored = options.include_ignored.unwrap_or(false);
     let require_git = options.require_git.unwrap_or(false);
+    if path_has_vcs_component(&walk_root, &vcs_dirs) {
+        return NativeGlobResult {
+            aborted: false,
+            timed_out: false,
+            error: None,
+            traversal_warning: None,
+            paths: Vec::new(),
+        };
+    }
     let has_whitelist = pattern_override.num_whitelists() > 0;
     let mut wb = WalkBuilder::new(&walk_root);
     wb.hidden(false)
@@ -191,12 +200,13 @@ pub(crate) fn execute_glob(
     } else {
         wb.standard_filters(true)
             .hidden(false)
-            .require_git(require_git);
+            .require_git(require_git)
+            .add_custom_ignore_filename(".rgignore");
     }
     let vcs_filter = Arc::clone(&vcs_dirs);
     wb.filter_entry(move |entry| {
-        if entry.depth() > 0 && entry.file_type().map_or(false, |ft| ft.is_dir()) {
-            return !is_vcs_dir_name(entry.file_name(), &vcs_filter);
+        if entry.depth() > 0 && is_vcs_dir_name(entry.file_name(), &vcs_filter) {
+            return false;
         }
         true
     });

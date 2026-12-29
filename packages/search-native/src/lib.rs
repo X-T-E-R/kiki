@@ -227,6 +227,13 @@ pub(crate) fn is_vcs_dir_name(name: &std::ffi::OsStr, vcs_dirs: &[String]) -> bo
     }
 }
 
+pub(crate) fn path_has_vcs_component(path: &Path, vcs_dirs: &[String]) -> bool {
+    path.components().any(|comp| match comp {
+        std::path::Component::Normal(name) => is_vcs_dir_name(name, vcs_dirs),
+        _ => false,
+    })
+}
+
 pub(crate) fn resolve_vcs_dirs(custom: Option<Vec<String>>) -> Vec<String> {
     match custom {
         Some(list) => list,

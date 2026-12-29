@@ -14,12 +14,12 @@ use napi_derive::napi;
 
 use crate::{
     format_entry_path, is_vcs_dir_name, metadata_mtime_parts, normalize_display_root,
-    resolve_threads, resolve_vcs_dirs, to_walk_path, CancelState, CancellableReader,
-    CANCEL_ERR_MSG, DEFAULT_MAX_OUTPUT_BYTES,
+    path_has_vcs_component, resolve_threads, resolve_vcs_dirs, to_walk_path, CancelState,
+    CancellableReader, CANCEL_ERR_MSG, DEFAULT_MAX_OUTPUT_BYTES,
 };
 
-const MULTILINE_HEAP_LIMIT_BYTES: usize = 128 * 1024 * 1024;
 const SMALL_MULTILINE_FILE_BYTES: u64 = 256 * 1024;
+const MAX_MULTILINE_LOOKAHEAD_BYTES: usize = 64 * 1024;
 
 #[napi(object)]
 pub struct NativeGrepOptions {
@@ -118,9 +118,6 @@ fn build_searcher(
     let mut sb = SearcherBuilder::new();
     sb.bom_sniffing(true);
     sb.multi_line(multiline);
-    if multiline {
-        sb.heap_limit(Some(MULTILINE_HEAP_LIMIT_BYTES));
-    }
     sb.binary_detection(if explicit_single_file {
         BinaryDetection::convert(b'\x00')
     } else {
@@ -182,19 +179,55 @@ impl Sink for CountMatchesSink<'_> {
         Ok(!self.cancel.is_stopped_fast())
     }
 
-    fn matched(&mut self, _searcher: &Searcher, mat: &SinkMatch<'_>) -> Result<bool, io::Error> {
+    fn matched(&mut self, searcher: &Searcher, mat: &SinkMatch<'_>) -> Result<bool, io::Error> {
         if self.cancel.is_stopped_fast() {
             return Ok(false);
         }
+        let buf = mat.buffer();
+        let range = mat.bytes_range_in_buffer();
+        let is_multi_line = searcher.multi_line_with_matcher(self.matcher);
         let mut found = 0u64;
-        self.matcher
-            .find_iter(mat.bytes(), |_| {
-                found += 1;
-                true
-            })
-            .map_err(|err| io::Error::new(io::ErrorKind::Other, err.to_string()))?;
+        let mut aborted_mid_line = false;
+        if is_multi_line {
+            let limit = range
+                .end
+                .saturating_add(MAX_MULTILINE_LOOKAHEAD_BYTES)
+                .min(buf.len());
+            self.matcher
+                .find_iter_at(&buf[..limit], range.start, |m| {
+                    if m.start() >= range.end {
+                        return false;
+                    }
+                    found += 1;
+                    if (found & 4095) == 0 && self.cancel.is_stopped_fast() {
+                        aborted_mid_line = true;
+                        return false;
+                    }
+                    true
+                })
+                .map_err(|err| io::Error::new(io::ErrorKind::Other, err.to_string()))?;
+        } else {
+            let mut end = range.end;
+            let lineterm = searcher.line_terminator();
+            if lineterm.is_suffix(&buf[range.start..end]) {
+                end -= 1;
+                if lineterm.is_crlf() && end > range.start && buf[end - 1] == b'\r' {
+                    end -= 1;
+                }
+            }
+            self.matcher
+                .find_iter(&buf[range.start..end], |_| {
+                    found += 1;
+                    if (found & 4095) == 0 && self.cancel.is_stopped_fast() {
+                        aborted_mid_line = true;
+                        return false;
+                    }
+                    true
+                })
+                .map_err(|err| io::Error::new(io::ErrorKind::Other, err.to_string()))?;
+        }
         self.count += found;
-        Ok(true)
+        Ok(!aborted_mid_line)
     }
 }
 
@@ -204,7 +237,7 @@ struct ContentSink<'a> {
     file_path: &'a Path,
     display_path: Option<String>,
     cancel: &'a CancelState,
-    remaining_budget: usize,
+    remaining_budget: Option<usize>,
     used_bytes: usize,
     records: Vec<NativeGrepContentRecord>,
 }
@@ -215,7 +248,7 @@ impl<'a> ContentSink<'a> {
         display_root: &'a str,
         file_path: &'a Path,
         cancel: &'a CancelState,
-        remaining_budget: usize,
+        remaining_budget: Option<usize>,
     ) -> Self {
         Self {
             walk_root,
@@ -241,9 +274,11 @@ impl<'a> ContentSink<'a> {
         let text = String::from_utf8_lossy(strip_line_ending(raw)).into_owned();
         let path_str = self.resolve_display_path().to_owned();
         let cost = path_str.len() + text.len() + 12;
-        if self.used_bytes.saturating_add(cost) > self.remaining_budget {
-            self.cancel.mark_truncated();
-            return false;
+        if let Some(budget) = self.remaining_budget {
+            if self.used_bytes.saturating_add(cost) > budget {
+                self.cancel.mark_truncated();
+                return false;
+            }
         }
         self.used_bytes += cost;
         self.records.push(NativeGrepContentRecord {
@@ -286,9 +321,11 @@ impl Sink for ContentSink<'_> {
         if self.cancel.is_stopped_fast() {
             return Ok(false);
         }
-        if self.used_bytes.saturating_add(3) > self.remaining_budget {
-            self.cancel.mark_truncated();
-            return Ok(false);
+        if let Some(budget) = self.remaining_budget {
+            if self.used_bytes.saturating_add(3) > budget {
+                self.cancel.mark_truncated();
+                return Ok(false);
+            }
         }
         self.used_bytes += 3;
         self.records.push(NativeGrepContentRecord {
@@ -304,16 +341,16 @@ impl Sink for ContentSink<'_> {
 struct SharedCollector {
     mode: OutputMode,
     has_context: bool,
-    max_output_bytes: usize,
+    max_output_bytes: Option<usize>,
     written_bytes: AtomicUsize,
     files: Mutex<Vec<(String, u64)>>,
     counts: Mutex<Vec<(String, u64)>>,
-    matches: Mutex<Vec<NativeGrepContentRecord>>,
+    file_matches: Mutex<Vec<(String, Vec<NativeGrepContentRecord>)>>,
     stderr: Mutex<Vec<String>>,
 }
 
 impl SharedCollector {
-    fn new(mode: OutputMode, has_context: bool, max_output_bytes: usize) -> Self {
+    fn new(mode: OutputMode, has_context: bool, max_output_bytes: Option<usize>) -> Self {
         Self {
             mode,
             has_context,
@@ -321,22 +358,24 @@ impl SharedCollector {
             written_bytes: AtomicUsize::new(0),
             files: Mutex::new(Vec::new()),
             counts: Mutex::new(Vec::new()),
-            matches: Mutex::new(Vec::new()),
+            file_matches: Mutex::new(Vec::new()),
             stderr: Mutex::new(Vec::new()),
         }
     }
 
-    fn remaining_budget(&self) -> usize {
+    fn remaining_budget(&self) -> Option<usize> {
         self.max_output_bytes
-            .saturating_sub(self.written_bytes.load(Ordering::Relaxed))
+            .map(|limit| limit.saturating_sub(self.written_bytes.load(Ordering::Relaxed)))
     }
 
     fn record_file(&self, path: String, mtime_secs: u64, cancel: &CancelState) {
-        let cost = path.len() + 1;
-        let prev = self.written_bytes.fetch_add(cost, Ordering::Relaxed);
-        if prev.saturating_add(cost) > self.max_output_bytes {
-            cancel.mark_truncated();
-            return;
+        if let Some(limit) = self.max_output_bytes {
+            let cost = path.len() + 1;
+            let prev = self.written_bytes.fetch_add(cost, Ordering::Relaxed);
+            if prev.saturating_add(cost) > limit {
+                cancel.mark_truncated();
+                return;
+            }
         }
         if let Ok(mut guard) = self.files.lock() {
             guard.push((path, mtime_secs));
@@ -344,11 +383,13 @@ impl SharedCollector {
     }
 
     fn record_count(&self, path: String, count: u64, cancel: &CancelState) {
-        let cost = path.len() + 16;
-        let prev = self.written_bytes.fetch_add(cost, Ordering::Relaxed);
-        if prev.saturating_add(cost) > self.max_output_bytes {
-            cancel.mark_truncated();
-            return;
+        if let Some(limit) = self.max_output_bytes {
+            let cost = path.len() + 16;
+            let prev = self.written_bytes.fetch_add(cost, Ordering::Relaxed);
+            if prev.saturating_add(cost) > limit {
+                cancel.mark_truncated();
+                return;
+            }
         }
         if let Ok(mut guard) = self.counts.lock() {
             guard.push((path, count));
@@ -357,48 +398,47 @@ impl SharedCollector {
 
     fn append_matches(
         &self,
-        mut records: Vec<NativeGrepContentRecord>,
+        file_key: String,
+        records: Vec<NativeGrepContentRecord>,
         used_bytes: usize,
         cancel: &CancelState,
     ) {
         if records.is_empty() {
             return;
         }
-        let Ok(mut guard) = self.matches.lock() else {
+        let Ok(mut guard) = self.file_matches.lock() else {
+            return;
+        };
+        let Some(limit) = self.max_output_bytes else {
+            guard.push((file_key, records));
             return;
         };
         let current = self.written_bytes.load(Ordering::Relaxed);
-        let needs_sep = self.has_context && !guard.is_empty();
-        let sep_cost = if needs_sep { 3 } else { 0 };
-        if current.saturating_add(sep_cost) >= self.max_output_bytes {
+        let sep_cost = if self.has_context && !guard.is_empty() { 3 } else { 0 };
+        if current.saturating_add(sep_cost) >= limit {
             cancel.mark_truncated();
             return;
         }
-        let mut total = current;
-        if needs_sep {
-            guard.push(NativeGrepContentRecord {
-                kind: "separator".to_owned(),
-                path: None,
-                line_number: None,
-                text: None,
-            });
-            total += sep_cost;
-        }
-        if total.saturating_add(used_bytes) <= self.max_output_bytes {
-            guard.append(&mut records);
+        let mut total = current + sep_cost;
+        if total.saturating_add(used_bytes) <= limit {
+            guard.push((file_key, records));
             self.written_bytes.store(total + used_bytes, Ordering::Relaxed);
             return;
         }
+        let mut kept = Vec::new();
         for rec in records {
             let cost = rec.path.as_ref().map_or(0, String::len)
                 + rec.text.as_ref().map_or(0, String::len)
                 + 12;
-            if total.saturating_add(cost) > self.max_output_bytes {
+            if total.saturating_add(cost) > limit {
                 cancel.mark_truncated();
                 break;
             }
             total += cost;
-            guard.push(rec);
+            kept.push(rec);
+        }
+        if !kept.is_empty() {
+            guard.push((file_key, kept));
         }
         self.written_bytes.store(total, Ordering::Relaxed);
     }
@@ -505,7 +545,7 @@ fn search_one_file(
         }
         OutputMode::Content => {
             let budget = collector.remaining_budget();
-            if budget == 0 {
+            if budget == Some(0) {
                 cancel.mark_truncated();
                 return;
             }
@@ -513,12 +553,14 @@ fn search_one_file(
             match run_search_sink(searcher, matcher, file, entry, multiline, cancel, &mut sink) {
                 Ok(()) => {
                     if !cancel.is_cancelled() && !sink.records.is_empty() {
-                        collector.append_matches(sink.records, sink.used_bytes, cancel);
+                        let key = sink.resolve_display_path().to_owned();
+                        collector.append_matches(key, sink.records, sink.used_bytes, cancel);
                     }
                 }
                 Err(err) if is_control_io_error(&err) => {
                     if !cancel.is_cancelled() && !sink.records.is_empty() {
-                        collector.append_matches(sink.records, sink.used_bytes, cancel);
+                        let key = sink.resolve_display_path().to_owned();
+                        collector.append_matches(key, sink.records, sink.used_bytes, cancel);
                     }
                 }
                 Err(err) => {
@@ -568,10 +610,11 @@ pub(crate) fn execute_grep(
         (0, 0)
     };
     let has_context = before_context > 0 || after_context > 0;
-    let max_output_bytes = options
-        .max_output_bytes
-        .map(|v| v as usize)
-        .unwrap_or(DEFAULT_MAX_OUTPUT_BYTES);
+    let max_output_bytes = match options.max_output_bytes {
+        Some(0) => None,
+        Some(v) => Some(v as usize),
+        None => Some(DEFAULT_MAX_OUTPUT_BYTES),
+    };
 
     let mut matcher_builder = RegexMatcherBuilder::new();
     matcher_builder
@@ -587,116 +630,6 @@ pub(crate) fn execute_grep(
 
     let walk_root = to_walk_path(&options.root);
     let display_root = normalize_display_root(&options.root);
-    let root_meta = match std::fs::metadata(&walk_root) {
-        Ok(m) => m,
-        Err(err) => return error_result(format!("{}: {err}", options.root)),
-    };
-
-    let collector = Arc::new(SharedCollector::new(mode, has_context, max_output_bytes));
-
-    if root_meta.is_file() {
-        let mut searcher = build_searcher(
-            mode,
-            multiline,
-            line_numbers,
-            before_context,
-            after_context,
-            true,
-        );
-        search_one_file(
-            &mut searcher,
-            &matcher,
-            &walk_root,
-            &display_root,
-            &walk_root,
-            None,
-            multiline,
-            &collector,
-            &cancel,
-        );
-        return finalize_grep(collector, cancel, mode);
-    }
-
-    if let Some(candidates) = &options.candidates {
-        let threads = resolve_threads(options.threads).min(candidates.len().max(1));
-        if threads <= 1 || candidates.len() <= 8 {
-            let mut searcher = build_searcher(
-                mode,
-                multiline,
-                line_numbers,
-                before_context,
-                after_context,
-                false,
-            );
-            for (i, rel) in candidates.iter().enumerate() {
-                if cancel.is_stopped_fast() || ((i & 63) == 63 && cancel.poll_deadline()) {
-                    break;
-                }
-                let abs = walk_root.join(rel);
-                search_one_file(
-                    &mut searcher,
-                    &matcher,
-                    &walk_root,
-                    &display_root,
-                    &abs,
-                    None,
-                    multiline,
-                    &collector,
-                    &cancel,
-                );
-            }
-        } else {
-            let next_idx = AtomicUsize::new(0);
-            std::thread::scope(|scope| {
-                for _ in 0..threads {
-                    let matcher = Arc::clone(&matcher);
-                    let collector = Arc::clone(&collector);
-                    let cancel = cancel.clone();
-                    let walk_root = &walk_root;
-                    let display_root = &display_root;
-                    let next_idx = &next_idx;
-                    scope.spawn(move || {
-                        let mut searcher = build_searcher(
-                            mode,
-                            multiline,
-                            line_numbers,
-                            before_context,
-                            after_context,
-                            false,
-                        );
-                        let mut ops: u32 = 0;
-                        loop {
-                            if cancel.is_stopped_fast() {
-                                break;
-                            }
-                            let tick = ops;
-                            ops = tick.wrapping_add(1);
-                            if (tick & 63) == 63 && cancel.poll_deadline() {
-                                break;
-                            }
-                            let idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                            let Some(rel) = candidates.get(idx) else {
-                                break;
-                            };
-                            let abs = walk_root.join(rel);
-                            search_one_file(
-                                &mut searcher,
-                                &matcher,
-                                walk_root,
-                                display_root,
-                                &abs,
-                                None,
-                                multiline,
-                                &collector,
-                                &cancel,
-                            );
-                        }
-                    });
-                }
-            });
-        }
-        return finalize_grep(collector, cancel, mode);
-    }
 
     let vcs_dirs = Arc::new(resolve_vcs_dirs(options.vcs_dirs.clone()));
     let mut overrides_builder = OverrideBuilder::new(&walk_root);
@@ -739,6 +672,126 @@ pub(crate) fn execute_grep(
         None
     };
 
+    let root_meta = match std::fs::metadata(&walk_root) {
+        Ok(m) => m,
+        Err(err) => return error_result(format!("{}: {err}", options.root)),
+    };
+
+    let collector = Arc::new(SharedCollector::new(mode, has_context, max_output_bytes));
+
+    if path_has_vcs_component(&walk_root, &vcs_dirs) {
+        return finalize_grep(collector, cancel, mode);
+    }
+
+    if root_meta.is_file() {
+        let mut searcher = build_searcher(
+            mode,
+            multiline,
+            line_numbers,
+            before_context,
+            after_context,
+            true,
+        );
+        search_one_file(
+            &mut searcher,
+            &matcher,
+            &walk_root,
+            &display_root,
+            &walk_root,
+            None,
+            multiline,
+            &collector,
+            &cancel,
+        );
+        return finalize_grep(collector, cancel, mode);
+    }
+
+    if let Some(candidates) = &options.candidates {
+        let filtered_candidates: Vec<&String> = candidates
+            .iter()
+            .filter(|rel| !path_has_vcs_component(Path::new(rel.as_str()), &vcs_dirs))
+            .collect();
+        let threads = resolve_threads(options.threads).min(filtered_candidates.len().max(1));
+        if threads <= 1 || filtered_candidates.len() <= 8 {
+            let mut searcher = build_searcher(
+                mode,
+                multiline,
+                line_numbers,
+                before_context,
+                after_context,
+                false,
+            );
+            for (i, rel) in filtered_candidates.iter().enumerate() {
+                if cancel.is_stopped_fast() || ((i & 63) == 63 && cancel.poll_deadline()) {
+                    break;
+                }
+                let abs = walk_root.join(rel);
+                search_one_file(
+                    &mut searcher,
+                    &matcher,
+                    &walk_root,
+                    &display_root,
+                    &abs,
+                    None,
+                    multiline,
+                    &collector,
+                    &cancel,
+                );
+            }
+        } else {
+            let next_idx = AtomicUsize::new(0);
+            std::thread::scope(|scope| {
+                for _ in 0..threads {
+                    let matcher = Arc::clone(&matcher);
+                    let collector = Arc::clone(&collector);
+                    let cancel = cancel.clone();
+                    let walk_root = &walk_root;
+                    let display_root = &display_root;
+                    let next_idx = &next_idx;
+                    let filtered_candidates = &filtered_candidates;
+                    scope.spawn(move || {
+                        let mut searcher = build_searcher(
+                            mode,
+                            multiline,
+                            line_numbers,
+                            before_context,
+                            after_context,
+                            false,
+                        );
+                        let mut ops: u32 = 0;
+                        loop {
+                            if cancel.is_stopped_fast() {
+                                break;
+                            }
+                            let tick = ops;
+                            ops = tick.wrapping_add(1);
+                            if (tick & 63) == 63 && cancel.poll_deadline() {
+                                break;
+                            }
+                            let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                            let Some(rel) = filtered_candidates.get(idx) else {
+                                break;
+                            };
+                            let abs = walk_root.join(rel);
+                            search_one_file(
+                                &mut searcher,
+                                &matcher,
+                                walk_root,
+                                display_root,
+                                &abs,
+                                None,
+                                multiline,
+                                &collector,
+                                &cancel,
+                            );
+                        }
+                    });
+                }
+            });
+        }
+        return finalize_grep(collector, cancel, mode);
+    }
+
     let include_ignored = options.include_ignored.unwrap_or(false);
     let mut wb = WalkBuilder::new(&walk_root);
     wb.hidden(false)
@@ -751,15 +804,17 @@ pub(crate) fn execute_grep(
             .git_exclude(false)
             .parents(false);
     } else {
-        wb.standard_filters(true).hidden(false);
+        wb.standard_filters(true)
+            .hidden(false)
+            .add_custom_ignore_filename(".rgignore");
     }
     if let Some(t) = types {
         wb.types(t);
     }
     let vcs_filter = Arc::clone(&vcs_dirs);
     wb.filter_entry(move |entry| {
-        if entry.depth() > 0 && entry.file_type().map_or(false, |ft| ft.is_dir()) {
-            return !is_vcs_dir_name(entry.file_name(), &vcs_filter);
+        if entry.depth() > 0 && is_vcs_dir_name(entry.file_name(), &vcs_filter) {
+            return false;
         }
         true
     });
@@ -792,7 +847,10 @@ pub(crate) fn execute_grep(
             }
             let entry = match entry_res {
                 Ok(e) => e,
-                Err(_) => return WalkState::Continue,
+                Err(err) => {
+                    collector.record_stderr(err.to_string());
+                    return WalkState::Continue;
+                }
             };
             if entry.depth() == 0 {
                 return WalkState::Continue;
@@ -904,11 +962,30 @@ fn finalize_grep(
             }
         }
         OutputMode::Content => {
-            let matches = collector
-                .matches
+            let mut file_groups = collector
+                .file_matches
                 .lock()
                 .map(|mut g| std::mem::take(&mut *g))
                 .unwrap_or_default();
+            file_groups.sort_by(|a, b| a.0.cmp(&b.0));
+            let total_records: usize = file_groups.iter().map(|(_, recs)| recs.len()).sum();
+            let sep_count = if collector.has_context && file_groups.len() > 1 {
+                file_groups.len() - 1
+            } else {
+                0
+            };
+            let mut matches = Vec::with_capacity(total_records + sep_count);
+            for (idx, (_, mut recs)) in file_groups.into_iter().enumerate() {
+                if collector.has_context && idx > 0 {
+                    matches.push(NativeGrepContentRecord {
+                        kind: "separator".to_owned(),
+                        path: None,
+                        line_number: None,
+                        text: None,
+                    });
+                }
+                matches.append(&mut recs);
+            }
             NativeGrepResult {
                 aborted: false,
                 timed_out,

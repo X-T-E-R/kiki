@@ -2617,5 +2617,179 @@ describe('GrepTool native search engine integration', () => {
         expect(nativeLines).toEqual(rgLines);
       }
     }
+  }, 15_000);
+
+  it('handles 134 MiB multiline file natively and surfaces stderr errors without returning No matches found or falling back to rg', async () => {
+    dir = await createTestTempDir();
+    const largePath = join(dir, 'large.txt');
+    const chunk = 'x'.repeat(1024 * 1024);
+    const largeBuf = Buffer.concat([
+      Buffer.from('needle\nsecond\n'),
+      ...Array.from({ length: 128 }, () => Buffer.from(chunk)),
+    ]);
+    await writeFile(largePath, largeBuf);
+    await writeFile(join(dir, 'normal.txt'), 'needle\nsecond\n');
+
+    const { tool, processService } = createNativeLocalTool(dir);
+    const spawnSpy = vi.spyOn(processService, 'spawn');
+
+    const largeRes = await executeTool(
+      tool,
+      context({ path: 'large.txt', pattern: 'needle.*?second', multiline: true, output_mode: 'files_with_matches' }),
+    );
+    expect(largeRes.isError).not.toBe(true);
+    expect(largeRes.output).toBe('large.txt');
+
+    const mixedRes = await executeTool(
+      tool,
+      context({ pattern: 'needle.*?second', multiline: true, output_mode: 'files_with_matches' }),
+    );
+    expect(mixedRes.isError).not.toBe(true);
+    expect(toolContentString(mixedRes).split('\n').toSorted()).toEqual(['large.txt', 'normal.txt']);
+    expect(spawnSpy).not.toHaveBeenCalled();
+
+    setSearchNativeLoaderForTest(() => ({
+      isNativeSearchAvailable: () => true,
+      getNativeSearchLoadError: () => null,
+      grepNative: async () => ({
+        aborted: false,
+        timedOut: false,
+        bufferTruncated: false,
+        stderr: 'large.txt: simulated read failure',
+        files: [],
+      }),
+      globNative: async () => ({ aborted: false, timedOut: false, paths: [] }),
+    }));
+    const allFailed = await executeTool(tool, context({ pattern: 'needle', output_mode: 'files_with_matches' }));
+    expect(allFailed.isError).toBe(true);
+    expect(toolContentString(allFailed)).toContain('Failed to grep:');
+    expect(toolContentString(allFailed)).toContain('simulated read failure');
+    expect(spawnSpy).not.toHaveBeenCalled();
+
+    setSearchNativeLoaderForTest(() => ({
+      isNativeSearchAvailable: () => true,
+      getNativeSearchLoadError: () => null,
+      grepNative: async () => ({
+        aborted: false,
+        timedOut: false,
+        bufferTruncated: false,
+        stderr: 'broken.txt: permission denied',
+        files: [{ path: join(dir!, 'ok.txt'), mtimeSecs: 100 }],
+      }),
+      globNative: async () => ({ aborted: false, timedOut: false, paths: [] }),
+    }));
+    const partial = await executeTool(tool, context({ pattern: 'needle', output_mode: 'files_with_matches' }));
+    expect(partial.isError).not.toBe(true);
+    expect(toolContentString(partial)).toContain('ok.txt');
+    expect(toolContentString(partial)).toContain('Some files could not be searched; results may be incomplete');
+    expect(spawnSpy).not.toHaveBeenCalled();
+  }, 30_000);
+
+  it('paginates static 1520-file content results without missing or duplicating entries', async () => {
+    dir = await createTestTempDir();
+    const totalDirs = 30;
+    const filesPerDir = 50;
+    const extraFiles = 20;
+    await Promise.all(
+      Array.from({ length: totalDirs }, async (_, d) => {
+        const sub = join(dir!, `d${String(d).padStart(2, '0')}`);
+        await mkdir(sub, { recursive: true });
+        const count = d === 0 ? filesPerDir + extraFiles : filesPerDir;
+        await Promise.all(
+          Array.from({ length: count }, (_, f) =>
+            writeFile(join(sub, `f${String(f).padStart(3, '0')}.txt`), `STATIC_PAGE_HIT_${d}_${f}\n`),
+          ),
+        );
+      }),
+    );
+
+    const { tool, processService } = createNativeLocalTool(dir);
+    const spawnSpy = vi.spyOn(processService, 'spawn');
+    const fullRes = await executeTool(
+      tool,
+      context({ pattern: 'STATIC_PAGE_HIT_', output_mode: 'content', head_limit: 0 }),
+    );
+    expect(fullRes.isError).not.toBe(true);
+    const fullLines = toolContentString(fullRes).split('\n').filter(Boolean);
+    expect(fullLines).toHaveLength(1520);
+
+    const pagedLines: string[] = [];
+    for (let offset = 0; offset < 1520; offset += 250) {
+      const pageRes = await executeTool(
+        tool,
+        context({ pattern: 'STATIC_PAGE_HIT_', output_mode: 'content', head_limit: 250, offset }),
+      );
+      expect(pageRes.isError).not.toBe(true);
+      const lines = toolContentString(pageRes)
+        .split('\n')
+        .filter((line) => line !== '' && !line.startsWith('Results truncated to '));
+      pagedLines.push(...lines);
+    }
+    expect(pagedLines).toEqual(fullLines);
+    expect(new Set(pagedLines).size).toBe(1520);
+    expect(spawnSpy).not.toHaveBeenCalled();
+  }, 30_000);
+
+  it('honors .rgignore, blocks explicit .git roots and pointer files, counts line anchors accurately, and validates single-file type/glob', async () => {
+    dir = await createTestTempDir();
+    await mkdir(join(dir, '.git'), { recursive: true });
+    await mkdir(join(dir, '.github'), { recursive: true });
+    await mkdir(join(dir, 'sub'), { recursive: true });
+    await mkdir(join(dir, 'cache'), { recursive: true });
+    await writeFile(join(dir, '.git', 'HEAD'), 'ref: refs/heads/main\n');
+    await writeFile(join(dir, '.git', 'inside.ts'), 'VCS_HIT\n');
+    await writeFile(join(dir, 'sub', '.git'), 'gitdir: ../.git/modules/sub\nVCS_HIT\n');
+    await writeFile(join(dir, '.github', 'ci.ts'), 'VCS_HIT\n');
+    await writeFile(join(dir, '.rgignore'), 'drop_rg.ts\ncache/\n');
+    await writeFile(join(dir, 'drop_rg.ts'), 'RGIGN_HIT\n');
+    await writeFile(join(dir, 'cache', 'build.ts'), 'RGIGN_HIT\n');
+    await writeFile(join(dir, 'keep.ts'), 'RGIGN_HIT\n');
+    await writeFile(join(dir, 'single.txt'), 'foo bar\nfoo foo\n');
+
+    const { tool, processService } = createNativeLocalTool(dir);
+    const spawnSpy = vi.spyOn(processService, 'spawn');
+
+    const rgignRes = await executeTool(tool, context({ pattern: 'RGIGN_HIT', output_mode: 'files_with_matches' }));
+    expect(rgignRes.output).toBe('keep.ts');
+
+    const rgignGlobRes = await executeTool(tool, context({ pattern: 'RGIGN_HIT', glob: '*.ts', output_mode: 'files_with_matches' }));
+    expect(toolContentString(rgignGlobRes).split('\n').toSorted()).toEqual(['drop_rg.ts', 'keep.ts']);
+
+    const vcsRootRes = await executeTool(
+      tool,
+      context({ path: '.git', pattern: 'VCS_HIT', include_ignored: true, output_mode: 'files_with_matches' }),
+    );
+    expect(vcsRootRes.isError).not.toBe(true);
+    expect(vcsRootRes.output).toBe('No matches found');
+
+    const vcsAllRes = await executeTool(
+      tool,
+      context({ pattern: 'VCS_HIT', include_ignored: true, output_mode: 'files_with_matches' }),
+    );
+    expect(vcsAllRes.output).toBe('.github/ci.ts');
+
+    for (const pattern of ['^', '$', '.*', '^.*$']) {
+      const countRes = await executeTool(
+        tool,
+        context({ path: 'single.txt', pattern, output_mode: 'count_matches' }),
+      );
+      expect(countRes.isError).not.toBe(true);
+      expect(toolContentString(countRes)).toContain('Found 2 total occurrences across 1 file.');
+    }
+
+    const badType = await executeTool(
+      tool,
+      context({ path: 'single.txt', pattern: 'foo', type: 'nosuchlang', output_mode: 'files_with_matches' }),
+    );
+    expect(badType.isError).toBe(true);
+    expect(toolContentString(badType)).toContain('Failed to grep:');
+
+    const badGlob = await executeTool(
+      tool,
+      context({ path: 'single.txt', pattern: 'foo', glob: '[abc', output_mode: 'files_with_matches' }),
+    );
+    expect(badGlob.isError).toBe(true);
+    expect(toolContentString(badGlob)).toContain('Failed to grep:');
+    expect(spawnSpy).not.toHaveBeenCalled();
   });
 });

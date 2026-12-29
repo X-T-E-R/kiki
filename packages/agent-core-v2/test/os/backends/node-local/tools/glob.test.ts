@@ -1217,4 +1217,49 @@ describe('GlobTool integration (real ripgrep)', () => {
       spawnSpy.mockRestore();
     }
   });
+
+  it('honors .rgignore and always excludes explicit .git roots and pointer files across native and rg fallback', async () => {
+    await fs.mkdir(path.join(tmpDir!, '.git'), { recursive: true });
+    await fs.mkdir(path.join(tmpDir!, '.github'), { recursive: true });
+    await fs.mkdir(path.join(tmpDir!, 'sub'), { recursive: true });
+    await fs.mkdir(path.join(tmpDir!, 'cache'), { recursive: true });
+    await fs.writeFile(path.join(tmpDir!, '.git', 'HEAD'), 'ref: refs/heads/main\n');
+    await fs.writeFile(path.join(tmpDir!, '.git', 'inside.ts'), '');
+    await fs.writeFile(path.join(tmpDir!, 'sub', '.git'), 'gitdir: ../.git/modules/sub\n');
+    await fs.writeFile(path.join(tmpDir!, '.github', 'ci.ts'), '');
+    await fs.writeFile(path.join(tmpDir!, '.rgignore'), 'drop_rg.ts\ncache/\n');
+    await fs.writeFile(path.join(tmpDir!, 'drop_rg.ts'), '');
+    await fs.writeFile(path.join(tmpDir!, 'cache', 'build.ts'), '');
+    await fs.writeFile(path.join(tmpDir!, 'keep.ts'), '');
+
+    const localProcess = new HostProcessService();
+    const tool = new GlobTool(createRuntime(realFs, realEnv, localProcess), stubWorkspaceContext(tmpDir!), noopTelemetryService);
+
+    for (const useNative of [true, false]) {
+      setSearchNativeLoaderForTest(useNative ? undefined : () => undefined);
+      try {
+        const defaultRes = await execute(tool, { pattern: '**/*.ts', head_limit: 0 });
+        expect(defaultRes.isError).not.toBe(true);
+        expect(typeof defaultRes.output).toBe('string');
+        const defaultLines = (typeof defaultRes.output === 'string' ? defaultRes.output : '').split('\n').toSorted();
+        expect(defaultLines).toEqual(['.github/ci.ts', 'keep.ts']);
+
+        const vcsRootRes = await execute(tool, { path: '.git', pattern: '*.ts', include_ignored: true });
+        expect(vcsRootRes.isError).not.toBe(true);
+        expect(vcsRootRes.output).toBe('No matches found');
+
+        const allRes = await execute(tool, { pattern: '**', include_ignored: true, head_limit: 0 });
+        expect(allRes.isError).not.toBe(true);
+        expect(typeof allRes.output).toBe('string');
+        const allLines = (typeof allRes.output === 'string' ? allRes.output : '').split('\n');
+        expect(allLines).not.toContain('.git/inside.ts');
+        expect(allLines).not.toContain('sub/.git');
+        expect(allLines).toContain('.github/ci.ts');
+        expect(allLines).toContain('drop_rg.ts');
+        expect(allLines).toContain('cache/build.ts');
+      } finally {
+        setSearchNativeLoaderForTest(undefined);
+      }
+    }
+  }, 15_000);
 });

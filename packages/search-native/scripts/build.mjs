@@ -4,7 +4,16 @@ import { resolve } from 'node:path';
 
 const packageRoot = resolve(import.meta.dirname, '..');
 const repoRoot = resolve(packageRoot, '../..');
+const optional = process.argv.includes('--optional');
 const target = process.env.KIKI_BUILD_TARGET ?? `${process.platform}-${process.arch}`;
+const REQUIRED_TARGETS = new Set(['win32-x64']);
+const allowSkipOnFailure = optional && !REQUIRED_TARGETS.has(target);
+
+if (process.env.KIKI_AUTH_NATIVE_ARTIFACT_ROOT && target !== `${process.platform}-${process.arch}`) {
+  console.log(`Skipping host search-native build for ${target} during prebuilt artifact assembly`);
+  process.exit(0);
+}
+
 const triples = {
   'darwin-arm64': 'aarch64-apple-darwin',
   'darwin-x64': 'x86_64-apple-darwin',
@@ -17,6 +26,10 @@ if (!Object.hasOwn(triples, target)) {
   throw new Error(`Unsupported search-native build target: ${target}`);
 }
 if (target !== `${process.platform}-${process.arch}`) {
+  if (allowSkipOnFailure) {
+    console.warn(`Skipping optional search-native build for ${target} on host ${process.platform}-${process.arch}`);
+    process.exit(0);
+  }
   throw new Error(`Build search-native ${target} on its matching host lane; current host is ${process.platform}-${process.arch}`);
 }
 const scratch = resolve(repoRoot, '.tmp/search-native-build');
@@ -40,8 +53,15 @@ const result = spawnSync('cargo', args, {
   env,
   stdio: 'inherit',
 });
-if (result.error) throw result.error;
-if (result.status !== 0) process.exit(result.status ?? 1);
+if (result.error || result.status !== 0) {
+  if (allowSkipOnFailure) {
+    const reason = result.error ? result.error.message : `exit code ${result.status ?? 1}`;
+    console.warn(`Skipping optional search-native build for ${target}: ${reason}`);
+    process.exit(0);
+  }
+  if (result.error) throw result.error;
+  process.exit(result.status ?? 1);
+}
 const library = target.startsWith('win32-')
   ? 'kiki_search_native.dll'
   : target.startsWith('darwin-')
