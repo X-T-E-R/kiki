@@ -39,8 +39,24 @@ export type EgoCliResolution =
   | { readonly kind: 'choose'; readonly paths: readonly string[] }
   | { readonly kind: 'missing' };
 
-export function egoSpaceName(sessionId: string, agentId: string): string {
-  const digest = createHash('sha256').update(`${sessionId}\0${agentId}`).digest('hex');
+export function egoSpaceName(
+  sessionId: string,
+  agentId: string,
+  profileId?: string,
+  scope?: { readonly connectionId?: string; readonly place?: string },
+): string {
+  const trimmedProfile = profileId?.trim();
+  const trimmedConnection = scope?.connectionId?.trim();
+  const trimmedPlace = scope?.place?.trim();
+  const parts = [sessionId, agentId];
+  if (trimmedProfile !== undefined && trimmedProfile !== '') parts.push(`profile:${trimmedProfile}`);
+  if (trimmedConnection !== undefined && trimmedConnection !== '' && trimmedConnection !== EGO_LITE_CONNECTION_ID) {
+    parts.push(`conn:${trimmedConnection}`);
+  }
+  if (trimmedPlace !== undefined && trimmedPlace !== '') {
+    parts.push(`place:${trimmedPlace}`);
+  }
+  const digest = createHash('sha256').update(parts.join('\0')).digest('hex');
   return `kiki-${digest}`.slice(0, 80);
 }
 
@@ -52,17 +68,17 @@ export function classifyEgoCheck(output: string): 'ready' | 'onboarding' | 'not_
 
 export function extractEgoDiagnostic(output: string): string | undefined {
   const lines = stripVTControlCharacters(output)
-    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g, '')
+    .replaceAll(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/g, '')
     .split(/[\r\n]+/)
     .map((line) => line.replaceAll(EGO_READY_MARKER, '').trim())
     .filter((line) => !/^(?:at\s|\^+$|Node\.js v\d)|^[^\s:]+\.(?:[cm]?[jt]s):\d+(?::\d+)?$/i.test(line))
     .map((line) => line
-      .replace(/(["'])(?:file:\/\/\/|[A-Za-z]:[\\/]|\/(?:tmp|var\/folders|Users|home)\/)[^\r\n]*?\1/gi, '<path>')
-      .replace(/file:\/\/\/[^\s<>"'),;]+/gi, '<path>')
-      .replace(/(?:[A-Za-z]:[\\/]|\/(?:tmp|var\/folders|Users|home)\/)(?:[^\\/\r\n<>"'),;]+[\\/])*[^\s\\/<>"'),;]+/gi, '<path>')
-      .replace(/(?:\.{1,2}[\\/])?ego-scripts(?:[\\/]|%2f|%5c)[^\s<>"'),;]+/gi, '<path>'))
+      .replaceAll(/(["'])(?:file:\/\/\/|[A-Za-z]:[\\/]|\/(?:tmp|var\/folders|Users|home)\/)[^\r\n]*?\1/gi, '<path>')
+      .replaceAll(/file:\/\/\/[^\s<>"'),;]+/gi, '<path>')
+      .replaceAll(/(?:[A-Za-z]:[\\/]|\/(?:tmp|var\/folders|Users|home)\/)(?:[^\\/\r\n<>"'),;]+[\\/])*[^\s\\/<>"'),;]+/gi, '<path>')
+      .replaceAll(/(?:\.{1,2}[\\/])?ego-scripts(?:[\\/]|%2f|%5c)[^\s<>"'),;]+/gi, '<path>'))
     .filter((line) => line !== '' && !/^<path>(?::\d+){0,2}$/.test(line));
-  const diagnostic = [...new Set(lines)].join(' ').replace(/\s+/g, ' ').trim().toWellFormed();
+  const diagnostic = [...new Set(lines)].join(' ').replaceAll(/\s+/g, ' ').trim().toWellFormed();
   if (diagnostic === '') return undefined;
   return diagnostic.length <= 400 ? diagnostic : `${sliceUtf16(diagnostic, 0, 399).trimEnd()}…`;
 }
@@ -106,5 +122,5 @@ export function resolveEgoCli(input: EgoCliResolveInput): EgoCliResolution {
   if (paths.length === 1) return { kind: 'found', path: paths[0]! };
   const versionHits = paths.filter((file) => versions.some((version) => pathMatchesVersion(file, version)));
   if (versionHits.length === 1) return { kind: 'found', path: versionHits[0]! };
-  return { kind: 'choose', paths: [...paths].sort() };
+  return { kind: 'choose', paths: [...paths].toSorted() };
 }

@@ -19,7 +19,7 @@ function targetBoundKey(context: ResolvedToolExecutionHookContext, gitTargets: r
       .filter((access) => access.implicitExternal === true || isSensitiveFile(access.path)),
     ...gitTargets,
   ].map((access) => `${access.operation}:${access.path}`);
-  const rule = context.toolCall.name === 'Bash' ? context.execution.sessionApprovalRule : context.execution.approvalRule;
+  const rule = context.execution.sessionApprovalRule ?? (context.toolCall.name === 'Bash' ? undefined : context.execution.approvalRule);
   if (targets.length === 0 || rule === undefined) return undefined;
   return JSON.stringify([rule, ...new Set(targets.toSorted())]);
 }
@@ -31,7 +31,9 @@ function targetBoundKey(context: ResolvedToolExecutionHookContext, gitTargets: r
  */
 export function sessionApprovalKey(context: ResolvedToolExecutionHookContext, gitTargets: readonly ToolFileAccess[]): string | undefined {
   return targetBoundKey(context, gitTargets) ??
-    (context.toolCall.name === 'Bash' ? context.execution.sessionApprovalRule : context.execution.approvalRule);
+    (context.toolCall.name === 'Bash'
+      ? context.execution.sessionApprovalRule
+      : context.execution.sessionApprovalRule ?? context.execution.approvalRule);
 }
 
 export class SessionApprovalHistoryPermissionPolicyService implements PermissionPolicy {
@@ -51,9 +53,10 @@ export class SessionApprovalHistoryPermissionPolicyService implements Permission
       return this.rulesService.sessionApprovalRulePatterns.includes(bound) ? { kind: 'approve' } : undefined;
     }
     if (context.permissionAuthority === 'owner') {
-      return this.rulesService.sessionApprovalRulePatterns.includes(context.execution.approvalRule) ? { kind: 'approve' } : undefined;
+      const ownerKey = context.execution.sessionApprovalRule ?? context.execution.approvalRule;
+      return ownerKey !== undefined && this.rulesService.sessionApprovalRulePatterns.includes(ownerKey) ? { kind: 'approve' } : undefined;
     }
-    if (context.toolCall.name === 'Bash') {
+    if (context.toolCall.name === 'Bash' || context.execution.sessionApprovalRule !== undefined) {
       const key = context.execution.sessionApprovalRule;
       return key !== undefined && this.rulesService.sessionApprovalRulePatterns.includes(key)
         ? { kind: 'approve' }

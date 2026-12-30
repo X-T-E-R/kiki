@@ -12,6 +12,7 @@ export const BrowserIdSchema = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,12
 const absolutePath = z.string().min(1).refine((value) => isAbsolute(value) && !value.includes('\0'), 'Expected an absolute server path');
 const crossOsAbsolutePath = z.string().min(1).refine((value) => (isAbsolute(value) || isCrossOsAbsolutePath(value)) && !value.includes('\0'), 'Expected an absolute path');
 const sshHostId = z.string().trim().min(1).max(128).refine((value) => !/[\r\n\0]/.test(value), 'Expected a valid SSH host id');
+export const BrowserProfileIdSchema = z.string().trim().min(1).max(256).refine((value) => !/[\r\n\0]/.test(value), 'Expected a valid browser profile id');
 const common = { name: z.string().trim().min(1).max(256), enabled: z.boolean().default(true), driverPath: absolutePath.optional() };
 const official = { name: common.name, enabled: common.enabled, type: z.literal('codex-extension'), runtimeRoot: absolutePath, browserId: z.string().min(1).max(512) };
 const endpoint = z.string().max(8192).refine((value) => {
@@ -21,7 +22,7 @@ const endpoint = z.string().max(8192).refine((value) => {
 
 const egoLite = {
   name: common.name, enabled: common.enabled, type: z.literal('ego-lite'),
-  cliPath: crossOsAbsolutePath.optional(), profileId: z.string().trim().min(1).max(256).optional(), serverName: z.string().trim().min(1).max(256).optional(),
+  cliPath: crossOsAbsolutePath.optional(), profileId: BrowserProfileIdSchema.optional(), serverName: z.string().trim().min(1).max(256).optional(),
   sshHost: sshHostId.optional(),
 };
 const webbridgeCommand = { name: common.name, enabled: common.enabled, type: z.literal('webbridge-command') };

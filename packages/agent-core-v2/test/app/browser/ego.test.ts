@@ -29,7 +29,7 @@ import {
 } from '#/app/browser/ego/resolveCli';
 import {
   EGO_RUN_TIMEOUT_MS, EgoBrowserRuntime, EgoProbeTimeoutError, EgoRunTimeoutError,
-  egoArgv, egoImportArg, egoNumericSpaceId, egoPrelude, egoProgram, egoReadyScript, egoTabBody, egoTargetKey,
+  egoArgv, egoBindingKey, egoExecutionHost, egoImportArg, egoNumericSpaceId, egoPrelude, egoProgram, egoReadyScript, egoTabBody, egoTargetKey,
 } from '#/app/browser/ego/runtime';
 import { analyzeEgoScriptBindings } from '#/app/browser/ego/scriptBindings';
 import { runEgoDetectionCommand } from '#/app/browser/ego/process';
@@ -403,7 +403,26 @@ describe('Ego Lite runtime', () => {
     expect(backups).toEqual([backup]);
     expect(files.get(backup)).toBe(truncated);
     expect(warn).toHaveBeenCalledOnce();
-    expect(JSON.parse(files.get(spaceFile) ?? '{}')).toMatchObject({ a: { spaceId: 'space-1' } });
+    const savedAfterRecover = JSON.parse(files.get(spaceFile) ?? '{}') as Record<string, Record<string, unknown>>;
+    const recoveredKey = egoBindingKey({
+      sessionId: 's',
+      agentId: 'a',
+      connectionId: connection.id,
+      executionHost: egoExecutionHost(connection),
+      serverName: connection.serverName,
+    });
+    expect(Object.keys(savedAfterRecover)).toEqual([recoveredKey]);
+    expect(savedAfterRecover[recoveredKey]).toEqual({
+      connectionId: connection.id,
+      targetKey: egoTargetKey(connection),
+      bindingKey: recoveredKey,
+      agentId: 'a',
+      sessionId: 's',
+      executionHost: egoExecutionHost(connection),
+      serverName: connection.serverName,
+      name: egoSpaceName('s', 'a'),
+      spaceId: 'space-1',
+    });
 
     const before = files.get(spaceFile);
     const denied = { ...fs, readText: async () => { throw new HostFsError('os.fs.permission_denied', 'denied'); } } as IHostFileSystem;
@@ -1168,14 +1187,35 @@ describe('Ego Lite numeric spaceId liveness and zombie-window prevention', () =>
   it('reattaches a live space numerically and recreates under Kiki name when numeric spaceId 177 was closed', async () => {
     const sessionDir = 'C:/session';
     const spaceFile = join(sessionDir, 'browser-ego-spaces.json');
-    const expectedName = egoSpaceName('s', 'a');
+    const expectedName = egoSpaceName('s', 'a', 'Profile 10');
     const profileConnection = { ...connection, profileId: 'Profile 10' };
+    const bindingKey = egoBindingKey({
+      sessionId: 's',
+      agentId: 'a',
+      connectionId: 'ego-lite',
+      executionHost: egoExecutionHost(profileConnection),
+      serverName: profileConnection.serverName,
+      effectiveProfileId: 'Profile 10',
+    });
     const sim = createEgoSimulator([
       { id: 177, name: expectedName, profileId: 'Profile 10', ownership: 'agent', closed: false, tabs: [{ targetId: 't-177', label: 'p1', url: 'https://example.com', openedBy: 'agent' }] },
       { id: 153, name: 'other-user-space', profileId: 'Profile 6', ownership: 'agentDelegatedToUser', closed: false, tabs: [{ targetId: 't-153', url: 'https://example.test', openedBy: 'unknown' }] },
     ]);
     const { files, fs } = memoryFs([versioned]);
-    files.set(spaceFile, `${JSON.stringify({ a: { connectionId: 'ego-lite', targetKey: egoTargetKey(profileConnection), name: expectedName, spaceId: '177' } })}\n`);
+    files.set(spaceFile, `${JSON.stringify({
+      [bindingKey]: {
+        connectionId: 'ego-lite',
+        targetKey: egoTargetKey(profileConnection),
+        bindingKey,
+        agentId: 'a',
+        sessionId: 's',
+        executionHost: egoExecutionHost(profileConnection),
+        serverName: profileConnection.serverName,
+        profileId: 'Profile 10',
+        name: expectedName,
+        spaceId: '177',
+      },
+    })}\n`);
     const runtime = new EgoBrowserRuntime(simulatedProcessService(files, sim), fs, { PATH: '' }, 'linux');
 
     const attached = await runtime.runAgent({
@@ -1200,13 +1240,24 @@ describe('Ego Lite numeric spaceId liveness and zombie-window prevention', () =>
     expect([...sim.spaces.values()].some((space) => space.name === '177')).toBe(false);
     expect(recreated.binding.spaceId).toBe('201');
     expect(JSON.parse(files.get(spaceFile) ?? '{}')).toEqual({
-      a: { connectionId: 'ego-lite', targetKey: 'local\0desk', name: expectedName, spaceId: '201' },
+      [bindingKey]: {
+        connectionId: 'ego-lite',
+        targetKey: egoTargetKey(profileConnection),
+        bindingKey,
+        agentId: 'a',
+        sessionId: 's',
+        executionHost: egoExecutionHost(profileConnection),
+        serverName: profileConnection.serverName,
+        profileId: 'Profile 10',
+        name: expectedName,
+        spaceId: '201',
+      },
     });
   });
 
   it('reattaches by numeric id when the Kiki space name already exists on a profileId connection and preserves user-control errors', async () => {
     const sessionDir = 'C:/session';
-    const expectedName = egoSpaceName('s', 'a');
+    const expectedName = egoSpaceName('s', 'a', 'Profile 10');
     const profileConnection = { ...connection, profileId: 'Profile 10' };
     const sim = createEgoSimulator([
       { id: 88, name: expectedName, profileId: 'Profile 10', ownership: 'agent', closed: false, tabs: [{ targetId: 't-88', url: 'chrome://newtab/', openedBy: 'unknown' }] },
@@ -1413,14 +1464,22 @@ describe('Ego Lite lazy script binding and subagent disposal cleanup', () => {
       expect(mainSpace.closed).toBe(false);
       expect(sim.spaces.get(10)?.closed).toBe(false);
       expect(sim.spaces.get(11)?.closed).toBe(false);
-      const savedAfterSub = JSON.parse(files.get(join(sessionDir, 'browser-ego-spaces.json')) ?? '{}') as Record<string, unknown>;
-      expect(savedAfterSub['agent-7']).toBeUndefined();
-      expect(savedAfterSub['main']).toMatchObject({ spaceId: String(mainSpace.id) });
+      const mainKey = egoBindingKey({
+        sessionId: 's',
+        agentId: 'main',
+        connectionId: 'ego-lite',
+        executionHost: egoExecutionHost(connection),
+        serverName: connection.serverName,
+      });
+      const savedAfterSub = JSON.parse(files.get(join(sessionDir, 'browser-ego-spaces.json')) ?? '{}') as Record<string, Record<string, unknown>>;
+      expect(Object.keys(savedAfterSub)).toEqual([mainKey]);
+      expect(savedAfterSub[mainKey]).toMatchObject({ agentId: 'main', spaceId: String(mainSpace.id) });
 
       await mainScope.browser.dispose();
       expect(mainSpace.closed).toBe(false);
-      const savedAfterMain = JSON.parse(files.get(join(sessionDir, 'browser-ego-spaces.json')) ?? '{}') as Record<string, unknown>;
-      expect(savedAfterMain['main']).toMatchObject({ spaceId: String(mainSpace.id) });
+      const savedAfterMain = JSON.parse(files.get(join(sessionDir, 'browser-ego-spaces.json')) ?? '{}') as Record<string, Record<string, unknown>>;
+      expect(Object.keys(savedAfterMain)).toEqual([mainKey]);
+      expect(savedAfterMain[mainKey]).toMatchObject({ agentId: 'main', spaceId: String(mainSpace.id) });
     } finally {
       await subScope.agentIx.dispose();
       await mainScope.agentIx.dispose();
@@ -1567,11 +1626,18 @@ describe('Ego Lite lazy script binding and subagent disposal cleanup', () => {
       expect(mainSpace.closed).toBe(false);
       expect(branchSpace.closed).toBe(false);
       expect(metadataBranchSpace.closed).toBe(false);
-      const savedAfterTurn2 = JSON.parse(files.get(join(sessionDir, 'browser-ego-spaces.json')) ?? '{}') as Record<string, unknown>;
-      expect(savedAfterTurn2['agent-9']).toBeUndefined();
-      expect(savedAfterTurn2['main']).toMatchObject({ spaceId: String(mainSpace.id) });
-      expect(savedAfterTurn2['agent-branch-1']).toMatchObject({ spaceId: String(branchSpace.id) });
-      expect(savedAfterTurn2['agent-branch-2']).toMatchObject({ spaceId: String(metadataBranchSpace.id) });
+      const keyFor = (agentId: string) => egoBindingKey({
+        sessionId: 's',
+        agentId,
+        connectionId: 'ego-lite',
+        executionHost: egoExecutionHost(connection),
+        serverName: connection.serverName,
+      });
+      const savedAfterTurn2 = JSON.parse(files.get(join(sessionDir, 'browser-ego-spaces.json')) ?? '{}') as Record<string, Record<string, unknown>>;
+      expect(Object.keys(savedAfterTurn2).toSorted()).toEqual([keyFor('main'), keyFor('agent-branch-1'), keyFor('agent-branch-2')].toSorted());
+      expect(savedAfterTurn2[keyFor('main')]).toMatchObject({ agentId: 'main', spaceId: String(mainSpace.id) });
+      expect(savedAfterTurn2[keyFor('agent-branch-1')]).toMatchObject({ agentId: 'agent-branch-1', spaceId: String(branchSpace.id) });
+      expect(savedAfterTurn2[keyFor('agent-branch-2')]).toMatchObject({ agentId: 'agent-branch-2', spaceId: String(metadataBranchSpace.id) });
 
       const resumedTurn3 = await subScope.browser.egoRun({
         browser: 'ego-lite',
@@ -1600,10 +1666,17 @@ describe('Ego Lite lazy script binding and subagent disposal cleanup', () => {
         expect(delegatedScratch.closed).toBe(true);
       });
       expect(delegatedPrimary.closed).toBe(false);
-      const savedAfterDelegated = JSON.parse(files.get(join(sessionDir, 'browser-ego-spaces.json')) ?? '{}') as Record<string, unknown>;
-      expect(savedAfterDelegated['agent-10']).toEqual({
+      const savedAfterDelegated = JSON.parse(files.get(join(sessionDir, 'browser-ego-spaces.json')) ?? '{}') as Record<string, Record<string, unknown>>;
+      const delegatedKey = keyFor('agent-10');
+      expect(Object.keys(savedAfterDelegated).toSorted()).toEqual([keyFor('main'), keyFor('agent-branch-1'), keyFor('agent-branch-2'), delegatedKey].toSorted());
+      expect(savedAfterDelegated[delegatedKey]).toEqual({
         connectionId: 'ego-lite',
         targetKey: 'local\0desk',
+        bindingKey: delegatedKey,
+        agentId: 'agent-10',
+        sessionId: 's',
+        executionHost: egoExecutionHost(connection),
+        serverName: connection.serverName,
         name: egoSpaceName('s', 'agent-10'),
         spaceId: String(delegatedPrimary.id),
       });
@@ -2325,8 +2398,16 @@ describe('Remote SSH Ego Lite (Topology 1)', () => {
       expect(shots[0]).toContain('mac-shot.png');
       expect(Buffer.from(localFiles.get(shots[0]!)!)).toEqual(pngBytes);
 
+      const remoteKey = egoBindingKey({
+        sessionId: ctx.caller.sessionId,
+        agentId: ctx.caller.agentId,
+        connectionId: 'ego-mac',
+        executionHost: 'ssh:macbook-air',
+      });
       const spaceFileText = Buffer.from(localFiles.get(join(ctx.sessionDir!, 'browser-ego-spaces.json'))!).toString('utf8');
-      expect(JSON.parse(spaceFileText)['sub-1']).toMatchObject({ connectionId: 'ego-mac', spaceId: '77' });
+      const savedRemote = JSON.parse(spaceFileText) as Record<string, Record<string, unknown>>;
+      expect(Object.keys(savedRemote)).toEqual([remoteKey]);
+      expect(savedRemote[remoteKey]).toMatchObject({ agentId: 'sub-1', connectionId: 'ego-mac', executionHost: 'ssh:macbook-air', spaceId: '77' });
 
       await control.invoke({
         browser: 'ego-mac',
@@ -2343,7 +2424,7 @@ describe('Remote SSH Ego Lite (Topology 1)', () => {
       assert.isDefined(control.releaseAgent);
       await control.releaseAgent(ctx.caller, ctx.sessionDir);
       const afterCleanup = Buffer.from(localFiles.get(join(ctx.sessionDir!, 'browser-ego-spaces.json'))!).toString('utf8');
-      expect(JSON.parse(afterCleanup)['sub-1']).toBeUndefined();
+      expect(JSON.parse(afterCleanup)).toEqual({});
     } finally {
       await ix.dispose();
     }

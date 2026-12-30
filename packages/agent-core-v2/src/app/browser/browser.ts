@@ -23,6 +23,22 @@ export interface BrowserStatus {
   readonly ownership?: 'managed-profile' | 'external-browser';
   readonly profilePath?: string;
 }
+export interface BrowserProfileEntry {
+  readonly profileId: string;
+  readonly label?: string;
+  readonly isDefault?: boolean;
+  readonly active?: boolean;
+}
+export type BrowserProfilesDiscovery = 'supported' | 'unsupported';
+export interface BrowserProfilesResult {
+  readonly browser: string;
+  readonly executionHost: string;
+  readonly profiles: readonly BrowserProfileEntry[];
+  readonly configuredProfileId?: string;
+  readonly boundProfileId?: string;
+  readonly foregroundProfileId?: string;
+  readonly discovery: BrowserProfilesDiscovery;
+}
 export interface BrowserTab {
   readonly tabId: string;
   readonly targetId: string;
@@ -30,11 +46,33 @@ export interface BrowserTab {
   readonly url?: string;
   readonly active?: boolean;
   readonly label?: string;
+  readonly spaceId?: string;
+  readonly pageInstance?: string;
+  readonly profileId?: string;
 }
 export interface BrowserCaller { readonly sessionId: string; readonly agentId: string }
 export interface BrowserExpectedTarget {
   readonly sshHost?: string;
   readonly serverName?: string;
+  readonly profileId?: string | null;
+  readonly configuredProfileId?: string | null;
+  readonly generation?: number;
+  readonly spaceId?: string | null;
+  readonly tab?: string | null;
+  readonly pageInstance?: string | null;
+}
+export interface BrowserResolvedEgoTarget {
+  readonly browser: string;
+  readonly executionHost: string;
+  readonly sshHost?: string;
+  readonly serverName?: string;
+  readonly configuredProfileId?: string;
+  readonly effectiveProfileId?: string;
+  readonly profileDiscovery: BrowserProfilesDiscovery;
+  readonly profiles: readonly BrowserProfileEntry[];
+  readonly generation: number;
+  readonly boundSpaceId?: string;
+  readonly boundSpaceName?: string;
 }
 export interface BrowserInvocation {
   readonly browser: string;
@@ -42,6 +80,11 @@ export interface BrowserInvocation {
   readonly args: Readonly<Record<string, unknown>>;
   readonly tab?: string;
   readonly frame?: string;
+  readonly profileId?: string;
+  readonly selectedProfileId?: string;
+  readonly resolvedProfileId?: string;
+  readonly spaceId?: string;
+  readonly pageInstance?: string;
   readonly caller: BrowserCaller;
   readonly requestContext?: BrowserRequestContext;
   readonly assertToolAllowed?: () => void;
@@ -55,6 +98,9 @@ export interface BrowserInvocationResult {
   readonly runtimeSession: string;
   readonly tab?: string;
   readonly frame?: string;
+  readonly profileId?: string;
+  readonly spaceId?: string;
+  readonly pageInstance?: string;
   readonly result: MCPToolResult;
 }
 export interface IBrowserControlService {
@@ -64,12 +110,23 @@ export interface IBrowserControlService {
   discover(): Promise<readonly (BrowserConnectionRecord & { readonly status: BrowserStatus })[]>;
   /** Check or connect the discovered Ego Lite CLI. Connect saves that one connection and leaves default, allowlist, and other sources unchanged. */
   probeDiscovered(connect: boolean, signal?: AbortSignal): Promise<BrowserStatus>;
+  /** Read-only profile discovery for an unsaved discovered Ego Lite CLI. Does not save, connect, or create a Space. */
+  probeDiscoveredProfiles?(signal?: AbortSignal): Promise<BrowserProfilesResult>;
   upsert(id: string, input: BrowserConnectionInput): Promise<BrowserConnectionRecord>;
   remove(id: string): Promise<void>;
   status(id: string): Promise<BrowserStatus>;
   check(id: string, signal?: AbortSignal, context?: BrowserRequestContext): Promise<BrowserStatus>;
   connect(id: string, signal?: AbortSignal, context?: BrowserRequestContext): Promise<BrowserStatus>;
   disconnect(id: string, signal?: AbortSignal): Promise<BrowserStatus>;
+  /** Read-only browser profile discovery on the connection's real execution host without connecting or creating a Space. */
+  profiles?(id: string, signal?: AbortSignal, context?: BrowserRequestContext): Promise<BrowserProfilesResult>;
+  /** Read-only resolution of the concrete Ego Lite target (effective profile, generation, and existing space binding) without connecting or creating a Space. */
+  resolveEgoTarget?(
+    id: string,
+    context?: Pick<BrowserRequestContext, 'caller' | 'sessionDir' | 'profileId' | 'selectedProfileId' | 'resolvedProfileId'>,
+    signal?: AbortSignal,
+    options?: { readonly skipProfileProbe?: boolean },
+  ): Promise<BrowserResolvedEgoTarget>;
   catalog(id: string, signal?: AbortSignal): Promise<readonly MCPToolDefinition[]>;
   tabs(id: string, signal?: AbortSignal, context?: BrowserRequestContext): Promise<readonly BrowserTab[]>;
   invoke(input: BrowserInvocation, signal?: AbortSignal): Promise<BrowserInvocationResult>;
