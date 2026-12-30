@@ -16,6 +16,8 @@ export interface BrowserRequestContext {
   readonly turnId: number;
   readonly toolCallId: string;
   readonly sessionDir?: string;
+  readonly profileId?: string;
+  readonly selectedProfileId?: string;
   readonly elicit: (request: ElicitRequest['params'], signal: AbortSignal) => Promise<ElicitResult>;
 }
 
@@ -62,8 +64,8 @@ export async function openCodexBrowser(input: { runtimeRoot: string; browserId: 
   try {
     manifest = JSON.parse(await runtime.fs.readText(runtime.path.join(root, 'manifest.json')));
     pkg = JSON.parse(await runtime.fs.readText(runtime.path.join(packageRoot, 'package.json')));
-  } catch (cause) {
-    throw new BrowserError('browser.requires_action', 'Select an installed Codex cua_node runtime containing @oai/cua-repl. Install or update Codex yourself; Kiki does not download or configure Chrome.', { cause });
+  } catch (error) {
+    throw new BrowserError('browser.requires_action', 'Select an installed Codex cua_node runtime containing @oai/cua-repl. Install or update Codex yourself; Kiki does not download or configure Chrome.', { cause: error });
   }
   if (runtime.environment.osKind !== 'Windows' || manifest['platform'] !== 'windows' || pkg['name'] !== '@oai/cua-repl' || typeof pkg['version'] !== 'string' || pkg['version'].length === 0 || typeof manifest['runtime_archive_version'] !== 'string') {
     throw new BrowserError('browser.unsupported', 'This installed runtime does not match the Windows @oai/cua-repl launch contract');
@@ -100,10 +102,10 @@ export async function resolveCodexBrowserCli(runtime: Runtime, runtimeRoot: stri
   const candidate = runtime.path.join(runtime.path.dirname(runtimeRoot), 'codex.exe');
   let stat;
   try { stat = await runtime.fs?.stat(candidate); }
-  catch (cause) {
-    const code = object(cause)?.['code'];
+  catch (error) {
+    const code = object(error)?.['code'];
     if (code === 'os.fs.not_found' || code === 'ENOENT') return undefined;
-    throw new BrowserError('browser.requires_action', 'Kiki could not inspect the Codex CLI beside the selected browser runtime. Check access to that installation.', { cause });
+    throw new BrowserError('browser.requires_action', 'Kiki could not inspect the Codex CLI beside the selected browser runtime. Check access to that installation.', { cause: error });
   }
   if (stat === undefined) throw new BrowserError('browser.execution_failed', 'The official browser runtime requires the Kiki host filesystem');
   if (!stat.isFile) throw new BrowserError('browser.unsupported', 'The Codex CLI beside the selected browser runtime is not a file');
@@ -307,7 +309,7 @@ export class BridgeCodexBrowser implements CodexBrowserBackend {
       throw new BrowserError('browser.requires_action', `${CODEX_BRIDGE_RECOVERY} Configured pipe: ${this.pipe}. Discovered pipes: ${JSON.stringify(visible)}`);
     }
     await this.send('codex_get_info', {}, context, signal);
-    const name = `kiki:${context.caller.sessionId}:${context.caller.agentId}`.replace(/[\r\n]/g, '').slice(0, 80);
+    const name = `kiki:${context.caller.sessionId}:${context.caller.agentId}`.replaceAll(/[\r\n]/g, '').slice(0, 80);
     try { await this.send('codex_name_session', { name }, context, signal); }
     catch (error) { if (this.uncertain) throw error; }
   }
@@ -316,7 +318,7 @@ export class BridgeCodexBrowser implements CodexBrowserBackend {
     const result = await this.send('codex_list_tabs', {}, context, signal);
     let parsed: unknown;
     try { parsed = JSON.parse(bridgeText(result)); }
-    catch (cause) { throw new BrowserError('browser.execution_failed', 'The bridge returned malformed tab inventory', { cause }); }
+    catch (error) { throw new BrowserError('browser.execution_failed', 'The bridge returned malformed tab inventory', { cause: error }); }
     if (!Array.isArray(parsed)) throw new BrowserError('browser.execution_failed', 'The bridge returned malformed tab inventory');
     return parsed.map((value) => {
       const tab = object(value);
@@ -560,7 +562,7 @@ export class OfficialCodexBrowser implements CodexBrowserBackend {
     const start = text.lastIndexOf(marker);
     if (start < 0) throw new BrowserError('browser.execution_failed', 'The official launcher did not return a machine-readable browser inventory');
     try { return { value: JSON.parse(text.slice(start + marker.length).split('\n')[0]!), result }; }
-    catch (cause) { throw new BrowserError('browser.execution_failed', 'The official launcher returned malformed browser inventory', { cause }); }
+    catch (error) { throw new BrowserError('browser.execution_failed', 'The official launcher returned malformed browser inventory', { cause: error }); }
   }
 
   private send(args: Record<string, unknown>, context?: BrowserRequestContext, signal?: AbortSignal, tool = this.js.name): Promise<MCPToolResult> {
