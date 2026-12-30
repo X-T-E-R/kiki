@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { PassThrough, Readable } from 'node:stream';
 import { describe, expect, it, vi } from 'vitest';
 import { KaosFileNotFoundError, type SSHKaos } from '@kiki/kaos/ssh';
@@ -278,26 +279,41 @@ function createProfileSimulator(input: {
         }
       : undefined;
 
-    const createTaskSpace = async (name: string, options?: { profileId?: string }) => taskSpace(name, options);
+    const createTaskSpace = async (name: string, options?: { profileId?: string }) => {
+      const existing = [...spaces.values()].find((space) => !space.closed && space.name === name);
+      if (existing !== undefined) {
+        throw new Error(`Ego Lite space name "${name}" is already in use`);
+      }
+      return taskSpace(name, options);
+    };
+    const egoObj = {
+      taskSpace,
+      createTaskSpace,
+      listTaskSpaces,
+      ...(profilesFn !== undefined ? { profiles: profilesFn } : {}),
+    };
     const prevGlobal = {
+      ego: (globalThis as Record<string, unknown>)['ego'],
       profiles: (globalThis as Record<string, unknown>)['profiles'],
       taskSpace: (globalThis as Record<string, unknown>)['taskSpace'],
       createTaskSpace: (globalThis as Record<string, unknown>)['createTaskSpace'],
       listTaskSpaces: (globalThis as Record<string, unknown>)['listTaskSpaces'],
     };
+    (globalThis as Record<string, unknown>)['ego'] = egoObj;
     (globalThis as Record<string, unknown>)['profiles'] = profilesFn;
     (globalThis as Record<string, unknown>)['taskSpace'] = taskSpace;
     (globalThis as Record<string, unknown>)['createTaskSpace'] = createTaskSpace;
     (globalThis as Record<string, unknown>)['listTaskSpaces'] = listTaskSpaces;
     try {
-      const fn = new AsyncFunction('console', 'taskSpace', 'createTaskSpace', 'listTaskSpaces', 'profiles', source);
-      await fn(fakeConsole, taskSpace, createTaskSpace, listTaskSpaces, profilesFn);
+      const fn = new AsyncFunction('console', source);
+      await fn(fakeConsole);
       return { code: 0, stdout: `${out.join('\n')}\n`, stderr: err.join('\n') };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       err.push(message);
       return { code: 1, stdout: out.join('\n'), stderr: `${err.join('\n')}\n` };
     } finally {
+      (globalThis as Record<string, unknown>)['ego'] = prevGlobal.ego;
       (globalThis as Record<string, unknown>)['profiles'] = prevGlobal.profiles;
       (globalThis as Record<string, unknown>)['taskSpace'] = prevGlobal.taskSpace;
       (globalThis as Record<string, unknown>)['createTaskSpace'] = prevGlobal.createTaskSpace;
@@ -1430,5 +1446,390 @@ describe('P1-C Browser profiles discovery, profile-aware Space binding, and appr
     const runRes = await runExec(agent.egoRunTool.resolveExecution({ browser: 'c', script: 'console.log(1)' }), agent.ctx);
     expect(runRes.isError).toBe(true);
     expect(textOf(runRes.output)).toContain('not in the allowed set');
+  });
+
+  it('G01 + spawn cost: never spawns CLI/SSH on disabled connections and avoids duplicate profile probes on execution', async () => {
+    const sim = createProfileSimulator({
+      profiles: [
+        { id: 'A', name: 'Alpha', isDefault: true, active: true, writes: [], bodyText: 'inbox A' },
+        { id: 'B', name: 'Beta', isDefault: false, active: false, writes: [], bodyText: 'inbox B' },
+      ],
+      defaultTabsByProfile: {
+        A: [{ targetId: 't-A', pageInstance: 'pi-A', label: 'inbox', url: 'https://example.test/', openedBy: 'agent', bodyText: 'inbox A' }],
+      },
+    });
+    const h = createHarness({
+      connections: [
+        { id: 'c', type: 'ego-lite', name: 'Conn C', enabled: true, cliPath: EGO_EXE },
+        { id: 'd', type: 'ego-lite', name: 'Conn D', enabled: true, cliPath: EGO_EXE, profileId: 'B' },
+      ],
+      defaultBrowser: 'c',
+      sim,
+      initialFiles: [EGO_EXE],
+    });
+    await h.control.connect('c');
+    const agent = h.makeAgent('main');
+
+    const beforeImplicit = sim.spawnArgvs.length;
+    const implicitRes = await runExec(agent.egoRunTool.resolveExecution({ script: 'await task.page("inbox").write("implicit")' }), agent.ctx);
+    expect(implicitRes.isError).toBeFalsy();
+    expect(sim.spawnArgvs.length - beforeImplicit).toBe(2);
+
+    const beforeExplicit = sim.spawnArgvs.length;
+    const explicitRes = await runExec(agent.egoRunTool.resolveExecution({ profileId: 'A', script: 'await task.page("inbox").write("explicit")' }), agent.ctx);
+    expect(explicitRes.isError).toBeFalsy();
+    expect(sim.spawnArgvs.length - beforeExplicit).toBe(1);
+
+    await h.control.disconnect('c');
+    h.map.set('c', { id: 'c', type: 'ego-lite', name: 'Conn C', enabled: false, cliPath: EGO_EXE });
+    const beforeDisabled = sim.spawnArgvs.length;
+    const disabledExec = await agent.egoRunTool.resolveExecution({ browser: 'c', script: 'console.log(1)' });
+    expect('execute' in disabledExec).toBe(false);
+    const disabledTabs = await runExec(agent.tabsTool.resolveExecution({ action: 'list', browser: 'c' }), agent.ctx);
+    expect(disabledTabs.isError).toBe(true);
+    expect(sim.spawnArgvs.length).toBe(beforeDisabled);
+  });
+
+  it('C01 atomic select: removing target connection during select probe keeps previous selected connection intact', async () => {
+    const sim = createProfileSimulator({
+      profiles: [
+        { id: 'A', name: 'Alpha', isDefault: true, active: true, writes: [], bodyText: 'inbox A' },
+        { id: 'B', name: 'Beta', isDefault: false, active: false, writes: [], bodyText: 'inbox B' },
+      ],
+      defaultTabsByProfile: {
+        A: [{ targetId: 't-A', pageInstance: 'pi-A', label: 'inbox', url: 'https://example.test/', openedBy: 'agent', bodyText: 'inbox A' }],
+        B: [{ targetId: 't-B', pageInstance: 'pi-B', label: 'inbox', url: 'https://example.test/', openedBy: 'agent', bodyText: 'inbox B' }],
+      },
+    });
+    const h = createHarness({
+      connections: [
+        { id: 'c', type: 'ego-lite', name: 'Conn C', enabled: true, cliPath: EGO_EXE, profileId: 'A' },
+        { id: 'd', type: 'ego-lite', name: 'Conn D', enabled: true, cliPath: EGO_EXE, profileId: 'B' },
+      ],
+      defaultBrowser: 'c',
+      sim,
+      initialFiles: [EGO_EXE],
+    });
+    await h.control.connect('c');
+    await h.control.connect('d');
+    const agent = h.makeAgent('main');
+    expect((await runExec(agent.connectionsTool.resolveExecution({ action: 'select', browser: 'c' }), agent.ctx)).isError).toBeFalsy();
+
+    const origStat = h.fs.stat;
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let pauseOnce = true;
+    h.fs.stat = async (p: string) => {
+      if (pauseOnce && p === EGO_EXE) {
+        pauseOnce = false;
+        entered.resolve();
+        await release.promise;
+      }
+      return origStat(p);
+    };
+    const pendingSelect = runExec(agent.connectionsTool.resolveExecution({ action: 'select', browser: 'd', profileId: 'B' }), agent.ctx);
+    await entered.promise;
+    await h.control.remove('d');
+    release.resolve();
+    const failedSelect = await pendingSelect;
+    h.fs.stat = origStat;
+    expect(failedSelect.isError).toBe(true);
+
+    const listed = JSON.parse(textOf((await runExec(agent.connectionsTool.resolveExecution({ action: 'list' }), agent.ctx)).output));
+    expect(listed.selectedBrowser).toBe('c');
+    const followUp = await runExec(agent.egoRunTool.resolveExecution({ script: 'await task.page("inbox").write("still-c")' }), agent.ctx);
+    expect(followUp.isError).toBeFalsy();
+    expect(sim.profiles[0]!.writes).toEqual(['still-c']);
+    expect(sim.profiles[1]!.writes).toEqual([]);
+  });
+
+  it('C02 null-space pin: rejects execution when an external space binding appears after approval', async () => {
+    const sim = createProfileSimulator({
+      profiles: [{ id: 'A', name: 'Alpha', isDefault: true, active: true, writes: [], bodyText: 'inbox A' }],
+      defaultTabsByProfile: {
+        A: [{ targetId: 't-A', pageInstance: 'pi-A', label: 'inbox', url: 'https://example.test/', openedBy: 'agent', bodyText: 'inbox A' }],
+      },
+    });
+    const h = createHarness({
+      connections: [{ id: 'c', type: 'ego-lite', name: 'Conn C', enabled: true, cliPath: EGO_EXE, profileId: 'A' }],
+      defaultBrowser: 'c',
+      sim,
+      initialFiles: [EGO_EXE],
+    });
+    await h.control.connect('c');
+    const agent = h.makeAgent('main');
+
+    const prepared = expectExecutable(await agent.egoRunTool.resolveExecution({ script: 'await task.page("inbox").write("late-space")' }));
+    expect(h.files.get('C:/session/browser-ego-spaces.json')).toBeUndefined();
+    expect((await runExec(agent.tabsTool.resolveExecution({ action: 'list' }), agent.ctx)).isError).toBeFalsy();
+    const res = await prepared.execute(agent.ctx);
+    expect(res.isError).toBe(true);
+    expect(sim.profiles[0]!.writes).toEqual([]);
+  });
+
+  it('C04 implicit discovery: blocks BrowserTabs.open across local and SSH disconnect+reconnect during profile probe', async () => {
+    const simLocal = createProfileSimulator({
+      profiles: [{ id: 'A', name: 'Alpha', isDefault: true, active: true, writes: [], bodyText: 'inbox A' }],
+      defaultTabsByProfile: {
+        A: [{ targetId: 't-A', pageInstance: 'pi-A', label: 'inbox', url: 'https://example.test/', openedBy: 'agent', bodyText: 'inbox A' }],
+      },
+    });
+    const hLocal = createHarness({
+      connections: [{ id: 'c', type: 'ego-lite', name: 'Conn C', enabled: true, cliPath: EGO_EXE }],
+      defaultBrowser: 'c',
+      sim: simLocal,
+      initialFiles: [EGO_EXE],
+    });
+    await hLocal.control.connect('c');
+    const localAgent = hLocal.makeAgent('main');
+    const origLocalStat = hLocal.fs.stat;
+    const localEntered = Promise.withResolvers<void>();
+    const localGo = Promise.withResolvers<void>();
+    let localOnce = true;
+    hLocal.fs.stat = async (p: string) => {
+      if (localOnce && p === EGO_EXE) {
+        localOnce = false;
+        localEntered.resolve();
+        await localGo.promise;
+      }
+      return origLocalStat(p);
+    };
+    const pendingLocal = runExec(localAgent.tabsTool.resolveExecution({ action: 'open', url: 'https://example.test/late-local' }), localAgent.ctx);
+    await localEntered.promise;
+    await hLocal.control.disconnect('c');
+    await hLocal.control.connect('c');
+    localGo.resolve();
+    const localRes = await pendingLocal;
+    hLocal.fs.stat = origLocalStat;
+    expect(localRes.isError).toBe(true);
+    expect([...simLocal.spaces.values()].flatMap((s) => s.tabs.map((t) => t.url))).not.toContain('https://example.test/late-local');
+
+    const simSsh = createProfileSimulator({
+      profiles: [{ id: 'A', name: 'Alpha', isDefault: true, active: true, writes: [], bodyText: 'inbox A' }],
+      defaultTabsByProfile: {
+        A: [{ targetId: 't-A', pageInstance: 'pi-A', label: 'inbox', url: 'https://example.test/', openedBy: 'agent', bodyText: 'inbox A' }],
+      },
+    });
+    const sshHost = 'test-ssh';
+    const cliPath = '/usr/local/bin/ego-browser';
+    const remoteSsh = createFakeRemoteSsh({ sshHost, osKind: 'macOS', homeDir: '/Users/test', cliPath, sim: simSsh });
+    const hSsh = createHarness({
+      connections: [{ id: 'c', type: 'ego-lite', name: 'SSH Conn', enabled: true, cliPath, sshHost }],
+      defaultBrowser: 'c',
+      remoteSsh,
+      sim: simSsh,
+    });
+    await hSsh.control.connect('c');
+    const sshAgent = hSsh.makeAgent('main');
+    const origRemoteStat = remoteSsh.ssh.stat;
+    const sshEntered = Promise.withResolvers<void>();
+    const sshGo = Promise.withResolvers<void>();
+    let sshOnce = true;
+    remoteSsh.ssh.stat = async (p: string) => {
+      if (sshOnce && p === cliPath) {
+        sshOnce = false;
+        sshEntered.resolve();
+        await sshGo.promise;
+      }
+      return origRemoteStat(p);
+    };
+    const pendingSsh = runExec(sshAgent.tabsTool.resolveExecution({ action: 'open', url: 'https://example.test/late-ssh' }), sshAgent.ctx);
+    await sshEntered.promise;
+    await hSsh.control.disconnect('c');
+    await hSsh.control.connect('c');
+    sshGo.resolve();
+    const sshRes = await pendingSsh;
+    remoteSsh.ssh.stat = origRemoteStat;
+    expect(sshRes.isError).toBe(true);
+    expect([...simSsh.spaces.values()].flatMap((s) => s.tabs.map((t) => t.url))).not.toContain('https://example.test/late-ssh');
+  });
+
+  it('C05 close stale selection: refuses to close a replacement tab until explicitly re-selected', async () => {
+    const sim = createProfileSimulator({
+      profiles: [{ id: 'A', name: 'Alpha', isDefault: true, active: true, writes: [], bodyText: 'inbox A' }],
+      defaultTabsByProfile: {
+        A: [{ targetId: 't-A', pageInstance: 'pi-A', label: 'inbox', url: 'https://example.test/', openedBy: 'agent', bodyText: 'inbox A' }],
+      },
+    });
+    const h = createHarness({
+      connections: [{ id: 'c', type: 'ego-lite', name: 'Conn C', enabled: true, cliPath: EGO_EXE, profileId: 'A' }],
+      defaultBrowser: 'c',
+      sim,
+      initialFiles: [EGO_EXE],
+    });
+    await h.control.connect('c');
+    const agent = h.makeAgent('main');
+
+    expect((await runExec(agent.tabsTool.resolveExecution({ action: 'select', target: 'inbox' }), agent.ctx)).isError).toBeFalsy();
+    const space = [...sim.spaces.values()][0]!;
+    space.tabs = [{ targetId: 't-replacement', pageInstance: 'pi-replacement', label: 'inbox', url: 'https://example.test/', openedBy: 'agent', bodyText: 'replacement', writes: [] }];
+
+    const staleClose = await runExec(agent.tabsTool.resolveExecution({ action: 'close', target: 'inbox' }), agent.ctx);
+    expect(staleClose.isError).toBe(true);
+    expect(space.tabs).toHaveLength(1);
+
+    expect((await runExec(agent.tabsTool.resolveExecution({ action: 'select', target: 'inbox' }), agent.ctx)).isError).toBeFalsy();
+    const freshClose = await runExec(agent.tabsTool.resolveExecution({ action: 'close', target: 'inbox' }), agent.ctx);
+    expect(freshClose.isError).toBeFalsy();
+    expect(space.tabs).toHaveLength(0);
+  });
+
+  it('C06/C02 old host: one-off explicit override never becomes default, multi-profile requires explicit choice, and cold runs serialize', async () => {
+    const simOneOff = createProfileSimulator({
+      supportsProfiles: false,
+      profiles: [
+        { id: 'A', name: 'Alpha', isDefault: true, active: true, writes: [], bodyText: 'inbox A' },
+        { id: 'B', name: 'Beta', isDefault: false, active: false, writes: [], bodyText: 'inbox B' },
+      ],
+      defaultTabsByProfile: {
+        A: [{ targetId: 't-A', pageInstance: 'pi-A', label: 'inbox', url: 'https://example.test/', openedBy: 'agent', bodyText: 'inbox A' }],
+        B: [{ targetId: 't-B', pageInstance: 'pi-B', label: 'inbox', url: 'https://example.test/', openedBy: 'agent', bodyText: 'inbox B' }],
+      },
+    });
+    const hOneOff = createHarness({
+      connections: [{ id: 'c', type: 'ego-lite', name: 'Conn C', enabled: true, cliPath: EGO_EXE }],
+      defaultBrowser: 'c',
+      sim: simOneOff,
+      initialFiles: [EGO_EXE],
+    });
+    await hOneOff.control.connect('c');
+    const aOneOff = hOneOff.makeAgent('main');
+    expect((await runExec(aOneOff.egoRunTool.resolveExecution({ profileId: 'B', script: 'await task.page("inbox").write("one-off")' }), aOneOff.ctx)).isError).toBeFalsy();
+    expect((await runExec(aOneOff.egoRunTool.resolveExecution({ script: 'await task.page("inbox").write("omitted")' }), aOneOff.ctx)).isError).toBeFalsy();
+    expect(simOneOff.profiles[0]!.writes).toEqual(['omitted']);
+    expect(simOneOff.profiles[1]!.writes).toEqual(['one-off']);
+
+    const simAmbig = createProfileSimulator({
+      supportsProfiles: false,
+      profiles: [
+        { id: 'A', name: 'Alpha', isDefault: true, active: true, writes: [], bodyText: 'inbox A' },
+        { id: 'B', name: 'Beta', isDefault: false, active: false, writes: [], bodyText: 'inbox B' },
+      ],
+      defaultTabsByProfile: {
+        A: [{ targetId: 't-A', pageInstance: 'pi-A', label: 'inbox', url: 'https://example.test/', openedBy: 'agent', bodyText: 'inbox A' }],
+        B: [{ targetId: 't-B', pageInstance: 'pi-B', label: 'inbox', url: 'https://example.test/', openedBy: 'agent', bodyText: 'inbox B' }],
+      },
+    });
+    const hAmbig = createHarness({
+      connections: [{ id: 'c', type: 'ego-lite', name: 'Conn C', enabled: true, cliPath: EGO_EXE }],
+      defaultBrowser: 'c',
+      sim: simAmbig,
+      initialFiles: [EGO_EXE],
+    });
+    await hAmbig.control.connect('c');
+    const aAmbig = hAmbig.makeAgent('main');
+    expect((await runExec(aAmbig.egoRunTool.resolveExecution({ profileId: 'A', script: 'await task.page("inbox").write("A")' }), aAmbig.ctx)).isError).toBeFalsy();
+    expect((await runExec(aAmbig.egoRunTool.resolveExecution({ profileId: 'B', script: 'await task.page("inbox").write("B")' }), aAmbig.ctx)).isError).toBeFalsy();
+    simAmbig.setForeground('B');
+    const ambigRes = await runExec(aAmbig.egoRunTool.resolveExecution({ script: 'await task.page("inbox").write("unspecified")' }), aAmbig.ctx);
+    expect(ambigRes.isError).toBe(true);
+    expect(textOf(ambigRes.output)).toContain('profile_ambiguous');
+    expect(simAmbig.profiles[0]!.writes).toEqual(['A']);
+    expect(simAmbig.profiles[1]!.writes).toEqual(['B']);
+
+    const simCold = createProfileSimulator({
+      supportsProfiles: false,
+      profiles: [{ id: 'A', name: 'Alpha', isDefault: true, active: true, writes: [], bodyText: 'inbox A' }],
+      defaultTabsByProfile: {
+        A: [{ targetId: 't-A', pageInstance: 'pi-A', label: 'inbox', url: 'https://example.test/', openedBy: 'agent', bodyText: 'inbox A' }],
+      },
+    });
+    const hCold = createHarness({
+      connections: [{ id: 'c', type: 'ego-lite', name: 'Conn C', enabled: true, cliPath: EGO_EXE }],
+      defaultBrowser: 'c',
+      sim: simCold,
+      initialFiles: [EGO_EXE],
+    });
+    await hCold.control.connect('c');
+    const aCold = hCold.makeAgent('main');
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const g = globalThis as Record<string, unknown>;
+    g['__kikiColdEntered'] = entered.resolve;
+    g['__kikiColdRelease'] = release.promise;
+    try {
+      const first = runExec(aCold.egoRunTool.resolveExecution({ script: 'globalThis.__kikiColdEntered(); await globalThis.__kikiColdRelease; await task.page("inbox").write("first");' }), aCold.ctx);
+      await entered.promise;
+      const second = runExec(aCold.egoRunTool.resolveExecution({ profileId: 'A', script: 'await task.page("inbox").write("second");' }), aCold.ctx);
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(simCold.profiles[0]!.writes).toEqual([]);
+      release.resolve();
+      expect((await first).isError).toBeFalsy();
+      expect((await second).isError).toBeFalsy();
+      expect(simCold.profiles[0]!.writes).toEqual(['first', 'second']);
+    } finally {
+      release.resolve();
+      delete g['__kikiColdEntered'];
+      delete g['__kikiColdRelease'];
+    }
+  });
+
+  it('C08 paired spaceId cleanup: releasing sub never closes a same-name space recreated by main with a new spaceId', async () => {
+    const sim = createProfileSimulator({
+      profiles: [{ id: 'A', name: 'Alpha', isDefault: true, active: true, writes: [], bodyText: 'inbox A' }],
+      defaultTabsByProfile: {
+        A: [{ targetId: 't-A', pageInstance: 'pi-A', label: 'inbox', url: 'https://example.test/', openedBy: 'agent', bodyText: 'inbox A' }],
+      },
+    });
+    const h = createHarness({
+      connections: [{ id: 'c', type: 'ego-lite', name: 'Conn C', enabled: true, cliPath: EGO_EXE, profileId: 'A' }],
+      defaultBrowser: 'c',
+      sim,
+      initialFiles: [EGO_EXE],
+    });
+    await h.control.connect('c');
+    const sub = h.makeAgent('sub');
+    const main = h.makeAgent('main');
+
+    expect((await runExec(sub.tabsTool.resolveExecution({ action: 'list' }), sub.ctx)).isError).toBeFalsy();
+    const original = [...sim.spaces.values()][0]!;
+    const recreate = await runExec(main.egoRunTool.resolveExecution({
+      script: `const oldSpace = await taskSpace(${original.id}); await oldSpace.finish({ keep: [] }); await createTaskSpace(oldSpace.name, { profileId: 'A' });`,
+    }), main.ctx);
+    expect(recreate.isError).toBeFalsy();
+    const recreated = [...sim.spaces.values()][1]!;
+    expect(original.closed).toBe(true);
+    expect(recreated.name).toBe(original.name);
+    expect(recreated.id).not.toBe(original.id);
+
+    await h.control.releaseAgent({ sessionId: 'sess-1', agentId: 'sub' }, 'C:/session');
+    expect(recreated.closed).toBe(false);
+    const remaining = Object.values(JSON.parse(h.files.get('C:/session/browser-ego-spaces.json') ?? '{}') as Record<string, { agentId?: string; ownedSpaceIds?: number[] }>);
+    expect(remaining.some((entry) => entry.agentId === 'sub')).toBe(false);
+    expect(remaining.some((entry) => entry.agentId === 'main' && entry.ownedSpaceIds?.includes(recreated.id))).toBe(true);
+  });
+
+  it('C09 real Node ESM: supports top-level destructuring without TDZ and tracks bare, globalThis, and ego createTaskSpace calls', () => {
+    const preludeSetup = [
+      'let nextId = 90;',
+      'const make = async (name) => ({ name, spaceId: ++nextId });',
+      'globalThis.createTaskSpace = make;',
+      'globalThis.taskSpace = make;',
+      'globalThis.listTaskSpaces = async () => [];',
+      'globalThis.ego = { createTaskSpace: make, taskSpace: make, listTaskSpaces: globalThis.listTaskSpaces };',
+    ].join('\n');
+
+    const destructured = egoProgram(
+      { name: 'kiki-destructured', connectionId: 'c' },
+      'const { createTaskSpace, listTaskSpaces } = ego; const created = await createTaskSpace("destructured"); console.log("TYPE", typeof createTaskSpace, typeof listTaskSpaces, created.spaceId);',
+    );
+    const destructuredOut = execFileSync(process.execPath, ['--input-type=module', '-e', `${preludeSetup}\n${destructured}`], {
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 5000,
+    });
+    expect(destructuredOut).toContain('TYPE function function 91');
+    expect(destructuredOut).toContain('KIKI_EGO_OWNED {"spaceIds":[91]}');
+
+    const allForms = egoProgram(
+      { name: 'kiki-all-forms', connectionId: 'c' },
+      'await globalThis.createTaskSpace("g"); await createTaskSpace("bare"); await ego.createTaskSpace("e");',
+    );
+    const allFormsOut = execFileSync(process.execPath, ['--input-type=module', '-e', `${preludeSetup}\n${allForms}`], {
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 5000,
+    });
+    expect(allFormsOut).toContain('KIKI_EGO_OWNED {"spaceIds":[91,92,93]}');
   });
 });

@@ -19,6 +19,7 @@ export interface BrowserRequestContext {
   readonly profileId?: string;
   readonly selectedProfileId?: string;
   readonly resolvedProfileId?: string;
+  readonly expectedGeneration?: number;
   readonly elicit: (request: ElicitRequest['params'], signal: AbortSignal) => Promise<ElicitResult>;
 }
 

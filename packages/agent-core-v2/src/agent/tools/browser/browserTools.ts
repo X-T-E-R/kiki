@@ -401,6 +401,7 @@ export class AgentBrowserService extends Disposable implements IAgentBrowserServ
     profileId?: string,
     selectedProfileId?: string,
     resolvedProfileId?: string,
+    expectedGeneration?: number,
   ): BrowserRequestContext | undefined {
     if (ctx === undefined) return undefined;
     const caller = { sessionId: this.session.sessionId, agentId: this.agent.agentId };
@@ -412,6 +413,7 @@ export class AgentBrowserService extends Disposable implements IAgentBrowserServ
       ...(profileId !== undefined ? { profileId } : {}),
       ...(selectedProfileId !== undefined ? { selectedProfileId } : {}),
       ...(resolvedProfileId !== undefined ? { resolvedProfileId } : {}),
+      ...(expectedGeneration !== undefined ? { expectedGeneration } : {}),
       elicit: (request, signal) => browserElicitation(this.approvals, caller, ctx.turnId, ctx.toolCallId, request, AbortSignal.any([ctx.signal, signal])),
     };
   }
@@ -432,7 +434,7 @@ export class AgentBrowserService extends Disposable implements IAgentBrowserServ
         const discovered = await this.unsavedEgo(input.action, signal);
         if (discovered !== undefined) return discovered;
       }
-      const browser = await this.choose(input.browser, input.action === 'status' || input.action === 'disconnect' || input.action === 'tools' || input.action === 'profiles' ? 'read' : 'operate', false);
+      const browser = await this.choose(input.browser, input.action === 'status' || input.action === 'disconnect' || input.action === 'tools' || input.action === 'profiles' ? 'read' : 'operate');
       signal?.throwIfAborted();
       const connection = await this.store.resolve(browser);
       this.syncConnectionTarget(browser, connection);
@@ -464,22 +466,26 @@ export class AgentBrowserService extends Disposable implements IAgentBrowserServ
               });
             }
           }
+          const status = await this.control.status(browser);
+          signal?.throwIfAborted();
           if (input.browser !== undefined) this.selected = browser;
           this.selectedProfiles.set(browser, { profileId: input.profileId, hostKey: this.hostKeyOf(connection) });
           return this.json({
             selectedBrowser: browser,
             selectedProfileId: input.profileId,
-            status: await this.control.status(browser),
+            status,
             selectedTab: this.selectionFor(browser, input.profileId),
           });
         }
+        const status = await this.control.status(browser);
+        signal?.throwIfAborted();
         if (input.browser !== undefined) this.selected = browser;
         const selectedProfileId = this.selectedProfileFor(browser, connection);
         const effectiveProfile = this.effectiveProfileHint(browser, connection);
         return this.json({
           selectedBrowser: browser,
           ...(selectedProfileId !== undefined ? { selectedProfileId } : {}),
-          status: await this.control.status(browser),
+          status,
           selectedTab: this.selectionFor(browser, effectiveProfile),
         });
       }
@@ -572,7 +578,7 @@ export class AgentBrowserService extends Disposable implements IAgentBrowserServ
   async tabs(input: BrowserTabsInput, signal?: AbortSignal, ctx?: ExecutableToolContext): Promise<ExecutableToolResult> {
     try {
       signal?.throwIfAborted();
-      const browser = await this.choose(input.browser, input.action === 'list' ? 'read' : 'operate', false);
+      const browser = await this.choose(input.browser, input.action === 'list' ? 'read' : 'operate');
       const connection = await this.store.resolve(browser);
       this.syncConnectionTarget(browser, connection);
       if (input.profileId !== undefined && connection.type !== 'ego-lite') {
@@ -582,11 +588,14 @@ export class AgentBrowserService extends Disposable implements IAgentBrowserServ
         throw new BrowserError('browser.unsupported', connection.type === 'ego-lite' ? 'The Ego Lite Page API has no window or frame method' : 'The WebBridge command connection has no window or frame method');
       }
       const selectedProfileId = this.selectedProfileFor(browser, connection);
-      let effectiveProfile = this.effectiveProfileHint(browser, connection, input.profileId);
-      if (connection.type === 'ego-lite' && effectiveProfile === undefined && this.control.resolveEgoTarget !== undefined) {
-        effectiveProfile = (await this.control.resolveEgoTarget(browser, this.readContext(input.profileId, selectedProfileId), signal)).effectiveProfileId;
-      }
-      const requestContext = this.requestContext(ctx, input.profileId, selectedProfileId, effectiveProfile);
+      const resolvedTarget = connection.type === 'ego-lite' && this.control.resolveEgoTarget !== undefined
+        ? await this.control.resolveEgoTarget(browser, this.readContext(input.profileId, selectedProfileId), signal)
+        : undefined;
+      const effectiveProfile = resolvedTarget !== undefined
+        ? resolvedTarget.effectiveProfileId
+        : this.effectiveProfileHint(browser, connection, input.profileId);
+      const targetGeneration = resolvedTarget?.generation;
+      const requestContext = this.requestContext(ctx, input.profileId, selectedProfileId, effectiveProfile, targetGeneration);
       if (input.action === 'list') {
         const status = await this.control.status(browser);
         const tabs = await this.control.tabs(browser, signal, requestContext);
@@ -610,15 +619,32 @@ export class AgentBrowserService extends Disposable implements IAgentBrowserServ
         if (matched === undefined) throw new BrowserError('browser.target', 'Use a current targetId from BrowserTabs list, not a positional tab number or label');
         const resolvedProfile = connection.type === 'ego-lite' ? (matched.profileId ?? effectiveProfile) : undefined;
         const current = this.selectionFor(browser, resolvedProfile);
+        if (input.action === 'close' && current !== undefined && current.tab === input.target) {
+          if (
+            (current.spaceId !== undefined && matched.spaceId !== undefined && matched.spaceId !== current.spaceId)
+            || (current.pageInstance !== undefined && matched.pageInstance !== undefined && matched.pageInstance !== current.pageInstance)
+            || (targetGeneration !== undefined && current.generation !== targetGeneration)
+          ) {
+            this.selections.delete(this.selectionKey(browser, resolvedProfile));
+            throw new BrowserError('browser.target', 'Selected tab changed page instance or space; list and select the tab again before closing');
+          }
+        }
+        const boundSpaceId = input.action === 'close' && current?.tab === input.target
+          ? (current.spaceId ?? matched.spaceId)
+          : matched.spaceId;
+        const boundPageInstance = input.action === 'close' && current?.tab === input.target
+          ? (current.pageInstance ?? matched.pageInstance)
+          : matched.pageInstance;
         const result = await this.control.invoke({
           browser,
           caller,
-          requestContext: this.requestContext(ctx, input.profileId, selectedProfileId, resolvedProfile),
+          requestContext: this.requestContext(ctx, input.profileId, selectedProfileId, resolvedProfile, targetGeneration),
           ...(input.profileId !== undefined ? { profileId: input.profileId } : {}),
           ...(selectedProfileId !== undefined ? { selectedProfileId } : {}),
           ...(resolvedProfile !== undefined ? { resolvedProfileId: resolvedProfile } : {}),
-          ...(matched.spaceId !== undefined ? { spaceId: matched.spaceId } : {}),
-          ...(matched.pageInstance !== undefined ? { pageInstance: matched.pageInstance } : {}),
+          ...(boundSpaceId !== undefined ? { spaceId: boundSpaceId } : {}),
+          ...(boundPageInstance !== undefined ? { pageInstance: boundPageInstance } : {}),
+          ...(targetGeneration !== undefined ? { generation: targetGeneration } : {}),
           tool: input.action === 'select' ? 'agent_browser_tab_switch' : 'agent_browser_tab_close',
           args: { tab: input.target },
         }, signal);
@@ -650,6 +676,7 @@ export class AgentBrowserService extends Disposable implements IAgentBrowserServ
           ...(input.profileId !== undefined ? { profileId: input.profileId } : {}),
           ...(selectedProfileId !== undefined ? { selectedProfileId } : {}),
           ...(effectiveProfile !== undefined ? { resolvedProfileId: effectiveProfile } : {}),
+          ...(targetGeneration !== undefined ? { generation: targetGeneration } : {}),
           tool: input.action === 'open' ? 'agent_browser_tab_new' : 'agent_browser_window_new',
           args,
         }, signal);
@@ -703,6 +730,18 @@ export class AgentBrowserService extends Disposable implements IAgentBrowserServ
             ? `Browser connection "${resolved.id}" (${resolved.type}) does not support Ego Lite profileId selection`
             : 'browser__ego_run runs on an Ego Lite connection',
         ));
+      }
+      if (!resolved.enabled) {
+        return this.error(new BrowserError('browser.disabled', `Browser "${resolved.id}" is disabled; select another configured connection explicitly`, { details: { reason: 'connection_disabled' } }));
+      }
+      if (typeof this.store.list === 'function') {
+        const listed = await this.store.list();
+        if (listed.disabledSources?.includes(browserSourceOfConnection(resolved)) === true) {
+          return this.error(new BrowserError('browser.disabled', `Browser "${resolved.id}" is disabled; select another configured connection explicitly`, { details: { reason: 'connection_disabled' } }));
+        }
+        if (!browserOperationAllowed(listed.allowedBrowsers, resolved.id)) {
+          return this.error(new BrowserError('browser.disabled', `Browser "${resolved.id}" is not in the allowed set. List and discover stay available.`, { details: { reason: 'not_allowed' } }));
+        }
       }
       const targetSshHost = resolved.sshHost?.trim() || undefined;
       if (inspected.identity.runtimeId.startsWith('ssh:') && targetSshHost === undefined) {
@@ -765,7 +804,7 @@ export class AgentBrowserService extends Disposable implements IAgentBrowserServ
   ): Promise<ExecutableToolResult> {
     try {
       signal?.throwIfAborted();
-      const browser = await this.choose(input.browser ?? pinnedTarget?.id, 'operate', false);
+      const browser = await this.choose(input.browser ?? pinnedTarget?.id, 'operate');
       const connection = await this.store.resolve(browser);
       this.syncConnectionTarget(browser, connection);
       if (connection.type !== 'ego-lite') {
@@ -780,8 +819,20 @@ export class AgentBrowserService extends Disposable implements IAgentBrowserServ
       const actualServerName = connection.serverName?.trim() || undefined;
       const actualConfiguredProfileId = connection.profileId?.trim() || undefined;
       const selectedProfileId = this.selectedProfileFor(browser, connection);
+      const pinnedResolvedHint = pinnedTarget !== undefined
+        && input.profileId === undefined
+        && selectedProfileId === undefined
+        && actualConfiguredProfileId === undefined
+        && typeof pinnedTarget.profileId === 'string'
+        ? pinnedTarget.profileId
+        : undefined;
       const resolvedTarget = this.control?.resolveEgoTarget !== undefined
-        ? await this.control.resolveEgoTarget(browser, this.readContext(input.profileId, selectedProfileId), signal)
+        ? await this.control.resolveEgoTarget(
+            browser,
+            this.readContext(input.profileId, selectedProfileId, pinnedResolvedHint),
+            signal,
+            pinnedTarget !== undefined ? { skipProfileProbe: true } : undefined,
+          )
         : undefined;
       const liveEffectiveProfileId = resolvedTarget !== undefined
         ? resolvedTarget.effectiveProfileId
@@ -803,7 +854,7 @@ export class AgentBrowserService extends Disposable implements IAgentBrowserServ
           || (pinnedTarget.generation !== undefined && liveGeneration !== undefined && liveGeneration !== pinnedTarget.generation)
           || (pinnedTarget.tab !== undefined && (liveSelection?.tab ?? null) !== pinnedTarget.tab)
           || (pinnedTarget.pageInstance !== undefined && (liveSelection?.pageInstance ?? null) !== pinnedTarget.pageInstance)
-          || (typeof pinnedTarget.spaceId === 'string' && liveSpaceId !== null && liveSpaceId !== pinnedTarget.spaceId)
+          || (pinnedTarget.spaceId !== undefined && liveSpaceId !== pinnedTarget.spaceId)
         ) {
           throw new BrowserError('browser.requires_action', 'Ego Lite connection target changed after approval; retry the call to re-approve against the updated target.');
         }
@@ -870,21 +921,17 @@ export class AgentBrowserService extends Disposable implements IAgentBrowserServ
     return this.json({ ...status, selectedBrowser: this.selected });
   }
 
-  private async choose(explicit: string | undefined, intent: 'read' | 'operate', commit = false): Promise<string> {
+  private async choose(explicit: string | undefined, intent: 'read' | 'operate'): Promise<string> {
     if (!this.initialized) { this.selected = await this.defaults.ready; this.initialized = true; }
     const listed = await this.store.list();
     const fallback = this.selected !== undefined && browserOperationAllowed(listed.allowedBrowsers, this.selected) ? this.selected : undefined;
     const browser = explicit ?? (intent === 'operate' ? fallback : this.selected);
     if (browser === undefined) throw new BrowserError('browser.not_found', `No browser selected. List and discover stay available. Connections: ${JSON.stringify(listed.connections.map((connection) => ({ id: connection.id, type: connection.type, enabled: connection.enabled, allowed: browserOperationAllowed(listed.allowedBrowsers, connection.id) })))}`);
     const connection = await this.store.resolve(browser);
-    if (intent === 'read') {
-      if (commit && explicit !== undefined) this.selected = explicit;
-      return browser;
-    }
+    if (intent === 'read') return browser;
     const sourceDisabled = listed.disabledSources?.includes(browserSourceOfConnection(connection)) === true;
     if (!connection.enabled || sourceDisabled) throw new BrowserError('browser.disabled', `Browser "${browser}" is disabled; select another configured connection explicitly`, { details: { reason: 'connection_disabled' } });
     if (!browserOperationAllowed(listed.allowedBrowsers, browser)) throw new BrowserError('browser.disabled', `Browser "${browser}" is not in the allowed set. List and discover stay available.`, { details: { reason: 'not_allowed' } });
-    if (commit && explicit !== undefined) this.selected = explicit;
     return browser;
   }
 

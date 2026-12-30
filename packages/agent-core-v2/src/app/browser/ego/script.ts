@@ -12,6 +12,7 @@ export interface EgoBound {
   readonly explicitProfileId?: string;
   readonly selectedProfileId?: string;
   readonly configuredProfileId?: string;
+  readonly expectedProfileId?: string;
   readonly expectedSpaceId?: number;
   readonly pageInstance?: string;
   readonly sessionId?: string;
@@ -59,6 +60,7 @@ function serializeBound(bound: EgoBound, includeTaskMetadata = true): string {
     explicitProfileId: bound.explicitProfileId,
     selectedProfileId: bound.selectedProfileId,
     configuredProfileId: bound.configuredProfileId,
+    expectedProfileId: includeTaskMetadata ? bound.expectedProfileId : undefined,
     expectedSpaceId: includeTaskMetadata ? bound.expectedSpaceId : undefined,
     pageInstance: includeTaskMetadata ? bound.pageInstance : undefined,
     sessionId: includeTaskMetadata ? bound.sessionId : undefined,
@@ -97,12 +99,13 @@ export function egoProfilesScript(): string {
   ].join('\n');
 }
 
-function egoRuntimeHooksLines(): string[] {
-  return [
+function egoRuntimeHooksLines(analysis?: Pick<EgoScriptBindingAnalysis, 'declaresTopLevelTaskSpace' | 'declaresTopLevelCreateTaskSpace'>): string[] {
+  const lines = [
     'const __kikiCreatedSpaceIds = new Set();',
     'let __kikiOwnedPrinted = false;',
     'let __kikiExitHooked = false;',
     `const __kikiEmitOwned = () => { if (__kikiExitHooked && typeof process === "object" && process !== null && typeof process.removeListener === "function") { __kikiExitHooked = false; process.removeListener("exit", __kikiEmitOwned); } if (__kikiOwnedPrinted || __kikiCreatedSpaceIds.size === 0) return; __kikiOwnedPrinted = true; console.log(${JSON.stringify(OWNED)} + JSON.stringify({ spaceIds: [...__kikiCreatedSpaceIds] })); };`,
+    'const __kikiListTaskSpacesFn = () => (typeof globalThis.listTaskSpaces === "function" ? globalThis.listTaskSpaces : (typeof globalThis.ego === "object" && globalThis.ego !== null && typeof globalThis.ego.listTaskSpaces === "function" ? globalThis.ego.listTaskSpaces.bind(globalThis.ego) : undefined));',
     'const __kikiIsBlankTabUrl = (url) => typeof url !== "string" || url.trim() === "" || /^(?:about:blank|chrome:\\/\\/newtab\\/?|chrome:\\/\\/new-tab-page\\/?)$/i.test(url.trim());',
     'const __kikiCloseBlankUnknownTabs = async (space) => {',
     '  if (!space || typeof space.tabs !== "function" || typeof space.cdp !== "function") return;',
@@ -130,8 +133,9 @@ function egoRuntimeHooksLines(): string[] {
     '      } catch (error) {',
     '        if (!closeAll) throw error;',
     '        const sid = Number(space.spaceId ?? space.id);',
-    '        const alive = typeof listTaskSpaces === "function" && Number.isSafeInteger(sid)',
-    '          ? (await listTaskSpaces().catch(() => [])).some((item) => item && item.closed !== true && Number(item.spaceId ?? item.id) === sid)',
+    '        const listFn = __kikiListTaskSpacesFn();',
+    '        const alive = typeof listFn === "function" && Number.isSafeInteger(sid)',
+    '          ? (await listFn().catch(() => [])).some((item) => item && item.closed !== true && Number(item.spaceId ?? item.id) === sid)',
     '          : true;',
     '        if (alive) throw error;',
     '        __kikiCreatedSpaceIds.delete(sid);',
@@ -153,8 +157,9 @@ function egoRuntimeHooksLines(): string[] {
     'const __kikiWrapTaskSpaceFn = (orig) => async (target, ...rest) => {',
     '  const targetName = typeof target === "string" ? target : (target !== null && typeof target === "object" && typeof target.name === "string" ? target.name : undefined);',
     '  let existed = true;',
-    '  if (targetName !== undefined && targetName !== __kikiBound.name && typeof listTaskSpaces === "function") {',
-    '    const before = await listTaskSpaces().catch(() => undefined);',
+    '  const listFn = __kikiListTaskSpacesFn();',
+    '  if (targetName !== undefined && targetName !== __kikiBound.name && typeof listFn === "function") {',
+    '    const before = await listFn().catch(() => undefined);',
     '    if (Array.isArray(before)) existed = before.some((item) => item && item.closed !== true && item.name === targetName);',
     '  }',
     '  const opened = __kikiWrapSpace(await orig(target, ...rest));',
@@ -166,16 +171,21 @@ function egoRuntimeHooksLines(): string[] {
     '  return __kikiRecordCreatedSpace(opened);',
     '};',
     'if (typeof globalThis.taskSpace === "function") globalThis.taskSpace = __kikiWrapTaskSpaceFn(globalThis.taskSpace);',
-    'if (typeof taskSpace === "function" && taskSpace !== globalThis.taskSpace) { try { taskSpace = __kikiWrapTaskSpaceFn(taskSpace); } catch {} }',
     'if (typeof globalThis.ego === "object" && globalThis.ego !== null && typeof globalThis.ego.taskSpace === "function") {',
     '  globalThis.ego.taskSpace = __kikiWrapTaskSpaceFn(globalThis.ego.taskSpace.bind(globalThis.ego));',
     '}',
     'if (typeof globalThis.createTaskSpace === "function") globalThis.createTaskSpace = __kikiWrapCreateTaskSpaceFn(globalThis.createTaskSpace);',
-    'if (typeof createTaskSpace === "function" && createTaskSpace !== globalThis.createTaskSpace) { try { createTaskSpace = __kikiWrapCreateTaskSpaceFn(createTaskSpace); } catch {} }',
     'if (typeof globalThis.ego === "object" && globalThis.ego !== null && typeof globalThis.ego.createTaskSpace === "function") {',
     '  globalThis.ego.createTaskSpace = __kikiWrapCreateTaskSpaceFn(globalThis.ego.createTaskSpace.bind(globalThis.ego));',
     '}',
   ];
+  if (analysis?.declaresTopLevelTaskSpace !== true) {
+    lines.push('if (typeof taskSpace === "function" && taskSpace !== globalThis.taskSpace) { try { taskSpace = __kikiWrapTaskSpaceFn(taskSpace); } catch {} }');
+  }
+  if (analysis?.declaresTopLevelCreateTaskSpace !== true) {
+    lines.push('if (typeof createTaskSpace === "function" && createTaskSpace !== globalThis.createTaskSpace) { try { createTaskSpace = __kikiWrapCreateTaskSpaceFn(createTaskSpace); } catch {} }');
+  }
+  return lines;
 }
 
 function egoProfileHelpersLines(): string[] {
@@ -261,13 +271,32 @@ function egoProfileHelpersLines(): string[] {
   ];
 }
 
-function egoOpenTaskLines(): string[] {
+function egoOpenTaskLines(analysis?: Pick<EgoScriptBindingAnalysis, 'declaresTopLevelTaskSpace' | 'declaresTopLevelListTaskSpaces'>): string[] {
+  const openSpaceCall = analysis?.declaresTopLevelTaskSpace === true ? 'globalThis.taskSpace' : 'taskSpace';
+  const spacesLine = analysis?.declaresTopLevelListTaskSpaces === true
+    ? '  const __kikiListFn = __kikiListTaskSpacesFn();\n  const spaces = typeof __kikiListFn === "function" ? await __kikiListFn() : undefined;'
+    : '  const spaces = typeof listTaskSpaces === "function" ? await listTaskSpaces() : undefined;';
+  const afterSpacesLines = analysis?.declaresTopLevelListTaskSpaces === true
+    ? [
+        '  const __kikiAfterListFn = __kikiListTaskSpacesFn();',
+        '  if (actualProfile === undefined && typeof __kikiAfterListFn === "function" && openedId !== undefined) {',
+        '    const afterSpaces = await __kikiAfterListFn();',
+      ]
+    : [
+        '  if (actualProfile === undefined && typeof listTaskSpaces === "function" && openedId !== undefined) {',
+        '    const afterSpaces = await listTaskSpaces();',
+      ];
   return [
     ...egoProfileHelpersLines(),
     'let __kikiResolvedProfile;',
     'let __kikiOpenedProfile;',
     'const __kikiOpenTask = async () => {',
     '  __kikiResolvedProfile = await __kikiResolveProfile();',
+    '  const expectedProfile = typeof __kikiBound.expectedProfileId === "string" && __kikiBound.expectedProfileId.trim() !== "" ? __kikiBound.expectedProfileId.trim() : undefined;',
+    '  if (expectedProfile !== undefined && __kikiResolvedProfile !== expectedProfile) {',
+    `    console.log(${JSON.stringify(PROFILE_MISMATCH)} + JSON.stringify({ reason: "profile_mismatch", expectedProfileId: expectedProfile, actualProfileId: __kikiResolvedProfile, ...(Array.isArray(__kikiLiveProfiles) ? { profiles: __kikiLiveProfiles } : {}) }));`,
+    '    throw new Error(`Ego Lite default profile changed after approval from "${expectedProfile}" to "${String(__kikiResolvedProfile ?? "none")}"`);',
+    '  }',
     '  let targetName = __kikiBound.name;',
     '  let id = typeof __kikiBound.spaceId === "number" && Number.isSafeInteger(__kikiBound.spaceId) && __kikiBound.spaceId >= 0',
     '    ? __kikiBound.spaceId',
@@ -287,7 +316,7 @@ function egoOpenTaskLines(): string[] {
     '    }',
     '  }',
     '  const expectedSpaceId = typeof __kikiBound.expectedSpaceId === "number" && Number.isSafeInteger(__kikiBound.expectedSpaceId) && __kikiBound.expectedSpaceId >= 0 ? __kikiBound.expectedSpaceId : undefined;',
-    '  const spaces = typeof listTaskSpaces === "function" ? await listTaskSpaces() : undefined;',
+    spacesLine,
     '  let opened;',
     '  if (expectedSpaceId !== undefined) {',
     '    const pinnedLive = Array.isArray(spaces) ? spaces.find((item) => item !== null && typeof item === "object" && item.closed !== true && Number(item.spaceId ?? item.id) === expectedSpaceId) : undefined;',
@@ -300,11 +329,11 @@ function egoOpenTaskLines(): string[] {
     `      console.log(${JSON.stringify(PROFILE_MISMATCH)} + JSON.stringify({ reason: "profile_mismatch", expectedProfileId: __kikiResolvedProfile, actualProfileId: pinnedProfile, spaceId: expectedSpaceId, name: pinnedLive && pinnedLive.name }));`,
     '      throw new Error(`Ego Lite space ${String(expectedSpaceId)} belongs to profile "${pinnedProfile}" instead of "${__kikiResolvedProfile}"`);',
     '    }',
-    '    opened = await taskSpace(expectedSpaceId);',
+    `    opened = await ${openSpaceCall}(expectedSpaceId);`,
     '  } else {',
     '    if (id !== undefined) {',
     '      if (!Array.isArray(spaces)) {',
-    '        opened = await taskSpace(id);',
+    `        opened = await ${openSpaceCall}(id);`,
     '      } else {',
     '        const live = spaces.find((item) => item !== null && typeof item === "object" && item.closed !== true && Number(item.spaceId ?? item.id) === id);',
     '        if (live) {',
@@ -313,7 +342,7 @@ function egoOpenTaskLines(): string[] {
     `            console.log(${JSON.stringify(PROFILE_MISMATCH)} + JSON.stringify({ reason: "profile_mismatch", expectedProfileId: __kikiResolvedProfile, actualProfileId: liveProfile, spaceId: id, name: live.name }));`,
     '            throw new Error(`Ego Lite space ${String(id)} belongs to profile "${liveProfile}" instead of "${__kikiResolvedProfile}"`);',
     '          }',
-    '          opened = await taskSpace(id);',
+    `          opened = await ${openSpaceCall}(id);`,
     '        }',
     '      }',
     '    }',
@@ -330,18 +359,17 @@ function egoOpenTaskLines(): string[] {
     '      }',
     '      const existingId = byName && byName.ownership === "agent" ? Number(byName.spaceId ?? byName.id) : NaN;',
     '      if (Number.isSafeInteger(existingId) && existingId >= 0) {',
-    '        opened = await taskSpace(existingId);',
+    `        opened = await ${openSpaceCall}(existingId);`,
     '      } else if (!byName && typeof __kikiResolvedProfile === "string" && __kikiResolvedProfile !== "") {',
-    '        opened = await taskSpace(targetName, { profileId: __kikiResolvedProfile });',
+    `        opened = await ${openSpaceCall}(targetName, { profileId: __kikiResolvedProfile });`,
     '      } else {',
-    '        opened = await taskSpace(targetName);',
+    `        opened = await ${openSpaceCall}(targetName);`,
     '      }',
     '    }',
     '  }',
     '  const openedId = opened && (opened.spaceId ?? opened.id);',
     '  let actualProfile = __kikiProfileOf(opened);',
-    '  if (actualProfile === undefined && typeof listTaskSpaces === "function" && openedId !== undefined) {',
-    '    const afterSpaces = await listTaskSpaces();',
+    ...afterSpacesLines,
     '    if (Array.isArray(afterSpaces)) {',
     '      const matched = afterSpaces.find((item) => item !== null && typeof item === "object" && item.closed !== true && Number(item.spaceId ?? item.id) === Number(openedId));',
     '      actualProfile = __kikiProfileOf(matched);',
@@ -368,11 +396,11 @@ function egoOpenTaskLines(): string[] {
   ];
 }
 
-export function egoPrelude(bound: EgoBound, includePage = true): string {
+export function egoPrelude(bound: EgoBound, includePage = true, analysis?: Pick<EgoScriptBindingAnalysis, 'declaresTopLevelTaskSpace' | 'declaresTopLevelCreateTaskSpace' | 'declaresTopLevelListTaskSpaces'>): string {
   const lines = [
     `const __kikiBound = JSON.parse(${serializeBound(bound)});`,
-    ...egoRuntimeHooksLines(),
-    ...egoOpenTaskLines(),
+    ...egoRuntimeHooksLines(analysis),
+    ...egoOpenTaskLines(analysis),
   ];
   if (bound.label !== undefined && bound.label !== '' && bound.pageInstance !== undefined && bound.pageInstance !== '') {
     lines.push(
@@ -409,14 +437,14 @@ export function egoProgram(bound: EgoBound, body: string, shotDir?: string): str
   if (!needsTask) {
     const headerLines = [
       `const __kikiBound = JSON.parse(${serializeBound(bound, false)});`,
-      ...egoRuntimeHooksLines(),
+      ...egoRuntimeHooksLines(analysis),
     ];
     if (bound.explicitProfileId !== undefined && bound.explicitProfileId !== '') {
       headerLines.push(...egoProfileHelpersLines(), 'await __kikiResolveProfile();');
     }
     return `${headerLines.join('\n')}\n${shot}${body}\n__kikiEmitOwned();\n`;
   }
-  return `${egoPrelude(bound, needsPage)}\n${shot}${body}\n__kikiEmitOwned();\nconsole.log(${JSON.stringify(FINISH)} + JSON.stringify({ spaceId: task.spaceId ?? task.id, closed: task.closed === true }));\n`;
+  return `${egoPrelude(bound, needsPage, analysis)}\n${shot}${body}\n__kikiEmitOwned();\nconsole.log(${JSON.stringify(FINISH)} + JSON.stringify({ spaceId: task.spaceId ?? task.id, closed: task.closed === true }));\n`;
 }
 
 export function egoCleanupScript(input: {
@@ -425,22 +453,22 @@ export function egoCleanupScript(input: {
   readonly spaceIds: readonly number[];
   readonly ownedSpaceIds?: readonly number[];
 }): string {
-  const targets = input.targets !== undefined && input.targets.length > 0
-    ? input.targets
-    : [{ name: input.name }];
+  const targets = input.targets ?? [{ name: input.name }];
   const ownedSpaceIds = input.ownedSpaceIds ?? input.spaceIds;
   const payload = JSON.stringify(JSON.stringify({ name: input.name, targets, ownedSpaceIds }));
   return [
     `const __kikiBound = JSON.parse(${payload});`,
     ...egoRuntimeHooksLines(),
     'const __kikiProfileOf = (item) => (item && typeof item === "object" && typeof item.profileId === "string" && item.profileId.trim() !== "" ? item.profileId.trim() : undefined);',
-    'const __kikiMatchesPrimary = (entry, targets) => targets.some((target) => {',
+    'const __kikiMatchesPrimary = (entry, sid, targets) => targets.some((target) => {',
     '  if (!target || typeof target.name !== "string" || entry.name !== target.name) return false;',
+    '  const targetSid = typeof target.spaceId === "number" && Number.isSafeInteger(target.spaceId) && target.spaceId >= 0 ? target.spaceId : undefined;',
+    '  if (targetSid !== undefined && sid !== targetSid) return false;',
     '  const liveProfile = __kikiProfileOf(entry);',
     '  if (typeof target.profileId === "string" && target.profileId !== "" && liveProfile !== undefined && liveProfile !== target.profileId) return false;',
     '  return true;',
     '});',
-    'const __kikiMatchesOwned = (entry, sid, ownedIds) => ownedIds.has(sid) && !/^kiki-[0-9a-f]{64}$/.test(String(entry.name ?? ""));',
+    'const __kikiMatchesOwned = (sid, ownedIds) => ownedIds.has(sid);',
     'const __kikiSpaces = typeof listTaskSpaces === "function" ? await listTaskSpaces() : [];',
     'const __kikiTargets = Array.isArray(__kikiBound.targets) ? __kikiBound.targets : [];',
     'const __kikiOwnedIds = new Set(Array.isArray(__kikiBound.ownedSpaceIds) ? __kikiBound.ownedSpaceIds : []);',
@@ -449,7 +477,7 @@ export function egoCleanupScript(input: {
     '  if (__kikiEntry.ownership !== "agent") continue;',
     '  const __kikiSid = Number(__kikiEntry.spaceId ?? __kikiEntry.id);',
     '  if (!Number.isSafeInteger(__kikiSid) || __kikiSid < 0) continue;',
-    '  if (!__kikiMatchesPrimary(__kikiEntry, __kikiTargets) && !__kikiMatchesOwned(__kikiEntry, __kikiSid, __kikiOwnedIds)) continue;',
+    '  if (!__kikiMatchesPrimary(__kikiEntry, __kikiSid, __kikiTargets) && !__kikiMatchesOwned(__kikiSid, __kikiOwnedIds)) continue;',
     '  const __kikiSpace = await taskSpace(__kikiSid);',
     '  await __kikiCloseBlankUnknownTabs(__kikiSpace);',
     '  await __kikiSpace.finish({ keep: [] }).catch(() => undefined);',
@@ -459,7 +487,7 @@ export function egoCleanupScript(input: {
     'const __kikiStillAlive = __kikiAfter',
     '  .filter((item) => item && typeof item === "object" && item.closed !== true)',
     '  .map((item) => ({ item, id: Number(item.spaceId ?? item.id) }))',
-    '  .filter(({ item, id }) => Number.isSafeInteger(id) && id >= 0 && (__kikiMatchesPrimary(item, __kikiTargets) || __kikiMatchesOwned(item, id, __kikiOwnedIds)))',
+    '  .filter(({ item, id }) => Number.isSafeInteger(id) && id >= 0 && (__kikiMatchesPrimary(item, id, __kikiTargets) || __kikiMatchesOwned(id, __kikiOwnedIds)))',
     '  .map(({ id }) => id);',
     `console.log(${JSON.stringify(OWNED)} + JSON.stringify({ spaceIds: __kikiStillAlive }));`,
     `console.log(${JSON.stringify(FINISH)} + JSON.stringify({ closed: __kikiStillAlive.length === 0 }));`,

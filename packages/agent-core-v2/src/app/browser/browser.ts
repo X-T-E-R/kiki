@@ -121,7 +121,12 @@ export interface IBrowserControlService {
   /** Read-only browser profile discovery on the connection's real execution host without connecting or creating a Space. */
   profiles?(id: string, signal?: AbortSignal, context?: BrowserRequestContext): Promise<BrowserProfilesResult>;
   /** Read-only resolution of the concrete Ego Lite target (effective profile, generation, and existing space binding) without connecting or creating a Space. */
-  resolveEgoTarget?(id: string, context?: Pick<BrowserRequestContext, 'caller' | 'sessionDir' | 'profileId' | 'selectedProfileId' | 'resolvedProfileId'>, signal?: AbortSignal): Promise<BrowserResolvedEgoTarget>;
+  resolveEgoTarget?(
+    id: string,
+    context?: Pick<BrowserRequestContext, 'caller' | 'sessionDir' | 'profileId' | 'selectedProfileId' | 'resolvedProfileId'>,
+    signal?: AbortSignal,
+    options?: { readonly skipProfileProbe?: boolean },
+  ): Promise<BrowserResolvedEgoTarget>;
   catalog(id: string, signal?: AbortSignal): Promise<readonly MCPToolDefinition[]>;
   tabs(id: string, signal?: AbortSignal, context?: BrowserRequestContext): Promise<readonly BrowserTab[]>;
   invoke(input: BrowserInvocation, signal?: AbortSignal): Promise<BrowserInvocationResult>;
