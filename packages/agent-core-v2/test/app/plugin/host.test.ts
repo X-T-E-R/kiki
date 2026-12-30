@@ -1319,12 +1319,14 @@ describe('PluginHostService extension port bridge', () => {
     }
   }, 15_000);
 
-  it.each(['disable', 'nonresident', 'hung'] as const)('reaps the runner without killing a separately leased daemon on %s shutdown', async (scenario) => {
+  it.each(['disable', 'nonresident', 'hung', 'disconnect', 'abort-stopAll'] as const)('reaps the runner without killing a separately leased daemon on %s shutdown', async (scenario) => {
     const harness = await createExtensionBridgeHarness();
     const pluginId = 'leased-daemon';
     const source = join(harness.root, pluginId);
     const entry = join(source, 'entry.mjs');
     const marker = join(harness.root, 'deactivated');
+    const entered = join(harness.root, 'in-flight');
+    const interrupt = scenario === 'disconnect' || scenario === 'abort-stopAll';
     let lease: Socket | undefined;
     let received = '';
     const server = createServer((socket) => {
@@ -1358,12 +1360,17 @@ describe('PluginHostService extension port bridge', () => {
             stdio: ['pipe', 'ignore', 'ignore'], detached: true, windowsHide: true,
           });
           return { runner: process.pid, daemon: child.pid };
+        }, 'E12:server-gui-slots': async payload => {
+          if (payload.kind !== 'http-route') return {};
+          appendFileSync(${JSON.stringify(entered)}, String(process.pid));
+          await new Promise(() => {});
         } };
         export async function deactivate() {
           const mark = text => appendFileSync(${JSON.stringify(marker)}, text);
           mark(String(process.pid));
           process.once('exit', () => mark(':exit'));
           if (${scenario === 'hung'}) await new Promise(() => {});
+          if (${interrupt}) await new Promise(resolve => setTimeout(resolve, 250));
           child.stdin.end();
         }
       `);
@@ -1376,7 +1383,8 @@ describe('PluginHostService extension port bridge', () => {
       } else {
         await writeFile(join(source, 'kimi.plugin.json'), JSON.stringify({
           name: pluginId, version: '1.0.0',
-          'x-kiki': { engines: { kiki: '^0.4.3' }, entry: './entry.mjs', activation: 'app', slots: [request.slot] },
+          'x-kiki': { engines: { kiki: '^0.4.3' }, entry: './entry.mjs', activation: 'app', slots: [request.slot],
+            routes: [{ method: 'GET', subpath: '/state', scopeAcl: 'session' }] },
         }));
         const plan = await harness.plugins.previewPlugin({ source });
         await harness.plugins.installPlugin({ source, fingerprint: plan.fingerprint, consent: true, defaultEnabled: true });
@@ -1385,7 +1393,19 @@ describe('PluginHostService extension port bridge', () => {
       await vi.waitFor(() => { expect(received).toBe('attached'); }, { timeout: 3_000 });
       expect(process.kill(pids.runner, 0)).toBe(true);
       const started = performance.now();
-      if (host) await host.stopAndWait();
+      if (interrupt) {
+        const client = new AbortController();
+        const task = harness.registry.invokeHttpRoute({ pluginId, method: 'GET', subpath: '/state', query: {}, headers: {},
+          spaceId: 'main', sessionId: 'test-local', body: undefined, signal: client.signal });
+        await vi.waitFor(async () => { expect(await readFile(entered, 'utf8')).toBe(String(pids.runner)); });
+        const cancelled = expect(task).rejects.toMatchObject({ name: 'AbortError' });
+        client.abort();
+        if (scenario === 'abort-stopAll') await harness.hosts.stopAll();
+        else await vi.waitFor(() => {
+          expect(() => process.kill(pids.runner, 0)).toThrowError(expect.objectContaining({ code: 'ESRCH' }));
+        }, { timeout: 3_000 });
+        await cancelled;
+      } else if (host) await host.stopAndWait();
       else if (scenario === 'hung') await harness.hosts.stopAll();
       else await harness.plugins.setPluginEnabled({ id: pluginId, enabled: false });
       expect(performance.now() - started).toBeLessThan(6_000);

@@ -705,7 +705,7 @@ export class PluginHost {
     this.clearIdle();
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
-        if (!this.stopped) this.pending.delete(id);
+        if (!this.stopped && !this.interruption) this.pending.delete(id);
         this.scheduleIdle();
         reject(new Error(`Plugin ${this.id} lifecycle timed out`));
       }, timeoutMs);
@@ -1065,10 +1065,7 @@ export class PluginHost {
   private async interruptSlot(reason: Error, signal?: AbortSignal): Promise<void> {
     const child = this.child;
     try {
-      if (signal?.aborted && process.platform === 'win32' && child?.pid !== undefined &&
-          child.exitCode === null && child.signalCode === null && !child.killed) {
-        await killWindowsProcessTree(child.pid);
-      }
+      if (signal?.aborted) await this.drainChild(SHUTDOWN_EXIT_GRACE_MS);
     } finally {
       if (this.child === child) this.terminate(reason);
       await this.waitForExit(INTERRUPT_EXIT_GRACE_MS);
@@ -1082,21 +1079,20 @@ export class PluginHost {
     return this.shutdown ??= this.shutdownChild();
   }
 
-  private async shutdownChild(): Promise<void> {
+  private async drainChild(graceMs: number): Promise<void> {
     const child = this.child;
+    if (child === undefined) return;
+    this.send({ id: ++this.nextId, method: 'shutdown', params: {} });
+    await this.waitForExit(graceMs);
+    if (process.platform === 'win32' && this.pending.size > 0 && this.child === child && child.pid !== undefined &&
+        child.exitCode === null && child.signalCode === null && !child.killed) {
+      await killWindowsProcessTree(child.pid);
+    }
+  }
+
+  private async shutdownChild(): Promise<void> {
     try {
-      if (this.interruption) {
-        await this.interruption;
-        return;
-      }
-      if (child === undefined) return;
-      this.send({ id: ++this.nextId, method: 'shutdown', params: {} });
-      await this.waitForExit(SHUTDOWN_LIFECYCLE_TIMEOUT_MS + SHUTDOWN_EXIT_GRACE_MS);
-      const hasUnfinishedWork = this.pending.size > 0;
-      if (process.platform === 'win32' && hasUnfinishedWork && this.child === child && child.pid !== undefined &&
-          child.exitCode === null && child.signalCode === null && !child.killed) {
-        await killWindowsProcessTree(child.pid);
-      }
+      await (this.interruption ?? this.drainChild(SHUTDOWN_LIFECYCLE_TIMEOUT_MS + SHUTDOWN_EXIT_GRACE_MS));
     } finally {
       this.stop();
       await this.waitForExit(SHUTDOWN_EXIT_GRACE_MS);
@@ -1205,7 +1201,7 @@ export class PluginHost {
         stderrTail = (stderrTail + chunk).slice(-MAX_STDERR_TAIL_CHARS);
       });
       const reportUnexpected = (reason: Error, code?: number | null, signal?: NodeJS.Signals | null) => {
-        if (this.stopped || this.child !== child) return;
+        if (this.stopped || this.interruption || this.child !== child) return;
         const cleaned = sanitizePluginStderr(stderrTail);
         this.onUnexpectedExit?.({
           pluginId: this.id,
