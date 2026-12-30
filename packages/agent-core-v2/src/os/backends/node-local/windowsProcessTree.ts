@@ -29,6 +29,27 @@ function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void; reje
   return { promise, resolve, reject };
 }
 
+export async function killWindowsProcessTree(pid: number): Promise<void> {
+  const killer = spawn('taskkill', ['/T', '/F', '/PID', String(pid)], { stdio: 'ignore', windowsHide: true });
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const failure = (phase: string, cause?: unknown, exitCode?: number | null): void => {
+        reject(new HostProcessError(HostProcessErrorCode.KillFailed, `Failed to terminate process ${pid} with taskkill.`, {
+          details: { cleanupComplete: false, phase, pid, exitCode }, cause,
+        }));
+      };
+      killer.once('error', (error) => { failure('control', error); });
+      killer.once('close', (code) => { if (code === 0) resolve(); else failure('terminate', undefined, code); });
+      timeout = setTimeout(() => {
+        killer.kill();
+        killer.unref();
+        failure('deadline');
+      }, CONTROL_TIMEOUT_MS);
+    });
+  } finally { clearTimeout(timeout); }
+}
+
 export async function connectWindowsHelperPipe(
   name: string,
   child: Pick<ChildProcess, 'pid' | 'exitCode' | 'signalCode'>,

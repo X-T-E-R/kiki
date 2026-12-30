@@ -13,10 +13,9 @@ import {
 } from '#/os/interface/hostProcess';
 
 import { prepareWindowsSpawn } from './windowsCommandLine';
-import { spawnWindowsProcessTree } from './windowsProcessTree';
+import { killWindowsProcessTree, spawnWindowsProcessTree } from './windowsProcessTree';
 
 const isWindows: boolean = process.platform === 'win32';
-const TASKKILL_TIMEOUT_MS = 5_000;
 
 function buildSpawnOptions(options: HostProcessOptions, defaults: Readonly<Record<string, string>>): SpawnOptions {
   const detached = options.detached ?? !isWindows;
@@ -179,28 +178,7 @@ class HostProcess implements IHostProcess {
 
     if (isWindows) {
       if (this._exitCode !== null) return;
-      const killer = spawn('taskkill', ['/T', '/F', '/PID', String(this.pid)], {
-        stdio: 'ignore',
-        windowsHide: true,
-      });
-      let timeout: ReturnType<typeof setTimeout> | undefined;
-      try {
-        await new Promise<void>((resolve, reject) => {
-          const failure = (phase: string, cause?: unknown, exitCode?: number | null): void => {
-            reject(new HostProcessError(HostProcessErrorCode.KillFailed, `Failed to terminate process ${this.pid} with taskkill.`, {
-              details: { cleanupComplete: false, phase, pid: this.pid, exitCode }, cause,
-            }));
-          };
-          killer.once('error', (error) => { failure('control', error); });
-          killer.once('close', (code) => { if (code === 0) resolve(); else failure('terminate', undefined, code); });
-          timeout = setTimeout(() => {
-            killer.kill();
-            killer.unref();
-            failure('deadline');
-          }, TASKKILL_TIMEOUT_MS);
-        });
-      } finally { clearTimeout(timeout); }
-      return;
+      return killWindowsProcessTree(this.pid);
     }
 
     try {

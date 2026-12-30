@@ -9,6 +9,7 @@ import { z } from 'zod';
 import { mergeChildEnv } from '@kiki/kaos/exec-env';
 import { abortable, abortError } from '#/_base/utils/abort';
 import { kikiChildDefaults } from '#/app/bootstrap/childEnvironment';
+import { killWindowsProcessTree } from '#/os/backends/node-local/windowsProcessTree';
 
 import {
   PLUGIN_IM_COMPLETE_LIMITS, PLUGIN_IM_DIAGNOSTIC_LIMITS,
@@ -703,7 +704,7 @@ export class PluginHost {
     this.clearIdle();
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
-        this.pending.delete(id);
+        if (!this.stopped) this.pending.delete(id);
         this.scheduleIdle();
         reject(new Error(`Plugin ${this.id} lifecycle timed out`));
       }, timeoutMs);
@@ -1040,7 +1041,7 @@ export class PluginHost {
     let terminatedByInterrupt = false;
     const interrupt = (reason: Error) => {
       rejectInterrupted(reason);
-      if (this.activating || !this.started) return;
+      if (this.stopped || this.activating || !this.started) return;
       terminatedByInterrupt = true;
       this.child?.kill('SIGKILL');
       this.terminate(reason);
@@ -1070,12 +1071,20 @@ export class PluginHost {
   }
 
   private async shutdownChild(): Promise<void> {
-    if (this.child !== undefined) {
+    const child = this.child;
+    try {
+      if (child === undefined) return;
       this.send({ id: ++this.nextId, method: 'shutdown', params: {} });
-      await this.waitForExit(SHUTDOWN_LIFECYCLE_TIMEOUT_MS);
+      await this.waitForExit(SHUTDOWN_LIFECYCLE_TIMEOUT_MS + SHUTDOWN_EXIT_GRACE_MS);
+      const hasUnfinishedWork = this.pending.size > 0;
+      if (process.platform === 'win32' && hasUnfinishedWork && this.child === child && child.pid !== undefined &&
+          child.exitCode === null && child.signalCode === null && !child.killed) {
+        await killWindowsProcessTree(child.pid);
+      }
+    } finally {
+      this.stop();
+      await this.waitForExit(SHUTDOWN_EXIT_GRACE_MS);
     }
-    this.stop();
-    await this.waitForExit(SHUTDOWN_EXIT_GRACE_MS);
   }
 
   private waitForExit(timeoutMs: number): Promise<void> {

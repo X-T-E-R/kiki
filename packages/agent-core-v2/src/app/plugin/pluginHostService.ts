@@ -394,8 +394,10 @@ export class PluginHostService extends Service implements IPluginHostService {
           this.dynamicE12Cache.delete(id.toLowerCase());
           this.e5TimeoutCooldowns.delete(id.toLowerCase());
         }
+        const failures = new Set<unknown>();
+        const recordFailure = (error: unknown) => { failures.add(error); };
         await Promise.all(ids.map(async (id) => {
-          await this.withdrawSlot(id);
+          await this.withdrawSlot(id).catch(recordFailure);
           await this.isolates?.current?.terminatePlugin(id, 'Plugin changing');
         }));
         await Promise.allSettled(this.extensionDiscoveries);
@@ -415,8 +417,9 @@ export class PluginHostService extends Service implements IPluginHostService {
           if (host !== undefined && host.running && host.activeSettings !== undefined) retiredResidents.add(id);
           this.hosts.delete(id);
           this.hostSignatures.delete(id);
-          await host?.stopAndWait();
+          await host?.stopAndWait().catch(recordFailure);
         }));
+        for (const error of failures) event.reportFailure?.(error);
       })().catch((error: unknown) => {
         event.reportFailure?.(error);
       }));
@@ -518,7 +521,9 @@ export class PluginHostService extends Service implements IPluginHostService {
   private async shutdownHosts(): Promise<void> {
     this.withdrawExtensionPorts();
     this.withdrawLlmProviders();
-    await Promise.allSettled([...this.slotRegistrations.keys()].map(id => this.withdrawSlot(id)));
+    const failures = new Set<unknown>();
+    const recordFailure = (error: unknown) => { failures.add(error); };
+    await Promise.all([...this.slotRegistrations.keys()].map(id => this.withdrawSlot(id).catch(recordFailure)));
     await this.imAdaptersSink?.withdraw();
     await Promise.allSettled(this.residentWork);
     await Promise.allSettled(this.extensionDiscoveries);
@@ -528,7 +533,8 @@ export class PluginHostService extends Service implements IPluginHostService {
     this.hostSignatures.clear();
     this.dynamicE12Cache.clear();
     this.e5TimeoutCooldowns.clear();
-    await Promise.allSettled(hosts.map((host) => host.stopAndWait()));
+    await Promise.all(hosts.map((host) => host.stopAndWait().catch(recordFailure)));
+    if (failures.size > 0) throw new AggregateError(failures, 'Plugin process cleanup failed');
   }
 
   private withdrawLlmProviders(affected?: readonly string[]): void {

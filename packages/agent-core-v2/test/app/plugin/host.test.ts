@@ -1245,6 +1245,80 @@ describe('PluginHostService extension port bridge', () => {
     }
   });
 
+  it.runIf(process.platform === 'win32').each(['disable', 'stopAll'] as const)('stops a detached export before %s returns', async (scenario) => {
+    const harness = await createExtensionBridgeHarness();
+    const pluginId = 'ordinary-export';
+    const source = join(harness.root, pluginId);
+    const output = join(harness.root, 'export.txt');
+    const journal = join(harness.root, 'journal');
+    const worker = `
+      const { appendFileSync } = require('node:fs');
+      let rows = 0;
+      const write = () => {
+        appendFileSync(${JSON.stringify(output)}, process.pid + '\\n');
+        if (++rows === 26) clearInterval(timer);
+      };
+      const timer = setInterval(write, 150);
+      write();
+    `;
+    try {
+      await harness.hosts.ready;
+      await mkdir(source);
+      await writeFile(join(source, 'entry.mjs'), `
+        import { spawn } from 'node:child_process';
+        import { once } from 'node:events';
+        import { appendFileSync } from 'node:fs';
+        let pending;
+        export function activate() {}
+        export function register() {}
+        export const slots = { 'E12:server-gui-slots': async payload => {
+          if (payload.kind !== 'http-route') return {};
+          appendFileSync(${JSON.stringify(journal)}, process.pid + '\\n');
+          const worker = spawn(process.execPath, ['-e', ${JSON.stringify(worker)}], { windowsHide: true, detached: true });
+          pending = once(worker, 'exit');
+          await pending;
+          return { status: 200, data: {} };
+        } };
+        export async function deactivate() {
+          appendFileSync(${JSON.stringify(journal)}, 'deactivating\\n');
+          await pending;
+        }
+      `);
+      await writeFile(join(source, 'kimi.plugin.json'), JSON.stringify({
+        name: pluginId, version: '1.0.0',
+        'x-kiki': { engines: { kiki: '^0.4.3' }, entry: './entry.mjs', activation: 'app',
+          routes: [{ method: 'POST', subpath: '/export', scopeAcl: 'session' }] },
+      }));
+      const plan = await harness.plugins.previewPlugin({ source });
+      await harness.plugins.installPlugin({ source, fingerprint: plan.fingerprint, consent: true, defaultEnabled: true });
+      const task = harness.registry.invokeHttpRoute({ pluginId, method: 'POST', subpath: '/export', query: {}, headers: {},
+        spaceId: 'main', sessionId: 'test-local', body: {}, signal: new AbortController().signal });
+      const firstPid = async (file: string) => Number((await readFile(file, 'utf8')).split('\n')[0]);
+      await vi.waitFor(async () => { expect(await firstPid(output)).toBeGreaterThan(0); }, { timeout: 3_000 });
+      const runner = await firstPid(journal);
+      const pid = await firstPid(output);
+      expect(process.kill(runner, 0)).toBe(true);
+      expect(process.kill(pid, 0)).toBe(true);
+      if (scenario === 'disable') await harness.plugins.setPluginEnabled({ id: pluginId, enabled: false });
+      else await harness.hosts.stopAll();
+      for (const id of [runner, pid]) {
+        expect.soft(() => process.kill(id, 0)).toThrowError(expect.objectContaining({ code: 'ESRCH' }));
+      }
+      const atReturn = await readFile(output, 'utf8');
+      await vi.waitFor(() => {
+        expect(() => process.kill(pid, 0)).toThrowError(expect.objectContaining({ code: 'ESRCH' }));
+      }, { timeout: 5_000 });
+      await expect(task).resolves.toMatchObject({ status: 500 });
+      expect(harness.registry.resolveHttpRoute(pluginId, 'POST', '/export')).toBeFalsy();
+      if (scenario === 'disable') expect((await harness.plugins.getPluginInfo({ id: pluginId })).enabled).toBe(false);
+      expect(await readFile(journal, 'utf8')).toBe(`${runner}\ndeactivating\n`);
+      expect(await readFile(output, 'utf8')).toBe(atReturn);
+      expect(atReturn.trim().split('\n').length).toBeLessThan(26);
+    } finally {
+      await harness.dispose();
+    }
+  }, 15_000);
+
   it.each(['disable', 'nonresident', 'hung'] as const)('reaps the runner without killing a separately leased daemon on %s shutdown', async (scenario) => {
     const harness = await createExtensionBridgeHarness();
     const pluginId = 'leased-daemon';

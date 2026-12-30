@@ -16,7 +16,7 @@ export async function collectDiveAssets({ appRoot, target, assetDir = process.en
   const { runtime } = release;
   if (manifest.manifestVersion !== 2 || manifest.product !== release.id || manifest.line !== 'engine-neutral' ||
       manifest.version !== runtime.version || manifest.plugin?.version !== release.version ||
-      manifest.plugin.archive !== release.archive || manifest.plugin.sha256 !== release.sha256) {
+      manifest.plugin.archive !== release.archive || manifest.plugin.bytes !== release.bytes || manifest.plugin.sha256 !== release.sha256) {
     throw new Error('Kiki Dive release does not match the pinned plugin and neutral runtime');
   }
   const spec = runtime.targets.find((item) => `${item.platform}-${item.arch}` === target);
