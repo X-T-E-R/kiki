@@ -1,4 +1,7 @@
 import path from 'node:path';
+import { diveDestination, diveRelease, diveTarget, installDiveBundle, isManagedDive } from './divePreset';
+import { COMPUTER_CONFIG_SECTION, type ComputerConfig } from '#/app/computer/configSection';
+import { computerToolDescription } from '#/mcpCore/computer';
 import { createHash } from 'node:crypto';
 import {
   asrTranscribeInputSchema, asrTranscribeResultSchema, harnessAccountListInputSchema, harnessAccountPrepareInputSchema, pluginGuiSlotDeclarationSchema, pluginHttpRouteDeclarationSchema, pluginWsTopicDeclarationSchema,
@@ -70,6 +73,7 @@ export {
 } from './pluginImBridge';
 
 export interface PluginToolRegistration {
+  readonly managedComputer?: boolean;
   readonly pluginId: string;
   readonly definition: PluginTool;
 }
@@ -180,6 +184,7 @@ export class PluginHostService extends Service implements IPluginHostService {
   private closing = false;
   private shutdown: Promise<void> | undefined;
   private readonly ownSettingsWrites = new Set<string>();
+  private readonly prerequisiteInstalls = new Map<string, Promise<string>>();
   private readonly residentWork = new Set<Promise<void>>();
   private readonly residentLifecycle = new Set<Promise<void>>();
   private readonly residentChains = new Map<string, Promise<void>>();
@@ -815,6 +820,7 @@ export class PluginHostService extends Service implements IPluginHostService {
         store.add(registry.registerPromptSection({
           pluginId: info.id,
           sectionId: 'dynamic-context',
+          requiresActiveTool: isManagedDive(info),
           order: 100,
           render: (context) => this.renderPluginPromptSection(info.id, context),
         }));
@@ -1115,6 +1121,11 @@ export class PluginHostService extends Service implements IPluginHostService {
     }
 
     const info = await this.plugins.getPluginInfo({ id: pluginId }).catch(() => undefined);
+    if (info && isManagedDive(info)) {
+      if (!info.enabled || info.state !== 'ok') return '';
+      return computerToolDescription('dive_targets', 'Use dive_targets for device discovery. Load dive_observe, dive_act or dive_windows by exact plugin__kiki_dive__ name. Stop on human takeover; verify uncertain input before retrying.',
+        this.configService?.get<ComputerConfig>(COMPUTER_CONFIG_SECTION)?.usagePreference);
+    }
     const kikiExt = info?.manifest?.kiki;
     if (kikiExt !== undefined && kikiExt.tier !== 'worker-isolate' && kikiExt.tier !== 'in-process') {
       const existingHost = this.hosts.get(info!.id) ?? this.hosts.get(cooldownKey);
@@ -1264,7 +1275,9 @@ export class PluginHostService extends Service implements IPluginHostService {
     const infos = await Promise.all(enabled.map((plugin) => this.plugins.getPluginInfo({ id: plugin.id }).catch(() => undefined)));
     return infos
       .filter((plugin): plugin is PluginInfo => plugin !== undefined && plugin.enabled && plugin.state === 'ok')
-      .flatMap((plugin) => (plugin.manifest?.kiki?.tools ?? []).map((definition) => ({ pluginId: plugin.id, definition })));
+      .flatMap((plugin) => (plugin.manifest?.kiki?.tools ?? [])
+        .filter((tool) => !isManagedDive(plugin) || diveRelease.tools.includes(tool.name))
+        .map((definition) => ({ pluginId: plugin.id, definition, managedComputer: isManagedDive(plugin) })));
   }
 
   private quotaCache: (() => Promise<{ readonly sources: readonly import('@kiki/protocol').PluginHarnessQuotaSnapshot[] }>) | undefined;
@@ -1567,7 +1580,8 @@ export class PluginHostService extends Service implements IPluginHostService {
     return this.runRequest(pluginId, (info, settings) => {
       signal.throwIfAborted();
       const definition = info.manifest?.kiki?.tools?.find((item) => item.name === tool);
-      if (!info.enabled || info.state !== 'ok' || info.manifest?.kiki?.entry === undefined || definition === undefined) {
+      if (!info.enabled || info.state !== 'ok' || info.manifest?.kiki?.entry === undefined || definition === undefined ||
+        (isManagedDive(info) && !diveRelease.tools.includes(tool))) {
         throw new Error(`Plugin ${pluginId} tool ${tool} is not enabled`);
       }
       if (expectedDefinition !== undefined && JSON.stringify(definition) !== JSON.stringify(expectedDefinition)) {
@@ -1579,7 +1593,10 @@ export class PluginHostService extends Service implements IPluginHostService {
 
   installPrerequisite(pluginId: string, prerequisiteId: string, consent: boolean): Promise<string> {
     if (consent !== true) return Promise.reject(new Error('Installing a plugin prerequisite requires explicit consent'));
-    return this.runRequest(pluginId, async (info) => {
+    const key = `${pluginId.toLowerCase()}/${prerequisiteId}`;
+    const pending = this.prerequisiteInstalls.get(key);
+    if (pending) return pending;
+    const install = this.runRequest(pluginId, async (info) => {
       const prereq = info.manifest?.prerequisites?.items.find((item) => item.id === prerequisiteId);
       const entry = info.manifest?.kiki?.entry;
       const setting = prereq?.setting;
@@ -1590,14 +1607,30 @@ export class PluginHostService extends Service implements IPluginHostService {
         throw new Error(`Plugin ${pluginId} has no supported installer for prerequisite ${prerequisiteId}`);
       }
       const filename = `${prerequisiteId}-${prereq.version}${process.platform === 'win32' ? '.exe' : ''}`;
-      const destination = path.join(this.bootstrap.homeDir, 'plugins', 'data', info.id, filename);
+      const target = isManagedDive(info) && prereq.id === diveRelease.runtime.id ? diveTarget() : undefined;
+      if (isManagedDive(info) && (!target || prereq.version !== diveRelease.runtime.version)) {
+        throw new Error(`No matching Kiki Dive runtime for ${process.platform}/${process.arch}`);
+      }
+      const destination = target ? diveDestination(this.bootstrap.homeDir, target)
+        : path.join(this.bootstrap.homeDir, 'plugins', 'data', info.id, filename);
       const host = new PluginHost(info.id, entry, info.manifest!.kiki!.tools ?? [], info.manifest?.kiki?.sessionSources, info.manifest?.kiki?.mediaProviders, undefined, this.bootstrap.homeDir, info.manifest?.kiki?.imAdapters, info.manifest?.kiki?.harnessAccountSources, undefined, info.manifest?.kiki?.harnessQuotaSources, undefined, undefined, info.manifest?.kiki?.asrProviders, asrStringSettings(info));
       try {
-        await host.installPrerequisite(destination);
-        await this.settings.update({ pluginId: info.id, values: { [setting]: destination } });
+        const persist = async () => {
+          const updated = await this.settings.update({ pluginId: info.id, values: { [setting]: destination } });
+          if (updated.values[setting] !== destination) throw new Error(`Failed to persist ${setting}`);
+        };
+        if (target) {
+          const manifest = { version: prereq.version, targets: { [target.target]: { ...target, requiredAssets: diveRelease.runtime.requiredAssets } } };
+          await installDiveBundle(destination, (file) => host.installPrerequisite(file, prereq.id, diveRelease.runtime.version, manifest), persist);
+        } else {
+          await host.installPrerequisite(destination, prereq.id, prereq.version);
+          await persist();
+        }
         return destination;
       } finally { await host.stopAndWait(); }
-    });
+    }).finally(() => this.prerequisiteInstalls.delete(key));
+    this.prerequisiteInstalls.set(key, install);
+    return install;
   }
 
   openPanelStream(pluginId: string, panelId: string, stream: string, args: unknown, context: PanelInvocation): Promise<PluginPanelStream> {

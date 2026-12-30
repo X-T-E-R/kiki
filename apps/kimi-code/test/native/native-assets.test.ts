@@ -21,6 +21,7 @@ import { pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
+  configureDiveAssets,
   getEmbeddedNativeAssetManifest,
   getNativeCacheBase,
   getNativePackageRoot,
@@ -341,6 +342,24 @@ describe('native assets', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
     }
+  });
+
+  it('resolves the Dive shell, executable and companion assets from a single native v2 tree', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'kiki-dive-'));
+    try {
+      const env: NodeJS.ProcessEnv = {};
+      const files = ['shell.zip', 'kikidive.exe', 'assets/scrcpy-server-v4.0.jar'];
+      const runtimeFiles = files.map((name, index) => {
+        const relativePath = `native/test-target/runtime/${name}`;
+        return { key: index === 0 ? 'dive-plugin' : `dive/${name}`, assetKey: relativePath, relativePath, sha256: sha256(relativePath) };
+      });
+      const manifest: NativeAssetManifest = { version: NATIVE_ASSET_MANIFEST_VERSION, target: 'test-target', packages: [], runtimeFiles };
+      const source: NativeAssetSource = { getAssetKeys: () => runtimeFiles.map((entry) => entry.assetKey), getRawAsset: (key) => Buffer.from(key) };
+      configureDiveAssets({ env, cacheBase: dir, manifest, source, version: 'test' });
+      const runtime = env['KIKI_DIVE_BUNDLED_RUNTIME_DIR']!;
+      expect(env['KIKI_DIVE_PLUGIN_ARCHIVE']).toBe(join(runtime, 'shell.zip'));
+      for (const name of files) expect(readFileSync(join(runtime, name), 'utf8')).toBe(`native/test-target/runtime/${name}`);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
   it('installs the usage parser asset without starting a worker or changing other worker entries', () => {

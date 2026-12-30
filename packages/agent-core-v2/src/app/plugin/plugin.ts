@@ -68,6 +68,8 @@ export interface IPluginService {
   readonly _serviceBrand: undefined;
 
   listPlugins(): Promise<readonly PluginSummary[]>;
+  repairDivePreset?(): Promise<void>;
+  readonly divePresetError?: string;
   /** Reads a committed snapshot before preparing independently; cancellation waits for owned IO and scratch cleanup. */
   previewPlugin(input: Pick<InstallPluginInput, 'source' | 'sha256'>, signal?: AbortSignal): Promise<PluginInstallPlan>;
   installPlugin(input: InstallPluginInput): Promise<PluginSummary>;

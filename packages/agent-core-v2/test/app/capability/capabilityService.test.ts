@@ -6,7 +6,8 @@ import { IBootstrapService } from '#/app/bootstrap/bootstrap';
 import { IPluginService } from '#/app/plugin/plugin';
 import { IHostProcessService } from '#/os/interface/hostProcess';
 import { IProviderService } from '#/kosong/provider/provider';
-import { IMcpManagementService } from '#/app/mcpManagement/mcpManagement';
+import { IPluginHostService } from '#/app/plugin/pluginHostService';
+import { IPluginSettingsService } from '#/app/plugin/pluginSettingsService';
 import { CapabilityErrors } from '#/app/capability/errors';
 import { CapabilityService } from '#/app/capability/capabilityService';
 import type {
@@ -26,9 +27,10 @@ class CapabilityFixture extends CapabilityService {
     @IPluginService plugins: IPluginService,
     @IHostProcessService process: IHostProcessService,
     @IProviderService providers: IProviderService,
-    @IMcpManagementService mcp: IMcpManagementService,
+    @IPluginHostService hosts: IPluginHostService,
+    @IPluginSettingsService settings: IPluginSettingsService,
   ) {
-    super(bootstrap, plugins, process, log, providers, mcp, entries);
+    super(bootstrap, plugins, process, log, providers, hosts, settings, entries);
   }
 }
 
@@ -62,7 +64,8 @@ function fakeService(
   ix.stub(IPluginService, {});
   ix.stub(IHostProcessService, {});
   ix.stub(IProviderService, {});
-  ix.stub(IMcpManagementService, {});
+  ix.stub(IPluginHostService, {});
+  ix.stub(IPluginSettingsService, {});
   ix.set(ICapabilityService, new SyncDescriptor(CapabilityFixture, [entries, log]));
   return ix.get(ICapabilityService);
 }

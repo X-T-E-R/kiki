@@ -122,7 +122,8 @@ export class AgentToolPolicyService extends Disposable implements IAgentToolPoli
       if (name === 'Branch' && (this.scope.isBranch === true || this.scope.agentId !== MAIN_AGENT_ID)) return false;
     }
     const profile = this.profileData();
-    const isMainOrBranch = this.scope.parentAgentId === undefined || this.scope.isBranch === true;
+    const isMainOrBranch = name.startsWith('plugin__kiki_dive__') ? this.scope.agentId === MAIN_AGENT_ID
+      : this.scope.parentAgentId === undefined || this.scope.isBranch === true;
     const baseTools = name === 'Merge' && this.scope.isBranch === true && profile.activeToolNames !== undefined && !profile.activeToolNames.includes('Merge') && !profile.activeToolNames.includes('*')
       ? [...profile.activeToolNames, 'Merge']
       : profile.activeToolNames;

@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { copyFile, cp, mkdir, mkdtemp, readdir, realpath, rename, rm, stat } from 'node:fs/promises';
+import { copyFile, cp, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -13,7 +13,8 @@ import type { SkillRoot } from '#/app/skillCatalog/types';
 import { BugIndicatingError, Error2, ErrorCodes, PluginErrors } from '#/errors';
 import type { McpServerConfig } from '#/mcpCore/config-schema';
 
-import { downloadZip, extractZip } from './archive';
+import { downloadZip, extractZip, MAX_ZIP_DOWNLOAD_BYTES } from './archive';
+import { diveRelease, isManagedDive, officialLegacyProvider } from './divePreset';
 import { loadPluginCommand } from './commands';
 import { buildInstallPlan, fingerprintDirectory, isPluginMetadata, isSkippedPluginEntryName, type PluginInstallPlan } from './installPlan';
 import { resolveGithubCommitSha, resolveGithubSource } from './github-resolver';
@@ -52,6 +53,7 @@ export interface PluginManagerOptions {
   readonly kimiHomeDir: string;
   readonly discoverSkills?: (roots: readonly SkillRoot[]) => Promise<SkillDiscoveryResult>;
   readonly inheritedHomeDir?: string;
+  readonly diveSelected?: () => boolean;
 }
 
 interface ManagedPluginCopy {
@@ -73,10 +75,13 @@ export class PluginManager {
   private readonly discoverSkills: (roots: readonly SkillRoot[]) => Promise<SkillDiscoveryResult>;
   private readonly inheritedHomeDir: string | undefined;
   private records = new Map<string, PluginRecord>();
+  private removedPresets: readonly string[] = [];
+  private readonly diveSelected: () => boolean;
   private readonly stagedPreviews = new Map<string, StagedRemotePreview>();
 
   constructor(options: PluginManagerOptions) {
     this.kimiHomeDir = options.kimiHomeDir;
+    this.diveSelected = options.diveSelected ?? (() => true);
     this.inheritedHomeDir = options.inheritedHomeDir;
     this.discoverSkills = options.discoverSkills ?? discoverFileSkills;
   }
@@ -123,12 +128,35 @@ export class PluginManager {
     }
   }
 
+  shouldPresetDive(): boolean {
+    return this.inheritedHomeDir === undefined && !this.records.has(diveRelease.id) && !this.removedPresets.includes(diveRelease.id);
+  }
+
+  diveActive(): boolean {
+    const dive = this.records.get(diveRelease.id);
+    return dive?.enabled === true && dive.state === 'ok' && isManagedDive(dive) && this.diveSelected();
+  }
+
+  private effective(record: PluginRecord): PluginRecord {
+    if (!record.enabled) return record;
+    const blocked = isManagedDive(record) ? !this.diveSelected() : officialLegacyProvider(record) && this.diveActive();
+    if (!blocked) return record;
+    return { ...record, enabled: false, diagnostics: [...record.diagnostics, {
+      severity: 'info', message: 'Inactive while another computer provider is selected.',
+    }] };
+  }
+
+  private *effectiveRecords(): Iterable<PluginRecord> {
+    for (const entry of this.records.values()) yield this.effective(entry);
+  }
+
   list(): readonly PluginRecord[] {
-    return [...this.records.values()].toSorted((a, b) => a.id.localeCompare(b.id));
+    return [...this.effectiveRecords()].toSorted((a, b) => a.id.localeCompare(b.id));
   }
 
   get(id: string): PluginRecord | undefined {
-    return this.records.get(normalizePluginId(id));
+    const entry = this.records.get(normalizePluginId(id));
+    return entry === undefined ? undefined : this.effective(entry);
   }
 
   async dispose(): Promise<void> {
@@ -252,7 +280,7 @@ export class PluginManager {
       signal?.throwIfAborted();
       const id = resolveInstalledPluginId(parsed.manifest!.name);
       const plan = buildInstallPlan(parsed.manifest!, fingerprint, previousSourceManifest(records.get(id), candidate));
-      if (candidate.tempDir !== undefined) {
+      if (candidate.tempDir !== undefined && candidate.source !== 'local-path') {
         await this.stageRemotePreview(candidate, id, fingerprint, signal);
       }
       return plan;
@@ -436,7 +464,7 @@ export class PluginManager {
     }
     const next = new Map(this.records);
     next.delete(key);
-    await this.persist(next);
+    await this.persist(next, key === diveRelease.id ? [...new Set([...this.removedPresets, key])] : this.removedPresets);
     this.records = next;
     if (deleteData) {
       for (const dataId of ids) await rm(path.join(this.kimiHomeDir, 'plugins', 'data', dataId), { recursive: true, force: true });
@@ -499,6 +527,7 @@ export class PluginManager {
   async reload(): Promise<ReloadSummary> {
     const prevIds = new Set(this.records.keys());
     const file = await readInstalled(this.kimiHomeDir);
+    this.removedPresets = file.removedPresets ?? [];
     const next = new Map<string, PluginRecord>();
     const errors: Array<{ id: string; message: string }> = [];
     const renamed = file.plugins.some((entry) => currentPluginId(entry.id) !== entry.id);
@@ -527,7 +556,7 @@ export class PluginManager {
 
   healthyEnabledHooks(): readonly HookDef[] {
     const out: HookDef[] = [];
-    for (const record of this.records.values()) {
+    for (const record of this.effectiveRecords()) {
       if (!record.enabled || record.state !== 'ok' || record.manifest === undefined) continue;
       for (const hook of record.manifest.hooks ?? []) {
         out.push({
@@ -546,7 +575,7 @@ export class PluginManager {
 
   brokenHookPlugins(): readonly PluginHookLoadFailure[] {
     const out: PluginHookLoadFailure[] = [];
-    for (const record of this.records.values()) {
+    for (const record of this.effectiveRecords()) {
       if (!record.enabled || record.legacyHooksAbsent === true) continue;
       if (record.state !== 'ok' || record.manifest === undefined) {
         const message = record.diagnostics.find((diagnostic) => diagnostic.severity === 'error')?.message;
@@ -579,7 +608,7 @@ export class PluginManager {
   }
 
   enabledHookRules(): readonly import('#/features/externalHooks/internal/loadRules').HookRuleSource[] {
-    return [...this.records.values()].filter((record) => record.enabled && record.state === 'ok' && record.manifest?.hookRules !== undefined).map((record) => ({
+    return [...this.effectiveRecords()].filter((record) => record.enabled && record.state === 'ok' && record.manifest?.hookRules !== undefined).map((record) => ({
       namespace: `plugin/${record.id}`, path: record.manifestPath ?? record.root,
       root: record.root, config: record.manifest!.hookRules, trusted: true, mutable: false,
     }));
@@ -587,7 +616,7 @@ export class PluginManager {
 
   async enabledCommands(): Promise<readonly PluginCommandDef[]> {
     const out: PluginCommandDef[] = [];
-    const records = [...this.records.values()];
+    const records = [...this.effectiveRecords()];
     for (const record of records) {
       if (!record.enabled || record.state !== 'ok' || record.manifest === undefined) continue;
       for (const entry of record.manifest.commands ?? []) {
@@ -608,7 +637,7 @@ export class PluginManager {
 
   pluginSkillRoots(): readonly SkillRoot[] {
     const roots: SkillRoot[] = [];
-    for (const record of this.records.values()) {
+    for (const record of this.effectiveRecords()) {
       if (!record.enabled || record.state !== 'ok' || record.manifest === undefined) continue;
       for (const dir of record.manifest.skills ?? []) {
         roots.push({
@@ -624,7 +653,7 @@ export class PluginManager {
 
   pluginAgentRoots(): readonly PluginAgentRoot[] {
     const roots: PluginAgentRoot[] = [];
-    for (const record of this.records.values()) {
+    for (const record of this.effectiveRecords()) {
       if (!record.enabled || record.state !== 'ok' || record.manifest === undefined) continue;
       for (const dir of record.manifest.agents ?? []) {
         roots.push({ path: dir, source: 'plugin', pluginId: record.id });
@@ -635,7 +664,7 @@ export class PluginManager {
 
   enabledSessionStarts(): readonly EnabledPluginSessionStart[] {
     const out: EnabledPluginSessionStart[] = [];
-    for (const record of this.records.values()) {
+    for (const record of this.effectiveRecords()) {
       if (!record.enabled || record.state !== 'ok') continue;
       const skill = record.manifest?.sessionStart?.skill;
       if (skill === undefined) continue;
@@ -646,8 +675,9 @@ export class PluginManager {
 
   enabledSystemPrompts(): readonly EnabledPluginSystemPrompt[] {
     const out: EnabledPluginSystemPrompt[] = [];
-    for (const record of this.records.values()) {
+    for (const record of this.effectiveRecords()) {
       if (!record.enabled || record.state !== 'ok') continue;
+      if (isManagedDive(record)) continue;
       const content = record.manifest?.systemPrompt;
       if (content === undefined) continue;
       out.push({ pluginId: record.id, content });
@@ -657,7 +687,7 @@ export class PluginManager {
 
   enabledRequestProjections(): readonly EnabledPluginRequestProjection[] {
     const out: EnabledPluginRequestProjection[] = [];
-    for (const record of this.records.values()) {
+    for (const record of this.effectiveRecords()) {
       if (!record.enabled || record.state !== 'ok') continue;
       const config = record.manifest?.kiki?.requestProjection;
       if (config === undefined) continue;
@@ -668,7 +698,7 @@ export class PluginManager {
 
   enabledMcpServers(): Record<string, McpServerConfig> {
     const out: Record<string, McpServerConfig> = {};
-    for (const record of this.records.values()) {
+    for (const record of this.effectiveRecords()) {
       if (!record.enabled || record.state !== 'ok' || record.manifest === undefined) continue;
       for (const [name, config] of Object.entries(record.manifest.mcpServers ?? {})) {
         if (!isMcpServerEnabled(record, name, config)) continue;
@@ -684,7 +714,7 @@ export class PluginManager {
 
   mcpServerEntries(): readonly PluginMcpServerEntry[] {
     const out: PluginMcpServerEntry[] = [];
-    for (const record of this.records.values()) {
+    for (const record of this.effectiveRecords()) {
       if (record.state !== 'ok' || record.manifest === undefined) continue;
       for (const [name, config] of Object.entries(record.manifest.mcpServers ?? {})) {
         const enabled = record.enabled && isMcpServerEnabled(record, name, config);
@@ -713,7 +743,7 @@ export class PluginManager {
     return record === undefined ? undefined : recordToInfo(record);
   }
 
-  private async persist(records: ReadonlyMap<string, PluginRecord>): Promise<void> {
+  private async persist(records: ReadonlyMap<string, PluginRecord>, removed = this.removedPresets): Promise<void> {
     const installed: InstalledRecord[] = [...records.values()]
       .filter((record) => record.inherited !== true)
       .map((record) => ({
@@ -730,7 +760,9 @@ export class PluginManager {
         zipSha256: record.zipSha256,
         rollback: record.rollback,
       }));
-    await writeInstalled(this.kimiHomeDir, { version: 1, plugins: installed });
+    const removedPresets = removed.filter((id) => !records.has(id));
+    await writeInstalled(this.kimiHomeDir, { version: 1, plugins: installed, removedPresets: removedPresets.length > 0 ? removedPresets : undefined });
+    this.removedPresets = removedPresets;
   }
 
   private async materialize(entry: InstalledRecord): Promise<PluginRecord> {
@@ -812,7 +844,11 @@ async function preparePluginSource(source: string, sha256?: string, signal?: Abo
   signal?.throwIfAborted();
   const resolved = resolveInstallSource(source);
   if (resolved.kind === 'local-path') {
-    return { root: await normalizeInstallRoot(resolved.path, signal), originalSource: resolved.path, source: 'local-path' };
+    const zip = resolved.path.toLowerCase().endsWith('.zip') ? await stat(resolved.path) : undefined;
+    if (!zip || zip.isDirectory()) {
+      return { root: await normalizeInstallRoot(resolved.path, signal), originalSource: resolved.path, source: 'local-path' };
+    }
+    if (!zip.isFile() || zip.size > MAX_ZIP_DOWNLOAD_BYTES) throw new Error2(ErrorCodes.PLUGIN_LOAD_FAILED, 'Invalid or oversized plugin ZIP');
   }
   const originalSource = source.trim();
   let github: PluginGithubMetadata | undefined;
@@ -828,10 +864,10 @@ async function preparePluginSource(source: string, sha256?: string, signal?: Abo
   } else if (sha256 !== undefined && !/^[0-9a-fA-F]{64}$/.test(sha256)) {
     throw new Error2(ErrorCodes.VALIDATION_FAILED, 'Plugin ZIP sha256 must contain 64 hexadecimal characters');
   }
-  const buffer = await downloadZip(zipUrl, signal);
+  const buffer = resolved.kind === 'local-path' ? await readFile(resolved.path, { signal }) : await downloadZip(zipUrl, signal);
   signal?.throwIfAborted();
-  const archiveSha256 = resolved.kind === 'zip-url' ? createHash('sha256').update(buffer).digest('hex') : undefined;
-  if (resolved.kind === 'zip-url' && sha256 !== undefined && archiveSha256 !== sha256.toLowerCase()) {
+  const archiveSha256 = resolved.kind !== 'github' ? createHash('sha256').update(buffer).digest('hex') : undefined;
+  if (resolved.kind !== 'github' && sha256 !== undefined && archiveSha256 !== sha256.toLowerCase()) {
     throw new Error2(ErrorCodes.VALIDATION_FAILED, 'Plugin ZIP sha256 mismatch');
   }
   signal?.throwIfAborted();
@@ -839,7 +875,7 @@ async function preparePluginSource(source: string, sha256?: string, signal?: Abo
   try {
     const root = await extractZip(buffer, tempDir, signal);
     signal?.throwIfAborted();
-    return { root, tempDir, originalSource, source: resolved.kind, github, zipSha256: resolved.kind === 'zip-url' ? sha256?.toLowerCase() : undefined, archiveSha256 };
+    return { root, tempDir, originalSource, source: resolved.kind, github, zipSha256: resolved.kind === 'local-path' ? archiveSha256 : resolved.kind === 'zip-url' ? sha256?.toLowerCase() : undefined, archiveSha256 };
   } catch (error) {
     await rm(tempDir, { recursive: true, force: true });
     throw error;

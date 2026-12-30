@@ -23,6 +23,9 @@ export function isToolActive(
   if (policy.executionRestriction === 'research-readonly' && !allowsResearchTool(name, source)) {
     return false;
   }
+  if (source === 'plugin' && name.startsWith('plugin__kiki_dive__') && policy.disallowedTools?.some((item) =>
+    item === 'ComputerControl' || item === 'kiki-computer' || item.startsWith('ComputerControl__') ||
+    item.startsWith('mcp__kiki-computer__') || item.startsWith('mcp__kiki_computer__'))) return false;
   if (!isProfileToolActive(policy, name, source)) return false;
   if (source === 'builtin' && isEgoHostScriptToolName(name) && !egoHostScriptExplicitlyGranted(policy, name)) {
     if (policy.disabledToolGroups?.includes('browser') === true) return false;

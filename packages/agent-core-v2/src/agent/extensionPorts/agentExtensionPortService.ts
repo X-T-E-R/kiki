@@ -21,6 +21,7 @@ import { IAgentStateService } from '#/agent/state/agentState';
 import { IAgentToolExecutorService } from '#/agent/toolExecutor/toolExecutor';
 import type { ToolDidExecuteContext } from '#/agent/toolExecutor/toolHooks';
 import { IAgentToolRegistryService } from '#/agent/toolRegistry/toolRegistry';
+import { IAgentToolPolicyService } from '#/agent/toolPolicy/toolPolicy';
 import {
   CALL_TOOL_NAME,
   IAgentToolSelectService,
@@ -114,6 +115,7 @@ export class AgentExtensionPortService extends Service implements IAgentExtensio
     @ref(IAgentToolSelectService) private readonly toolSelect: LiveRef<IAgentToolSelectService>,
     @ref(IAgentToolExecutorService) private readonly toolExecutor?: LiveRef<IAgentToolExecutorService>,
     @ref(IAgentLifecycleService) private readonly agentLifecycle?: LiveRef<IAgentLifecycleService>,
+    @ref(IAgentToolPolicyService) private readonly toolPolicy?: LiveRef<IAgentToolPolicyService>,
   ) {
     super();
     this.states.contributeState(pluginToolContextKey);
@@ -476,6 +478,8 @@ export class AgentExtensionPortService extends Service implements IAgentExtensio
     for (const contribution of contributions) {
       const key = `${contribution.pluginId}/${contribution.sectionId}`;
       const ownerNamespace = `plugin:${contribution.pluginId}`;
+      if (contribution.requiresActiveTool && !snapshot.entries.some((entry) => entry.discovery?.namespace === ownerNamespace &&
+        this.toolPolicy?.current?.isToolActive(entry.name, entry.source))) continue;
       const status = evaluatePluginToolContextStatus({
         ownerNamespace,
         durableState: snapshot.durableState,

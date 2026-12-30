@@ -922,7 +922,7 @@ export class PluginHost {
     });
   }
 
-  async installPrerequisite(destination: string): Promise<string> {
+  async installPrerequisite(destination: string, id: string, version: string, assetManifest?: object): Promise<string> {
     if (this.stopped) throw new Error(`Plugin ${this.id} has been unloaded`);
     await this.start();
     this.clearIdle();
@@ -936,7 +936,7 @@ export class PluginHost {
         },
         reject: (error) => { this.scheduleIdle(); reject(error); },
       });
-      this.send({ id: requestId, method: 'install-prerequisite', params: { consent: true, destination } });
+      this.send({ id: requestId, method: 'install-prerequisite', params: { consent: true, destination, id, version, assetManifest } });
     });
   }
 

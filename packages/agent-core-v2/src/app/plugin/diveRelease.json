@@ -1,0 +1,25 @@
+{
+  "id": "kiki-dive",
+  "version": "0.2.0",
+  "archive": "kiki-dive-plugin-0.2.0.zip",
+  "sha256": "e3a02015e1aefad5691f6fee5e95974923a4fdb3f17b356db2e268ca16f9c9a5",
+  "supersedes": ["kiki-cua", "kiki-phone", "kiki-uu-remote"],
+  "tools": ["dive_targets", "dive_observe", "dive_act", "dive_windows"],
+  "runtime": {
+    "id": "kikidive",
+    "version": "0.6.0",
+    "source": "https://github.com/X-T-E-R/kiki-dive/releases/download/v0.6.0",
+    "requiredAssets": ["assets/scrcpy-server-v4.0.jar"],
+    "targets": [
+      {
+        "target": "x86_64-pc-windows-msvc",
+        "platform": "win32",
+        "arch": "x64",
+        "archive": "kikidive-neutral-x86_64-pc-windows-msvc.zip",
+        "binary": "kikidive.exe",
+        "sha256": "b8b7d936f01ba483315bc5245ae1d49c4e3f4e31fd13bf5461047f9f9558510d",
+        "bytes": 21769075
+      }
+    ]
+  }
+}

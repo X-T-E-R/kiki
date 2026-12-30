@@ -104,6 +104,7 @@ export interface PromptSectionContribution {
   readonly sectionId: string;
   readonly order: number;
   readonly suppressRuntimeContext?: boolean;
+  readonly requiresActiveTool?: boolean;
   /** Whether this section may disclose host topology. Fail-closed under `untrusted_ephemeral`: omitted or `true` is muted; only explicit `false` is retained. */
   readonly hostTopology?: boolean;
   render(context: {

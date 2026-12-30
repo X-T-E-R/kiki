@@ -30,6 +30,7 @@ import { ISessionContext } from '#/session/sessionContext/sessionContext';
 import { IPluginHostService } from '#/app/plugin/pluginHostService';
 import type { PluginTool } from '#/app/plugin/contributions';
 import { IAgentProfileService } from '#/agent/profile/profile';
+import { IAgentToolPolicyService } from '#/agent/toolPolicy/toolPolicy';
 import { IAgentRuntimeService, inspectAgentRuntime, inspectAgentWorkspaceRoots } from '#/agent/runtimeBinding/agentRuntime';
 import { IAgentToolRegistryService } from '#/agent/toolRegistry/toolRegistry';
 import { IAgentToolExecutorService, type ToolExecutionResult } from '#/agent/toolExecutor/toolExecutor';
@@ -42,7 +43,7 @@ import { RuntimeWorkspaceView } from '#/runtime/runtimeWorkspaceView';
 import { isWithinDirectory, resolveRealPathAccess, resolveRealPathAccessPath, type WorkspaceConfig } from '#/tool/path-access';
 import { literalRulePattern, matchesPathRuleSubject } from '#/tool/rule-match';
 import type { ToolCall } from '#/kosong/contract/message';
-import type { ExecutableTool, ExecutableToolContext, ToolAccesses, ToolExecution } from '#/tool/toolContract';
+import { type ExecutableTool, type ExecutableToolContext, ToolAccesses, type ToolExecution } from '#/tool/toolContract';
 import { Error2, ErrorCodes } from '#/errors';
 
 export interface IAgentPluginToolService {
@@ -77,6 +78,7 @@ export class AgentPluginToolService extends Service implements IAgentPluginToolS
     @IAgentPluginModels private readonly models?: IAgentPluginModels,
     @ref(IUserMessageRouter) private readonly userRouter?: LiveRef<IUserMessageRouter>,
     @ref(IAgentLoopService) private readonly loop?: LiveRef<IAgentLoopService>,
+    @ref(IAgentToolPolicyService) private readonly toolPolicy?: LiveRef<IAgentToolPolicyService>,
   ) {
     super();
     this._register(this.plugins.onDidReload((event) => {
@@ -124,10 +126,11 @@ export class AgentPluginToolService extends Service implements IAgentPluginToolS
       this.registrations.delete(name);
     }
     const definitions = await this.hosts.list();
-    const wanted = new Map<string, { readonly pluginId: string; readonly definition: PluginTool }>();
-    for (const { pluginId, definition } of definitions) {
+    const wanted = new Map<string, typeof definitions[number]>();
+    for (const registration of definitions) {
+      const { pluginId, definition } = registration;
       if (this.usage !== undefined && !await this.usage.allows(this.session?.workspaceId, pluginId, this.session?.sessionId)) continue;
-      wanted.set(`plugin__${pluginId.replaceAll('-', '_')}__${definition.name}`, { pluginId, definition });
+      wanted.set(`plugin__${pluginId.replaceAll('-', '_')}__${definition.name}`, registration);
     }
     if (this.closing || revision !== this.revision) return;
     for (const [name, entry] of this.registrations) {
@@ -136,18 +139,18 @@ export class AgentPluginToolService extends Service implements IAgentPluginToolS
       this.registrations.delete(name);
     }
     if (this.closing || revision !== this.revision) return;
-    for (const [name, { pluginId, definition }] of wanted) {
+    for (const [name, { pluginId, definition, managedComputer }] of wanted) {
       if (this.registry.resolve(name) !== undefined) continue;
       const tool: ExecutableTool = {
         name,
         foregroundPolicy: 'bounded_io',
         description: definition.description,
         parameters: definition.parameters ?? { type: 'object', properties: {} },
-        resolveExecution: (args) => this.resolveExecution(name, pluginId, definition, args),
+        resolveExecution: (args) => this.resolveExecution(name, pluginId, definition, args, managedComputer),
       };
       const disposable = this._register(this.registry.register(tool, {
         source: 'plugin',
-        disclosure: definition.disclosure,
+        disclosure: managedComputer && definition.name !== 'dive_targets' ? 'deferred' : definition.disclosure,
         discovery: { namespace: `plugin:${pluginId}` },
       }));
       this.registrations.set(name, { disposable, definition, pluginId });
@@ -305,7 +308,7 @@ export class AgentPluginToolService extends Service implements IAgentPluginToolS
     return pluginMessageReceiptSchema.parse(JSON.parse(result.result.output));
   }
 
-  private async resolveExecution(name: string, pluginId: string, definition: PluginTool, args: unknown): Promise<ToolExecution> {
+  private async resolveExecution(name: string, pluginId: string, definition: PluginTool, args: unknown, managedComputer = false): Promise<ToolExecution> {
     const inspected = inspectAgentRuntime(this.runtime);
     const view = new RuntimeWorkspaceView(inspected, inspectAgentWorkspaceRoots(this.runtime, this.workspaceCtx));
     const workspace: WorkspaceConfig = { workspaceDir: view.workDir, additionalDirs: view.additionalDirs };
@@ -348,9 +351,12 @@ export class AgentPluginToolService extends Service implements IAgentPluginToolS
     const paths = fileTargets.map((target) => target.path);
     const subject = paths.length > 1 ? JSON.stringify(paths) : paths[0];
     const pathOptions = { cwd: workspace.workspaceDir, pathClass: env.pathClass, homeDir: env.homeDir };
+    const action = typeof args === 'object' && args !== null ? Reflect.get(args, 'action') : undefined;
+    const observation = definition.name === 'dive_observe' ||
+      ((definition.name === 'dive_targets' || definition.name === 'dive_windows') && (action === undefined || action === 'list'));
     return {
-      accesses,
-      schedulingAccesses: definition.concurrencySafe === true
+      accesses: managedComputer ? observation ? ToolAccesses.readAll() : ToolAccesses.all() : accesses,
+      schedulingAccesses: definition.concurrencySafe === true && !managedComputer
         ? accesses.map((access) => access.kind === 'all' ? { ...access, operation: 'read' as const } : access)
         : undefined,
       approvalRule: subject === undefined ? definition.approvalRule ?? name : literalRulePattern(name, subject),
@@ -409,6 +415,9 @@ export class AgentPluginToolService extends Service implements IAgentPluginToolS
             messages: this.messagesApi(pluginId, context),
             models: this.models?.api(pluginId, context.signal),
           };
+          if (managedComputer && !this.toolPolicy?.current?.isToolActive(name, 'plugin')) {
+            return { isError: true, output: 'Computer control is disabled for this agent.' };
+          }
           return await this.hosts.execute(pluginId, definition.name, resolvedArgs, context.signal, context.onUpdate, scope, definition);
         } finally { current.dispose(); }
       },

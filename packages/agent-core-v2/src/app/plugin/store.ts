@@ -26,6 +26,7 @@ export interface InstalledRecord {
 export interface InstalledFile {
   readonly version: 1;
   readonly plugins: readonly InstalledRecord[];
+  readonly removedPresets?: readonly string[];
 }
 
 const EMPTY: InstalledFile = { version: 1, plugins: [] };
@@ -67,6 +68,10 @@ export async function readInstalled(kimiHomeDir: string): Promise<InstalledFile>
       `Failed to parse ${filePath}: installed.json is not a valid InstalledFile object`,
       { details: { path: filePath } },
     );
+  }
+  if (parsed.removedPresets !== undefined && (!Array.isArray(parsed.removedPresets) ||
+    parsed.removedPresets.some((id) => typeof id !== 'string'))) {
+    throw new Error2(ErrorCodes.PLUGIN_LOAD_FAILED, `Invalid removedPresets in ${filePath}`);
   }
   const invalidIndex = parsed.plugins.findIndex((entry) => !isValidInstalledRecord(entry));
   if (invalidIndex >= 0) {

@@ -6,6 +6,9 @@ import { Event } from '#/_base/event';
 import { resetUnexpectedErrorHandler, setUnexpectedErrorHandler } from '#/_base/errors/unexpectedError';
 import { ILogService } from '#/_base/log/log';
 import { PluginHost } from '#/app/plugin/host';
+import { PluginManager } from '#/app/plugin/manager';
+import { parseManifest } from '#/app/plugin/manifest';
+import { createKikiComputerEntry } from '#/app/capability/entries/kikiComputer';
 import { _clearScopedRegistryForTests, registerScopedService, ScopeActivation } from '#/_base/di/scope';
 import { createScopedTestHost, stubPair, type ScopedTestHost } from '#/_base/di/test';
 import { stubLog } from '../../_base/log/stubs';
@@ -102,6 +105,81 @@ it('keeps a real resident App host alive when one workspace closes its contribut
     expect(hosts.running('fixture-resident')).toBe(true);
   });
 });
+
+it.runIf(process.env['KIKI_DIVE_TEST_RELEASE'])('installs the pinned Dive archive, owns the computer plane and remembers opt-outs', async () => {
+  const home = join(root, 'home');
+  const release = process.env['KIKI_DIVE_TEST_RELEASE']!;
+  const id = 'kiki-dive';
+  const manager = new PluginManager({ kimiHomeDir: home });
+  const legacy = ['kiki-phone', 'kiki-cua', 'kiki-uu-remote'];
+  try {
+    for (const name of legacy) {
+      const source = join(root, 'plugins', 'official', name);
+      await mkdir(source, { recursive: true });
+      await writeFile(join(source, 'kimi.plugin.json'), JSON.stringify({ name, version: '1.0.0', systemPrompt: name,
+        mcpServers: { legacy: { command: 'node', args: ['legacy.mjs'] } },
+        'x-kiki': { engines: { kiki: '^0.4.0' }, entry: './entry.mjs', activation: 'app', slots: ['E5:prompt-context', 'E12:server-gui-slots'] } }));
+      await writeFile(join(source, 'entry.mjs'), 'export function register(){};export const slots={};');
+      await manager.install(source, { defaultEnabled: true });
+    }
+    await manager.setEnabled('kiki-cua', false);
+    vi.stubEnv('KIKI_DIVE_PREREQUISITE_ASSET_DIR', release);
+    vi.stubEnv('KIKI_DIVE_DEVICE_RUNTIME_FILE', join(root, 'offline.json'));
+    const plugins = host.app.accessor.get(IPluginService);
+    const hosts = host.app.accessor.get(IPluginHostService);
+    const settings = host.app.accessor.get(IPluginSettingsService);
+    await hosts.ready;
+    expect(plugins.divePresetError).toBeUndefined();
+    const info = await plugins.getPluginInfo({ id });
+    expect(info).toMatchObject({ version: '0.2.0', globalEnabled: true, state: 'ok' });
+    const parsed = await parseManifest(info.root);
+    const tools = parsed.manifest?.kiki?.tools;
+    expect(tools).toHaveLength(6);
+    expect(Buffer.byteLength(JSON.stringify(tools))).toBeLessThanOrEqual(15600);
+    expect(parsed.manifest?.kiki?.panels?.[0]?.id).toBe('preview');
+    expect((await hosts.list()).map((item) => item.definition.name)).toEqual(['dive_targets', 'dive_observe', 'dive_act', 'dive_windows']);
+    await vi.waitFor(() => expect(hosts.running(id)).toBe(true));
+    expect((await plugins.listPlugins()).filter((item) => item.enabled).map((item) => item.id)).toEqual([id]);
+    expect(await plugins.enabledSystemPrompts()).toEqual([]);
+    expect(await plugins.enabledMcpServers()).toEqual({});
+    for (const name of legacy) expect(hosts.running(name)).toBe(false);
+    await expect(hosts.execute(id, 'dive_run', {}, new AbortController().signal)).rejects.toThrow('not enabled');
+    await expect(hosts.installPrerequisite(id, 'kikidive', false)).rejects.toThrow('consent');
+    const entry = createKikiComputerEntry({ platform: process.platform, arch: process.arch, kimiHomeDir: home, userHomeDir: root, plugins, pluginHost: hosts, pluginSettings: settings });
+    await entry.install(() => {});
+    const binary = join(home, 'plugins', 'data', id, 'runtime', '0.6.0', 'x86_64-pc-windows-msvc', 'kikidive.exe');
+    expect((await settings.forExecution(id))['managedCliBinaryPath']).toBe(binary);
+    expect((await readFile(binary)).length).toBe(57474560);
+    const jar = join(binary, '..', 'assets', 'scrcpy-server-v4.0.jar');
+    expect((await readFile(jar)).length).toBe(732226);
+    await writeFile(jar, 'previous');
+    vi.spyOn(settings, 'update').mockRejectedValueOnce(new Error('settings write failed'));
+    await expect(hosts.installPrerequisite(id, 'kikidive', true)).rejects.toThrow('settings write failed');
+    expect(await readFile(jar, 'utf8')).toBe('previous');
+    await hosts.installPrerequisite(id, 'kikidive', true);
+    const bad = join(root, 'corrupt');
+    await mkdir(bad);
+    await writeFile(join(bad, 'kikidive-neutral-x86_64-pc-windows-msvc.zip'), 'bad');
+    vi.stubEnv('KIKI_DIVE_PREREQUISITE_ASSET_DIR', bad);
+    await expect(hosts.installPrerequisite(id, 'kikidive', true)).rejects.toThrow('SHA-256 mismatch');
+    expect((await readFile(jar)).length).toBe(732226);
+    expect((await readFile(binary)).length).toBe(57474560);
+    await plugins.setPluginEnabled({ id, enabled: false });
+    expect(hosts.running(id)).toBe(false);
+    expect((await plugins.enabledSystemPrompts()).map((item) => item.pluginId).toSorted()).toEqual(['kiki-phone', 'kiki-uu-remote']);
+    expect(Object.keys(await plugins.enabledMcpServers())).toHaveLength(2);
+    await manager.load();
+    expect(manager.shouldPresetDive()).toBe(false);
+    expect(manager.info(id)?.enabled).toBe(false);
+    await plugins.removePlugin({ id });
+    await manager.load();
+    expect(manager.info(id)).toBeUndefined();
+    expect(manager.shouldPresetDive()).toBe(false);
+  } finally {
+    vi.unstubAllEnvs();
+    await manager.dispose();
+  }
+}, 60000);
 
 const accountPluginId = 'fixture-harness-accounts';
 const accountSourceId = `plugin:${accountPluginId}/accounts`;

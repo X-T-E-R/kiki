@@ -5,6 +5,7 @@ import { installGlobalProxyDispatcher } from '@kiki/node-sdk/proxy';
 import { startupTrace } from './utils/startup-trace';
 import { SOURCE_OWNED_ADAPTER_ROOT_ENV } from '../../../scripts/external-harness/production-manifest.mjs';
 import {
+  configureDiveAssets,
   getHistoryImportEntryFile,
   getKapSqliteQueryWorkerFile,
   getNativeRuntimeFile,
@@ -25,6 +26,8 @@ import { installNativeModuleHook } from './native/module-hook';
 export function prepareNativeRuntime(): void {
   installGlobalProxyDispatcher(process.env);
   installNativeModuleHook();
+  try { configureDiveAssets(); }
+  catch (error) { startupTrace(`Kiki Dive runtime unavailable: ${String(error)}`); }
   const pluginHostRunner = getPluginHostRunnerFile();
   if (pluginHostRunner !== null) process.env['KIKI_PLUGIN_HOST_RUNNER'] = pluginHostRunner;
   const windowsProcessHelper = getWindowsProcessHelperFile();

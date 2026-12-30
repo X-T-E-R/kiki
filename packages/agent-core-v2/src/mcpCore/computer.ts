@@ -105,6 +105,7 @@ export function windowsMcpStdioConfig(pythonExecutable: string, configPath: stri
 export interface IComputerAdmissionService {
   readonly _serviceBrand: undefined;
   selection(): string | undefined;
+  setDiveActive(active: boolean): void;
   setSelection(connection: string | undefined): void;
   notify(): void;
   onChange(listener: () => void): () => void;
@@ -118,8 +119,16 @@ export class ComputerAdmissionController implements IComputerAdmissionService {
   private selectedConnection: string | undefined;
   private readonly admissionListeners = new Set<() => void>();
 
+  private diveActive = false;
+
   selection(): string | undefined {
-    return this.selectedConnection;
+    return this.diveActive ? 'plugin:kiki-dive' : this.selectedConnection;
+  }
+
+  setDiveActive(active: boolean): void {
+    if (active === this.diveActive) return;
+    this.diveActive = active;
+    this.notify();
   }
 
   setSelection(connection: string | undefined): void {
@@ -173,6 +182,7 @@ export function computerSelectionAdmits(
   ...rest: readonly [connection?: string]
 ): boolean {
   const connection = rest.length > 0 ? rest[0] : defaultComputerAdmission.selection();
+  if (connection === 'plugin:kiki-dive') return false;
   const kind = computerExecutorKind(config);
   if (kind === undefined) return false;
   if (kind === 'windows-mcp' && !isWindowsMcpServeReady(config)) return false;

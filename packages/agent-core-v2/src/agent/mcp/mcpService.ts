@@ -943,7 +943,8 @@ export class AgentMcpService extends Service implements IAgentMcpService {
   } {
     const available = () => !this.sessionServerOff(serverName) &&
       this.mcpHandle.connectionManager.get(serverName)?.status === 'connected' &&
-      (!computer || this.computerAdmitted());
+      (!computer || (this.computerAdmitted() && computerSelectionAdmits(serverName, this.mcpHandle.connectionManager.configOf(serverName),
+        this.computerAdmission?.current?.selection() ?? this.configService.get<ComputerConfig>(COMPUTER_CONFIG_SECTION)?.connection)));
     return {
       admitCall: async () => {
         if (!available()) return undefined;
@@ -975,7 +976,7 @@ export class AgentMcpService extends Service implements IAgentMcpService {
       resolved.admitCall,
     );
     const serverConfig = this.mcpHandle.connectionManager.configOf(entry.name);
-    const connection = this.configService.get<ComputerConfig>(COMPUTER_CONFIG_SECTION)?.connection;
+    const connection = this.computerAdmission?.current?.selection() ?? this.configService.get<ComputerConfig>(COMPUTER_CONFIG_SECTION)?.connection;
     if (isComputerMcpConfig(serverConfig) && (!this.computerAdmitted() || !computerSelectionAdmits(entry.name, serverConfig, connection))) {
       void this.dispatcher.dispatch(new ToolListUpdated({ reason: 'mcp.disconnected', serverName: entry.name }));
       return;
@@ -1030,7 +1031,7 @@ export class AgentMcpService extends Service implements IAgentMcpService {
   } {
     const serverConfig = this.mcpHandle.connectionManager.configOf(serverName);
     const computer = isComputerMcpConfig(serverConfig);
-    const connection = this.configService.get<ComputerConfig>(COMPUTER_CONFIG_SECTION)?.connection;
+    const connection = this.computerAdmission?.current?.selection() ?? this.configService.get<ComputerConfig>(COMPUTER_CONFIG_SECTION)?.connection;
     if (computer) this.computerSessions.set(serverName, { client, tools, rawTools, enabledNames: enabledTools, admitCall });
     this.unregisterMcpServer(serverName);
     if (computer && (!this.computerAdmitted() || !computerSelectionAdmits(serverName, serverConfig, connection))) {

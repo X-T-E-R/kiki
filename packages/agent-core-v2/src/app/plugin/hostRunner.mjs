@@ -1229,7 +1229,8 @@ for await (const line of input) {
         typeof message.params.destination !== 'string' || !path.isAbsolute(message.params.destination)) {
         throw new Error('The plugin does not support a consented prerequisite installer');
       }
-      return installPrerequisite({ consent: true, destination: message.params.destination });
+      return installPrerequisite({ consent: true, destination: message.params.destination, id: message.params.id, version: message.params.version },
+        { assetManifest: message.params.assetManifest, signal: lifetime.signal });
     }).then(
       (result) => send({ id: message.id, result }),
       (error) => send({ id: message.id, error: { code: -32000, message: String(error) } }),

@@ -701,6 +701,26 @@ export function getKapSqliteQueryWorkerFile(options: NativeAssetOptions = {}): s
   return getNativeRuntimeFile(KAP_SQLITE_QUERY_WORKER_ASSET.key, options);
 }
 
+export function configureDiveAssets(options: NativeAssetOptions = {}): void {
+  const env = options.env ?? process.env;
+  const archive = getNativeRuntimeFile('dive-plugin', options);
+  if (!archive) return;
+  env['KIKI_DIVE_PLUGIN_ARCHIVE'] = archive;
+  const source = options.source ?? getSeaAssetSource();
+  const manifest = options.manifest ?? (source ? getEmbeddedNativeAssetManifest(source) : getBundledDiskAssetManifest(currentTarget(), env)?.manifest);
+  const files = manifest?.runtimeFiles.filter((entry) => entry.key.startsWith('dive/')) ?? [];
+  if (files.length === 0) return;
+  const directory = dirname(archive);
+  for (const file of files) {
+    const name = file.key.slice('dive/'.length);
+    const actual = getNativeRuntimeFile(file.key, options);
+    if (!actual || actual !== join(directory, name) || (!source && readFileSha256(actual) !== file.sha256)) {
+      throw new Error(`Invalid bundled Kiki Dive file: ${name}`);
+    }
+  }
+  env['KIKI_DIVE_BUNDLED_RUNTIME_DIR'] = directory;
+}
+
 export function getBrowserDriverFile(options: NativeAssetOptions = {}): string | null {
   const source = options.source ?? getSeaAssetSource();
   if (source === null) return null;

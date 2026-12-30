@@ -23,6 +23,7 @@ import {
   kikiDocsAsset,
 } from './manifest.mjs';
 import { nativeDeps, resolveTargetDeps, SUPPORTED_TARGETS } from './native-deps.mjs';
+import { collectDiveAssets } from './dive-assets.mjs';
 import { collectBrowserDriverAssets } from './browser-assets.mjs';
 import { collectHistoryImportAssets } from './history-assets.mjs';
 import { collectSourceOwnedAdapterAssets } from './external-harness-assets.mjs';
@@ -504,6 +505,10 @@ export async function collectNativeAssets({ appRoot, target }) {
   const docs = await collectKikiDocAssets({ appRoot, target });
   runtimeFiles.push(...docs.runtimeFiles);
   Object.assign(assets, docs.assets);
+
+  const dive = await collectDiveAssets({ appRoot, target });
+  runtimeFiles.push(...dive.runtimeFiles);
+  Object.assign(assets, dive.assets);
 
   const browser = await collectBrowserDriverAssets({ appRoot, target });
   runtimeFiles.push(...browser.runtimeFiles);

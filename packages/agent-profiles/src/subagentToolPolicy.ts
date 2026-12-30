@@ -42,6 +42,7 @@ export interface SubagentToolPolicy {
 }
 
 export function subagentToolDefault(name: string, source: ToolSource = 'builtin'): SubagentToolDefault {
+  if (source === 'plugin' && name.startsWith('plugin__kiki_dive__')) return 'opt-in';
   if (source !== 'builtin') return 'allowed';
   if ((SUBAGENT_MAIN_ONLY_TOOL_NAMES as readonly string[]).includes(name)) return 'main-only';
   if (name === 'BrowserConnections' || name === 'BrowserTabs' || isBrowserOperationToolName(name) || isEgoHostScriptToolName(name) || isRemoteBrowserToolName(name)
@@ -62,6 +63,9 @@ export function isSubagentToolAllowed(
   const explicitlyAllows = (tools: readonly string[] | undefined): boolean => {
     if (source !== 'mcp' && source !== 'plugin') return isToolExplicitlyNamed(tools, name, source);
     if (tools === undefined) return false;
+    if (source === 'plugin' && name.startsWith('plugin__kiki_dive__')) {
+      return tools.includes(name) || tools.includes('plugin__kiki_dive__*');
+    }
     const granted = tools.filter((pattern) => pattern !== '*');
     return granted.length > 0 && isToolActive({ tools: granted }, name, source);
   };

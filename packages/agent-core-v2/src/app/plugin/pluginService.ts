@@ -6,6 +6,11 @@ import { KIMI_CODE_PROVIDER_NAME } from '@kiki/oauth';
 
 import { ScopeActivation, registerScopedService } from '#/_base/di/scope';
 import { Service } from '#/_base/di/service';
+import { ref, type LiveRef } from '#/_base/di/instantiation';
+import { ILogService } from '#/_base/log/log';
+import { COMPUTER_CONFIG_SECTION, type ComputerConfig } from '#/app/computer/configSection';
+import { IComputerAdmissionService } from '#/mcpCore/computer';
+import { diveAffected, diveArchive, diveRelease, isManagedDive } from './divePreset';
 import { AsyncEmitter, Emitter, type Event } from '#/_base/event';
 import { abortable } from '#/_base/utils/abort';
 import type { HookDef } from '#/features/externalHooks/internal/types';
@@ -100,6 +105,8 @@ export class PluginService extends Service implements IPluginService {
   private initialLoadPromise: Promise<void> | undefined;
   private activeReloadPromise: Promise<ReloadSummary> | undefined;
   private snapshotLoaded = false;
+  private diveSelected = true;
+  divePresetError?: string;
   private loadError: Error | undefined;
   private pendingMutations = 0;
   private mutationQueue: Promise<void> = Promise.resolve();
@@ -123,6 +130,8 @@ export class PluginService extends Service implements IPluginService {
     @IProviderService private readonly providers: IProviderService,
     @IConfigService private readonly configService: IConfigService,
     @IPluginUsageService private readonly usage?: IPluginUsageService,
+    @ref(IComputerAdmissionService) private readonly computer?: LiveRef<IComputerAdmissionService>,
+    @ref(ILogService) private readonly logger?: LiveRef<ILogService>,
   ) {
     super();
     this.homeDir = bootstrap.homeDir;
@@ -134,7 +143,15 @@ export class PluginService extends Service implements IPluginService {
       kimiHomeDir: this.homeDir,
       inheritedHomeDir: inheritance.plugins ? inheritance.baseHomeDir : undefined,
       discoverSkills: (roots) => discovery.discover(roots),
+      diveSelected: () => this.diveSelected,
     });
+    if (configService.onDidSectionChange !== undefined) this._register(configService.onDidSectionChange((event) => {
+      if (event.domain !== COMPUTER_CONFIG_SECTION || !this.snapshotLoaded || !this.manager.get(diveRelease.id)) return;
+      if (this.selectsDive() === this.diveSelected && this.pendingMutations === 0) return;
+      void this.runNotifiedMutation(async () => ({ result: undefined, notification: await this.reloadAndNotify({
+        providers: true,
+      }) }), [diveRelease.id]).catch((error) => this.logger?.current?.warn('Computer provider switch failed', error));
+    }));
     if (usage !== undefined && typeof usage.registerPluginStateReader === 'function') {
       this._register(usage.registerPluginStateReader((id) => {
         const plugin = this.manager.info(id);
@@ -209,6 +226,25 @@ export class PluginService extends Service implements IPluginService {
         return { result: info, notification };
       } finally { finish?.(); }
     }));
+  }
+
+  async repairDivePreset(): Promise<void> {
+    await this.runNotifiedMutation(async () => {
+      await this.installDivePreset();
+      const notification = await this.reloadAndNotify({ mutation: { kind: 'install', id: diveRelease.id } });
+      return { result: undefined, notification };
+    }, [diveRelease.id]);
+  }
+
+  private async installDivePreset(): Promise<void> {
+    const source = diveArchive();
+    if (!source || !isAbsolute(source) || !source.toLowerCase().endsWith('.zip')) throw new Error('Bundled Kiki Dive ZIP is missing');
+    const existing = this.manager.get(diveRelease.id);
+    if (existing && (existing.inherited || !isManagedDive(existing))) throw new Error('Kiki Dive is managed outside this home');
+    const plan = await this.manager.preview(source, diveRelease.sha256);
+    if (plan.id !== diveRelease.id || plan.version !== diveRelease.version) throw new Error('Kiki Dive release identity mismatch');
+    await this.manager.install(source, { sha256: diveRelease.sha256, fingerprint: plan.fingerprint, consent: true, defaultEnabled: true });
+    this.divePresetError = undefined;
   }
 
   rollbackPlugin(input: { readonly id: string }): Promise<PluginSummary> {
@@ -286,12 +322,14 @@ export class PluginService extends Service implements IPluginService {
   }
 
   private async reloadAndNotify(options?: {
-    readonly mutation: PluginMutation;
+    readonly mutation?: PluginMutation;
+    readonly providers?: boolean;
   }): Promise<PluginReloadNotification> {
     const summary = await this.manager.reload();
+    await this.projectDive();
     this.snapshotLoaded = true;
     this.loadError = undefined;
-    const affected = options?.mutation === undefined ? undefined : options.mutation.kind === 'mcp-server' ? [] : [options.mutation.id];
+    const affected = diveAffected(options?.providers ? [diveRelease.id] : options?.mutation === undefined ? undefined : options.mutation.kind === 'mcp-server' ? [] : [options.mutation.id]);
     const delivery = this.onDidReloadEmitter.fireAsyncConcurrent({ ...summary, affected }, NO_ABORT);
     if (options?.mutation !== undefined)
       this.onDidMutateEmitter.fire({ ...summary, mutation: options.mutation });
@@ -308,7 +346,7 @@ export class PluginService extends Service implements IPluginService {
   private async beginPluginChange(affected: readonly string[] | undefined): Promise<() => void> {
     let finish!: () => void;
     const finished = new Promise<void>((resolve) => { finish = resolve; });
-    this.changing = { affected: affected?.map((id) => id.toLowerCase()), draining: true };
+    this.changing = { affected: diveAffected(affected?.map((id) => id.toLowerCase())), draining: true };
     const failures: unknown[] = [];
     await this.onWillChangeEmitter.fireAsyncConcurrent({ affected: this.changing.affected, finished, reportFailure: (error) => { failures.push(error); } }, NO_ABORT);
     if (failures.length > 0) {
@@ -584,7 +622,7 @@ export class PluginService extends Service implements IPluginService {
     };
     const allowed = await Promise.all(entries.map((entry) => {
       const id = owner(entry);
-      return id === undefined ? true : checkId(id);
+      return id === undefined ? Promise.resolve(true) : checkId(id);
     }));
     return entries.filter((_, index) => allowed[index]);
   }
@@ -636,9 +674,31 @@ export class PluginService extends Service implements IPluginService {
     return this.initialLoadPromise;
   }
 
+  private selectsDive(): boolean {
+    const connection = this.configService.get<ComputerConfig>(COMPUTER_CONFIG_SECTION)?.connection;
+    return connection === undefined || connection === 'plugin:kiki-dive';
+  }
+
+  private async projectDive(): Promise<void> {
+    if (!this.snapshotLoaded && this.manager.shouldPresetDive() && diveArchive()) {
+      try { await this.installDivePreset(); }
+      catch (error) {
+        this.divePresetError = error instanceof Error ? error.message : String(error);
+        this.logger?.current?.warn('Kiki Dive preset installation failed', error);
+      }
+    }
+    const dive = this.manager.get(diveRelease.id);
+    if (dive && isManagedDive(dive)) {
+      await this.configService.ready;
+      this.diveSelected = this.selectsDive();
+    }
+    this.computer?.current?.setDiveActive(this.manager.diveActive());
+  }
+
   private async loadOnce(): Promise<void> {
     try {
       await this.manager.load();
+      await this.projectDive();
       this.snapshotLoaded = true;
       this.loadError = undefined;
     } catch (error) {

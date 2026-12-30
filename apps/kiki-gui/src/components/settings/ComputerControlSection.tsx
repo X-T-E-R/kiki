@@ -152,8 +152,11 @@ export function ComputerControlSection() {
   const computerCapability = optionalCapabilityState(configQuery.data, 'computer');
   const isComputerEnabled = computerCapability?.allowed ?? isComputerControlEnabled(configQuery.data);
   const computerHostLocked = computerCapability?.host_locked === true;
-  const isToolPolicyDenied = isComputerToolPolicyDenied(configQuery.data, selectedConnection ?? null);
-  const isToolPolicyPartiallyDenied = isComputerToolPolicyPartiallyDenied(configQuery.data, selectedConnection ?? null);
+  const divePreset = capabilityQuery.data?.pluginId === 'kiki-dive';
+  const diveSelected = divePreset && (selectedConnection === undefined || selectedConnection === 'plugin:kiki-dive');
+  const provider = diveSelected ? 'plugin:kiki-dive' : selectedConnection ?? null;
+  const isToolPolicyDenied = isComputerToolPolicyDenied(configQuery.data, provider);
+  const isToolPolicyPartiallyDenied = isComputerToolPolicyPartiallyDenied(configQuery.data, provider);
   const enabledSave = useInstantSave();
   const defaultSave = useInstantSave();
 
@@ -170,6 +173,7 @@ export function ComputerControlSection() {
     void connectionSave.run(async () => {
       const echoed = await client.patchConfig(computerControlConnectionPatch(next === '' ? null : next) as KikiConfigPatch);
       queryClient.setQueryData(['config', scopeId], echoed);
+      await capabilityQuery.refetch();
     });
   };
 
@@ -187,11 +191,12 @@ export function ComputerControlSection() {
     [cuaEntries],
   );
   const activeEntry = useMemo(() => {
+    if (diveSelected) return undefined;
     if (selectedConnection !== undefined) {
       return mcpEntries.find((entry) => entry.name === selectedConnection);
     }
     return enabledCuaEntries[0] ?? cuaEntries[0];
-  }, [cuaEntries, enabledCuaEntries, mcpEntries, selectedConnection]);
+  }, [cuaEntries, diveSelected, enabledCuaEntries, mcpEntries, selectedConnection]);
   const activeKind = activeEntry !== undefined ? computerExecutorKind(activeEntry.config) : undefined;
   const activeWindowsReadiness = activeKind === 'windows-mcp' && activeEntry !== undefined
     ? windowsMcpServeReadiness(activeEntry.config)
@@ -235,8 +240,8 @@ export function ComputerControlSection() {
     const base: { value: string; label: string; hint?: string }[] = [
       {
         value: '',
-        label: t('st.computer.activeConnectionDefault'),
-        hint: t('st.computer.activeConnectionDefaultHint'),
+        label: divePreset ? 'Kiki Dive' : t('st.computer.activeConnectionDefault'),
+        hint: divePreset ? undefined : t('st.computer.activeConnectionDefaultHint'),
       },
     ];
     const seen = new Set<string>(['']);
@@ -263,7 +268,7 @@ export function ComputerControlSection() {
       });
     }
     return base;
-  }, [mcpEntries, selectedConnection, t]);
+  }, [divePreset, mcpEntries, selectedConnection, t]);
 
   const [checking, setChecking] = useState(false);
   const [installing, setInstalling] = useState(false);
@@ -309,9 +314,8 @@ export function ComputerControlSection() {
     try {
       const next = await client.installCapability(status.id, digest);
       queryClient.setQueryData(['capability', CAPABILITY_ID, scopeId], next);
-      // A completed install registers the global connection itself, so the
-      // connections below have to re-read rather than keep their list.
       await queryClient.invalidateQueries({ queryKey: computerMcpQueryKey(scopeId) });
+      if (next.install.running || next.install.error || next.state !== 'ready') return;
       setFeedback({ tone: 'success', text: t('st.computer.installDone', { version: status.plan?.artifact.version ?? '' }) });
     } catch (error) {
       reportFailure(error);
@@ -327,6 +331,8 @@ export function ComputerControlSection() {
   const verdictExecutor = ((): Parameters<typeof computerControlVerdict>[0]['executor'] => {
     if (configQuery.isPending || mcpQuery.isPending) return 'checking';
     if ((configQuery.isError && configQuery.data === undefined) || mcpQuery.isError) return 'unknown';
+    if (diveSelected && capability) return { state: capability.state, installing: capability.install.running || installing };
+    if (divePreset && selectedConnection !== undefined) return 'external';
     if (activeKind === 'windows-mcp' || (selectedConnection !== undefined && activeKind !== 'cua')) {
       return 'external';
     }
@@ -347,11 +353,12 @@ export function ComputerControlSection() {
     unresolved: computerCapability?.unresolved,
     toolPolicyDenied: isToolPolicyDenied,
     executor: verdictExecutor,
-    hasConnection: activeEntry !== undefined,
-    activeConnectionReady,
+    hasConnection: diveSelected || activeEntry !== undefined,
+    activeConnectionReady: diveSelected ? capability?.state === 'ready' : activeConnectionReady,
   });
   const verdictText = ((): string => {
     if (verdict.kind === 'ready') {
+      if (diveSelected) return t('st.computer.verdict.ready', { name: 'Kiki Dive' });
       const configuredOnly = verdictExecutor === 'external'
         || capability?.state !== 'ready'
         || (selectedConnection === undefined && enabledCuaEntries.some((entry) => entry.config.transport === 'stdio' && !isBundledCuaCommand(entry.config.command, planBinary)));

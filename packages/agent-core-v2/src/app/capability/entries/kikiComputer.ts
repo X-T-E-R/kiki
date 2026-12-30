@@ -1,166 +1,79 @@
-import { createHash } from 'node:crypto';
-import { constants, createReadStream } from 'node:fs';
-import { access, chmod, lstat, mkdir, mkdtemp, rename, rm } from 'node:fs/promises';
 import path from 'node:path';
-import { x as extractTar } from 'tar';
-
-import { extractBinaryZip } from '#/os/backends/node-local/binaryArchive';
-import { isComputerMcpConfig } from '#/mcpCore/computer';
-import type { GlobalMcpServerConfig } from '#/app/mcpManagement/mcpManagement';
-import { downloadToFile, type FetchLike } from '../host';
-import type { CapabilityEntry, CapabilityInstallReporter } from '../types';
+import { stat } from 'node:fs/promises';
+import { diveDestination, diveRelease, diveTarget, isManagedDive, verifyDiveBundle } from '#/app/plugin/divePreset';
+import type { IPluginHostService } from '#/app/plugin/pluginHostService';
+import type { IPluginSettingsService } from '#/app/plugin/pluginSettingsService';
+import type { CapabilityEntry } from '../types';
 import type { CapabilityEntryContext } from './context';
-import { computerArtifact, type ComputerArtifact } from './computerArtifacts';
 
-export function computerMcpConfig(platform: NodeJS.Platform, binary: string): GlobalMcpServerConfig {
-  return { name: 'kiki-computer', transport: 'stdio', command: binary,
-    args: platform === 'darwin' ? ['mcp', '--direct'] : ['mcp'], executor: 'local' };
-}
+export function createKikiComputerEntry(ctx: Pick<CapabilityEntryContext, 'platform' | 'arch' | 'kimiHomeDir' | 'userHomeDir' | 'plugins'> & {
+  readonly pluginHost: Pick<IPluginHostService, 'installPrerequisite'>;
+  readonly pluginSettings: Pick<IPluginSettingsService, 'forExecution'>;
+}): CapabilityEntry {
+  const { id, runtime } = diveRelease;
+  const target = diveTarget(ctx.platform, ctx.arch);
+  const destination = target && diveDestination(ctx.kimiHomeDir, target);
+  const current = async () => (await ctx.plugins.listPlugins()).find((plugin) => plugin.id === id);
 
-async function exists(file: string): Promise<boolean> {
-  return lstat(file).then(() => true, (error: NodeJS.ErrnoException) => {
-    if (error.code === 'ENOENT') return false;
-    throw error;
-  });
-}
-
-export async function verifyComputerFiles(directory: string, artifact: ComputerArtifact): Promise<boolean> {
-  try {
-    for (const [relative, expected] of Object.entries(artifact.files)) {
-      const file = path.join(directory, relative);
-      const before = await lstat(file);
-      if (!before.isFile() || before.isSymbolicLink()) return false;
-      let parent = path.dirname(file);
-      while (parent !== path.dirname(directory)) {
-        const stat = await lstat(parent);
-        if (!stat.isDirectory() || stat.isSymbolicLink()) return false;
-        if (parent === directory) break;
-        parent = path.dirname(parent);
-      }
-      const hash = createHash('sha256');
-      for await (const chunk of createReadStream(file)) hash.update(chunk);
-      const after = await lstat(file);
-      if (hash.digest('hex') !== expected || before.dev !== after.dev || before.ino !== after.ino ||
-          before.size !== after.size || before.mtimeMs !== after.mtimeMs) return false;
+  async function resolveBinary(): Promise<string | undefined> {
+    if (!target || !destination) return undefined;
+    const settings = await ctx.pluginSettings.forExecution(id);
+    const explicit = String(settings['cliBinaryPath'] || process.env['KIKI_DIVE_CLI_BIN'] || process.env['RUSTCUA_CLI_BIN'] || '').trim();
+    const bundled = process.env['KIKI_DIVE_BUNDLED_RUNTIME_DIR'];
+    const managed = String(settings['managedCliBinaryPath'] || destination);
+    const independent = path.join(ctx.userHomeDir, '.kikidive', 'bin', target.binary);
+    if (!explicit) {
+      if (bundled && await verifyDiveBundle(path.join(bundled, target.binary))) return path.join(bundled, target.binary);
+      if (await verifyDiveBundle(managed)) return managed;
     }
-    return true;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
-    throw error;
-  }
-}
-
-function releaseFetch(fetchImpl: typeof fetch): FetchLike {
-  return async (url, init) => {
-    let current = url;
-    for (let redirects = 0; redirects <= 3; redirects += 1) {
-      const response = await fetchImpl(current, { signal: init?.signal, redirect: 'manual' });
-      if (![301, 302, 303, 307, 308].includes(response.status)) return response;
-      const location = response.headers.get('location');
-      if (location === null) throw new Error('Release redirect has no location');
-      const next = new URL(location, current);
-      if (next.protocol !== 'https:' || next.username || next.password ||
-          !['github.com', 'release-assets.githubusercontent.com', 'objects.githubusercontent.com'].includes(next.hostname)) {
-        throw new Error('Release redirect left the approved GitHub asset origins');
-      }
-      await response.body?.cancel();
-      current = next.href;
-    }
-    throw new Error('Too many release redirects');
-  };
-}
-
-export function createKikiComputerEntry(ctx: CapabilityEntryContext): CapabilityEntry {
-  const artifact = ctx.computerArtifact ?? computerArtifact(ctx.platform, ctx.arch);
-  const root = path.join(ctx.kimiHomeDir, 'capabilities', 'kiki-computer');
-  const destination = artifact === undefined ? undefined : path.join(root, artifact.directory);
-  const binary = artifact === undefined || destination === undefined ? undefined :
-    path.join(destination, artifact.directory, artifact.executable);
-
-  async function installed(): Promise<boolean> {
-    return artifact !== undefined && destination !== undefined && binary !== undefined &&
-      await verifyComputerFiles(path.join(destination, artifact.directory), artifact) &&
-      (ctx.platform === 'win32' || await access(binary, constants.X_OK).then(() => true, () => false));
-  }
-
-  async function configureMcp(): Promise<string> {
-    if (ctx.computerMcp === undefined || binary === undefined) throw new Error('MCP management is unavailable');
-    const servers = await ctx.computerMcp.listServers();
-    if (servers.some((server) => isComputerMcpConfig(server.config))) return 'existing-mcp-config-reused';
-    if (servers.some((server) => server.name === 'kiki-computer')) {
-      throw new Error('MCP name kiki-computer is already configured for another command; existing configuration was preserved');
-    }
-    await ctx.computerMcp.addServer(computerMcpConfig(ctx.platform, binary));
-    return 'mcp-configured';
-  }
-
-  async function install(report: CapabilityInstallReporter): Promise<string> {
-    if (artifact === undefined || destination === undefined) throw new Error(`No pinned cua-driver package for ${ctx.platform}/${ctx.arch}`);
-    if (await installed()) return configureMcp();
-    if (await exists(destination)) throw new Error('Computer driver installation exists but is unverified; refusing download or overwrite');
-    await mkdir(root, { recursive: true });
-    const staging = await mkdtemp(path.join(root, '.install-'));
-    let ownsDestination = false;
-    try {
-      const archive = path.join(staging, ctx.platform === 'win32' ? 'release.zip' : 'release.tar.gz');
-      report('download', 0);
-      await downloadToFile(artifact.url, archive, (percent) => report('download', percent),
-        releaseFetch(ctx.fetchImpl ?? fetch), { sha256: artifact.sha256, maxBytes: artifact.maxBytes });
-      report('extract');
-      const extracted = path.join(staging, 'extracted');
-      await mkdir(extracted);
-      if (ctx.platform === 'win32') await extractBinaryZip(archive, extracted);
-      else await extractTar({ file: archive, cwd: extracted, strict: true, preservePaths: false,
-        filter: (name, entry) => {
-          const relative = name.startsWith(`${artifact.directory}/`) ? name.slice(artifact.directory.length + 1) : undefined;
-          const type = 'type' in entry ? entry.type : undefined;
-          if (type === 'Directory') return name === artifact.directory || name === `${artifact.directory}/` ||
-            (relative !== undefined && Object.keys(artifact.files).some((file) => file.startsWith(relative.endsWith('/') ? relative : `${relative}/`)));
-          if (type !== 'File' || relative === undefined || artifact.files[relative] === undefined) {
-            throw new Error('Release archive contains an unexpected entry');
-          }
-          return true;
-        },
-      });
-      const packageDirectory = path.join(extracted, artifact.directory);
-      if (!(await verifyComputerFiles(packageDirectory, artifact))) throw new Error('Extracted computer driver files do not match the pinned release');
-      if (ctx.platform !== 'win32') {
-        for (const name of Object.keys(artifact.files)) {
-          if (name.endsWith('cua-driver') || name.endsWith('cua-cursor-theme')) await chmod(path.join(packageDirectory, name), 0o755);
-        }
-      }
-      report('install');
-      await mkdir(destination);
-      ownsDestination = true;
-      await rename(packageDirectory, path.join(destination, artifact.directory));
-      if (!(await installed())) throw new Error('Installed computer driver did not pass verification');
-    } catch (error) {
-      if (ownsDestination) await rm(destination, { recursive: true, force: true });
-      throw error;
-    } finally {
-      await rm(staging, { recursive: true, force: true });
-    }
-    report('mcp');
-    return configureMcp();
+    const file = explicit || independent;
+    const entry = await stat(file).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== 'ENOENT') throw error;
+    });
+    if (entry?.isFile() && entry.size > 0) return file;
+    if (explicit) throw new Error(`Configured Kiki Dive executable not found: ${explicit}`);
+    return undefined;
   }
 
   return {
-    id: 'kiki-computer', displayName: 'Computer control',
-    description: 'Pinned open-source cua-driver MCP on the current Kiki service machine.',
-    supported: artifact !== undefined,
-    plan: artifact === undefined || binary === undefined ? undefined : {
-      artifact, destination: binary,
-      note: 'cua-driver 0.32.0, MIT driver with bundled third-party notices. Installs only into Kiki home; no services, system permissions, perception or Spaces packages. Existing MCP configurations are preserved. Component verification does not confirm desktop access.',
-    },
+    id: 'kiki-computer', pluginId: id, displayName: 'Kiki Dive',
+    description: 'Computer control and device preview on this Kiki host.',
+    supported: target !== undefined,
+    plan: target && destination ? {
+      artifact: { version: runtime.version, url: `${runtime.source}/${target.archive}`, sha256: target.sha256,
+        metadataUrl: `${runtime.source}/neutral-assets-manifest.json`, maxBytes: target.bytes },
+      destination,
+      note: 'Install or repair Kiki Dive and enable its plugin. Existing MCP configurations and custom executable paths are preserved.',
+    } : undefined,
     detect: async () => {
-      const verified = await installed();
-      return { version: verified ? artifact?.version : undefined,
-        steps: [{ id: 'component', state: verified ? 'ok' : 'missing',
-          detail: verified ? binary : 'Pinned driver files and notices are not installed or did not pass verification' },
-          { id: 'desktop-access', state: 'missing', optional: true,
-            detail: 'Not checked by installation. Connect MCP and use its actual permission and observation tools.' }],
-      };
+      const plugin = await current();
+      const managed = plugin && isManagedDive(plugin) && plugin.state === 'ok';
+      const binary = managed ? await resolveBinary() : undefined;
+      return { version: binary ? runtime.version : undefined, steps: [
+        { id: 'plugin', state: managed && plugin.globalEnabled ? 'ok' : 'missing',
+          detail: plugin ? managed ? plugin.globalEnabled ? id : 'Kiki Dive is disabled or another connection is selected' : 'Self-managed or damaged Kiki Dive plugin' : ctx.plugins.divePresetError },
+        { id: 'runtime', state: binary ? 'ok' : 'missing', detail: binary },
+        { id: 'desktop-access', state: 'missing', optional: true, detail: 'Open Dive Preview to verify desktop access.' },
+      ] };
     },
-    install,
+    install: async (report) => {
+      report('plugin');
+      let plugin = await current();
+      if (plugin && !isManagedDive(plugin)) throw new Error('A self-managed Kiki Dive plugin is already installed');
+      if (!plugin || plugin.state !== 'ok') {
+        if (!ctx.plugins.repairDivePreset) throw new Error('Kiki Dive preset is unavailable');
+        await ctx.plugins.repairDivePreset();
+        plugin = await current();
+      }
+      if (!plugin || !isManagedDive(plugin) || plugin.state !== 'ok') throw new Error('Kiki Dive plugin verification failed');
+      if (!await resolveBinary()) {
+        report('runtime');
+        await ctx.pluginHost.installPrerequisite(id, runtime.id, true);
+        if (!await resolveBinary()) throw new Error('Installed Kiki Dive runtime is unavailable');
+      }
+      if (!plugin.globalEnabled) await ctx.plugins.setPluginEnabled({ id, enabled: true, defaultEnabled: true });
+      if (!(await current())?.globalEnabled) throw new Error('Select the default Kiki Dive connection to activate this plugin');
+      return 'Kiki Dive';
+    },
   };
 }

@@ -32,6 +32,7 @@ import {
 import { stageNodeRuntime } from './stage-node-runtime.mjs';
 import { checkBundle } from '../../kimi-code/scripts/native/check-bundle.mjs';
 import { copySourceOwnedAdapterAssets } from '../../kimi-code/scripts/native/external-harness-assets.mjs';
+import { collectDiveAssets } from '../../kimi-code/scripts/native/dive-assets.mjs';
 import { copyHistoryImportAssets } from '../../kimi-code/scripts/native/history-assets.mjs';
 import {
   CPU_WORKER_ASSET,
@@ -587,7 +588,13 @@ export async function stageDesktopServer({ skipGuiBuild = false, env = process.e
     runtimeFilePairs.push(['kiki-p2p-helper', `bin/${stagedP2pHelper.binaryName}`, 0o755]);
   }
 
-  const runtimeFiles = [];
+  const dive = await collectDiveAssets({ appRoot: kimiCodeRoot, target, assetDir: env.KIKI_DIVE_PREREQUISITE_ASSET_DIR });
+  const runtimeFiles = [...dive.runtimeFiles];
+  for (const file of dive.runtimeFiles) {
+    const destination = join(serverOutDir, file.relativePath);
+    await cp(dive.assets[file.assetKey], destination);
+    if (file.mode !== undefined) await chmod(destination, file.mode);
+  }
   for (const [key, relPath, mode] of runtimeFilePairs) {
     const absPath = join(serverOutDir, relPath);
     const bytes = await readFile(absPath);

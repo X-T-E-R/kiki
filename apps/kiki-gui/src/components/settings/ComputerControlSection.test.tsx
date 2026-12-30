@@ -241,6 +241,15 @@ describe('ComputerControlSection', () => {
     expect(query('[data-computer-platform]')?.textContent).toContain('Windows · x64');
   });
 
+  it('uses the Dive verdict without requiring or enabling a legacy MCP connection', async () => {
+    getCapability.mockResolvedValue({ ...CAPABILITY, pluginId: 'kiki-dive', state: 'ready' });
+    mcpList.mockResolvedValue([]);
+    await render();
+    await settleUntil('[data-computer-verdict]', 'Kiki Dive');
+    expect(query('[data-computer-verdict]')?.textContent).toContain('Kiki Dive');
+    expect(query('[data-computer-install-btn]')).toBeNull();
+  });
+
   it('installs only from the real plan, behind its digest', async () => {
     await render();
     await settleUntil('[data-computer-install-btn]');

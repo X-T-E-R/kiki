@@ -163,6 +163,7 @@ function namesPattern(id: OptionalCapabilityId, pattern: string, computerServers
 }
 
 function namesComputer(pattern: string, servers: readonly string[]): boolean {
+  if (pattern.startsWith('plugin__kiki_dive__')) return true;
   if (pattern === '*' || servers.length === 0) return false;
   return servers.some((name) => {
     const qualified = sanitizeMcpNamePart(name);
