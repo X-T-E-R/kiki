@@ -20,7 +20,8 @@ import {
 } from './resolveCli';
 import {
   FINISH, OWNED, PAGE, PAGE_MISMATCH, PRELUDE, PROFILES, PROFILE_MISMATCH, PROFILE_REQUIRED, REFUSED, TABS,
-  egoCleanupScript, egoNumericSpaceId, egoPrelude, egoProfilesScript, egoProgram, type EgoBound, type EgoCleanupTarget,
+  egoCleanupScript, egoNumericSpaceId, egoPrelude, egoProfilesScript, egoProgram, egoScriptRequirements,
+  type EgoBound, type EgoCleanupTarget,
 } from './script';
 import {
   copyRemoteShots, egoFileUrl, remoteEgoJoin, removeRemoteTree, resolveRemoteEgoCli,
@@ -706,6 +707,7 @@ export class EgoBrowserRuntime {
     readonly executionHost?: string;
     readonly effectiveProfileId?: string;
     readonly profileDiscovery: BrowserProfilesDiscovery;
+    readonly implicit?: boolean;
   }): Promise<{ readonly effectiveProfileId?: string; readonly spaceId?: string; readonly name?: string }> {
     const entries = await this.readBindingsForAgent(input.sessionDir, input.agentId, { throwOnError: true });
     const serverName = input.connection.type === 'ego-lite' ? (input.connection.serverName?.trim() || undefined) : undefined;
@@ -725,6 +727,20 @@ export class EgoBrowserRuntime {
       return entries.find((entry) => entry.storageKey === key);
     };
     const defaultSpaceName = egoSpaceName(input.sessionId, input.agentId, undefined, { connectionId: input.connection.id, place });
+    if (input.implicit === true) {
+      const implicitScope = lookupExact(undefined);
+      if (
+        implicitScope !== undefined
+        && implicitScope.binding.name === defaultSpaceName
+        && (input.effectiveProfileId === undefined || implicitScope.binding.profileId === input.effectiveProfileId)
+      ) {
+        return {
+          effectiveProfileId: implicitScope.binding.profileId ?? input.effectiveProfileId,
+          spaceId: implicitScope.binding.spaceId,
+          name: implicitScope.binding.name,
+        };
+      }
+    }
     const exact = lookupExact(input.effectiveProfileId);
     if (exact !== undefined) {
       return {
@@ -859,14 +875,18 @@ export class EgoBrowserRuntime {
       const current = all[storageKey];
       if (!sameLease(current, started)) return;
       const aliveSet = new Set(aliveIds);
-      const currentPrimary = egoNumericSpaceId(current.spaceId);
+      const currentPrimary = current.unownedPrimary === true ? undefined : egoNumericSpaceId(current.spaceId);
       const nextPrimary = currentPrimary !== undefined && aliveSet.has(currentPrimary) ? String(currentPrimary) : undefined;
       const remainingOwned = (current.ownedSpaceIds ?? []).filter((id) => aliveSet.has(id));
       const ownedSpaceIds = remainingOwned.length > 0 ? remainingOwned : undefined;
       if (nextPrimary === undefined && ownedSpaceIds === undefined) {
         delete all[storageKey];
       } else {
-        all[storageKey] = bindingRecord(current, { spaceId: nextPrimary, ownedSpaceIds });
+        all[storageKey] = bindingRecord(current, {
+          spaceId: nextPrimary,
+          ownedSpaceIds,
+          ...(nextPrimary === undefined ? { unownedPrimary: undefined } : {}),
+        });
       }
       await writeSpaces(this.files, sessionDir, all);
     });
@@ -875,27 +895,34 @@ export class EgoBrowserRuntime {
   private lock<T>(key: string, body: () => Promise<T>): Promise<T> {
     const previous = this.tails.get(key) ?? Promise.resolve();
     const run = previous.then(body, body);
-    const tail = run.then(() => undefined, () => undefined);
-    this.tails.set(key, tail);
-    void tail.then(() => {
+    let tail!: Promise<void>;
+    const clear = (): void => {
       if (this.tails.get(key) === tail) this.tails.delete(key);
-    });
+    };
+    tail = run.then(clear, clear);
+    this.tails.set(key, tail);
     return run;
   }
 
-  private lockAll<T>(keys: readonly string[], body: () => Promise<T>): Promise<T> {
-    const unique = [...new Set(keys)].toSorted();
-    if (unique.length === 0) return body();
-    if (unique.length === 1) return this.lock(unique[0]!, body);
-    const priors = unique.map((key) => this.tails.get(key) ?? Promise.resolve());
+  private lockAll<T>(
+    keys: readonly string[],
+    body: () => Promise<T>,
+    waitOnlyKeys: readonly string[] = [],
+  ): Promise<T> {
+    const uniqueWrite = [...new Set(keys)].toSorted();
+    const uniqueWait = [...new Set([...uniqueWrite, ...waitOnlyKeys])];
+    if (uniqueWait.length === 0) return body();
+    if (uniqueWrite.length === 1 && uniqueWait.length === 1) return this.lock(uniqueWrite[0]!, body);
+    const priors = uniqueWait.map((key) => this.tails.get(key) ?? Promise.resolve());
     const run = Promise.all(priors).then(body, body);
-    const tail = run.then(() => undefined, () => undefined);
-    for (const key of unique) {
-      this.tails.set(key, tail);
-      void tail.then(() => {
+    let tail!: Promise<void>;
+    const clear = (): void => {
+      for (const key of uniqueWrite) {
         if (this.tails.get(key) === tail) this.tails.delete(key);
-      });
-    }
+      }
+    };
+    tail = run.then(clear, clear);
+    for (const key of uniqueWrite) this.tails.set(key, tail);
     return run;
   }
 
@@ -1242,10 +1269,11 @@ export class EgoBrowserRuntime {
     const defaultSpaceName = egoSpaceName(input.sessionId, input.agentId, undefined, { connectionId: input.connection.id, place });
     const name = egoSpaceName(input.sessionId, input.agentId, initialProfileId, { connectionId: input.connection.id, place });
     const targetKey = egoTargetKey(input.connection, initialProfileId);
-    const lockKeys = initialProfileId === undefined
-      ? [scopeKey, ...[...this.tails.keys()].filter((key) => key.startsWith(scopePrefix))]
-      : (this.tails.has(scopeKey) ? [scopeKey, bindingKey] : [bindingKey]);
-    return this.lockAll(lockKeys, async () => {
+    const writeKeys = initialProfileId === undefined ? [scopeKey] : [bindingKey];
+    const waitOnlyKeys = initialProfileId === undefined
+      ? [...this.tails.keys()].filter((key) => key.startsWith(scopePrefix))
+      : (this.tails.has(scopeKey) ? [scopeKey] : []);
+    return this.lockAll(writeKeys, async () => {
       input.signal?.throwIfAborted();
       if (stop.aborted) throw stop.reason ?? new BrowserError('browser.disconnected', 'Ego Lite connection is disconnected');
       const agentEntries = await this.readBindingsForAgent(input.sessionDir, input.agentId, { throwOnError: true });
@@ -1274,12 +1302,12 @@ export class EgoBrowserRuntime {
       const matchedSameTarget = matched !== undefined
         && matched.connectionId === input.connection.id
         && (implicitScopeEntry !== undefined
-          ? hostPartOfTargetKey(matched.targetKey) === hostTarget && (matched.profileId ?? undefined) === initialProfileId
+          ? hostPartOfTargetKey(matched.targetKey) === hostTarget && (initialProfileId === undefined || matched.profileId === initialProfileId)
           : normalizedTargetKey(matched) === expectedTarget && (matched.profileId ?? undefined) === initialProfileId);
       const started: EgoSpaceBinding = matchedSameTarget
         ? bindingRecord(matched, {
             ...(targetKey !== undefined && implicitScopeEntry === undefined ? { targetKey } : {}),
-            ...(startedFromLegacy ? {} : { bindingKey: storageKey, agentId: input.agentId, sessionId: input.sessionId, place, executionHost, serverName, profileId: initialProfileId }),
+            ...(startedFromLegacy ? {} : { bindingKey: storageKey, agentId: input.agentId, sessionId: input.sessionId, place, executionHost, serverName, profileId: initialProfileId ?? matched.profileId }),
           })
         : bindingRecord({
             connectionId: input.connection.id,
@@ -1304,12 +1332,9 @@ export class EgoBrowserRuntime {
         existingByProfile.set(pid, entry);
         profileSpaces[pid] = { spaceId: egoNumericSpaceId(entry.binding.spaceId), name: entry.binding.name };
       }
-      const scriptAnalysis = analyzeEgoScriptBindings(input.body);
-      const hasBoundLabel = input.label !== undefined && input.label !== '';
-      const scriptNeedsPage = hasBoundLabel && !scriptAnalysis.declaresTopLevelPage && (scriptAnalysis.usesFreePage || scriptAnalysis.usesFreeEval);
-      const scriptNeedsTask = !scriptAnalysis.declaresTopLevelTask && (scriptAnalysis.usesFreeTask || scriptNeedsPage || scriptAnalysis.usesFreeEval);
+      const scriptRequirements = egoScriptRequirements(input.body, input.label);
       if (input.expectedSpaceId === null) {
-        if (scriptNeedsTask && started.spaceId !== undefined) {
+        if (scriptRequirements.needsTask && started.spaceId !== undefined) {
           throw new BrowserError('browser.requires_action', `Ego Lite space ${started.spaceId} appeared after approval; retry the call to re-approve against the updated target.`, {
             details: { reason: 'space_changed', expectedSpaceId: null, actualSpaceId: started.spaceId },
           });
@@ -1373,7 +1398,7 @@ export class EgoBrowserRuntime {
             resolution.path,
             input.connection,
             remoteRunDir,
-            egoProgram(bound, input.body, scriptShotDir),
+            egoProgram(bound, input.body, scriptShotDir, scriptRequirements),
             execSignal,
             undefined,
             false,
@@ -1383,7 +1408,7 @@ export class EgoBrowserRuntime {
             resolution.path,
             input.connection,
             input.sessionDir,
-            egoProgram(bound, input.body, scriptShotDir),
+            egoProgram(bound, input.body, scriptShotDir, scriptRequirements),
             execSignal,
             undefined,
             false,
@@ -1497,7 +1522,7 @@ export class EgoBrowserRuntime {
         refused: output.includes(REFUSED),
         shots,
       };
-    });
+    }, waitOnlyKeys);
   }
 
   async cleanupAgent(input: {
@@ -1591,7 +1616,7 @@ export class EgoBrowserRuntime {
         }
         const stillAlive = finish.closed === true ? [] : parseOwnedMarker(output);
         for (const entry of entries) {
-          await this.reconcileAgentLease(input.sessionDir, entry.storageKey, entry.binding, entry.binding.unownedPrimary === true ? [] : stillAlive);
+          await this.reconcileAgentLease(input.sessionDir, entry.storageKey, entry.binding, stillAlive);
         }
         if (finish.errors !== undefined && finish.errors.length > 0) {
           const detail = finish.errors

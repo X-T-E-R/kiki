@@ -407,6 +407,7 @@ export class BrowserControlService implements IBrowserControlService {
         }
       }
     }
+    const isImplicit = explicitProfileId === undefined && selectedProfileId === undefined && configuredProfileId === undefined;
     let boundSpaceId: string | undefined;
     let boundSpaceName: string | undefined;
     if (context?.sessionDir !== undefined && context.caller.agentId !== '') {
@@ -419,6 +420,7 @@ export class BrowserControlService implements IBrowserControlService {
         executionHost,
         effectiveProfileId,
         profileDiscovery,
+        implicit: isImplicit,
       });
       assertStillSameGeneration();
       effectiveProfileId = existing.effectiveProfileId ?? effectiveProfileId;

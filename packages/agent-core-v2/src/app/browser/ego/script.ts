@@ -434,11 +434,22 @@ export function egoPrelude(bound: EgoBound, includePage = true, analysis?: Pick<
   return lines.join('\n');
 }
 
-export function egoProgram(bound: EgoBound, body: string, shotDir?: string): string {
+export interface EgoScriptRequirements {
+  readonly analysis: EgoScriptBindingAnalysis;
+  readonly needsPage: boolean;
+  readonly needsTask: boolean;
+}
+
+export function egoScriptRequirements(body: string, label?: string): EgoScriptRequirements {
   const analysis = analyzeEgoScriptBindings(body);
-  const hasLabel = bound.label !== undefined && bound.label !== '';
+  const hasLabel = label !== undefined && label !== '';
   const needsPage = hasLabel && !analysis.declaresTopLevelPage && (analysis.usesFreePage || analysis.usesFreeEval);
   const needsTask = !analysis.declaresTopLevelTask && (analysis.usesFreeTask || needsPage || analysis.usesFreeEval);
+  return { analysis, needsPage, needsTask };
+}
+
+export function egoProgram(bound: EgoBound, body: string, shotDir?: string, requirements?: EgoScriptRequirements): string {
+  const { analysis, needsPage, needsTask } = requirements ?? egoScriptRequirements(body, bound.label);
   const shot = shotDir === undefined || shotDir === '' ? '' : `const shotDir = ${JSON.stringify(shotDir)};\n`;
   if (!needsTask) {
     const headerLines = [

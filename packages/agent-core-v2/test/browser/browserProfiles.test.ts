@@ -2178,4 +2178,275 @@ describe('P1-C Browser profiles discovery, profile-aware Space binding, and appr
       await releaseCliFailHost.dispose();
     }
   });
+
+  it('C02 old-host implicit single-account null-space rejects both stat and queue BrowserTabs.list overlaps with space_changed and zero writes', async () => {
+    const spaceFilePath = 'C:/session/browser-ego-spaces.json';
+    const makeOldCtx = async () => {
+      const sim = createProfileSimulator({
+        supportsProfiles: false,
+        profiles: [{ id: 'A', name: 'Alpha', isDefault: true, active: true, writes: [], bodyText: 'inbox A' }],
+        defaultTabsByProfile: {
+          A: [{ targetId: 't-A', pageInstance: 'pi-A', label: 'inbox', url: 'https://example.test/', openedBy: 'agent', bodyText: 'inbox A' }],
+        },
+      });
+      const h = createHarness({
+        connections: [{ id: 'c', type: 'ego-lite', name: 'Conn C', enabled: true, cliPath: EGO_EXE }],
+        defaultBrowser: 'c',
+        sim,
+        initialFiles: [EGO_EXE],
+      });
+      await h.control.connect('c');
+      return { sim, h, agent: h.makeAgent('main') };
+    };
+
+    for (const mode of ['stat', 'queue'] as const) {
+      const { sim, h, agent } = await makeOldCtx();
+      const scheduler = new ToolScheduler<ExecutableToolResult>();
+      const start = Promise.withResolvers<void>();
+      const go = Promise.withResolvers<void>();
+      const schedule = (exec: Exclude<ToolExecution, ExecutableToolResult>, toolCallId: string) =>
+        scheduler.add({
+          accesses: exec.schedulingAccesses ?? exec.accesses ?? ToolAccesses.all(),
+          start: async () => ({ result: exec.execute({ ...agent.ctx, toolCallId }) }),
+        });
+
+      let prepared: Exclude<ToolExecution, ExecutableToolResult>;
+      let pendingScript: Promise<ExecutableToolResult>;
+      if (mode === 'stat') {
+        prepared = expectExecutable(await agent.egoRunTool.resolveExecution({ script: 'await task.page("inbox").write("stat");' }));
+        const origStat = h.fs.stat;
+        let once = true;
+        h.fs.stat = async (path) => {
+          if (once && path.replaceAll('\\', '/') === EGO_EXE) {
+            once = false;
+            start.resolve();
+            await go.promise;
+          }
+          return origStat(path);
+        };
+        pendingScript = schedule(prepared, 'script');
+        await start.promise;
+        try {
+          const listExec = expectExecutable(agent.tabsTool.resolveExecution({ action: 'list' }));
+          expect((await schedule(listExec, 'list')).isError).toBeFalsy();
+        } finally {
+          go.resolve();
+        }
+      } else {
+        const origReplace = h.fs.replaceText!;
+        let once = true;
+        h.fs.replaceText = async (path, data) => {
+          if (once && path.replaceAll('\\', '/') === spaceFilePath) {
+            once = false;
+            start.resolve();
+            await go.promise;
+          }
+          return origReplace(path, data);
+        };
+        const listExec = expectExecutable(agent.tabsTool.resolveExecution({ action: 'list' }));
+        const waitList = schedule(listExec, 'list');
+        await start.promise;
+        try {
+          prepared = expectExecutable(await agent.egoRunTool.resolveExecution({ script: 'await task.page("inbox").write("queue");' }));
+          pendingScript = schedule(prepared, 'script');
+          await new Promise((resolve) => setImmediate(resolve));
+        } finally {
+          go.resolve();
+        }
+        expect((await waitList).isError).toBeFalsy();
+      }
+      const key = JSON.parse(prepared.sessionApprovalRule ?? '[]') as string[];
+      expect(key[5]).toBe('');
+      expect(key[7]).toBe('');
+      const result = await pendingScript;
+      expect(result.isError).toBe(true);
+      expect(textOf(result.output)).toContain('space_changed');
+      expect(sim.profiles[0]!.writes).toEqual([]);
+    }
+
+    const { sim: simLazy, agent: agentLazy } = await makeOldCtx();
+    expect((await runExec(agentLazy.tabsTool.resolveExecution({ action: 'list' }), agentLazy.ctx)).isError).toBeFalsy();
+    const lazyRes = await runExec(agentLazy.egoRunTool.resolveExecution({ script: 'console.log("lazy-ok");' }), agentLazy.ctx);
+    expect(lazyRes.isError).toBeFalsy();
+    expect(simLazy.profiles[0]!.writes).toEqual([]);
+  });
+
+  it('C06 old-host single-account consecutive implicit scripts succeed without target-changed rejection in pure and dual-slot modes', async () => {
+    for (const dual of [false, true]) {
+      const sim = createProfileSimulator({
+        supportsProfiles: false,
+        profiles: [{ id: 'A', name: 'Alpha', isDefault: true, active: true, writes: [], bodyText: 'inbox A' }],
+        defaultTabsByProfile: {
+          A: [{ targetId: 't-A', pageInstance: 'pi-A', label: 'inbox', url: 'https://example.test/', openedBy: 'agent', bodyText: 'inbox A' }],
+        },
+      });
+      const h = createHarness({
+        connections: [{ id: 'c', type: 'ego-lite', name: 'Conn C', enabled: true, cliPath: EGO_EXE }],
+        defaultBrowser: 'c',
+        sim,
+        initialFiles: [EGO_EXE],
+      });
+      await h.control.connect('c');
+      const agent = h.makeAgent('main');
+      if (dual) {
+        expect((await runExec(agent.egoRunTool.resolveExecution({ profileId: 'A', script: 'await task.page("inbox").write("explicit");' }), agent.ctx)).isError).toBeFalsy();
+      }
+      for (const step of ['first', 'second', 'third']) {
+        const exec = expectExecutable(await agent.egoRunTool.resolveExecution({ script: `await task.page("inbox").write("${step}");` }));
+        const res = await exec.execute(agent.ctx);
+        expect(res.isError, textOf(res.output)).toBeFalsy();
+      }
+      const spaces = [...sim.spaces.values()];
+      if (dual) {
+        expect(spaces).toHaveLength(2);
+        expect(spaces[0]!.tabs[0]!.writes).toEqual(['explicit']);
+        expect(spaces[1]!.tabs[0]!.writes).toEqual(['first', 'second', 'third']);
+      } else {
+        expect(spaces).toHaveLength(1);
+        expect(spaces[0]!.tabs[0]!.writes).toEqual(['first', 'second', 'third']);
+      }
+    }
+  });
+
+  it('C08 mixed lease (unowned main primary + owned manual space) preserves manual space on finish() failure for retry while keeping main space open', async () => {
+    const spaceFilePath = 'C:/session/browser-ego-spaces.json';
+    let manualAttempts = 0;
+    let shouldFail = true;
+    const sim = createProfileSimulator({
+      profiles: [{ id: 'A', name: 'Alpha', isDefault: true, active: true, writes: [], bodyText: 'inbox A' }],
+      defaultTabsByProfile: {
+        A: [{ targetId: 't-A', pageInstance: 'pi-A', label: 'inbox', url: 'https://example.test/', openedBy: 'agent', bodyText: 'inbox A' }],
+      },
+      onFinish: (space) => {
+        if (space.name === 'manual') {
+          manualAttempts += 1;
+          if (shouldFail) throw new Error('refused-manual');
+        }
+      },
+    });
+    const h = createHarness({
+      connections: [{ id: 'c', type: 'ego-lite', name: 'Conn C', enabled: true, cliPath: EGO_EXE, profileId: 'A' }],
+      defaultBrowser: 'c',
+      sim,
+      initialFiles: [EGO_EXE],
+    });
+    await h.control.connect('c');
+    const sub = h.makeAgent('sub');
+    const main = h.makeAgent('main');
+    expect((await runExec(sub.tabsTool.resolveExecution({ action: 'list' }), sub.ctx)).isError).toBeFalsy();
+    const original = [...sim.spaces.values()][0]!;
+    expect((await runExec(main.egoRunTool.resolveExecution({
+      script: `const prior = await taskSpace(${original.id}); await prior.finish({ keep: [] }); await createTaskSpace(prior.name, { profileId: 'A' });`,
+    }), main.ctx)).isError).toBeFalsy();
+    const mainRecreated = [...sim.spaces.values()][1]!;
+    expect((await runExec(sub.tabsTool.resolveExecution({ action: 'list' }), sub.ctx)).isError).toBeFalsy();
+    expect((await runExec(sub.egoRunTool.resolveExecution({ script: 'await createTaskSpace("manual", { profileId: "A" });' }), sub.ctx)).isError).toBeFalsy();
+    const manualSpace = [...sim.spaces.values()][2]!;
+
+    const logs: unknown[] = [];
+    const logger = { warn: (_msg: string, args?: { error?: unknown }) => { logs.push(args?.error); } };
+    const noopFactory: IBrowserBackendFactory = {
+      _serviceBrand: undefined,
+      open: async (): Promise<BrowserBackend> => {
+        throw new Error('Unexpected non-ego backend open');
+      },
+    };
+    const releaseHost = new BrowserControlService(
+      h.store,
+      noopFactory,
+      partialService<IFlagService>({ enabled: () => true }),
+      sim.processService(h.files),
+      h.fs,
+      partialService<IInstantiationService>({
+        invokeFunction: (<T>(fn: (accessor: { get: () => typeof logger }) => T): T => fn({ get: () => logger })) as IInstantiationService['invokeFunction'],
+      }),
+    );
+    try {
+      await releaseHost.releaseAgent({ sessionId: 'sess-1', agentId: 'sub' }, 'C:/session');
+      expect(logs.map(String).join(' ')).toContain('refused-manual');
+      expect(mainRecreated.closed).toBe(false);
+      expect(manualSpace.closed).toBe(false);
+      const afterFail = Object.values(JSON.parse(h.files.get(spaceFilePath) ?? '{}') as Record<string, { agentId?: string; spaceId?: string; ownedSpaceIds?: number[] }>);
+      const subLease = afterFail.find((entry) => entry.agentId === 'sub');
+      expect(subLease?.spaceId).toBeUndefined();
+      expect(subLease?.ownedSpaceIds).toEqual([manualSpace.id]);
+
+      shouldFail = false;
+      await releaseHost.releaseAgent({ sessionId: 'sess-1', agentId: 'sub' }, 'C:/session');
+      expect(manualAttempts).toBe(2);
+      expect(mainRecreated.closed).toBe(false);
+      expect(manualSpace.closed).toBe(true);
+      const afterRetry = Object.values(JSON.parse(h.files.get(spaceFilePath) ?? '{}') as Record<string, { agentId?: string; ownedSpaceIds?: number[] }>);
+      expect(afterRetry.some((entry) => entry.agentId === 'sub')).toBe(false);
+      expect(afterRetry.some((entry) => entry.agentId === 'main' && entry.ownedSpaceIds?.includes(mainRecreated.id))).toBe(true);
+    } finally {
+      await releaseHost.dispose();
+    }
+  });
+
+  it('C06 explicit B runs in parallel with stalled explicit A after an implicit predecessor finishes', async () => {
+    const sim = createProfileSimulator({
+      supportsProfiles: false,
+      profiles: [
+        { id: 'A', name: 'Alpha', isDefault: true, active: true, writes: [], bodyText: 'inbox A' },
+        { id: 'B', name: 'Beta', isDefault: false, active: false, writes: [], bodyText: 'inbox B' },
+      ],
+      defaultTabsByProfile: {
+        A: [{ targetId: 't-A', pageInstance: 'pi-A', label: 'inbox', url: 'https://example.test/', openedBy: 'agent', bodyText: 'inbox A' }],
+        B: [{ targetId: 't-B', pageInstance: 'pi-B', label: 'inbox', url: 'https://example.test/', openedBy: 'agent', bodyText: 'inbox B' }],
+      },
+    });
+    const h = createHarness({
+      connections: [{ id: 'c', type: 'ego-lite', name: 'Conn C', enabled: true, cliPath: EGO_EXE }],
+      defaultBrowser: 'c',
+      sim,
+      initialFiles: [EGO_EXE],
+    });
+    await h.control.connect('c');
+    const agent = h.makeAgent('main');
+    const scheduler = new ToolScheduler<ExecutableToolResult>();
+    const scheduleList = (toolCallId: string, profileId?: string) => {
+      const exec = expectExecutable(agent.tabsTool.resolveExecution({ action: 'list', profileId }));
+      return scheduler.add({
+        accesses: exec.accesses ?? ToolAccesses.all(),
+        start: async () => ({ result: exec.execute({ ...agent.ctx, toolCallId }) }),
+      });
+    };
+
+    const firstHold = { start: Promise.withResolvers<void>(), go: Promise.withResolvers<void>() };
+    const aHold = { start: Promise.withResolvers<void>(), go: Promise.withResolvers<void>() };
+    const holds = [firstHold, aHold];
+    const origMkdir = h.fs.mkdir;
+    h.fs.mkdir = async (path, opts) => {
+      if (path.includes('ego-shots')) {
+        const next = holds.shift();
+        if (next !== undefined) {
+          next.start.resolve();
+          await next.go.promise;
+        }
+      }
+      return origMkdir(path, opts);
+    };
+
+    const implicitCall = scheduleList('implicit');
+    await firstHold.start.promise;
+    const explicitA = scheduleList('A', 'A');
+    await new Promise((resolve) => setImmediate(resolve));
+    firstHold.go.resolve();
+    expect((await implicitCall).isError).toBeFalsy();
+    await aHold.start.promise;
+
+    const explicitB = scheduleList('B', 'B');
+    let profilesBeforeAUnblocks: (string | undefined)[] = [];
+    try {
+      await new Promise((resolve) => setImmediate(resolve));
+      await new Promise((resolve) => setImmediate(resolve));
+      profilesBeforeAUnblocks = [...sim.spaces.values()].map((space) => space.profileId);
+    } finally {
+      aHold.go.resolve();
+    }
+    expect((await explicitA).isError).toBeFalsy();
+    expect((await explicitB).isError).toBeFalsy();
+    expect(profilesBeforeAUnblocks).toContain('B');
+  });
 });
