@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { createServer, type Socket } from 'node:net';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { join } from 'node:path';
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
@@ -488,8 +489,7 @@ describe('plugin host lifecycle', () => {
     const host = await readyHost();
     const abort = new AbortController();
     try {
-      const execution = host.execute('fixture_echo', { wait: true }, abort.signal);
-      setTimeout(() => abort.abort(), 100);
+      const execution = host.execute('fixture_echo', { wait: true }, abort.signal, () => { abort.abort(); });
       await expect(execution).rejects.toThrow('cancelled');
     } finally { host.stop(); }
   });
@@ -1245,36 +1245,88 @@ describe('PluginHostService extension port bridge', () => {
     }
   });
 
-  it('bounds hung resident plugin shutdown instead of waiting 15 seconds', async () => {
+  it.each(['disable', 'nonresident', 'hung'] as const)('reaps the runner without killing a separately leased daemon on %s shutdown', async (scenario) => {
     const harness = await createExtensionBridgeHarness();
+    const pluginId = 'leased-daemon';
+    const source = join(harness.root, pluginId);
+    const entry = join(source, 'entry.mjs');
+    const marker = join(harness.root, 'deactivated');
+    let lease: Socket | undefined;
+    let received = '';
+    const server = createServer((socket) => {
+      lease = socket;
+      socket.setEncoding('utf8').on('data', (data: string) => { received += data; });
+      socket.on('error', (error) => { received += error.message; });
+    });
+    let host: PluginHost | undefined;
     try {
+      server.listen(0, '127.0.0.1');
+      await once(server, 'listening');
+      const address = server.address();
+      if (!address || typeof address === 'string') throw new Error('Missing lease port');
+      const daemon = `
+        const lease = require('node:net').connect(${address.port}, '127.0.0.1');
+        lease.on('connect', () => lease.write('attached'));
+        lease.resume();
+        process.stdin.resume().on('end', () => lease.write(':eof'));
+        setTimeout(() => process.exit(1), 12000).unref();
+      `;
       await harness.hosts.ready;
-      const source = join(harness.root, 'hung-shutdown-plugin');
-      await mkdir(source, { recursive: true });
-      await writeFile(join(source, 'entry.mjs'), `
-        export async function activate() {}
-        export async function shutdown() {
-          await new Promise(() => {});
+      await mkdir(source);
+      await writeFile(entry, `
+        import { spawn } from 'node:child_process';
+        import { appendFileSync } from 'node:fs';
+        let child;
+        export function register() {}
+        export function activate() {}
+        export const slots = { 'E5:prompt-context': () => {
+          child = spawn(process.execPath, ['-e', ${JSON.stringify(daemon)}], {
+            stdio: ['pipe', 'ignore', 'ignore'], detached: true, windowsHide: true,
+          });
+          return { runner: process.pid, daemon: child.pid };
+        } };
+        export async function deactivate() {
+          const mark = text => appendFileSync(${JSON.stringify(marker)}, text);
+          mark(String(process.pid));
+          process.once('exit', () => mark(':exit'));
+          if (${scenario === 'hung'}) await new Promise(() => {});
+          child.stdin.end();
         }
       `);
-      await writeFile(join(source, 'kimi.plugin.json'), JSON.stringify({
-        name: 'hung-shutdown-plugin',
-        version: '1.0.0',
-        'x-kiki': {
-          engines: { kiki: '^0.4.3' },
-          entry: './entry.mjs',
-          activation: 'app',
-        },
-      }));
-      const plan = await harness.plugins.previewPlugin({ source });
-      await harness.plugins.installPlugin({ source, fingerprint: plan.fingerprint, consent: true, defaultEnabled: false });
-      await harness.usage.set({ workspaceId: 'ws-hung', pluginId: 'hung-shutdown-plugin', override: 'on' });
-
+      const request = { pluginId, slot: 'E5:prompt-context', payload: {} };
+      type Pids = { runner: number; daemon: number };
+      let pids: Pids;
+      if (scenario === 'nonresident') {
+        host = new PluginHost(pluginId, entry, []);
+        pids = (await host.invokeSlot<object, Pids>({ ...request, generation: 1 }, {})).value;
+      } else {
+        await writeFile(join(source, 'kimi.plugin.json'), JSON.stringify({
+          name: pluginId, version: '1.0.0',
+          'x-kiki': { engines: { kiki: '^0.4.3' }, entry: './entry.mjs', activation: 'app', slots: [request.slot] },
+        }));
+        const plan = await harness.plugins.previewPlugin({ source });
+        await harness.plugins.installPlugin({ source, fingerprint: plan.fingerprint, consent: true, defaultEnabled: true });
+        pids = (await harness.hosts.invokeSlot!<object, Pids>(request)).value;
+      }
+      await vi.waitFor(() => { expect(received).toBe('attached'); }, { timeout: 3_000 });
+      expect(process.kill(pids.runner, 0)).toBe(true);
       const started = performance.now();
-      await harness.hosts.stopAll();
-      const elapsedMs = performance.now() - started;
-      expect(elapsedMs).toBeLessThan(6_000);
+      if (host) await host.stopAndWait();
+      else if (scenario === 'hung') await harness.hosts.stopAll();
+      else await harness.plugins.setPluginEnabled({ id: pluginId, enabled: false });
+      expect(performance.now() - started).toBeLessThan(6_000);
+      expect(() => process.kill(pids.runner, 0)).toThrowError(expect.objectContaining({ code: 'ESRCH' }));
+      expect(process.kill(pids.daemon, 0)).toBe(true);
+      expect(await readFile(marker, 'utf8')).toBe(scenario === 'hung' ? String(pids.runner) : `${pids.runner}:exit`);
+      await vi.waitFor(() => { expect(received).toBe('attached:eof'); });
+      lease!.end();
+      await vi.waitFor(() => {
+        expect(() => process.kill(pids.daemon, 0)).toThrowError(expect.objectContaining({ code: 'ESRCH' }));
+      });
     } finally {
+      lease?.destroy();
+      server.close();
+      await host?.stopAndWait();
       await harness.dispose();
     }
   }, 15_000);

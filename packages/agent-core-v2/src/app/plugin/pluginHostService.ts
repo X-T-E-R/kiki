@@ -1789,7 +1789,7 @@ export class PluginHostService extends Service implements IPluginHostService {
         signature,
         registration: pool
           ? pool.registerWorkerPlugin({ pluginId: info.id, entryPath: plugin.entry, settings })
-          : Promise.resolve({ generation: ++this.slotGeneration, dispose: async () => { await this.hosts.get(info.id)?.terminateSlotRealm(); } }),
+          : Promise.resolve({ generation: ++this.slotGeneration, dispose: async () => { await this.hosts.get(info.id)?.stopAndWait(); } }),
       };
       if (prior?.signature !== signature) {
         this.e5TimeoutCooldowns.delete(info.id.toLowerCase());

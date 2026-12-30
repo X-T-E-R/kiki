@@ -241,12 +241,18 @@ describe('ComputerControlSection', () => {
     expect(query('[data-computer-platform]')?.textContent).toContain('Windows · x64');
   });
 
-  it('uses the Dive verdict without requiring or enabling a legacy MCP connection', async () => {
+  it.each([
+    ['en', 'External MCP connections', 'external MCP'],
+    ['zh', '外部 MCP 连接', '外部 MCP'],
+  ])('distinguishes the active Dive executor from an empty external MCP list in %s', async (locale, title, scope) => {
+    localStorage.setItem('kiki.locale', locale);
     getCapability.mockResolvedValue({ ...CAPABILITY, pluginId: 'kiki-dive', state: 'ready' });
     mcpList.mockResolvedValue([]);
     await render();
     await settleUntil('[data-computer-verdict]', 'Kiki Dive');
     expect(query('[data-computer-verdict]')?.textContent).toContain('Kiki Dive');
+    expect(query('#st-card-computer-mcp')?.textContent).toContain(title);
+    expect(query('[data-computer-empty]')?.textContent).toContain(scope);
     expect(query('[data-computer-install-btn]')).toBeNull();
   });
 
