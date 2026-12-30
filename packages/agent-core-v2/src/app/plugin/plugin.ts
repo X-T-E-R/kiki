@@ -70,6 +70,7 @@ export interface IPluginService {
   listPlugins(): Promise<readonly PluginSummary[]>;
   repairDivePreset?(): Promise<void>;
   readonly divePresetError?: string;
+  readonly diveCompatibilityReason?: string;
   readonly diveDefault?: boolean;
   readonly diveReady?: boolean;
   refreshDiveRuntime?(): Promise<{ readonly binary?: string; readonly error?: string; readonly repairable?: boolean }>;

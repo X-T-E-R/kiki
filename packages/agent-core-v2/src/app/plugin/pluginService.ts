@@ -160,17 +160,18 @@ export class PluginService extends Service implements IPluginService {
         const path = (settings: unknown) => readSanitizedPluginSettings(settings)[diveRelease.id]?.['cliBinaryPath'];
         if (path(event.previousValue) === path(event.value)) return;
       } else if (![COMPUTER_CONFIG_SECTION, PERMISSION_SECTION, TOOLS_SECTION].includes(event.domain) ||
-        (this.selectsDive() === this.diveSelected && this.pendingMutations === 0)) return;
+        ((this.diveCompatibilityReason === undefined) === this.diveSelected && this.pendingMutations === 0)) return;
       void this.reconcileDive().catch((error) => this.logger?.current?.warn('Computer provider switch failed', error));
     }));
     if (usage !== undefined && typeof usage.registerPluginStateReader === 'function') {
       this._register(usage.registerPluginStateReader((id) => {
-        const plugin = this.manager.info(id);
+        const plugin = this.manager.get(id);
         if (plugin === undefined) return { allowed: false, globalEnabled: false };
         const allowErrorState = this.ignorePluginErrorStateInUsage.getStore() === true;
         return {
           allowed: plugin.enabled && (allowErrorState || plugin.state === 'ok'),
-          globalEnabled: plugin.globalEnabled,
+          globalEnabled: plugin.enabled && plugin.defaultEnabled === true,
+          supersededBy: this.manager.supersededBy(plugin),
         };
       }));
     }
@@ -685,13 +686,14 @@ export class PluginService extends Service implements IPluginService {
     return this.initialLoadPromise;
   }
 
-  private selectsDive(): boolean {
+  get diveCompatibilityReason(): string | undefined {
     const connection = this.configService.get<ComputerConfig>(COMPUTER_CONFIG_SECTION)?.connection;
-    if (connection !== undefined && connection !== 'plugin:kiki-dive') return false;
+    if (connection !== undefined && connection !== 'plugin:kiki-dive') return `Using the selected legacy computer connection: ${connection}.`;
     const unknown = (pattern: string) => legacyComputerActions(pattern)?.length === 0;
     const disabled = this.configService.get<ToolsConfig>(TOOLS_SECTION)?.disabled;
     const rules = this.configService.get<PermissionConfig>(PERMISSION_SECTION)?.rules;
-    return !disabled?.some(unknown) && !rules?.some((rule) => rule.decision === 'deny' && unknown(rule.pattern));
+    const restriction = disabled?.find(unknown) ?? rules?.find((rule) => rule.decision === 'deny' && unknown(rule.pattern))?.pattern;
+    return restriction ? `Using legacy computer control to preserve the restriction on ${restriction}.` : undefined;
   }
 
   private async projectDive(): Promise<void> {
@@ -710,7 +712,7 @@ export class PluginService extends Service implements IPluginService {
     const dive = this.manager.diveRecord();
     if (!dive || !isManagedDive(dive) || dive.state !== 'ok') return {};
     await this.configService.ready;
-    if (!dive.enabled || !this.selectsDive()) return {};
+    if (!dive.enabled || this.diveCompatibilityReason !== undefined) return {};
     const extension = dive.manifest?.kiki;
     if (!extension?.entry) return { error: 'Missing Dive entry' };
     const settings = readSanitizedPluginSettings(this.configService.get(PLUGIN_SETTINGS_SECTION))[dive.id] ?? {};
@@ -731,7 +733,7 @@ export class PluginService extends Service implements IPluginService {
 
   private async publishDive(runtime: { binary?: string; error?: string }): Promise<void> {
     const dive = this.manager.diveRecord();
-    const selected = !dive || !isManagedDive(dive) || this.selectsDive();
+    const selected = !dive || !isManagedDive(dive) || this.diveCompatibilityReason === undefined;
     const ready = selected && runtime.binary !== undefined;
     const active = ready && dive?.enabled === true && dive.defaultEnabled === true;
     try {
@@ -750,7 +752,7 @@ export class PluginService extends Service implements IPluginService {
 
   async refreshDiveRuntime() {
     const probe = await this.runManagementRead(() => this.inspectRuntime());
-    if (this.diveSelected === this.selectsDive() && this.diveReady === Boolean(probe.binary)) return probe;
+    if (this.diveSelected === (this.diveCompatibilityReason === undefined) && this.diveReady === Boolean(probe.binary)) return probe;
     return this.reconcileDive();
   }
 

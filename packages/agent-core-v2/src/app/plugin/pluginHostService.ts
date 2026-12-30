@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { diveDestination, diveRelease, diveTarget, installDiveBundle, isManagedDive } from './divePreset';
+import { diveAffected, diveDestination, diveRelease, diveTarget, installDiveBundle, isManagedDive } from './divePreset';
 import { COMPUTER_CONFIG_SECTION, type ComputerConfig } from '#/app/computer/configSection';
 import { computerToolDescription } from '#/mcpCore/computer';
 import { createHash } from 'node:crypto';
@@ -305,7 +305,9 @@ export class PluginHostService extends Service implements IPluginHostService {
       this.panelAccess.revoke(target => target.sessionId === sessionId, 'Panel session closed');
     }));
     if (usage !== undefined) this._register(usage.onDidChange((event) => {
-      event.waitUntil(this.panelAccess.revokeUsage(event, usage));
+      for (const pluginId of diveAffected([event.pluginId])!) {
+        event.waitUntil(this.panelAccess.revokeUsage({ ...event, pluginId }, usage));
+      }
       event.waitUntil((async () => {
         try {
           if (!await usage.allows(event.workspaceId, event.pluginId, event.sessionId)) return;
@@ -1577,11 +1579,12 @@ export class PluginHostService extends Service implements IPluginHostService {
   }
 
   execute(pluginId: string, tool: string, args: unknown, signal: AbortSignal, onProgress?: (update: ToolUpdate) => void, scope: PluginExecutionScope = {}, expectedDefinition?: PluginTool): Promise<ExecutableToolResult> {
-    return this.runRequest(pluginId, (info, settings) => {
+    return this.runRequest(pluginId, async (info, settings) => {
       signal.throwIfAborted();
       const definition = info.manifest?.kiki?.tools?.find((item) => item.name === tool);
       if (!info.enabled || info.state !== 'ok' || info.manifest?.kiki?.entry === undefined || definition === undefined ||
-        (isManagedDive(info) && (!diveRelease.tools.includes(tool) || !this.plugins.diveReady))) {
+        (isManagedDive(info) && (!diveRelease.tools.includes(tool) || !this.plugins.diveReady)) ||
+        (scope.workspaceId !== undefined && this.usage && !await this.usage.allows(scope.workspaceId, pluginId, scope.sessionId))) {
         throw new Error(`Plugin ${pluginId} tool ${tool} is not enabled`);
       }
       if (expectedDefinition !== undefined && JSON.stringify(definition) !== JSON.stringify(expectedDefinition)) {

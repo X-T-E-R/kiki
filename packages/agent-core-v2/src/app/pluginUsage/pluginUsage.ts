@@ -17,12 +17,13 @@ export interface PluginUsageChange {
   readonly revision: number;
   waitUntil(work: Promise<unknown>): void;
 }
+export type PluginStateReader = (pluginId: string) => { allowed: boolean; globalEnabled: boolean; supersededBy?: string } | undefined;
 export interface IPluginUsageService {
   readonly _serviceBrand: undefined;
   enabled(): boolean;
   read(workspaceId: string): Promise<PluginUsageSnapshot>;
   allows(workspaceId: string | undefined, pluginId: string, sessionId?: string): Promise<boolean>;
-  registerPluginStateReader(reader: (pluginId: string) => { allowed: boolean; globalEnabled: boolean } | undefined): import('#/_base/di/lifecycle').IDisposable;
+  registerPluginStateReader(reader: PluginStateReader): import('#/_base/di/lifecycle').IDisposable;
   readSession(workspaceId: string, sessionId: string): Promise<PluginUsageSnapshot>;
   applySession(snapshot: PluginUsageSnapshot, pluginId: string): Promise<PluginUsageSnapshot>;
   setEphemeralSession?(sessionId: string, state: { readonly revision: number; readonly overrides: Readonly<Record<string, boolean>> }): void;

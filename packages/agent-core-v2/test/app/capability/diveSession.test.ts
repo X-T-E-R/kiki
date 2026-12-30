@@ -1,8 +1,10 @@
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { expect, it, vi } from 'vitest';
-import { bootstrap, ensureMainAgent, IAgentToolPolicyService, IAgentToolRegistryService, IConfigService, IPluginHostService, ISessionManager, ISessionOptionalCapabilityService, IWorkspaceService, logSeed } from '#/index';
+import { bootstrap, ensureMainAgent, IAgentToolPolicyService, IAgentToolRegistryService, ICapabilityService, IConfigService, IPluginHostService, ISessionManager, ISessionOptionalCapabilityService, IWorkspaceService, logSeed } from '#/index';
 import { IAgentLifecycleService } from '#/session/agentLifecycle/agentLifecycle';
 import { matchPermissionRule } from '#/agent/permissionRules/matchesRule';
 import { IPluginService } from '#/app/plugin/plugin';
@@ -13,6 +15,7 @@ it.runIf(process.env['KIKI_DIVE_TEST_RELEASE'])('projects the installed computer
   await mkdir(workDir);
   await mkdir(join(homeDir, 'agents'));
   await writeFile(join(homeDir, 'agents', 'desktop.md'), '---\nname: desktop\ndescription: Computer operator\ntools:\n  - plugin__kiki_dive__*\n---\nUse the assigned desktop.\n');
+  vi.stubEnv('PATH', homeDir);
   vi.stubEnv('KIKI_HOME', homeDir);
   vi.stubEnv('USERPROFILE', homeDir);
   vi.stubEnv('HOME', homeDir);
@@ -81,6 +84,36 @@ it.runIf(process.env['KIKI_DIVE_TEST_RELEASE'])('projects the installed computer
     await expect(registry.resolve(act)!.resolveExecution(mix)).resolves.toMatchObject({ isError: true });
     await config.replace('permission', { rules: [{ pattern: 'mcp__kiki-computer__invoke_menu', decision: 'deny', scope: 'user' }] });
     expect((await app.accessor.get(IPluginService).listPlugins()).find((plugin) => plugin.id === 'kiki-dive')?.enabled).toBe(false);
+    const capabilities = app.accessor.get(ICapabilityService);
+    const id = 'kiki-computer';
+    const compatibility = await capabilities.getCapability(id);
+    expect(compatibility.plan).toBeUndefined();
+    expect(compatibility.steps[0]?.detail).toContain('invoke_menu');
+    await config.replace('permission', { rules: [] });
+    const install = async () => {
+      const initial = await capabilities.getCapability(id);
+      expect(initial.state).toBe('partial');
+      const plan = initial.plan!;
+      let progress = await capabilities.installCapability(id, plan.artifact.sha256);
+      expect(progress.install.running).toBe(true);
+      while (progress.install.running) {
+        expect(progress.steps).toEqual([]);
+        await delay(1000);
+        progress = await capabilities.getCapability(id);
+      }
+      expect(progress.install.error).toBeUndefined();
+      expect(progress.state).toBe('ready');
+      return plan.destination;
+    };
+    const binary = await install();
+    const jar = join(binary, '..', 'assets', 'scrcpy-server-v4.0.jar');
+    const damaged = await readFile(jar);
+    damaged[117] = damaged[117]! ^ 1;
+    await writeFile(jar, damaged);
+    expect(await install()).toBe(binary);
+    const sha = async (file: string) => createHash('sha256').update(await readFile(file)).digest('hex');
+    expect(await sha(binary)).toBe('8c66bd03e57e11c0e0b4bd31efe5038166a539a1e55de2a9aeb976746e1947ad');
+    expect(await sha(jar)).toBe('84924bd564a1eb6089c872c7521f968058977f91f5ff02514a8c74aff3210f3a');
   } finally {
     await app.dispose();
     vi.unstubAllEnvs();

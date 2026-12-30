@@ -25,6 +25,8 @@ export function createKikiComputerEntry(ctx: Pick<CapabilityEntryContext, 'platf
     plan,
     detect: async () => {
       const plugin = await current();
+      const compatibility = ctx.plugins.diveCompatibilityReason;
+      if (compatibility) return { canInstall: false, steps: [{ id: 'plugin', state: 'missing', detail: compatibility }] };
       const managed = plugin && isManagedDive(plugin) && plugin.state === 'ok';
       const probe = managed ? await ctx.plugins.refreshDiveRuntime?.() : undefined;
       const enabled = managed && (plugin.globalEnabled || (plugin.defaultEnabled && probe?.repairable));
@@ -41,6 +43,8 @@ export function createKikiComputerEntry(ctx: Pick<CapabilityEntryContext, 'platf
     install: async (report) => {
       report('plugin');
       let plugin = await current();
+      const compatibility = ctx.plugins.diveCompatibilityReason;
+      if (compatibility) throw new Error(compatibility);
       if (plugin && !isManagedDive(plugin)) throw new Error('A self-managed Kiki Dive plugin is already installed');
       if (!plugin || plugin.state !== 'ok') {
         if (!ctx.plugins.repairDivePreset || !diveArchive()) throw new Error(missing);

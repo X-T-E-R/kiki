@@ -241,6 +241,9 @@ export class CapabilityService extends Disposable implements ICapabilityService 
     if (!entry.supported) {
       return { ...base, supported: false, state: 'unsupported', steps: [] };
     }
+    if (install.running && entry.id === 'kiki-computer') {
+      return { ...base, supported: true, state: 'partial', plan: undefined, steps: [] };
+    }
     const detected = await entry.detect();
     const required = detected.steps.filter((step) => step.optional !== true);
     const requiredOk = required.length > 0 && required.every((step) => step.state === 'ok');

@@ -7,7 +7,7 @@ import { LifecycleScope } from '#/app/scopes';
 import { currentPluginId } from '#/app/plugin/renamedPlugins';
 import { IAtomicDocumentStore } from '#/persistence/interface/atomicDocumentStore';
 import { Error2, ErrorCodes } from '#/errors';
-import { IPluginUsageService, type PluginUsageChange, type PluginUsageSnapshot, type PluginUsageOverride } from './pluginUsage';
+import { IPluginUsageService, type PluginStateReader, type PluginUsageChange, type PluginUsageSnapshot, type PluginUsageOverride } from './pluginUsage';
 import { PLUGIN_WORKSPACE_USAGE_FLAG } from './flag';
 
 const storedSchema = z.object({ revision: z.number().int().nonnegative().default(0), overrides: z.record(z.string(), z.boolean()).default({}) });
@@ -38,8 +38,8 @@ export class PluginUsageService extends Service implements IPluginUsageService {
       applyState: application?.revision === stored.revision ? application.applyState : 'applied',
       errors: application?.revision === stored.revision ? [...application.errors] : [] };
   }
-  private pluginStateReader?: (pluginId: string) => { allowed: boolean; globalEnabled: boolean } | undefined;
-  registerPluginStateReader(reader: (pluginId: string) => { allowed: boolean; globalEnabled: boolean } | undefined) {
+  private pluginStateReader?: PluginStateReader;
+  registerPluginStateReader(reader: PluginStateReader) {
     this.pluginStateReader = reader;
     return { dispose: () => { if (this.pluginStateReader === reader) this.pluginStateReader = undefined; } };
   }
@@ -49,9 +49,13 @@ export class PluginUsageService extends Service implements IPluginUsageService {
     if (state?.allowed === false) return false;
     const global = state?.globalEnabled ?? true;
     if (!this.enabled() || workspaceId === undefined) return global;
-    const workspace = (await this.load(workspaceId)).overrides[id] ?? global;
-    if (sessionId === undefined) return workspace;
-    return (await this.readSession(workspaceId, sessionId)).overrides[id] ?? workspace;
+    const workspace = (await this.load(workspaceId)).overrides;
+    const session = sessionId === undefined ? undefined : (await this.loadSession(sessionId)).overrides;
+    const selected = (key: string, fallback: boolean) => session?.[key] ?? workspace[key] ?? fallback;
+    if (!selected(id, global)) return false;
+    if (!state?.supersededBy) return true;
+    const replacement = this.pluginStateReader?.(state.supersededBy);
+    return !replacement?.allowed || !selected(state.supersededBy, replacement.globalEnabled);
   }
   async readSession(workspaceId: string, sessionId: string): Promise<PluginUsageSnapshot> {
     const stored = await this.loadSession(sessionId);

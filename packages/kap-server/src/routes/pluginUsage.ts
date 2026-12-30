@@ -40,7 +40,7 @@ export async function readPluginUsage(core: Scope, workspace: Workspace, session
     return { id: plugin.id, displayName: plugin.displayName, version: plugin.version, icon: plugin.icon,
       home_enabled: plugin.enabled, global_enabled: global, state: plugin.state, override: choice(selected),
       session_override: sessionId === undefined ? undefined : choice(sessionSelected),
-      effective: plugin.enabled && plugin.state === 'ok' && desired,
+      effective: await usage.allows(workspace.id, plugin.id, sessionId),
       reason: plugin.state !== 'ok' ? 'invalid_plugin' as const : !plugin.enabled ? 'home_disabled' as const : desired ? undefined : sessionSelected === false ? 'session_disabled' as const : selected === false ? 'workspace_disabled' as const : 'global_disabled' as const,
       app_service: info.manifest?.kiki?.activation === 'app',
       skillCount: plugin.skillCount, mcpServerCount: plugin.mcpServerCount };

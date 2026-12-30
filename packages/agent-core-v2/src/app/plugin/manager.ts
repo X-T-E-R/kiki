@@ -150,11 +150,15 @@ export class PluginManager {
     });
   }
 
+  supersededBy(record: PluginRecord): string | undefined {
+    return this.diveReady && officialLegacyProvider(record) ? diveRelease.id : undefined;
+  }
+
   private effective(record: PluginRecord): PluginRecord {
     if (!record.enabled) return record;
     const blocked = isManagedDive(record)
       ? !this.diveSelected || (!this.diveReady && this.hasLegacyProvider())
-      : this.diveReady && this.diveRecord()?.defaultEnabled === true && officialLegacyProvider(record);
+      : this.diveRecord()?.defaultEnabled === true && this.supersededBy(record) !== undefined;
     if (!blocked) return record;
     return { ...record, enabled: false, diagnostics: [...record.diagnostics, {
       severity: 'info', message: 'Inactive while another computer provider is selected.',

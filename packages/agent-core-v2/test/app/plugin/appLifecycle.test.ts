@@ -219,6 +219,17 @@ it.runIf(process.env['KIKI_DIVE_TEST_RELEASE'])('installs the pinned Dive archiv
     for (const name of legacy) expect(hosts.running(name)).toBe(false);
     await plugins.setPluginEnabled({ id, enabled: true, defaultEnabled: false });
     expect(await active()).toEqual(['kiki-phone', 'kiki-uu-remote']);
+    const usage = host.app.accessor.get(IPluginUsageService);
+    const scoped = (session: string) => Promise.all([id, ...legacy].map((name) => usage.allows('workspace-a', name, session)));
+    usage.setEphemeralSession!('one', { revision: 1, overrides: { [id]: true } });
+    expect(await scoped('one')).toEqual([true, false, false, false]);
+    expect(await scoped('two')).toEqual([false, true, false, true]);
+    usage.clearEphemeralSession!('one');
+    expect(await scoped('one')).toEqual([false, true, false, true]);
+    await usage.set({ workspaceId: 'workspace-a', pluginId: id, override: 'on' });
+    expect(await scoped('one')).toEqual([true, false, false, false]);
+    usage.setEphemeralSession!('two', { revision: 1, overrides: { [id]: false } });
+    expect(await scoped('two')).toEqual([false, true, false, true]);
     await plugins.setPluginEnabled({ id, enabled: true });
     expect(await active()).toEqual([id]);
     const binary = join(home, 'plugins', 'data', id, 'runtime', '0.6.0', 'x86_64-pc-windows-msvc', 'kikidive.exe');
