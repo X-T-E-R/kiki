@@ -97,7 +97,7 @@ function scanRegex(source: string, start: number): number {
     else if (ch === ']') inClass = false;
     else if (ch === '/' && !inClass) {
       index += 1;
-      while (index < source.length && isIdPart(source.codePointAt(index))) index += 1;
+      while (index < source.length && isIdPart(source.codePointAt(index) ?? -1)) index += 1;
       break;
     }
     index += 1;
@@ -171,26 +171,26 @@ function tokenizeJs(source: string): readonly JsToken[] {
       emit('lit', '');
       continue;
     }
-    const code = source.codePointAt(index);
-    if ((code >= 48 && code <= 57) || (ch === '.' && index + 1 < source.length && source.codePointAt(index + 1) >= 48 && source.codePointAt(index + 1) <= 57)) {
+    const code = source.codePointAt(index) ?? -1;
+    if ((code >= 48 && code <= 57) || (ch === '.' && index + 1 < source.length && (source.codePointAt(index + 1) ?? -1) >= 48 && (source.codePointAt(index + 1) ?? -1) <= 57)) {
       index += 1;
-      while (index < source.length && (isIdPart(source.codePointAt(index)) || source[index] === '.')) {
+      while (index < source.length && (isIdPart(source.codePointAt(index) ?? -1) || source[index] === '.')) {
         if ((source[index] === 'e' || source[index] === 'E') && (source[index + 1] === '+' || source[index + 1] === '-')) index += 2;
         else index += 1;
       }
       emit('lit', '');
       continue;
     }
-    if (ch === '#' && index + 1 < source.length && isIdStart(source.codePointAt(index + 1))) {
+    if (ch === '#' && index + 1 < source.length && isIdStart(source.codePointAt(index + 1) ?? -1)) {
       index += 2;
-      while (index < source.length && isIdPart(source.codePointAt(index))) index += 1;
+      while (index < source.length && isIdPart(source.codePointAt(index) ?? -1)) index += 1;
       emit('lit', '');
       continue;
     }
     if (isIdStart(code)) {
       const start = index;
       index += 1;
-      while (index < source.length && isIdPart(source.codePointAt(index))) index += 1;
+      while (index < source.length && isIdPart(source.codePointAt(index) ?? -1)) index += 1;
       const word = source.slice(start, index);
       emit(JS_KEYWORDS.has(word) ? 'kw' : 'id', word);
       continue;
@@ -205,7 +205,7 @@ function tokenizeJs(source: string): readonly JsToken[] {
       index += 1;
       continue;
     }
-    const matched = MULTI_PUNCTS.find((item) => source.startsWith(item, index) && !(item === '?.' && index + 2 < source.length && source.codePointAt(index + 2) >= 48 && source.codePointAt(index + 2) <= 57));
+    const matched = MULTI_PUNCTS.find((item) => source.startsWith(item, index) && !(item === '?.' && index + 2 < source.length && (source.codePointAt(index + 2) ?? -1) >= 48 && (source.codePointAt(index + 2) ?? -1) <= 57));
     if (matched !== undefined) {
       index += matched.length;
       emit('punc', matched);
