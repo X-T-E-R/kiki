@@ -39,12 +39,24 @@ export type EgoCliResolution =
   | { readonly kind: 'choose'; readonly paths: readonly string[] }
   | { readonly kind: 'missing' };
 
-export function egoSpaceName(sessionId: string, agentId: string, profileId?: string): string {
-  const trimmed = profileId?.trim();
-  const seed = trimmed !== undefined && trimmed !== ''
-    ? `${sessionId}\0${agentId}\0profile:${trimmed}`
-    : `${sessionId}\0${agentId}`;
-  const digest = createHash('sha256').update(seed).digest('hex');
+export function egoSpaceName(
+  sessionId: string,
+  agentId: string,
+  profileId?: string,
+  scope?: { readonly connectionId?: string; readonly place?: string },
+): string {
+  const trimmedProfile = profileId?.trim();
+  const trimmedConnection = scope?.connectionId?.trim();
+  const trimmedPlace = scope?.place?.trim();
+  const parts = [sessionId, agentId];
+  if (trimmedProfile !== undefined && trimmedProfile !== '') parts.push(`profile:${trimmedProfile}`);
+  if (trimmedConnection !== undefined && trimmedConnection !== '' && trimmedConnection !== EGO_LITE_CONNECTION_ID) {
+    parts.push(`conn:${trimmedConnection}`);
+  }
+  if (trimmedPlace !== undefined && trimmedPlace !== '') {
+    parts.push(`place:${trimmedPlace}`);
+  }
+  const digest = createHash('sha256').update(parts.join('\0')).digest('hex');
   return `kiki-${digest}`.slice(0, 80);
 }
 

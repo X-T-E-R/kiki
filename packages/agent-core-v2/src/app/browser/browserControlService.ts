@@ -10,7 +10,7 @@ import { LifecycleScope } from '#/app/scopes';
 import { ISshHostService } from '#/app/ssh/sshService';
 import type { MCPToolDefinition, MCPToolResult } from '#/mcpCore/types';
 
-import { IBrowserControlService, type BrowserCaller, type BrowserInvocation, type BrowserInvocationResult, type BrowserProfilesResult, type BrowserStatus, type BrowserTab } from './browser';
+import { IBrowserControlService, type BrowserCaller, type BrowserInvocation, type BrowserInvocationResult, type BrowserProfileEntry, type BrowserProfilesDiscovery, type BrowserProfilesResult, type BrowserResolvedEgoTarget, type BrowserStatus, type BrowserTab } from './browser';
 import { IBrowserBackendFactory, type BrowserBackend } from './browserBackend';
 import { IBrowserConnectionStore } from './browserConnectionStore';
 import { browserOperationAllowed, browserSourceOfConnection, KIMI_WEBBRIDGE_PRESET_ID, webbridgePresetRouted, type BrowserConnectionInput, type BrowserResolvedConnection } from './browserConfig';
@@ -21,7 +21,7 @@ import { NATIVE_BROWSER_FLAG_ID } from './flag';
 import type { BrowserRequestContext } from './codexBrowser';
 import { IHostFileSystem } from '#/os/interface/hostFileSystem';
 import { IHostProcessService } from '#/os/interface/hostProcess';
-import { EgoBrowserRuntime, egoTabBody, egoUserOutput } from './ego/runtime';
+import { EgoBrowserRuntime, egoExecutionHost, egoTabBody, egoUserOutput } from './ego/runtime';
 import { connectRemoteEgoHost } from './ego/remoteSsh';
 import { EGO_LITE_CONNECTION_ID, egoNotReadyMessage, type EgoCliResolution } from './ego/resolveCli';
 
@@ -187,13 +187,6 @@ export class BrowserControlService implements IBrowserControlService {
     }
   }
 
-  private executionHostOf(connection: BrowserResolvedConnection): string {
-    if (connection.type === 'ego-lite' && connection.sshHost !== undefined && connection.sshHost.trim() !== '') {
-      return `ssh:${connection.sshHost.trim()}`;
-    }
-    return hostname();
-  }
-
   private placeIdentity(): string | undefined {
     try {
       const bootstrap = this.instantiation?.invokeFunction((accessor) => accessor.get(IBootstrapService));
@@ -294,7 +287,6 @@ export class BrowserControlService implements IBrowserControlService {
     const saved = listed.connections.find((item) => item.id === EGO_LITE_CONNECTION_ID && item.type === 'ego-lite');
     if (saved !== undefined) return this.profiles(EGO_LITE_CONNECTION_ID, signal);
     signal?.throwIfAborted();
-    await this.assertAllowed(EGO_LITE_CONNECTION_ID);
     const resolution = await this.egoResolution(true);
     if (resolution.kind !== 'found') {
       throw new BrowserError('browser.requires_action', resolution.kind === 'choose' ? 'Choose one Ego Lite CLI path' : 'Ego Lite is not installed');
@@ -313,7 +305,7 @@ export class BrowserControlService implements IBrowserControlService {
   async profiles(id: string, signal?: AbortSignal, context?: BrowserRequestContext): Promise<BrowserProfilesResult> {
     signal?.throwIfAborted();
     const connection = await this.store.resolve(id);
-    const executionHost = this.executionHostOf(connection);
+    const executionHost = egoExecutionHost(connection);
     if (connection.type !== 'ego-lite') {
       return {
         browser: id,
@@ -328,7 +320,6 @@ export class BrowserControlService implements IBrowserControlService {
     if (listed.disabledSources?.includes(browserSourceOfConnection(connection)) === true) {
       throw new BrowserError('browser.disabled', 'This browser source is disabled', { details: { reason: 'connection_disabled' } });
     }
-    await this.assertAllowed(connection.id);
     const discovered = await this.ego.listProfiles(connection, signal);
     let boundProfileId: string | undefined;
     if (context?.sessionDir !== undefined && context.caller.agentId !== '') {
@@ -355,6 +346,78 @@ export class BrowserControlService implements IBrowserControlService {
       ...(boundProfileId !== undefined ? { boundProfileId } : {}),
       ...(discovered.foregroundProfileId !== undefined ? { foregroundProfileId: discovered.foregroundProfileId } : {}),
       discovery: discovered.discovery,
+    };
+  }
+
+  async resolveEgoTarget(
+    id: string,
+    context?: Pick<BrowserRequestContext, 'caller' | 'sessionDir' | 'profileId' | 'selectedProfileId' | 'resolvedProfileId'>,
+    signal?: AbortSignal,
+  ): Promise<BrowserResolvedEgoTarget> {
+    signal?.throwIfAborted();
+    const connection = await this.store.resolve(id);
+    if (connection.type !== 'ego-lite') {
+      throw new BrowserError('browser.unsupported', `Browser connection "${id}" (${connection.type}) is not an Ego Lite connection`);
+    }
+    const executionHost = egoExecutionHost(connection);
+    const sshHost = connection.sshHost?.trim() || undefined;
+    const serverName = connection.serverName?.trim() || undefined;
+    const configuredProfileId = connection.profileId?.trim() || undefined;
+    const explicitProfileId = context?.profileId?.trim() || undefined;
+    const selectedProfileId = context?.selectedProfileId?.trim() || undefined;
+    const resolvedHint = context?.resolvedProfileId?.trim() || undefined;
+    let effectiveProfileId = explicitProfileId ?? selectedProfileId ?? configuredProfileId ?? resolvedHint;
+    let profileDiscovery: BrowserProfilesDiscovery = 'unsupported';
+    let profiles: readonly BrowserProfileEntry[] = [];
+    if (effectiveProfileId === undefined) {
+      const discovered = await this.ego.listProfiles(connection, signal);
+      profileDiscovery = discovered.discovery;
+      profiles = discovered.profiles;
+      if (discovered.discovery === 'supported') {
+        if (discovered.profiles.length === 1) {
+          effectiveProfileId = discovered.profiles[0]!.profileId;
+        } else {
+          const defaults = discovered.profiles.filter((item) => item.isDefault === true);
+          if (defaults.length === 1) {
+            effectiveProfileId = defaults[0]!.profileId;
+          } else if (discovered.profiles.length > 1) {
+            throw new BrowserError('browser.requires_action', 'Multiple Ego Lite profiles are available and no unique default is set; choose a profileId explicitly', {
+              details: { reason: 'profile_ambiguous', profiles: discovered.profiles },
+            });
+          }
+        }
+      }
+    }
+    let boundSpaceId: string | undefined;
+    let boundSpaceName: string | undefined;
+    if (context?.sessionDir !== undefined && context.caller.agentId !== '') {
+      const existing = await this.ego.findExistingSpace({
+        sessionDir: context.sessionDir,
+        sessionId: context.caller.sessionId,
+        agentId: context.caller.agentId,
+        connection,
+        place: this.placeIdentity(),
+        executionHost,
+        effectiveProfileId,
+        profileDiscovery,
+      });
+      effectiveProfileId = existing.effectiveProfileId ?? effectiveProfileId;
+      boundSpaceId = existing.spaceId;
+      boundSpaceName = existing.name;
+    }
+    const generation = this.connections.get(id)?.status.generation ?? 0;
+    return {
+      browser: id,
+      executionHost,
+      ...(sshHost !== undefined ? { sshHost } : {}),
+      ...(serverName !== undefined ? { serverName } : {}),
+      ...(configuredProfileId !== undefined ? { configuredProfileId } : {}),
+      ...(effectiveProfileId !== undefined ? { effectiveProfileId } : {}),
+      profileDiscovery,
+      profiles,
+      generation,
+      ...(boundSpaceId !== undefined ? { boundSpaceId } : {}),
+      ...(boundSpaceName !== undefined ? { boundSpaceName } : {}),
     };
   }
 
@@ -385,7 +448,7 @@ export class BrowserControlService implements IBrowserControlService {
   async status(id: string): Promise<BrowserStatus> {
     const connection = await this.store.resolve(id);
     const live = this.connections.get(id);
-    return live === undefined ? { browser: id, state: 'idle', executionHost: this.executionHostOf(connection), generation: 0,
+    return live === undefined ? { browser: id, state: 'idle', executionHost: egoExecutionHost(connection), generation: 0,
       ownership: connection.type === 'agent-browser-profile' ? 'managed-profile' : 'external-browser' } : { ...live.status };
   }
 
@@ -704,13 +767,13 @@ export class BrowserControlService implements IBrowserControlService {
         if (live.backend !== undefined || !['idle', 'disconnected', 'failed'].includes(live.status.state)) {
           throw new BrowserError('browser.busy', 'Browser configuration changed outside this control service; disconnect the old session before using the new endpoint');
         }
-        live.status = { browser: id, state: 'idle', executionHost: this.executionHostOf(connection), generation: live.status.generation,
+        live.status = { browser: id, state: 'idle', executionHost: egoExecutionHost(connection), generation: live.status.generation,
           ownership: connection.type === 'agent-browser-profile' ? 'managed-profile' : 'external-browser' };
       }
       live.connection = connection;
     }
     if (live === undefined) {
-      live = { connection, status: { browser: id, state: 'idle', executionHost: this.executionHostOf(connection), generation: 0,
+      live = { connection, status: { browser: id, state: 'idle', executionHost: egoExecutionHost(connection), generation: 0,
         ownership: connection.type === 'agent-browser-profile' ? 'managed-profile' : 'external-browser' }, tail: Promise.resolve(), admitting: false };
       this.connections.set(id, live);
     }
@@ -1195,6 +1258,7 @@ export class BrowserControlService implements IBrowserControlService {
     this.assertEgoReady(live);
     if (context?.sessionDir === undefined) throw new BrowserError('browser.invalid', 'Ego Lite tabs need the agent session directory');
     const started = live.status;
+    const stopSignal = this.ego.currentStopSignal(live.connection.id);
     const ran = await this.ego.runAgent({
       connection: live.connection,
       sessionDir: context.sessionDir,
@@ -1204,8 +1268,10 @@ export class BrowserControlService implements IBrowserControlService {
       executionHost: live.status.executionHost,
       explicitProfileId: context.profileId,
       selectedProfileId: context.selectedProfileId,
+      resolvedProfileId: context.resolvedProfileId,
       body: egoTabBody('list'),
       signal,
+      stopSignal,
     });
     if (live.status.generation !== started.generation) throw new BrowserError('browser.disconnected', 'Ego Lite connection was disconnected');
     if (ran.result.code !== 0 || ran.tabs === undefined) throw new BrowserError('browser.execution_failed', 'Ego Lite did not return tabs');
@@ -1220,22 +1286,26 @@ export class BrowserControlService implements IBrowserControlService {
     signal?.throwIfAborted();
     const explicitProfileId = input.profileId ?? input.requestContext?.profileId;
     const selectedProfileId = input.selectedProfileId ?? input.requestContext?.selectedProfileId;
+    const resolvedProfileId = input.resolvedProfileId ?? input.requestContext?.resolvedProfileId;
     const actualConfiguredProfileId = live.connection.type === 'ego-lite' ? (live.connection.profileId?.trim() || undefined) : undefined;
     if (input.expectedTarget !== undefined) {
       const actualSshHost = live.connection.type === 'ego-lite' ? (live.connection.sshHost?.trim() || undefined) : undefined;
       const actualServerName = live.connection.type === 'ego-lite' ? (live.connection.serverName?.trim() || undefined) : undefined;
       const expectedSshHost = input.expectedTarget.sshHost?.trim() || undefined;
       const expectedServerName = input.expectedTarget.serverName?.trim() || undefined;
-      const expectedConfiguredProfileId = input.expectedTarget.configuredProfileId?.trim() || undefined;
-      const expectedProfileId = input.expectedTarget.profileId?.trim() || undefined;
-      const effectiveProfileId = explicitProfileId?.trim() || selectedProfileId?.trim() || actualConfiguredProfileId;
+      const effectiveProfileId = explicitProfileId?.trim() || selectedProfileId?.trim() || actualConfiguredProfileId || resolvedProfileId?.trim() || undefined;
+      const expectedConfigured = input.expectedTarget.configuredProfileId;
+      const expectedProfile = input.expectedTarget.profileId;
+      const expectedTab = input.expectedTarget.tab;
+      const expectedPageInstance = input.expectedTarget.pageInstance;
       if (
         actualSshHost !== expectedSshHost
         || actualServerName !== expectedServerName
-        || (input.expectedTarget.hasConfiguredProfileId === true && actualConfiguredProfileId !== expectedConfiguredProfileId)
-        || (expectedProfileId !== undefined && effectiveProfileId !== undefined && effectiveProfileId !== expectedProfileId)
+        || (expectedConfigured !== undefined && (actualConfiguredProfileId ?? null) !== (expectedConfigured === null ? null : (expectedConfigured.trim() || null)))
+        || (expectedProfile !== undefined && (effectiveProfileId ?? null) !== (expectedProfile === null ? null : (expectedProfile.trim() || null)))
         || (input.expectedTarget.generation !== undefined && live.status.generation !== input.expectedTarget.generation)
-        || (input.expectedTarget.tab !== undefined && input.tab !== input.expectedTarget.tab)
+        || (expectedTab !== undefined && (input.tab ?? null) !== expectedTab)
+        || (expectedPageInstance !== undefined && (input.pageInstance ?? null) !== expectedPageInstance)
       ) {
         throw new BrowserError('browser.requires_action', 'Ego Lite connection target changed after approval; retry the call to re-approve against the updated target.');
       }
@@ -1258,10 +1328,17 @@ export class BrowserControlService implements IBrowserControlService {
     const timeoutMs = typeof timeoutArg === 'number' && Number.isFinite(timeoutArg) && timeoutArg > 0 ? timeoutArg : undefined;
     const started = live.status;
     const startedGeneration = started.generation;
+    const stopSignal = this.ego.currentStopSignal(live.connection.id);
     const callToken = Symbol('ego-call');
     const activeCall = { ...input.caller, tool: input.tool, tab: label };
     this.egoActiveCalls(live).set(callToken, activeCall);
     live.status = { ...live.status, state: 'running', currentCall: activeCall };
+    const expectedSpaceId = typeof input.expectedTarget?.spaceId === 'string'
+      ? input.expectedTarget.spaceId
+      : input.spaceId;
+    const expectedPageInstance = typeof input.expectedTarget?.pageInstance === 'string'
+      ? input.expectedTarget.pageInstance
+      : input.pageInstance;
     try {
       const ran = await this.ego.runAgent({
         connection: live.connection,
@@ -1272,12 +1349,14 @@ export class BrowserControlService implements IBrowserControlService {
         executionHost: live.status.executionHost,
         explicitProfileId,
         selectedProfileId,
-        expectedSpaceId: input.expectedTarget?.spaceId ?? input.spaceId,
-        pageInstance: action !== 'open' ? (input.expectedTarget?.pageInstance ?? input.pageInstance) : undefined,
+        resolvedProfileId,
+        expectedSpaceId,
+        pageInstance: action !== 'open' ? expectedPageInstance : undefined,
         label: action !== 'open' ? label : undefined,
         url: action === 'open' ? textArg(input.args, 'url') : undefined,
         body,
         signal,
+        stopSignal,
         timeoutMs,
       });
       if (live.status.generation !== startedGeneration) throw new BrowserError('browser.disconnected', 'Ego Lite connection was disconnected');
@@ -1617,15 +1696,40 @@ export class BrowserControlService implements IBrowserControlService {
       }
     }
     if (caller.agentId === 'main' || caller.agentId === '' || sessionDir === undefined || sessionDir === '') return;
-    const bindings = await this.ego.readBindingsForAgent(sessionDir, caller.agentId);
-    const connectionIds = [...new Set(bindings.map((entry) => entry.binding.connectionId))];
+    if (!this.featureEnabled()) return;
+    let bindings: Awaited<ReturnType<EgoBrowserRuntime['readBindingsForAgent']>>;
+    try {
+      bindings = await this.ego.readBindingsForAgent(sessionDir, caller.agentId, { throwOnError: true });
+    } catch (error) {
+      this.warn('Failed to read Ego Lite space bindings while releasing subagent', {
+        agentId: caller.agentId,
+        sessionDir,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return;
+    }
+    const verified = bindings.filter((entry) => entry.binding.bindingKey !== undefined && entry.binding.agentId === caller.agentId);
+    if (verified.length === 0) return;
+    const listed = await this.store.list();
+    if (listed.disabledSources?.includes('ego-lite') === true) return;
+    const connectionIds = [...new Set(verified.map((entry) => entry.binding.connectionId))];
     for (const connectionId of connectionIds) {
-      const live = this.connections.get(connectionId);
-      if (live === undefined || !live.admitting || live.connection.type !== 'ego-lite') continue;
+      let connection: BrowserResolvedConnection;
       try {
-        await this.ego.cleanupAgent({ connection: live.connection, sessionDir, agentId: caller.agentId });
+        connection = await this.store.resolve(connectionId);
       } catch {
         continue;
+      }
+      if (connection.type !== 'ego-lite' || !connection.enabled) continue;
+      if (!browserOperationAllowed(listed.allowedBrowsers, connection.id)) continue;
+      try {
+        await this.ego.cleanupAgent({ connection, sessionDir, agentId: caller.agentId });
+      } catch (error) {
+        this.warn('Failed to clean up Ego Lite spaces for released subagent', {
+          connectionId,
+          agentId: caller.agentId,
+          error: error instanceof Error ? error.message : String(error),
+        });
       }
     }
   }

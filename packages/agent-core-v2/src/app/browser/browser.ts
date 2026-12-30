@@ -54,13 +54,25 @@ export interface BrowserCaller { readonly sessionId: string; readonly agentId: s
 export interface BrowserExpectedTarget {
   readonly sshHost?: string;
   readonly serverName?: string;
-  readonly profileId?: string;
-  readonly configuredProfileId?: string;
-  readonly hasConfiguredProfileId?: boolean;
+  readonly profileId?: string | null;
+  readonly configuredProfileId?: string | null;
   readonly generation?: number;
-  readonly spaceId?: string;
-  readonly tab?: string;
-  readonly pageInstance?: string;
+  readonly spaceId?: string | null;
+  readonly tab?: string | null;
+  readonly pageInstance?: string | null;
+}
+export interface BrowserResolvedEgoTarget {
+  readonly browser: string;
+  readonly executionHost: string;
+  readonly sshHost?: string;
+  readonly serverName?: string;
+  readonly configuredProfileId?: string;
+  readonly effectiveProfileId?: string;
+  readonly profileDiscovery: BrowserProfilesDiscovery;
+  readonly profiles: readonly BrowserProfileEntry[];
+  readonly generation: number;
+  readonly boundSpaceId?: string;
+  readonly boundSpaceName?: string;
 }
 export interface BrowserInvocation {
   readonly browser: string;
@@ -70,6 +82,7 @@ export interface BrowserInvocation {
   readonly frame?: string;
   readonly profileId?: string;
   readonly selectedProfileId?: string;
+  readonly resolvedProfileId?: string;
   readonly spaceId?: string;
   readonly pageInstance?: string;
   readonly caller: BrowserCaller;
@@ -107,6 +120,8 @@ export interface IBrowserControlService {
   disconnect(id: string, signal?: AbortSignal): Promise<BrowserStatus>;
   /** Read-only browser profile discovery on the connection's real execution host without connecting or creating a Space. */
   profiles?(id: string, signal?: AbortSignal, context?: BrowserRequestContext): Promise<BrowserProfilesResult>;
+  /** Read-only resolution of the concrete Ego Lite target (effective profile, generation, and existing space binding) without connecting or creating a Space. */
+  resolveEgoTarget?(id: string, context?: Pick<BrowserRequestContext, 'caller' | 'sessionDir' | 'profileId' | 'selectedProfileId' | 'resolvedProfileId'>, signal?: AbortSignal): Promise<BrowserResolvedEgoTarget>;
   catalog(id: string, signal?: AbortSignal): Promise<readonly MCPToolDefinition[]>;
   tabs(id: string, signal?: AbortSignal, context?: BrowserRequestContext): Promise<readonly BrowserTab[]>;
   invoke(input: BrowserInvocation, signal?: AbortSignal): Promise<BrowserInvocationResult>;
