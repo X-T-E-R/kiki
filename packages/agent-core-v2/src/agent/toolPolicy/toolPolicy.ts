@@ -7,7 +7,7 @@ import type { ToolActivationPolicy } from './evaluate';
 export interface IAgentToolPolicyService {
   readonly _serviceBrand: undefined;
 
-  isToolActive(name: string, source?: ToolSource): boolean;
+  isToolActive(name: string, source?: ToolSource, computerActions?: readonly string[]): boolean;
   isToolActiveForDisclosure(name: string, source?: ToolSource): boolean;
   /**
    * Runs `evaluate` synchronously with one profile and capability-policy snapshot shared by every

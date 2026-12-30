@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { copyFile, cp, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat } from 'node:fs/promises';
+import { copyFile, cp, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -53,7 +53,7 @@ export interface PluginManagerOptions {
   readonly kimiHomeDir: string;
   readonly discoverSkills?: (roots: readonly SkillRoot[]) => Promise<SkillDiscoveryResult>;
   readonly inheritedHomeDir?: string;
-  readonly diveSelected?: () => boolean;
+  readonly warn?: (message: string) => void;
 }
 
 interface ManagedPluginCopy {
@@ -76,12 +76,14 @@ export class PluginManager {
   private readonly inheritedHomeDir: string | undefined;
   private records = new Map<string, PluginRecord>();
   private removedPresets: readonly string[] = [];
-  private readonly diveSelected: () => boolean;
+  private readonly warn?: (message: string) => void;
+  private diveSelected = true;
+  private diveReady = false;
   private readonly stagedPreviews = new Map<string, StagedRemotePreview>();
 
   constructor(options: PluginManagerOptions) {
     this.kimiHomeDir = options.kimiHomeDir;
-    this.diveSelected = options.diveSelected ?? (() => true);
+    this.warn = options.warn;
     this.inheritedHomeDir = options.inheritedHomeDir;
     this.discoverSkills = options.discoverSkills ?? discoverFileSkills;
   }
@@ -132,14 +134,27 @@ export class PluginManager {
     return this.inheritedHomeDir === undefined && !this.records.has(diveRelease.id) && !this.removedPresets.includes(diveRelease.id);
   }
 
-  diveActive(): boolean {
-    const dive = this.records.get(diveRelease.id);
-    return dive?.enabled === true && dive.state === 'ok' && isManagedDive(dive) && this.diveSelected();
+  diveRecord(): PluginRecord | undefined {
+    return this.records.get(diveRelease.id);
+  }
+
+  projectDive(selected: boolean, ready: boolean): void {
+    this.diveSelected = selected;
+    this.diveReady = ready;
+  }
+
+  private hasLegacyProvider(): boolean {
+    return diveRelease.supersedes.some((id) => {
+      const plugin = this.records.get(id);
+      return plugin?.enabled && plugin.defaultEnabled && plugin.state === 'ok' && officialLegacyProvider(plugin);
+    });
   }
 
   private effective(record: PluginRecord): PluginRecord {
     if (!record.enabled) return record;
-    const blocked = isManagedDive(record) ? !this.diveSelected() : officialLegacyProvider(record) && this.diveActive();
+    const blocked = isManagedDive(record)
+      ? !this.diveSelected || (!this.diveReady && this.hasLegacyProvider())
+      : this.diveReady && this.diveRecord()?.defaultEnabled === true && officialLegacyProvider(record);
     if (!blocked) return record;
     return { ...record, enabled: false, diagnostics: [...record.diagnostics, {
       severity: 'info', message: 'Inactive while another computer provider is selected.',
@@ -526,7 +541,7 @@ export class PluginManager {
 
   async reload(): Promise<ReloadSummary> {
     const prevIds = new Set(this.records.keys());
-    const file = await readInstalled(this.kimiHomeDir);
+    const file = await readInstalled(this.kimiHomeDir, this.warn);
     this.removedPresets = file.removedPresets ?? [];
     const next = new Map<string, PluginRecord>();
     const errors: Array<{ id: string; message: string }> = [];
@@ -844,7 +859,8 @@ async function preparePluginSource(source: string, sha256?: string, signal?: Abo
   signal?.throwIfAborted();
   const resolved = resolveInstallSource(source);
   if (resolved.kind === 'local-path') {
-    const zip = resolved.path.toLowerCase().endsWith('.zip') ? await stat(resolved.path) : undefined;
+    const zip = resolved.path.toLowerCase().endsWith('.zip') ? await lstat(resolved.path) : undefined;
+    if (sha256 !== undefined && !zip?.isFile()) throw new Error2(ErrorCodes.VALIDATION_FAILED, 'A pinned plugin ZIP must be a regular file');
     if (!zip || zip.isDirectory()) {
       return { root: await normalizeInstallRoot(resolved.path, signal), originalSource: resolved.path, source: 'local-path' };
     }

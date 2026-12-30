@@ -2,7 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { mkdtempSync, realpathSync } from 'node:fs';
 import { createServer as createHttpServer, type Server as HttpServer } from 'node:http';
 import type { AddressInfo as HttpAddress } from 'node:net';
-import { rm } from 'node:fs/promises';
+import { copyFile, rm } from 'node:fs/promises';
+import { ComputerAdmissionController } from '#/mcpCore/computer';
 import { tmpdir } from 'node:os';
 import { pathToFileURL } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -51,6 +52,7 @@ const testRuntime = Object.assign(
   new FakeRuntime({ ...testRuntimeBinding, generation: 'test-generation' }, {
     capabilities: ['process'],
     pathClass: hostProcessPathClass,
+    environment: { osKind: process.platform === 'win32' ? 'Windows' : process.platform === 'darwin' ? 'macOS' : 'Linux' },
   }),
   { process: testProcess },
 );
@@ -103,6 +105,42 @@ function captureRemoteRequests(serverUrl: string): {
 }
 
 describe('McpConnectionManager', () => {
+  it('drains existing computer leases and closes the real stdio client before granting Dive ownership', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'dive-admission-'));
+    const command = join(root, process.platform === 'win32' ? 'cua-driver.exe' : 'cua-driver');
+    const admission = new ComputerAdmissionController();
+    const cm = createManager({ computerAdmission: admission });
+    try {
+      await copyFile(process.execPath, command);
+      await cm.connectAll({ desktop: { ...stdioConfig([stdioFixture, 'mcp', '--direct']), command } });
+      const original = cm.resolved('desktop')!;
+      expect(original.tools).toHaveLength(4);
+      const lease = await original.admitCall!();
+      expect(lease).toBeDefined();
+      let complete = false;
+      const handoff = admission.setDiveActive(true).then(() => { complete = true; });
+      try {
+        await new Promise((resolve) => setImmediate(resolve));
+        expect(complete).toBe(false);
+        expect(await original.admitCall!()).toBeUndefined();
+      } finally { lease!.release(); }
+      await handoff;
+      expect(cm.get('desktop')?.status).toBe('disabled');
+      await admission.setDiveActive(false);
+      expect(cm.get('desktop')?.status).toBe('connected');
+      const fail = admission.onChange(async () => {
+        fail();
+        throw new Error('cleanup failed');
+      });
+      await expect(admission.setDiveActive(true)).rejects.toThrow('handoff failed');
+      expect(admission.selection()).toBeUndefined();
+      expect(cm.get('desktop')?.status).toBe('connected');
+    } finally {
+      await cm.shutdown();
+      await rm(root, { recursive: true, force: true, maxRetries: 4 });
+    }
+  }, 30000);
+
   it('connects servers in parallel and exposes connected entries with their tool count', async () => {
     const cm = createManager();
     try {

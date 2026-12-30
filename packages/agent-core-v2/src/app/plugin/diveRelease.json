@@ -18,7 +18,11 @@
         "archive": "kikidive-neutral-x86_64-pc-windows-msvc.zip",
         "binary": "kikidive.exe",
         "sha256": "b8b7d936f01ba483315bc5245ae1d49c4e3f4e31fd13bf5461047f9f9558510d",
-        "bytes": 21769075
+        "bytes": 21769075,
+        "files": [
+          { "path": "kikidive.exe", "bytes": 57474560, "sha256": "8c66bd03e57e11c0e0b4bd31efe5038166a539a1e55de2a9aeb976746e1947ad" },
+          { "path": "assets/scrcpy-server-v4.0.jar", "bytes": 732226, "sha256": "84924bd564a1eb6089c872c7521f968058977f91f5ff02514a8c74aff3210f3a" }
+        ]
       }
     ]
   }

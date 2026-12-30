@@ -20,21 +20,24 @@ describe('computer control projection', () => {
     }
     const subagent = { allowedTools: [namespace] };
     expect(isToolActiveComposed({ profile, subagent }, tool, 'plugin')).toBe(true);
-    for (const denied of ['ComputerControl', 'mcp__kiki-computer__click', namespace, tool]) {
+    const disabled = ['mcp__kiki-computer__click'];
+    expect(isToolActiveComposed({ profile, global: { disabled }, computerActions: ['click'] }, tool, 'plugin')).toBe(false);
+    expect(isToolActiveComposed({ profile, global: { disabled }, computerActions: ['scroll'] }, tool, 'plugin')).toBe(true);
+    for (const denied of ['ComputerControl', 'mcp__kiki-computer__*', namespace, tool]) {
       expect(isToolActiveComposed({ profile, subagent, global: { disabled: [denied] } }, tool, 'plugin')).toBe(false);
     }
     expect(isToolActiveComposed({ profile: { ...profile, executionRestriction: 'research-readonly' }, subagent }, tool, 'plugin')).toBe(false);
   });
 
-  it('withdraws legacy stdio without editing its saved selection', () => {
+  it('withdraws legacy stdio without editing its saved selection', async () => {
     const admission = new ComputerAdmissionController();
     const config = { transport: 'stdio' as const, command: 'cua-driver', args: ['mcp'] };
     const available = () => computerSelectionAdmits('custom', config, admission.selection());
     admission.setSelection('custom');
     expect(available()).toBe(true);
-    admission.setDiveActive(true);
+    await admission.setDiveActive(true);
     expect(available()).toBe(false);
-    admission.setDiveActive(false);
+    await admission.setDiveActive(false);
     expect(admission.selection()).toBe('custom');
     expect(available()).toBe(true);
   });

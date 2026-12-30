@@ -43,7 +43,7 @@ function isValidInstalledRecord(entry: unknown): entry is InstalledRecord {
   );
 }
 
-export async function readInstalled(kimiHomeDir: string): Promise<InstalledFile> {
+export async function readInstalled(kimiHomeDir: string, warn: (message: string) => void = console.warn): Promise<InstalledFile> {
   const filePath = path.join(kimiHomeDir, INSTALLED_REL);
   let text: string;
   try {
@@ -69,9 +69,11 @@ export async function readInstalled(kimiHomeDir: string): Promise<InstalledFile>
       { details: { path: filePath } },
     );
   }
-  if (parsed.removedPresets !== undefined && (!Array.isArray(parsed.removedPresets) ||
-    parsed.removedPresets.some((id) => typeof id !== 'string'))) {
-    throw new Error2(ErrorCodes.PLUGIN_LOAD_FAILED, `Invalid removedPresets in ${filePath}`);
+  if (parsed.removedPresets !== undefined) {
+    const ids = parsed.removedPresets;
+    const valid = Array.isArray(ids) ? ids.filter((id) => typeof id === 'string' && id.trim() !== '') : [];
+    if (!Array.isArray(ids) || valid.length !== ids.length) warn(`Ignoring invalid removedPresets entries in ${filePath}`);
+    parsed = { ...parsed, removedPresets: valid };
   }
   const invalidIndex = parsed.plugins.findIndex((entry) => !isValidInstalledRecord(entry));
   if (invalidIndex >= 0) {

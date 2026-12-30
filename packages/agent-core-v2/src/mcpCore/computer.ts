@@ -1,5 +1,6 @@
 import { CUA_COMPUTER_CONNECTION, WINDOWS_MCP_COMPUTER_CONNECTION } from '@kiki/protocol';
 
+import { onUnexpectedError } from '#/_base/errors/unexpectedError';
 import { createDecorator, type ServiceIdentifier } from '#/_base/di/instantiation';
 import { ScopeActivation, registerScopedService } from '#/_base/di/scope';
 import { LifecycleScope } from '#/app/scopes';
@@ -105,10 +106,10 @@ export function windowsMcpStdioConfig(pythonExecutable: string, configPath: stri
 export interface IComputerAdmissionService {
   readonly _serviceBrand: undefined;
   selection(): string | undefined;
-  setDiveActive(active: boolean): void;
+  setDiveActive(active: boolean): Promise<void>;
   setSelection(connection: string | undefined): void;
   notify(): void;
-  onChange(listener: () => void): () => void;
+  onChange(listener: () => void | Promise<void>): () => void;
 }
 
 export const IComputerAdmissionService: ServiceIdentifier<IComputerAdmissionService> =
@@ -117,7 +118,7 @@ export const IComputerAdmissionService: ServiceIdentifier<IComputerAdmissionServ
 export class ComputerAdmissionController implements IComputerAdmissionService {
   declare readonly _serviceBrand: undefined;
   private selectedConnection: string | undefined;
-  private readonly admissionListeners = new Set<() => void>();
+  private readonly admissionListeners = new Set<() => void | Promise<void>>();
 
   private diveActive = false;
 
@@ -125,24 +126,37 @@ export class ComputerAdmissionController implements IComputerAdmissionService {
     return this.diveActive ? 'plugin:kiki-dive' : this.selectedConnection;
   }
 
-  setDiveActive(active: boolean): void {
+  async setDiveActive(active: boolean): Promise<void> {
     if (active === this.diveActive) return;
     this.diveActive = active;
-    this.notify();
+    try {
+      await this.reconcile();
+    } catch (error) {
+      this.diveActive = !active;
+      await this.reconcile();
+      throw error;
+    }
+  }
+
+  private async reconcile(): Promise<void> {
+    const results = await Promise.allSettled([...this.admissionListeners].map(async (listener) => listener()));
+    const failures = results.filter((result) => result.status === 'rejected');
+    if (failures.length > 0) throw new AggregateError(failures.map((result) => result.reason), 'Computer provider handoff failed');
   }
 
   setSelection(connection: string | undefined): void {
-    const next = connection === undefined || connection.trim() === '' ? undefined : connection.trim();
+    const trimmed = connection?.trim();
+    const next = !trimmed || trimmed === 'plugin:kiki-dive' ? undefined : trimmed;
     if (next === this.selectedConnection) return;
     this.selectedConnection = next;
-    this.notify();
+    if (!this.diveActive) this.notify();
   }
 
   notify(): void {
-    for (const listener of this.admissionListeners) listener();
+    void this.reconcile().catch(onUnexpectedError);
   }
 
-  onChange(listener: () => void): () => void {
+  onChange(listener: () => void | Promise<void>): () => void {
     this.admissionListeners.add(listener);
     return () => { this.admissionListeners.delete(listener); };
   }
@@ -170,7 +184,7 @@ export function notifyComputerAdmission(
 }
 
 export function onComputerAdmissionChange(
-  listener: () => void,
+  listener: () => void | Promise<void>,
   admission: IComputerAdmissionService = defaultComputerAdmission,
 ): () => void {
   return admission.onChange(listener);

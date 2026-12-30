@@ -70,6 +70,9 @@ export interface IPluginService {
   listPlugins(): Promise<readonly PluginSummary[]>;
   repairDivePreset?(): Promise<void>;
   readonly divePresetError?: string;
+  readonly diveDefault?: boolean;
+  readonly diveReady?: boolean;
+  refreshDiveRuntime?(): Promise<{ readonly binary?: string; readonly error?: string; readonly repairable?: boolean }>;
   /** Reads a committed snapshot before preparing independently; cancellation waits for owned IO and scratch cleanup. */
   previewPlugin(input: Pick<InstallPluginInput, 'source' | 'sha256'>, signal?: AbortSignal): Promise<PluginInstallPlan>;
   installPlugin(input: InstallPluginInput): Promise<PluginSummary>;

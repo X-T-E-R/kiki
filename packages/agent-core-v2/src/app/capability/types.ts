@@ -36,6 +36,7 @@ export interface CapabilityInstallProgress {
 }
 
 export interface CapabilityDetectResult {
+  readonly canInstall?: boolean;
   readonly version?: string;
   readonly steps: readonly CapabilityStep[];
 }

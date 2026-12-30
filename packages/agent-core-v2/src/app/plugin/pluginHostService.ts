@@ -1581,7 +1581,7 @@ export class PluginHostService extends Service implements IPluginHostService {
       signal.throwIfAborted();
       const definition = info.manifest?.kiki?.tools?.find((item) => item.name === tool);
       if (!info.enabled || info.state !== 'ok' || info.manifest?.kiki?.entry === undefined || definition === undefined ||
-        (isManagedDive(info) && !diveRelease.tools.includes(tool))) {
+        (isManagedDive(info) && (!diveRelease.tools.includes(tool) || !this.plugins.diveReady))) {
         throw new Error(`Plugin ${pluginId} tool ${tool} is not enabled`);
       }
       if (expectedDefinition !== undefined && JSON.stringify(definition) !== JSON.stringify(expectedDefinition)) {
@@ -1628,6 +1628,9 @@ export class PluginHostService extends Service implements IPluginHostService {
         }
         return destination;
       } finally { await host.stopAndWait(); }
+    }).then(async (destination) => {
+      if (pluginId === diveRelease.id) await this.plugins.refreshDiveRuntime?.();
+      return destination;
     }).finally(() => this.prerequisiteInstalls.delete(key));
     this.prerequisiteInstalls.set(key, install);
     return install;

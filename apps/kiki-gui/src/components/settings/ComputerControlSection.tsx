@@ -152,11 +152,8 @@ export function ComputerControlSection() {
   const computerCapability = optionalCapabilityState(configQuery.data, 'computer');
   const isComputerEnabled = computerCapability?.allowed ?? isComputerControlEnabled(configQuery.data);
   const computerHostLocked = computerCapability?.host_locked === true;
-  const divePreset = capabilityQuery.data?.pluginId === 'kiki-dive';
-  const diveSelected = divePreset && (selectedConnection === undefined || selectedConnection === 'plugin:kiki-dive');
-  const provider = diveSelected ? 'plugin:kiki-dive' : selectedConnection ?? null;
-  const isToolPolicyDenied = isComputerToolPolicyDenied(configQuery.data, provider);
-  const isToolPolicyPartiallyDenied = isComputerToolPolicyPartiallyDenied(configQuery.data, provider);
+  const divePreset = capabilityQuery.data?.pluginId === 'kiki-dive' &&
+    (capabilityQuery.data.state === 'ready' || capabilityQuery.data.plan !== undefined);
   const enabledSave = useInstantSave();
   const defaultSave = useInstantSave();
 
@@ -190,6 +187,11 @@ export function ComputerControlSection() {
     () => cuaEntries.filter((entry) => entry.config.enabled !== false),
     [cuaEntries],
   );
+  const diveSelected = divePreset && (selectedConnection === 'plugin:kiki-dive' || (selectedConnection === undefined &&
+    (capabilityQuery.data?.state === 'ready' || enabledCuaEntries.length === 0)));
+  const provider = diveSelected ? 'plugin:kiki-dive' : selectedConnection ?? null;
+  const isToolPolicyDenied = isComputerToolPolicyDenied(configQuery.data, provider);
+  const isToolPolicyPartiallyDenied = isComputerToolPolicyPartiallyDenied(configQuery.data, provider);
   const activeEntry = useMemo(() => {
     if (diveSelected) return undefined;
     if (selectedConnection !== undefined) {
@@ -240,8 +242,8 @@ export function ComputerControlSection() {
     const base: { value: string; label: string; hint?: string }[] = [
       {
         value: '',
-        label: divePreset ? 'Kiki Dive' : t('st.computer.activeConnectionDefault'),
-        hint: divePreset ? undefined : t('st.computer.activeConnectionDefaultHint'),
+        label: diveSelected ? 'Kiki Dive' : t('st.computer.activeConnectionDefault'),
+        hint: diveSelected ? undefined : t('st.computer.activeConnectionDefaultHint'),
       },
     ];
     const seen = new Set<string>(['']);
@@ -268,7 +270,7 @@ export function ComputerControlSection() {
       });
     }
     return base;
-  }, [divePreset, mcpEntries, selectedConnection, t]);
+  }, [diveSelected, mcpEntries, selectedConnection, t]);
 
   const [checking, setChecking] = useState(false);
   const [installing, setInstalling] = useState(false);

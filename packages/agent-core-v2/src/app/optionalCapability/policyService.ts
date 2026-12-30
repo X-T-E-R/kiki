@@ -8,6 +8,7 @@ import { type ConfigOrigin, IConfigService } from '#/app/config/config';
 import { NATIVE_BROWSER_FLAG_ID } from '#/app/browser/flag';
 import { BRANCH_CONFIG_SECTION, type BranchConfig } from '#/app/branch/configSection';
 import { COMPUTER_CONFIG_SECTION, type ComputerConfig } from '#/app/computer/configSection';
+import { IPluginService } from '#/app/plugin/plugin';
 import { IFlagService } from '#/app/flag/flag';
 import { MEMORY_SECTION, type MemoryConfig } from '#/app/memory/configSection';
 import { THREAD_COMMUNICATION_SECTION, type ThreadCommunicationConfig } from '#/app/threadCommunication/configSection';
@@ -92,6 +93,7 @@ export class OptionalCapabilityPolicyService extends Service implements IOptiona
     @ref(IComputerAdmissionService) private readonly computerAdmission?: LiveRef<IComputerAdmissionService>,
     @ref(IModelService) private readonly models?: LiveRef<IModelService>,
     @ref(IProviderService) private readonly providers?: LiveRef<IProviderService>,
+    @ref(IPluginService) private readonly plugins?: LiveRef<IPluginService>,
   ) {
     super();
     this.publishComputerSelection();
@@ -404,7 +406,10 @@ export class OptionalCapabilityPolicyService extends Service implements IOptiona
     if (id === 'thread') return this.threadState();
     if (id === 'branch') return this.branchState();
     if (id === 'send_message') return this.sendMessageState();
-    if (id === 'computer') return this.booleanState(COMPUTER_CONFIG_SECTION, 'enabled', OPTIONAL_CAPABILITY_FACTORY_DEFAULTS.computer, !this.isMobileHost());
+    if (id === 'computer') {
+      const preset = !this.isMobileHost() && this.plugins?.current?.diveDefault === true;
+      return this.booleanState(COMPUTER_CONFIG_SECTION, 'enabled', preset || OPTIONAL_CAPABILITY_FACTORY_DEFAULTS.computer, !this.isMobileHost());
+    }
     return this.booleanState(MEMORY_SECTION, 'enabled', OPTIONAL_CAPABILITY_FACTORY_DEFAULTS.memory);
   }
 

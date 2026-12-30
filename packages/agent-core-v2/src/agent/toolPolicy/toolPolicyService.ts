@@ -116,7 +116,7 @@ export class AgentToolPolicyService extends Disposable implements IAgentToolPoli
     return this.snapshot.profile ??= this.profile.data();
   }
 
-  isToolActive(name: string, source: ToolSource = 'builtin'): boolean {
+  isToolActive(name: string, source: ToolSource = 'builtin', computerActions?: readonly string[]): boolean {
     if (source === 'builtin') {
       if (name === 'Merge' && this.scope.isBranch !== true) return false;
       if (name === 'Branch' && (this.scope.isBranch === true || this.scope.agentId !== MAIN_AGENT_ID)) return false;
@@ -139,6 +139,8 @@ export class AgentToolPolicyService extends Disposable implements IAgentToolPoli
       source,
       isMainOrBranch ? undefined : this.subagentPolicy(profile.toolOverride?.tools ?? (profile.boundProfile === undefined ? profile.activeToolNames : profile.boundProfile.tools)),
       profile,
+      undefined,
+      computerActions,
     );
   }
 
@@ -436,6 +438,7 @@ export class AgentToolPolicyService extends Disposable implements IAgentToolPoli
     subagent: SubagentToolPolicy | undefined,
     data: ProfileData,
     prospectiveExplicitTools?: readonly string[],
+    computerActions?: readonly string[],
   ): boolean {
     const capabilities = this.capabilities.current;
     const session = this.session.current;
@@ -462,6 +465,7 @@ export class AgentToolPolicyService extends Disposable implements IAgentToolPoli
           (this.snapshot.optionalAdmissions ??= new Map()).set(admitKey, admitted);
         }
       }
+      if (name.startsWith('plugin__kiki_dive__') && policy.choice(session.sessionId, 'computer') === 'off') return false;
       if (!admitted) {
         if (name === 'SendMessage') this.note(policy, session.sessionId, session.workspaceId, data, false);
         return false;
@@ -509,6 +513,7 @@ export class AgentToolPolicyService extends Disposable implements IAgentToolPoli
         profile: effectiveProfile,
         global: globalTools,
         sessionDisabledTools,
+        computerActions,
         subagent,
         subagentDefault: this.registry.resolve(name)?.subagentDefault,
       },

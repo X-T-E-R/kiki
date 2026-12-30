@@ -30,6 +30,7 @@ import { ISessionContext } from '#/session/sessionContext/sessionContext';
 import { IPluginHostService } from '#/app/plugin/pluginHostService';
 import type { PluginTool } from '#/app/plugin/contributions';
 import { IAgentProfileService } from '#/agent/profile/profile';
+import { computerExecution } from '#/agent/toolPolicy/computerActions';
 import { IAgentToolPolicyService } from '#/agent/toolPolicy/toolPolicy';
 import { IAgentRuntimeService, inspectAgentRuntime, inspectAgentWorkspaceRoots } from '#/agent/runtimeBinding/agentRuntime';
 import { IAgentToolRegistryService } from '#/agent/toolRegistry/toolRegistry';
@@ -54,7 +55,7 @@ export const IAgentPluginToolService = createDecorator<IAgentPluginToolService>(
 
 export class AgentPluginToolService extends Service implements IAgentPluginToolService {
   declare readonly _serviceBrand: undefined;
-  private readonly registrations = new Map<string, { readonly disposable: IDisposable; readonly definition: PluginTool; readonly pluginId: string }>();
+  private readonly registrations = new Map<string, { readonly disposable: IDisposable; readonly definition: PluginTool; readonly pluginId: string; readonly managedComputer?: boolean }>();
   private refreshQueue: Promise<void> = Promise.resolve();
   private readonly refreshes = new Set<Promise<void>>();
   private readonly messageCalls = new Map<string, PluginMessageCall>();
@@ -134,7 +135,7 @@ export class AgentPluginToolService extends Service implements IAgentPluginToolS
     }
     if (this.closing || revision !== this.revision) return;
     for (const [name, entry] of this.registrations) {
-      if (JSON.stringify(wanted.get(name)?.definition) === JSON.stringify(entry.definition)) continue;
+      if (wanted.get(name)?.managedComputer === entry.managedComputer && JSON.stringify(wanted.get(name)?.definition) === JSON.stringify(entry.definition)) continue;
       void entry.disposable.dispose();
       this.registrations.delete(name);
     }
@@ -153,7 +154,7 @@ export class AgentPluginToolService extends Service implements IAgentPluginToolS
         disclosure: managedComputer && definition.name !== 'dive_targets' ? 'deferred' : definition.disclosure,
         discovery: { namespace: `plugin:${pluginId}` },
       }));
-      this.registrations.set(name, { disposable, definition, pluginId });
+      this.registrations.set(name, { disposable, definition, pluginId, managedComputer });
     }
   }
 
@@ -351,16 +352,17 @@ export class AgentPluginToolService extends Service implements IAgentPluginToolS
     const paths = fileTargets.map((target) => target.path);
     const subject = paths.length > 1 ? JSON.stringify(paths) : paths[0];
     const pathOptions = { cwd: workspace.workspaceDir, pathClass: env.pathClass, homeDir: env.homeDir };
-    const action = typeof args === 'object' && args !== null ? Reflect.get(args, 'action') : undefined;
-    const observation = definition.name === 'dive_observe' ||
-      ((definition.name === 'dive_targets' || definition.name === 'dive_windows') && (action === undefined || action === 'list'));
+    const computer = managedComputer ? computerExecution(name, args) : undefined;
+    const allowed = () => !computer || this.toolPolicy?.current?.isToolActive(name, 'plugin', computer.effects);
+    if (!allowed()) return { isError: true, output: 'Computer action is disabled for this agent.' };
     return {
-      accesses: managedComputer ? observation ? ToolAccesses.readAll() : ToolAccesses.all() : accesses,
+      accesses: computer ? computer.readOnly ? ToolAccesses.readAll() : ToolAccesses.all() : accesses,
       schedulingAccesses: definition.concurrencySafe === true && !managedComputer
         ? accesses.map((access) => access.kind === 'all' ? { ...access, operation: 'read' as const } : access)
         : undefined,
-      approvalRule: subject === undefined ? definition.approvalRule ?? name : literalRulePattern(name, subject),
-      matchesRule: subject === undefined ? undefined : (ruleArgs, mode = 'all') => {
+      approvalRule: computer?.approvalRule ?? (subject === undefined ? definition.approvalRule ?? name : literalRulePattern(name, subject)),
+      sessionApprovalRule: computer?.approvalRule,
+      matchesRule: computer ? computer.matchesRule : subject === undefined ? undefined : (ruleArgs, mode = 'all') => {
         const matches = (path: string) => matchesPathRuleSubject(ruleArgs, path, pathOptions);
         return mode === 'all' ? paths.every(matches) : paths.some(matches);
       },
@@ -415,7 +417,7 @@ export class AgentPluginToolService extends Service implements IAgentPluginToolS
             messages: this.messagesApi(pluginId, context),
             models: this.models?.api(pluginId, context.signal),
           };
-          if (managedComputer && !this.toolPolicy?.current?.isToolActive(name, 'plugin')) {
+          if (!allowed()) {
             return { isError: true, output: 'Computer control is disabled for this agent.' };
           }
           return await this.hosts.execute(pluginId, definition.name, resolvedArgs, context.signal, context.onUpdate, scope, definition);

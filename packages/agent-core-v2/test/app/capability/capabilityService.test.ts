@@ -7,7 +7,6 @@ import { IPluginService } from '#/app/plugin/plugin';
 import { IHostProcessService } from '#/os/interface/hostProcess';
 import { IProviderService } from '#/kosong/provider/provider';
 import { IPluginHostService } from '#/app/plugin/pluginHostService';
-import { IPluginSettingsService } from '#/app/plugin/pluginSettingsService';
 import { CapabilityErrors } from '#/app/capability/errors';
 import { CapabilityService } from '#/app/capability/capabilityService';
 import type {
@@ -28,9 +27,8 @@ class CapabilityFixture extends CapabilityService {
     @IHostProcessService process: IHostProcessService,
     @IProviderService providers: IProviderService,
     @IPluginHostService hosts: IPluginHostService,
-    @IPluginSettingsService settings: IPluginSettingsService,
   ) {
-    super(bootstrap, plugins, process, log, providers, hosts, settings, entries);
+    super(bootstrap, plugins, process, log, providers, hosts, entries);
   }
 }
 
@@ -65,7 +63,6 @@ function fakeService(
   ix.stub(IHostProcessService, {});
   ix.stub(IProviderService, {});
   ix.stub(IPluginHostService, {});
-  ix.stub(IPluginSettingsService, {});
   ix.set(ICapabilityService, new SyncDescriptor(CapabilityFixture, [entries, log]));
   return ix.get(ICapabilityService);
 }

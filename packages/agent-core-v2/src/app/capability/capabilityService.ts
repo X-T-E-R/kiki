@@ -13,7 +13,6 @@ import { IPluginService } from '#/app/plugin/plugin';
 import { IProviderService } from '#/kosong/provider/provider';
 import { IHostProcessService } from '#/os/interface/hostProcess';
 import { IPluginHostService } from '#/app/plugin/pluginHostService';
-import { IPluginSettingsService } from '#/app/plugin/pluginSettingsService';
 import { createKikiComputerEntry } from './entries/kikiComputer';
 import { createKikiBrowserEntry } from './entries/kikiBrowser';
 
@@ -59,7 +58,6 @@ export class CapabilityService extends Disposable implements ICapabilityService 
     @ILogService private readonly log: ILogService,
     @IProviderService providers: IProviderService,
     @IPluginHostService pluginHost: IPluginHostService,
-    @IPluginSettingsService pluginSettings: IPluginSettingsService,
     entriesOverride?: readonly CapabilityEntry[],
   ) {
     super();
@@ -74,7 +72,6 @@ export class CapabilityService extends Disposable implements ICapabilityService 
         plugins,
         hostProcess,
         pluginHost,
-        pluginSettings,
         resolveRegion: () => {
           const oauth = providers.get(KIMI_CODE_PROVIDER_NAME)?.oauth;
           return resolveKimiRegion({
@@ -253,6 +250,7 @@ export class CapabilityService extends Disposable implements ICapabilityService 
       ...base,
       supported: true,
       state,
+      plan: detected.canInstall === false ? undefined : base.plan,
       steps: detected.steps,
       version: detected.version,
     };

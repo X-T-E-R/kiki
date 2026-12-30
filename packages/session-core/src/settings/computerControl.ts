@@ -58,7 +58,7 @@ export function isComputerToolPolicyDenied(config: unknown, connection?: string 
   const disabled = extractDisabledToolNames(config);
   if (connection === 'plugin:kiki-dive') {
     return disabled.some((name) => name === 'ComputerControl' || name === 'kiki-computer' || name === 'plugin__kiki_dive__*' ||
-      name === 'plugin__*' || name.startsWith('mcp__kiki-computer__') || name.startsWith('mcp__kiki_computer__') || name.startsWith('ComputerControl__'));
+      name === 'plugin__*' || name === 'mcp__kiki-computer__*' || name === 'mcp__kiki_computer__*' || name === 'ComputerControl__*');
   }
   if (connection === undefined) {
     return disabled.some((name) => name === 'mcp__kiki-computer__*' || name === 'kiki-computer' || name === 'ComputerControl');
@@ -149,7 +149,8 @@ export function computerControlVerdict(input: ComputerControlVerdictInput): Comp
 export function isComputerToolPolicyPartiallyDenied(config: unknown, connection?: string | null): boolean {
   if (isComputerToolPolicyDenied(config, connection)) return false;
   const disabled = extractDisabledToolNames(config);
-  if (connection === 'plugin:kiki-dive') return disabled.some((name) => name.startsWith('plugin__kiki_dive__'));
+  if (connection === 'plugin:kiki-dive') return disabled.some((name) => name.startsWith('plugin__kiki_dive__') ||
+    name.startsWith('mcp__kiki-computer__') || name.startsWith('mcp__kiki_computer__') || name.startsWith('ComputerControl__'));
   if (connection === undefined) {
     return disabled.some((name) => name.startsWith('mcp__kiki-computer__') || name.startsWith('ComputerControl__') || name === 'mcp__kiki-computer');
   }

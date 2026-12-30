@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { createInterface } from 'node:readline';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { z } from 'zod';
 import { mergeChildEnv } from '@kiki/kaos/exec-env';
 import { abortable, abortError } from '#/_base/utils/abort';
 import { kikiChildDefaults } from '#/app/bootstrap/childEnvironment';
@@ -920,6 +921,15 @@ export class PluginHost {
       });
       this.send({ id: requestId, method: 'execute', params: { name, args, settings, workspaceRoot: scope.workspaceRoot, approvedPaths: scope.approvedPaths, imageIn: scope.imageIn, invocation, chatId: scope.chatId, kikiHome: this.kikiHome } });
     });
+  }
+
+  async probeDiveRuntime(settings: Record<string, string | number | boolean>) {
+    await this.start();
+    const raw = await this.lifecycleRequest('probe-dive-runtime', {
+      binaryPath: settings['cliBinaryPath'], managedBinaryPath: settings['managedCliBinaryPath'],
+      kikiHome: this.kikiHome, dataDir: this.kikiHome && path.join(this.kikiHome, 'plugins', 'data', this.id),
+    });
+    return z.object({ path: z.string(), source: z.enum(['setting', 'env', 'bundled', 'managed', 'home', 'path', 'repo']).nullable(), error: z.string().optional() }).parse(raw);
   }
 
   async installPrerequisite(destination: string, id: string, version: string, assetManifest?: object): Promise<string> {

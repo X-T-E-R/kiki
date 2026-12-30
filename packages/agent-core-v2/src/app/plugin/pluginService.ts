@@ -10,7 +10,11 @@ import { ref, type LiveRef } from '#/_base/di/instantiation';
 import { ILogService } from '#/_base/log/log';
 import { COMPUTER_CONFIG_SECTION, type ComputerConfig } from '#/app/computer/configSection';
 import { IComputerAdmissionService } from '#/mcpCore/computer';
-import { diveAffected, diveArchive, diveRelease, isManagedDive } from './divePreset';
+import { diveAffected, diveArchive, diveRelease, isManagedDive, verifyDiveBundle } from './divePreset';
+import { PluginHost } from './host';
+import { PERMISSION_SECTION, type PermissionConfig } from '#/agent/permissionRules/configSection';
+import { TOOLS_SECTION, type ToolsConfig } from '#/agent/toolPolicy/configSection';
+import { legacyComputerActions } from '#/agent/toolPolicy/computerActions';
 import { AsyncEmitter, Emitter, type Event } from '#/_base/event';
 import { abortable } from '#/_base/utils/abort';
 import type { HookDef } from '#/features/externalHooks/internal/types';
@@ -106,6 +110,11 @@ export class PluginService extends Service implements IPluginService {
   private activeReloadPromise: Promise<ReloadSummary> | undefined;
   private snapshotLoaded = false;
   private diveSelected = true;
+  diveReady = false;
+  get diveDefault(): boolean {
+    const dive = this.manager.get(diveRelease.id);
+    return this.diveSelected && dive?.enabled === true && dive.defaultEnabled === true && dive.state === 'ok' && isManagedDive(dive);
+  }
   divePresetError?: string;
   private loadError: Error | undefined;
   private pendingMutations = 0;
@@ -143,14 +152,16 @@ export class PluginService extends Service implements IPluginService {
       kimiHomeDir: this.homeDir,
       inheritedHomeDir: inheritance.plugins ? inheritance.baseHomeDir : undefined,
       discoverSkills: (roots) => discovery.discover(roots),
-      diveSelected: () => this.diveSelected,
+      warn: (message) => this.logger?.current?.warn(message),
     });
     if (configService.onDidSectionChange !== undefined) this._register(configService.onDidSectionChange((event) => {
-      if (event.domain !== COMPUTER_CONFIG_SECTION || !this.snapshotLoaded || !this.manager.get(diveRelease.id)) return;
-      if (this.selectsDive() === this.diveSelected && this.pendingMutations === 0) return;
-      void this.runNotifiedMutation(async () => ({ result: undefined, notification: await this.reloadAndNotify({
-        providers: true,
-      }) }), [diveRelease.id]).catch((error) => this.logger?.current?.warn('Computer provider switch failed', error));
+      if (!this.snapshotLoaded || !this.manager.diveRecord()) return;
+      if (event.domain === PLUGIN_SETTINGS_SECTION) {
+        const path = (settings: unknown) => readSanitizedPluginSettings(settings)[diveRelease.id]?.['cliBinaryPath'];
+        if (path(event.previousValue) === path(event.value)) return;
+      } else if (![COMPUTER_CONFIG_SECTION, PERMISSION_SECTION, TOOLS_SECTION].includes(event.domain) ||
+        (this.selectsDive() === this.diveSelected && this.pendingMutations === 0)) return;
+      void this.reconcileDive().catch((error) => this.logger?.current?.warn('Computer provider switch failed', error));
     }));
     if (usage !== undefined && typeof usage.registerPluginStateReader === 'function') {
       this._register(usage.registerPluginStateReader((id) => {
@@ -323,13 +334,12 @@ export class PluginService extends Service implements IPluginService {
 
   private async reloadAndNotify(options?: {
     readonly mutation?: PluginMutation;
-    readonly providers?: boolean;
   }): Promise<PluginReloadNotification> {
     const summary = await this.manager.reload();
-    await this.projectDive();
+    if (!options?.mutation || options.mutation.id === diveRelease.id) await this.projectDive();
     this.snapshotLoaded = true;
     this.loadError = undefined;
-    const affected = diveAffected(options?.providers ? [diveRelease.id] : options?.mutation === undefined ? undefined : options.mutation.kind === 'mcp-server' ? [] : [options.mutation.id]);
+    const affected = diveAffected(options?.mutation === undefined ? undefined : options.mutation.kind === 'mcp-server' ? [] : [options.mutation.id]);
     const delivery = this.onDidReloadEmitter.fireAsyncConcurrent({ ...summary, affected }, NO_ABORT);
     if (options?.mutation !== undefined)
       this.onDidMutateEmitter.fire({ ...summary, mutation: options.mutation });
@@ -346,17 +356,18 @@ export class PluginService extends Service implements IPluginService {
   private async beginPluginChange(affected: readonly string[] | undefined): Promise<() => void> {
     let finish!: () => void;
     const finished = new Promise<void>((resolve) => { finish = resolve; });
-    this.changing = { affected: diveAffected(affected?.map((id) => id.toLowerCase())), draining: true };
+    const change = { affected: diveAffected(affected?.map((id) => id.toLowerCase())), draining: true };
+    this.changing = change;
     const failures: unknown[] = [];
-    await this.onWillChangeEmitter.fireAsyncConcurrent({ affected: this.changing.affected, finished, reportFailure: (error) => { failures.push(error); } }, NO_ABORT);
+    await this.onWillChangeEmitter.fireAsyncConcurrent({ affected: change.affected, finished, reportFailure: (error) => { failures.push(error); } }, NO_ABORT);
     if (failures.length > 0) {
       this.changing = undefined;
       finish();
       throw new AggregateError(failures, 'Plugin process cleanup failed');
     }
-    this.changing.draining = false;
+    change.draining = false;
     return () => {
-      this.changing = undefined;
+      if (this.changing === change) this.changing = undefined;
       finish();
     };
   }
@@ -676,7 +687,11 @@ export class PluginService extends Service implements IPluginService {
 
   private selectsDive(): boolean {
     const connection = this.configService.get<ComputerConfig>(COMPUTER_CONFIG_SECTION)?.connection;
-    return connection === undefined || connection === 'plugin:kiki-dive';
+    if (connection !== undefined && connection !== 'plugin:kiki-dive') return false;
+    const unknown = (pattern: string) => legacyComputerActions(pattern)?.length === 0;
+    const disabled = this.configService.get<ToolsConfig>(TOOLS_SECTION)?.disabled;
+    const rules = this.configService.get<PermissionConfig>(PERMISSION_SECTION)?.rules;
+    return !disabled?.some(unknown) && !rules?.some((rule) => rule.decision === 'deny' && unknown(rule.pattern));
   }
 
   private async projectDive(): Promise<void> {
@@ -687,12 +702,66 @@ export class PluginService extends Service implements IPluginService {
         this.logger?.current?.warn('Kiki Dive preset installation failed', error);
       }
     }
-    const dive = this.manager.get(diveRelease.id);
-    if (dive && isManagedDive(dive)) {
-      await this.configService.ready;
-      this.diveSelected = this.selectsDive();
+    const runtime = await this.inspectRuntime();
+    await this.publishDive(runtime);
+  }
+
+  private async inspectRuntime(): Promise<{ binary?: string; error?: string; repairable?: boolean }> {
+    const dive = this.manager.diveRecord();
+    if (!dive || !isManagedDive(dive) || dive.state !== 'ok') return {};
+    await this.configService.ready;
+    if (!dive.enabled || !this.selectsDive()) return {};
+    const extension = dive.manifest?.kiki;
+    if (!extension?.entry) return { error: 'Missing Dive entry' };
+    const settings = readSanitizedPluginSettings(this.configService.get(PLUGIN_SETTINGS_SECTION))[dive.id] ?? {};
+    const host = new PluginHost(dive.id, extension.entry, extension.tools ?? [], undefined, undefined, undefined, this.homeDir);
+    try {
+      const probe = await host.probeDiveRuntime(settings);
+      if (probe.error) return { error: probe.error };
+      if (!probe.path) return { repairable: true };
+      if ((probe.source === 'managed' || probe.source === 'bundled') && !await verifyDiveBundle(probe.path)) {
+        return { error: `Damaged ${probe.source} Dive runtime: ${probe.path}`, repairable: probe.source === 'managed' };
+      }
+      return { binary: probe.path };
+    } catch (error) {
+      this.logger?.current?.warn('Kiki Dive probe failed', error);
+      return { error: error instanceof Error ? error.message : String(error) };
+    } finally { await host.stopAndWait(); }
+  }
+
+  private async publishDive(runtime: { binary?: string; error?: string }): Promise<void> {
+    const dive = this.manager.diveRecord();
+    const selected = !dive || !isManagedDive(dive) || this.selectsDive();
+    const ready = selected && runtime.binary !== undefined;
+    const active = ready && dive?.enabled === true && dive.defaultEnabled === true;
+    try {
+      await this.computer?.current?.setDiveActive(active);
+      this.diveSelected = selected;
+      this.diveReady = ready;
+      this.manager.projectDive(selected, ready);
+    } catch (error) {
+      this.diveReady = this.diveSelected = false;
+      this.manager.projectDive(false, false);
+      runtime.binary = undefined;
+      runtime.error = error instanceof Error ? error.message : String(error);
+      this.logger?.current?.warn('Kiki Dive handoff failed', error);
     }
-    this.computer?.current?.setDiveActive(this.manager.diveActive());
+  }
+
+  async refreshDiveRuntime() {
+    const probe = await this.runManagementRead(() => this.inspectRuntime());
+    if (this.diveSelected === this.selectsDive() && this.diveReady === Boolean(probe.binary)) return probe;
+    return this.reconcileDive();
+  }
+
+  private reconcileDive() {
+    return this.runNotifiedMutation(async () => {
+      const runtime = await this.inspectRuntime();
+      await this.publishDive(runtime);
+      const summary: ReloadSummary = { added: [], removed: [], errors: [] };
+      const delivery = this.onDidReloadEmitter.fireAsyncConcurrent({ ...summary, affected: diveAffected([diveRelease.id]) }, NO_ABORT);
+      return { result: runtime, notification: { summary, delivery } };
+    }, [diveRelease.id]);
   }
 
   private async loadOnce(): Promise<void> {

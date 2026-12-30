@@ -1223,6 +1223,16 @@ for await (const line of input) {
     ).finally(() => pending.delete(message.id));
     continue;
   }
+  if (message.method === 'probe-dive-runtime') {
+    try {
+      const { probeDiveCliBinary } = await import(new URL('./lib/dive-cli.mjs', pathToFileURL(entry)).href);
+      const probe = probeDiveCliBinary(message.params);
+      send({ id: message.id, result: { source: probe.source, path: probe.path && path.resolve(probe.path), error: probe.errorMessage } });
+    } catch (error) {
+      send({ id: message.id, error: { code: -32000, message: String(error) } });
+    }
+    continue;
+  }
   if (message.method === 'install-prerequisite') {
     Promise.resolve().then(() => {
       if (typeof installPrerequisite !== 'function' || message.params?.consent !== true ||

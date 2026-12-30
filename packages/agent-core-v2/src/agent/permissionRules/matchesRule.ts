@@ -2,6 +2,7 @@ import picomatch from 'picomatch';
 
 import { Error2, ErrorCodes } from '#/errors';
 import type { RunnableToolExecution } from '#/tool/toolContract';
+import { legacyComputerActions } from '#/agent/toolPolicy/computerActions';
 import { canonicalToolName } from '#/agent/toolPolicy/toolAliases';
 import type { PermissionRule } from './permissionRules';
 
@@ -74,6 +75,12 @@ export function matchPermissionRule({
   const approvalName = execution.approvalRule?.split('(', 1)[0];
   const hostQualified = approvalName?.includes('@') === true;
   if (hostQualified && !parsed.toolName.includes('@')) return undefined;
+  if (rule.decision === 'deny' && toolName.startsWith('plugin__kiki_dive__') && approvalName === toolName) {
+    const actions = legacyComputerActions(rule.pattern);
+    if (actions && (actions.length === 0 || actions.some((action) => execution.matchesRule?.(action, 'any')))) {
+      return { rule, strategy: 'matches_rule', hasRuleArgs: true };
+    }
+  }
   const matchesAction = approvalName !== undefined && picomatch.isMatch(approvalName, parsed.toolName) &&
     (hostQualified || canonicalToolName(approvalName) === toolName);
   if (parsed.toolName !== '*' && !picomatch.isMatch(toolName, parsed.toolName) && !matchesAction) {

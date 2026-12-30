@@ -1,11 +1,12 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { beforeEach, expect, it, vi } from 'vitest';
 import { Event } from '#/_base/event';
 import { resetUnexpectedErrorHandler, setUnexpectedErrorHandler } from '#/_base/errors/unexpectedError';
 import { ILogService } from '#/_base/log/log';
 import { PluginHost } from '#/app/plugin/host';
+import { readInstalled, writeInstalled } from '#/app/plugin/store';
 import { PluginManager } from '#/app/plugin/manager';
 import { parseManifest } from '#/app/plugin/manifest';
 import { createKikiComputerEntry } from '#/app/capability/entries/kikiComputer';
@@ -60,10 +61,12 @@ beforeEach(async () => {
     stubPair(IAtomicDocumentStore, { get: async (scope: string, key: string) => docs.get(`${scope}/${key}`), set: async (scope: string, key: string, value: unknown) => { docs.set(`${scope}/${key}`, value); } } as unknown as IAtomicDocumentStore),
     stubPair(ISkillDiscovery, { _serviceBrand: undefined, discover: async () => ({ skills: [], skipped: [], scannedRoots: [], scannedDirectories: [] }) } satisfies ISkillDiscovery),
   ]);
-});
-afterEach(async () => {
-  if (host !== undefined) { await host.app.accessor.get(IPluginHostService).stopAll(); await host.dispose(); }
-  await rm(root, { recursive: true, force: true, maxRetries: 4, retryDelay: 25 });
+  const owner = host;
+  const directory = root;
+  return async () => {
+    try { await owner.dispose(); }
+    finally { await rm(directory, { recursive: true, force: true, maxRetries: 4, retryDelay: 25 }); }
+  };
 });
 it('keeps a real resident App host alive when one workspace closes its contributions, and stops it through the home switch', async () => {
   const source = join(root, 'source'); await mkdir(source);
@@ -106,6 +109,55 @@ it('keeps a real resident App host alive when one workspace closes its contribut
   });
 });
 
+it('rejects a directory as a pinned preset without blocking a user-directed directory install', async () => {
+  const source = join(root, 'pretend.zip');
+  await mkdir(source);
+  await writeFile(join(source, 'kimi.plugin.json'), JSON.stringify({ name: 'kiki-dive', version: '0.2.0' }));
+  vi.stubEnv('KIKI_DIVE_PLUGIN_ARCHIVE', source);
+  try {
+    const plugins = host.app.accessor.get(IPluginService);
+    expect(await plugins.listPlugins()).toEqual([]);
+    expect(plugins.divePresetError).toContain('regular file');
+    const plan = await plugins.previewPlugin({ source });
+    expect((await plugins.installPlugin({ source, fingerprint: plan.fingerprint, consent: true })).globalEnabled).toBe(false);
+  } finally { vi.unstubAllEnvs(); }
+});
+
+it('keeps the current drain when an earlier plugin notification finishes during it', async () => {
+  const plugins = host.app.accessor.get(IPluginService);
+  const source = join(root, 'source');
+  await mkdir(source);
+  await writeFile(join(source, 'kimi.plugin.json'), JSON.stringify({ name: 'fixture', version: '1.0.0' }));
+  const { fingerprint } = await plugins.previewPlugin({ source });
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const subscription = plugins.onDidReload((event) => {
+    started.resolve();
+    event.waitUntil(release.promise);
+  });
+  const install = plugins.installPlugin({ source, fingerprint, consent: true, defaultEnabled: true });
+  await started.promise;
+  subscription.dispose();
+  plugins.onWillChange((event) => {
+    release.resolve();
+    event.waitUntil(install.then(() => undefined));
+  });
+  await plugins.setPluginEnabled({ id: 'fixture', enabled: false });
+  expect((await plugins.getPluginInfo({ id: 'fixture' })).enabled).toBe(false);
+});
+
+it('filters malformed preset tombstones without losing installed plugins or a valid opt-out', async () => {
+  const home = join(root, 'home');
+  await mkdir(join(home, 'plugins'), { recursive: true });
+  await writeFile(join(home, 'plugins', 'installed.json'), JSON.stringify({ version: 1, removedPresets: [null, 'kiki-dive', 3, ''],
+    plugins: [{ id: 'custom', root, enabled: false, source: 'local-path' }] }));
+  const warning = vi.fn();
+  const file = await readInstalled(home, warning);
+  expect(warning).toHaveBeenCalledOnce();
+  expect(file.removedPresets).toEqual(['kiki-dive']);
+  expect(file.plugins[0]?.id).toBe('custom');
+});
+
 it.runIf(process.env['KIKI_DIVE_TEST_RELEASE'])('installs the pinned Dive archive, owns the computer plane and remembers opt-outs', async () => {
   const home = join(root, 'home');
   const release = process.env['KIKI_DIVE_TEST_RELEASE']!;
@@ -123,6 +175,13 @@ it.runIf(process.env['KIKI_DIVE_TEST_RELEASE'])('installs the pinned Dive archiv
       await manager.install(source, { defaultEnabled: true });
     }
     await manager.setEnabled('kiki-cua', false);
+    const stored = await readInstalled(home);
+    await writeInstalled(home, { version: 1, plugins: stored.plugins.map((plugin) => ({ ...plugin, source: 'zip-url',
+      originalSource: `https://github.com/X-T-E-R/kiki-plugins/releases/download/fixture/${plugin.id}-1.0.0.zip` })) });
+    vi.stubEnv('PATH', root);
+    vi.stubEnv('USERPROFILE', root);
+    vi.stubEnv('HOME', root);
+    vi.stubEnv('KIKI_HOME', home);
     vi.stubEnv('KIKI_DIVE_PREREQUISITE_ASSET_DIR', release);
     vi.stubEnv('KIKI_DIVE_DEVICE_RUNTIME_FILE', join(root, 'offline.json'));
     const plugins = host.app.accessor.get(IPluginService);
@@ -131,27 +190,62 @@ it.runIf(process.env['KIKI_DIVE_TEST_RELEASE'])('installs the pinned Dive archiv
     await hosts.ready;
     expect(plugins.divePresetError).toBeUndefined();
     const info = await plugins.getPluginInfo({ id });
-    expect(info).toMatchObject({ version: '0.2.0', globalEnabled: true, state: 'ok' });
+    expect(info).toMatchObject({ version: '0.2.0', globalEnabled: false, defaultEnabled: true, state: 'ok' });
     const parsed = await parseManifest(info.root);
     const tools = parsed.manifest?.kiki?.tools;
     expect(tools).toHaveLength(6);
     expect(Buffer.byteLength(JSON.stringify(tools))).toBeLessThanOrEqual(15600);
     expect(parsed.manifest?.kiki?.panels?.[0]?.id).toBe('preview');
+    expect(await hosts.list()).toEqual([]);
+    const active = async () => (await plugins.listPlugins()).filter((item) => item.globalEnabled).map((item) => item.id);
+    expect(await active()).toEqual(['kiki-phone', 'kiki-uu-remote']);
+    expect(Object.keys(await plugins.enabledMcpServers())).toHaveLength(2);
+    await expect(hosts.execute(id, 'dive_run', {}, new AbortController().signal)).rejects.toThrow('not enabled');
+    await expect(hosts.installPrerequisite(id, 'kikidive', false)).rejects.toThrow('consent');
+    const entry = createKikiComputerEntry({ platform: process.platform, arch: process.arch, kimiHomeDir: home, plugins, pluginHost: hosts });
+    const persist = settings.update.bind(settings);
+    let concurrentProbe: ReturnType<NonNullable<IPluginService['refreshDiveRuntime']>> | undefined;
+    vi.spyOn(settings, 'update').mockImplementationOnce((input) => {
+      concurrentProbe = plugins.refreshDiveRuntime!();
+      return persist(input);
+    });
+    await entry.install(() => {});
+    expect((await concurrentProbe)?.binary).toBe(entry.plan?.destination);
+    expect(await active()).toEqual([id]);
     expect((await hosts.list()).map((item) => item.definition.name)).toEqual(['dive_targets', 'dive_observe', 'dive_act', 'dive_windows']);
     await vi.waitFor(() => expect(hosts.running(id)).toBe(true));
-    expect((await plugins.listPlugins()).filter((item) => item.enabled).map((item) => item.id)).toEqual([id]);
     expect(await plugins.enabledSystemPrompts()).toEqual([]);
     expect(await plugins.enabledMcpServers()).toEqual({});
     for (const name of legacy) expect(hosts.running(name)).toBe(false);
-    await expect(hosts.execute(id, 'dive_run', {}, new AbortController().signal)).rejects.toThrow('not enabled');
-    await expect(hosts.installPrerequisite(id, 'kikidive', false)).rejects.toThrow('consent');
-    const entry = createKikiComputerEntry({ platform: process.platform, arch: process.arch, kimiHomeDir: home, userHomeDir: root, plugins, pluginHost: hosts, pluginSettings: settings });
-    await entry.install(() => {});
+    await plugins.setPluginEnabled({ id, enabled: true, defaultEnabled: false });
+    expect(await active()).toEqual(['kiki-phone', 'kiki-uu-remote']);
+    await plugins.setPluginEnabled({ id, enabled: true });
+    expect(await active()).toEqual([id]);
     const binary = join(home, 'plugins', 'data', id, 'runtime', '0.6.0', 'x86_64-pc-windows-msvc', 'kikidive.exe');
     expect((await settings.forExecution(id))['managedCliBinaryPath']).toBe(binary);
     expect((await readFile(binary)).length).toBe(57474560);
     const jar = join(binary, '..', 'assets', 'scrcpy-server-v4.0.jar');
     expect((await readFile(jar)).length).toBe(732226);
+    const custom = join(root, 'self-managed.exe');
+    await writeFile(custom, 'user-owned');
+    vi.stubEnv('KIKI_DIVE_CLI_BIN', join(root, 'absent.exe'));
+    vi.stubEnv('RUSTCUA_CLI_BIN', custom);
+    expect((await entry.detect()).steps[1]?.detail).toBe(custom);
+    await settings.update({ pluginId: id, values: { cliBinaryPath: join(root, 'missing.exe') } });
+    await expect(entry.install(() => {})).rejects.toThrow('Explicit cliBinaryPath');
+    await settings.update({ pluginId: id, values: { cliBinaryPath: custom } });
+    await entry.install(() => {});
+    expect(await readFile(custom, 'utf8')).toBe('user-owned');
+    await settings.update({ pluginId: id, values: { cliBinaryPath: null } });
+    vi.stubEnv('RUSTCUA_CLI_BIN', '');
+    await writeFile(binary, 'bad');
+    expect((await entry.detect()).steps[1]?.state).toBe('failed');
+    expect(await active()).toContain('kiki-phone');
+    await entry.install(() => {});
+    expect((await readFile(binary)).length).toBe(57474560);
+    expect(await active()).toEqual([id]);
+    await writeFile(jar, Buffer.alloc(732226));
+    expect((await entry.detect()).steps[1]?.state).toBe('failed');
     await writeFile(jar, 'previous');
     vi.spyOn(settings, 'update').mockRejectedValueOnce(new Error('settings write failed'));
     await expect(hosts.installPrerequisite(id, 'kikidive', true)).rejects.toThrow('settings write failed');
@@ -179,7 +273,7 @@ it.runIf(process.env['KIKI_DIVE_TEST_RELEASE'])('installs the pinned Dive archiv
     vi.unstubAllEnvs();
     await manager.dispose();
   }
-}, 60000);
+}, 180000);
 
 const accountPluginId = 'fixture-harness-accounts';
 const accountSourceId = `plugin:${accountPluginId}/accounts`;

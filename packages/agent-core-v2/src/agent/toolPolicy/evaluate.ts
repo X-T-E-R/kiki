@@ -4,6 +4,7 @@ import { isSubagentToolAllowed, type SubagentToolPolicy } from '@kiki/agent-prof
 import { isMcpToolName, type ToolSource } from '#/tool/toolContract';
 import { allowsResearchTool, type ExecutionRestriction } from '#/agent/profile/executionRestriction';
 import { toolGroupForName } from '#/agent/toolRegistry/toolGroups';
+import { deniesComputerAction } from './computerActions';
 import { legacyToolNames } from './toolAliases';
 import type { ToolGroupId } from '@kiki/agent-profiles/toolGroups';
 
@@ -23,9 +24,7 @@ export function isToolActive(
   if (policy.executionRestriction === 'research-readonly' && !allowsResearchTool(name, source)) {
     return false;
   }
-  if (source === 'plugin' && name.startsWith('plugin__kiki_dive__') && policy.disallowedTools?.some((item) =>
-    item === 'ComputerControl' || item === 'kiki-computer' || item.startsWith('ComputerControl__') ||
-    item.startsWith('mcp__kiki-computer__') || item.startsWith('mcp__kiki_computer__'))) return false;
+  if (source === 'plugin' && policy.disallowedTools?.some((item) => deniesComputerAction(item, name))) return false;
   if (!isProfileToolActive(policy, name, source)) return false;
   if (source === 'builtin' && isEgoHostScriptToolName(name) && !egoHostScriptExplicitlyGranted(policy, name)) {
     if (policy.disabledToolGroups?.includes('browser') === true) return false;
@@ -58,6 +57,7 @@ export interface ToolPolicyLayers {
   readonly profile: ToolActivationPolicy;
   readonly global?: GlobalToolsPolicy;
   readonly sessionDisabledTools?: readonly string[];
+  readonly computerActions?: readonly string[];
   readonly subagent?: SubagentToolPolicy;
   readonly subagentDefault?: 'opt-in';
 }
@@ -89,6 +89,8 @@ export function isToolActiveComposed(
   name: string,
   source: ToolSource = 'builtin',
 ): boolean {
+  if (layers.computerActions && [layers.workspaceDisabledTools, layers.profile.disallowedTools, layers.global?.disabled, layers.sessionDisabledTools]
+    .some((list) => list?.some((item) => deniesComputerAction(item, name, layers.computerActions)))) return false;
   if (source === 'builtin' && isEgoHostScriptToolName(name)) {
     if (layers.subagent !== undefined && !isSubagentToolAllowed(subagentLayer(layers), name, source, layers.subagentDefault)) return false;
     if (layers.profile.executionRestriction === 'research-readonly' && !allowsResearchTool(name, source)) return false;

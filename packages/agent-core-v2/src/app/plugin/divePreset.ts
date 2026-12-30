@@ -1,4 +1,7 @@
 import path from 'node:path';
+import { createHash } from 'node:crypto';
+import { createReadStream } from 'node:fs';
+import metadata from './officialPlugins.metadata.json' with { type: 'json' };
 import { lstat, mkdir, mkdtemp, rename, rm } from 'node:fs/promises';
 import release from './diveRelease.json' with { type: 'json' };
 import type { PluginRecord, PluginSummary } from './types';
@@ -31,19 +34,29 @@ export function diveAffected(ids: readonly string[] | undefined): readonly strin
 
 export function officialLegacyProvider(record: PluginRecord): boolean {
   if (!release.supersedes.includes(record.id)) return false;
-  if (record.github?.owner.toLowerCase() === 'x-t-e-r' && record.github.repo === 'kiki-plugins') return true;
-  const source = record.originalSource?.replaceAll('\\', '/') ?? '';
-  if (record.source === 'local-path') return source.endsWith(`/plugins/official/${record.id}`);
-  return source.startsWith('https://github.com/X-T-E-R/kiki-plugins/releases/download/') &&
-    path.posix.basename(source).startsWith(`${record.id}-`);
+  if (record.source === 'github') return record.github?.owner.toLowerCase() === 'x-t-e-r' && record.github.repo.toLowerCase() === 'kiki-plugins';
+  if (metadata.official.some((entry) => entry.id === record.id && entry.sha256 === record.zipSha256)) return true;
+  if (record.source !== 'zip-url' || !record.originalSource) return false;
+  const url = URL.parse(record.originalSource);
+  return url?.origin === 'https://github.com' && url.pathname.startsWith('/X-T-E-R/kiki-plugins/releases/download/') &&
+    path.posix.basename(url.pathname).startsWith(`${record.id}-`);
 }
 
 export async function verifyDiveBundle(binary: string): Promise<boolean> {
-  for (const file of [binary, ...release.runtime.requiredAssets.map((asset) => path.join(path.dirname(binary), asset))]) {
-    const entry = await lstat(file).catch((error: NodeJS.ErrnoException) => {
-      if (error.code !== 'ENOENT') throw error;
-    });
-    if (!entry?.isFile() || entry.size === 0) return false;
+  const target = diveTarget();
+  if (!target) return false;
+  for (const expected of target.files) {
+    const file = expected.path === target.binary ? binary : path.join(path.dirname(binary), expected.path);
+    try {
+      const entry = await lstat(file);
+      if (!entry.isFile() || entry.size !== expected.bytes) return false;
+      const hash = createHash('sha256');
+      for await (const chunk of createReadStream(file)) hash.update(chunk);
+      if (hash.digest('hex') !== expected.sha256) return false;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+      throw error;
+    }
   }
   return true;
 }

@@ -140,7 +140,7 @@ export class McpConnectionManager implements McpConnectionView {
     this.log = options.log ?? defaultLog;
     this.admissionWatch = onComputerAdmissionChange(() => {
       if (this.stopping) return;
-      void this.reconcileComputerAdmission();
+      return this.reconcileComputerAdmission();
     }, options.computerAdmission);
   }
 
@@ -202,7 +202,8 @@ export class McpConnectionManager implements McpConnectionView {
       enabledNames: entry.enabledNames ?? new Set(entry.tools.map((t) => t.name)),
       admitCall: async () => {
         if (this.options.allowsCall !== undefined && !await this.options.allowsCall(name)) return undefined;
-        if (this.entries.get(name) !== entry || !entry.accepting || entry.status === 'removed' || entry.status === 'disabled') return undefined;
+        if (this.entries.get(name) !== entry || !entry.accepting || entry.status !== 'connected') return undefined;
+        if (this.options.computerAdmission?.selection() === 'plugin:kiki-dive' && computerExecutorKind(entry.config)) return undefined;
         let release!: () => void;
         const finished = new Promise<void>((resolve) => { release = resolve; });
         entry.calls.add(finished);
@@ -446,9 +447,8 @@ export class McpConnectionManager implements McpConnectionView {
       if (entry.client !== undefined) {
         try {
           await this.closeClient(entry);
-        } catch {
-          entry.error = entry.error ?? 'computer-stop-unconfirmed';
-          this.emit(entry);
+        } catch (error) {
+          if (this.options.computerAdmission?.selection() === 'plugin:kiki-dive') throw error;
           return;
         }
       }
