@@ -9,7 +9,9 @@ import type { PluginMessagesApi } from './messages.js';
 import type { PluginModelsApi, PluginCredentialsApi, PluginPanelContext } from './models.js';
 import type { ProviderQuotaSourceDefinition, ProviderQuotaAdapter } from './provider-quota.js';
 import type { SessionSourceDefinition, ImportProbe, ImportParsePage, ImportDiscoveryPage } from './session-import.js';
+import type { PluginControlBinding, PluginInvocation } from './invocation.js';
 export * from './models.js';
+export * from './invocation.js';
 
 export type * from './cordis.js';
 export * from './harness-account.js';
@@ -59,11 +61,13 @@ export type PluginContentPart =
   | { readonly type: 'text'; readonly text: string }
   | { readonly type: 'image_url'; readonly imageUrl: { readonly url: string } };
 
-export interface PluginExecutionContext {
+export interface PluginExecutionContext extends PluginInvocation {
+  readonly origin: 'tool';
+  readonly agentId?: string;
+  bindControl(binding: PluginControlBinding): Promise<void>;
   readonly signal: AbortSignal;
   readonly settings: Readonly<Record<string, unknown>>;
   readonly workspaceRoot?: string;
-  readonly workspaceId?: string;
   /** Host-bound IM chat; absent without a unique active binding. Chat-scoped tools must not treat absence as unrestricted access. */
   readonly chatId?: string;
   /** Kiki data home supplied by hosts supporting plugin protocol 0.4.1 or later. */
@@ -98,9 +102,6 @@ export interface PluginPanelStreamSession {
 
 export interface PluginPanelStreamContext extends PluginPanelContext {
   readonly panelId: string;
-  readonly sessionId?: string;
-  readonly workspaceId?: string;
-  readonly signal: AbortSignal;
 }
 
 export interface PluginPanelStreamOpened {

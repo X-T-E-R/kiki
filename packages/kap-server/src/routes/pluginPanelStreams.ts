@@ -1,19 +1,23 @@
-import { IPluginHostService, IPluginService, IPluginUsageService, ISessionContext, ISessionIndex, getLiveSessionById, type Scope } from '@kiki/agent-core-v2';
+import { IPluginHostService, IPluginService, IPluginUsageService, type Scope } from '@kiki/agent-core-v2';
 import type { PluginPanelStream } from '@kiki/agent-core-v2/app/plugin/panelStream';
 import { WebSocket, WebSocketServer, type RawData } from 'ws';
 import { z } from 'zod';
 import { selectWsBearerProtocol } from '../transport/ws/bearerProtocol';
-import { pluginContextWorkspace } from './plugins';
+import { panelPrincipal, pluginContextWorkspace } from './plugins';
 
 export const PLUGIN_PANEL_STREAM_PATH = /^\/api\/plugins\/([^/?]+)\/panels\/([^/?]+)\/stream(?:\?.*)?$/;
 const MAX_BYTES = 16 * 1024 * 1024;
-const openSchema = z.object({
-  type: z.literal('open'),
-  stream: z.string().regex(/^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/),
-  args: z.unknown().optional(),
+const targetSchema = z.object({
   session_id: z.string().min(1).max(128).optional(),
   workspace_id: z.string().min(1).max(4096).optional(),
 });
+const openSchema = z.discriminatedUnion('type', [
+  targetSchema.extend({ type: z.literal('mount'), panel_ticket: z.uuid() }),
+  targetSchema.extend({
+    type: z.literal('open'), panel_grant: z.uuid().optional(),
+    stream: z.string().regex(/^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/), args: z.unknown().optional(),
+  }),
+]);
 
 function textOf(data: RawData): string {
   if (Array.isArray(data)) return Buffer.concat(data).toString('utf8');
@@ -25,7 +29,7 @@ export function createPluginPanelStreamServer(core: Scope): { server: WebSocketS
   const closers = new WeakMap<WebSocket, (code: number, reason: string) => void>();
   server.on('connection', (ws, request) => {
     let stream: PluginPanelStream | undefined;
-    let state: 'waiting' | 'opening' | 'ready' | 'closed' = 'waiting';
+    let state: 'waiting' | 'opening' | 'mounted' | 'ready' | 'closed' = 'waiting';
     const subscriptions: Array<() => void> = [];
     const controller = new AbortController();
     const close = (code: number, reason: string) => {
@@ -65,20 +69,31 @@ export function createPluginPanelStreamServer(core: Scope): { server: WebSocketS
         if (!info.enabled || info.state !== 'ok' || panel === undefined) throw new Error('Panel is not enabled');
         const sessionId = message.session_id;
         if (panel.slot === 'settings' && sessionId !== undefined) throw new Error('Settings panels cannot access a session');
-        const liveSession = sessionId === undefined ? undefined : getLiveSessionById(core.accessor, sessionId);
-        const sessionWorkspaceId = liveSession !== undefined
-          ? liveSession.accessor.get(ISessionContext).workspaceId
-          : sessionId === undefined
-            ? undefined
-            : (await core.accessor.get(ISessionIndex).get(sessionId))?.workspaceId;
-        if (sessionId !== undefined && sessionWorkspaceId === undefined) throw new Error('Session not found');
-        if (sessionWorkspaceId !== undefined && message.workspace_id !== undefined && message.workspace_id !== sessionWorkspaceId) throw new Error('Session workspace does not match');
-        const workspaceId = await pluginContextWorkspace(core, sessionId === undefined ? message : { session_id: sessionId });
+        if (panel.slot === 'settings' && message.workspace_id !== undefined) throw new Error('Settings panels cannot access a workspace');
+        const workspaceId = await pluginContextWorkspace(core, message);
+        const hosts = core.accessor.get(IPluginHostService);
+        const target = { pluginId: info.id, panelId: panel.id, principal: panelPrincipal(request), sessionId, workspaceId };
+        const lease = message.type === 'mount'
+          ? hosts.panelAccess.mount(target, message.panel_ticket, controller.signal)
+          : hosts.panelAccess.acquire(target, message.panel_grant, controller.signal);
         if (panel.slot !== 'settings' && !await core.accessor.get(IPluginUsageService).allows(workspaceId, info.id, sessionId)) throw new Error('Panel is not enabled in this workspace');
         if (ws.readyState !== WebSocket.OPEN) return;
+        lease.signal.throwIfAborted();
+        if ('key' in lease) {
+          state = 'mounted';
+          clearTimeout(timer);
+          lease.signal.addEventListener('abort', () => close(4003, 'Panel mount revoked'), { once: true });
+          send(JSON.stringify({ type: 'ready', ok: true, result: { panel_grant: lease.key } }), false);
+          return;
+        }
+        if (message.type !== 'open') throw new Error('Missing panel stream');
         admitted = true;
-        const opened = await core.accessor.get(IPluginHostService).openPanelStream(info.id, panel.id, message.stream, message.args, { sessionId, workspaceId, signal: controller.signal });
-        if (ws.readyState !== WebSocket.OPEN) { opened.close(); return; }
+        const opened = await hosts.openPanelStream(info.id, panel.id, message.stream, message.args, lease);
+        if (ws.readyState !== WebSocket.OPEN || lease.signal.aborted) {
+          opened.close();
+          close(1000, 'Panel stream closed');
+          return;
+        }
         stream = opened;
         state = 'ready';
         clearTimeout(timer);
@@ -101,6 +116,7 @@ export function createPluginPanelStreamServer(core: Scope): { server: WebSocketS
         if (isBinary) stream!.sendBinary(Array.isArray(data) ? Buffer.concat(data) : data instanceof ArrayBuffer ? new Uint8Array(data) : data);
         else stream!.sendText(textOf(data));
       } else if (state === 'opening') close(1008, 'Wait for the stream ready frame');
+      else if (state === 'mounted') close(1008, 'Panel mount does not carry input');
     });
     ws.on('error', () => close(1011, 'Plugin stream connection failed'));
     ws.once('close', () => close(1000, 'Client closed'));

@@ -2903,7 +2903,7 @@ describe('PreviewWorkspace attachment actions & copy marking (#29)', () => {
           return Promise.resolve({ text: '\uFFFD\uFFFD', truncated: false, lossless: false });
         }
         if (path === '/work/elf-bin') {
-          return Promise.resolve({ text: '\x7FELF\uFFFD', truncated: false, lossless: false });
+          return Promise.resolve({ text: '\u007FELF\uFFFD', truncated: false, lossless: false });
         }
         if (path === '/work/Makefile') {
           return Promise.resolve({ text: 'all:\n\techo ok\n', truncated: false, lossless: true });
@@ -3919,7 +3919,7 @@ describe('PreviewWorkspace plugin panel tabs & session bridge', () => {
     window.dispatchEvent(event);
   }
 
-  it('keeps a live plugin iframe and stream alive across keyed session switches in ConversationShell while keeping Session B hidden, and unmounts on explicit close', async () => {
+  it('retires the old plugin stream on keyed session switches and opens a fresh panel only when requested in Session B', async () => {
     const client = connectionMock.defaultClient as {
       getPluginPanelDocument: ReturnType<typeof vi.fn>;
       openPluginPanelStream: ReturnType<typeof vi.fn>;
@@ -3999,19 +3999,12 @@ describe('PreviewWorkspace plugin panel tabs & session bridge', () => {
       const hiddenWorkspace = workspace();
       expect(hiddenWorkspace.hidden).toBe(true);
       expect(hiddenWorkspace.style.display).toBe('none');
-      expect(hiddenWorkspace.querySelector('iframe[data-plugin-panel="kiki-phone:preview"]')).toBe(initialIframe);
-      expect(liveStream.close).not.toHaveBeenCalled();
-      expect(post).toHaveBeenCalledWith(
-        { channel: 'kiki.panel.v1', kind: 'init', sessionId: 'sess-b', visible: false },
-        '*',
-      );
-      expect(post).toHaveBeenCalledWith(
-        { channel: 'kiki.panel.v1', kind: 'visibility', visible: false },
-        '*',
-      );
-
-      // Opening the same plugin panel in Session B reuses the mounted iframe & stream in 0ms.
-      post.mockClear();
+      expect(hiddenWorkspace.querySelector('iframe[data-plugin-panel="kiki-phone:preview"]')).toBeNull();
+      expect(liveStream.close).toHaveBeenCalledOnce();
+      expect(post).not.toHaveBeenCalledWith(expect.objectContaining({ sessionId: 'sess-b' }), '*');
+      expect(client.getPluginPanelDocument).toHaveBeenCalledTimes(1);
+      const secondStream = makeLivePluginStream();
+      client.openPluginPanelStream.mockResolvedValueOnce(secondStream);
       await act(async () => {
         probe.container.querySelector<HTMLButtonElement>('[data-open-phone-panel]')!.click();
       });
@@ -4020,14 +4013,12 @@ describe('PreviewWorkspace plugin panel tabs & session bridge', () => {
       expect(workspace().hidden).toBe(false);
       expect(workspace().style.display).not.toBe('none');
       expect(tabs()).toEqual(['plugin:kiki-phone:preview']);
-      expect(workspace().querySelector('iframe[data-plugin-panel="kiki-phone:preview"]')).toBe(initialIframe);
-      expect(client.getPluginPanelDocument).toHaveBeenCalledTimes(1);
-      expect(client.openPluginPanelStream).toHaveBeenCalledTimes(1);
-      expect(liveStream.close).not.toHaveBeenCalled();
-      expect(post).toHaveBeenCalledWith(
-        { channel: 'kiki.panel.v1', kind: 'visibility', visible: true },
-        '*',
-      );
+      const nextIframe = workspace().querySelector<HTMLIFrameElement>('iframe[data-plugin-panel="kiki-phone:preview"]')!;
+      expect(nextIframe).not.toBe(initialIframe);
+      expect(client.getPluginPanelDocument).toHaveBeenLastCalledWith('kiki-phone', 'preview', { session_id: 'sess-b' });
+      await act(async () => { dispatchPanelStreamOpen(nextIframe, 102); });
+      expect(client.openPluginPanelStream).toHaveBeenLastCalledWith('kiki-phone', 'preview', expect.objectContaining({ session_id: 'sess-b' }));
+      expect(secondStream.close).not.toHaveBeenCalled();
 
       // Explicit close [×] removes it from resident keep-alive, unmounts the iframe, and closes the stream.
       await act(async () => {
@@ -4038,12 +4029,13 @@ describe('PreviewWorkspace plugin panel tabs & session bridge', () => {
       expect(document.querySelector('[data-preview-workspace]')).toBeNull();
       expect(document.querySelector('iframe[data-plugin-panel="kiki-phone:preview"]')).toBeNull();
       expect(liveStream.close).toHaveBeenCalledTimes(1);
+      expect(secondStream.close).toHaveBeenCalledOnce();
     } finally {
       vi.unstubAllGlobals();
     }
   });
 
-  it('keeps resident plugin iframe alive across same-provider session switches without ConversationShell and resets on connection change', async () => {
+  it('keeps the resident tab but retires its panel on same-provider session switches and resets on connection change', async () => {
     clearNavHistory();
     const clientA = {
       ...(connectionMock.defaultClient as object),
@@ -4118,10 +4110,8 @@ describe('PreviewWorkspace plugin panel tabs & session bridge', () => {
       expect(tabs()).toEqual([]);
       expect(workspace().hidden).toBe(true);
       expect(workspace().style.display).toBe('none');
-      expect(workspace().querySelector('iframe[data-plugin-panel="kiki-phone:preview"]')).toBe(initialIframe);
-      expect(liveStream.close).not.toHaveBeenCalled();
-
-      // Navigate back to Session A: exact same iframe is revealed without re-fetching or reopening the stream.
+      expect(workspace().querySelector('iframe[data-plugin-panel="kiki-phone:preview"]')).toBeNull();
+      expect(liveStream.close).toHaveBeenCalledOnce();
       await act(async () => {
         await router.navigate(-1);
         await new Promise((resolve) => setTimeout(resolve, 0));
@@ -4130,7 +4120,9 @@ describe('PreviewWorkspace plugin panel tabs & session bridge', () => {
 
       expect(workspace().hidden).toBe(false);
       expect(tabs()).toEqual(['plugin:kiki-phone:preview']);
-      expect(workspace().querySelector('iframe[data-plugin-panel="kiki-phone:preview"]')).toBe(initialIframe);
+      const restored = workspace().querySelector('iframe[data-plugin-panel="kiki-phone:preview"]');
+      expect(restored).not.toBeNull();
+      expect(restored).not.toBe(initialIframe);
       expect(clientA.getPluginPanelDocument).toHaveBeenCalledTimes(1);
       expect(clientA.openPluginPanelStream).toHaveBeenCalledTimes(1);
 
@@ -4140,7 +4132,7 @@ describe('PreviewWorkspace plugin panel tabs & session bridge', () => {
         await new Promise((resolve) => setTimeout(resolve, 0));
       });
       await flushMicrotasks();
-      expect(workspace().querySelector('iframe[data-plugin-panel="kiki-phone:preview"]')).toBe(initialIframe);
+      expect(workspace().querySelector('iframe[data-plugin-panel="kiki-phone:preview"]')).toBeNull();
 
       connectionMock.activeClient = {
         ...(connectionMock.defaultClient as object),

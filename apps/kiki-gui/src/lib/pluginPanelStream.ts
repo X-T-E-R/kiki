@@ -13,6 +13,8 @@ export interface PluginPanelStreamOptions {
   readonly args?: unknown;
   readonly session_id?: string;
   readonly workspace_id?: string;
+  readonly panel_grant?: string;
+  readonly panel_ticket?: string;
   readonly signal?: AbortSignal;
 }
 
@@ -89,7 +91,7 @@ export function openPluginPanelStream(
         abort();
         return;
       }
-      ws.send(JSON.stringify({ type: 'open', ...wireOptions }));
+      ws.send(JSON.stringify({ type: options.panel_ticket === undefined ? 'open' : 'mount', ...wireOptions }));
     };
     ws.onmessage = (event: MessageEvent<string | ArrayBuffer>) => {
       if (!ready) {
@@ -118,6 +120,7 @@ export function openPluginPanelStream(
         }
         return;
       }
+      if (connectionSignal.aborted || ws.readyState !== WebSocket.OPEN) return;
       if (typeof event.data === 'string') {
         for (const listener of text) listener(event.data);
       } else {
@@ -144,7 +147,7 @@ export function openPluginPanelStream(
   });
 
   function send(chunk: string | ArrayBuffer | ArrayBufferView): boolean {
-    if (ws.readyState !== WebSocket.OPEN) return false;
+    if (connectionSignal.aborted || ws.readyState !== WebSocket.OPEN) return false;
     const bytes = typeof chunk === 'string' ? new TextEncoder().encode(chunk).byteLength : chunk.byteLength;
     if (bytes > 16 * 1024 * 1024 || ws.bufferedAmount + bytes > 16 * 1024 * 1024) {
       ws.close(1009, 'Stream buffer limit exceeded');

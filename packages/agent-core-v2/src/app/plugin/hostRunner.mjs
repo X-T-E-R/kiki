@@ -82,7 +82,7 @@ function transmitImEvent(id, event, connection) {
   const imCompleteLimits = connection.context.messageLimits;
   const wireMedia = (media) => media === undefined ? undefined : { name: media.name, mediaType: media.mediaType, base64: Buffer.from(media.bytes).toString('base64') };
   if (event.kind === 'message') {
-    if (!Array.isArray(event.parts) || event.parts.length < 1 || event.parts.length > imCompleteLimits.parts) throw new Error('IM complete input has an invalid part count');
+    if (!Array.isArray(event.parts) || event.parts.length === 0 || event.parts.length > imCompleteLimits.parts) throw new Error('IM complete input has an invalid part count');
     if (event.parts.some((part) => part.tooLarge === true)) throw new Error('IM complete input contains a tooLarge part');
     const bytes = event.parts.map((part) => part.media?.bytes?.byteLength ?? 0);
     if (bytes.some((size) => size > connection.definition.maxInboundBytes) || bytes.reduce((sum, size) => sum + size, 0) > imCompleteLimits.mediaBytes) throw new Error('IM complete input exceeds the media byte limit');
@@ -98,6 +98,21 @@ function transmitImEvent(id, event, connection) {
     if (serialized === undefined) send({ method: 'im-adapter-event', params: { adapterId: id, callId, event: wireEvent } });
     else for (let offset = 0, index = 0; offset < serialized.length; offset += imCompleteLimits.chunkChars, index++) send({ method: 'im-adapter-message-chunk', params: { adapterId: id, callId, index, characters: serialized.length, data: serialized.slice(offset, offset + imCompleteLimits.chunkChars) } });
   });
+}
+const controlCalls = new Map();
+let nextControlCall = 0;
+function invocationContext(message, signal) {
+  const call = (action, input) => {
+    signal.throwIfAborted();
+    const callId = ++nextControlCall;
+    return new Promise((resolve, reject) => {
+      controlCalls.set(callId, { resolve, reject });
+      send({ method: 'control-call', params: { id: message.id, callId, action, input } });
+    });
+  };
+  const context = { ...message.params.invocation, reportControl: event => call('report', event) };
+  if (message.method === 'execute') context.bindControl = binding => call('bind', binding);
+  return context;
 }
 const mediaCalls = new Map();
 let nextMediaCall = 0;
@@ -366,7 +381,7 @@ function listenPanelStreams() {
 
 async function openPanelChannel(message) {
   if (typeof openPanelStream !== 'function' || shuttingDown !== undefined) throw new Error('Plugin has no panel stream backend');
-  const { panelId, stream, args, settings, kikiHome, dataDir, workspaceId, sessionId } = message.params;
+  const { stream, args, settings, kikiHome, dataDir } = message.params;
   if (typeof stream !== 'string' || !/^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/.test(stream)) throw new Error('Invalid panel stream name');
   const token = randomBytes(32).toString('hex');
   const controller = new AbortController();
@@ -513,7 +528,7 @@ async function openPanelChannel(message) {
   try {
     const port = await listenPanelStreams();
     controller.signal.throwIfAborted();
-    const context = { panelId, sessionId, workspaceId, settings: settings ?? {}, kikiHome, dataDir, ...modelContext(message.id, controller.signal, false), signal: controller.signal };
+    const context = { ...invocationContext(message, controller.signal), settings: settings ?? {}, kikiHome, dataDir, ...modelContext(message.id, controller.signal, false), signal: controller.signal };
     const opened = await openPanelStream(stream, args, handle, context);
     const handlers = opened !== null && typeof opened === 'object' && ['onBinary', 'onText', 'onClose'].some((key) => typeof opened[key] === 'function');
     if (handlers) {
@@ -770,6 +785,8 @@ async function openLlmProviderStream(message) {
 function shutdown() {
   if (shuttingDown !== undefined) return shuttingDown;
   lifetime.abort();
+  for (const call of controlCalls.values()) call.reject(new Error('Control connection lost; cleanup unconfirmed'));
+  controlCalls.clear();
   for (const stream of panelStreams) stream.dispose('Plugin host stopped');
   for (const socket of panelSockets) socket.destroy();
   panelServer?.close();
@@ -953,7 +970,8 @@ for await (const line of input) {
   }
   if (message.method === 'cancel') {
     const id = message.params?.id;
-    pending.get(id)?.abort();
+    const reason = message.params?.control;
+    pending.get(id)?.abort(reason === undefined ? undefined : Object.assign(new Error(reason), { name: 'PluginControlAbortError' }));
     panelCalls.get(id)?.dispose('Plugin stream cancelled');
     llmStreamCalls.get(id)?.dispose('Plugin LLM stream cancelled');
     void releaseHarnessAccount(id).catch(() => undefined);
@@ -1126,9 +1144,10 @@ for await (const line of input) {
     else call?.resolve(message.params?.result);
     continue;
   }
-  if (message.method === 'media-result') {
-    const call = mediaCalls.get(message.params?.callId);
-    mediaCalls.delete(message.params?.callId);
+  if (message.method === 'media-result' || message.method === 'control-result') {
+    const calls = message.method === 'media-result' ? mediaCalls : controlCalls;
+    const call = calls.get(message.params?.callId);
+    calls.delete(message.params?.callId);
     if (message.params?.error !== undefined) call?.reject(new Error(message.params.error));
     else call?.resolve(message.params?.result);
     continue;
@@ -1227,7 +1246,7 @@ for await (const line of input) {
     pending.set(message.id, controller);
     Promise.resolve().then(() => {
       if (typeof handlePanelRequest !== 'function') throw new Error('Plugin has no panel backend');
-      return handlePanelRequest(message.params.action, message.params.args, { settings: message.params.settings ?? {}, kikiHome: message.params.kikiHome, dataDir: message.params.dataDir, workspaceId: message.params.workspaceId, ...modelContext(message.id, controller.signal, false), signal: controller.signal });
+      return handlePanelRequest(message.params.action, message.params.args, { settings: message.params.settings ?? {}, kikiHome: message.params.kikiHome, dataDir: message.params.dataDir, ...invocationContext(message, controller.signal), ...modelContext(message.id, controller.signal, false), signal: controller.signal });
     }).then(
       (result) => send({ id: message.id, result }),
       (error) => send({ id: message.id, error: { code: -32000, message: String(error) } }),
@@ -1261,7 +1280,7 @@ for await (const line of input) {
         workspaceRoot: message.params.workspaceRoot,
         approvedPaths: message.params.approvedPaths ?? [],
         imageIn: message.params.imageIn === true,
-        workspaceId: message.params.workspaceId,
+        ...invocationContext(message, controller.signal),
         chatId: message.params.chatId,
         kikiHome: message.params.kikiHome,
         media: {

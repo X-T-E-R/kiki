@@ -59,6 +59,30 @@ describe('plugin stream WebSocket client', () => {
     expect(late).toHaveBeenCalledExactlyOnceWith(1000, '');
   });
 
+  it('sends mount tickets and live grants only inside their respective authenticated first frames', async () => {
+    vi.stubGlobal('WebSocket', StreamSocket);
+    const connection = { baseUrl: 'https://example.test', signal: new AbortController() };
+    const ticket = crypto.randomUUID();
+    const grant = crypto.randomUUID();
+    const mount = openPluginPanelStream(connection, 'example', 'screen', { stream: 'mount', session_id: 's', panel_ticket: ticket });
+    const mounted = StreamSocket.latest;
+    mounted.open();
+    expect(mounted.url.search).toBe('');
+    expect(JSON.parse(String(mounted.sent[0]))).toMatchObject({ type: 'mount', panel_ticket: ticket, session_id: 's' });
+    mounted.frame(JSON.stringify({ type: 'ready', ok: true, result: { panel_grant: grant } }));
+    expect((await mount).result).toEqual({ panel_grant: grant });
+    const open = openPluginPanelStream(connection, 'example', 'screen', { stream: 'mount', session_id: 's', panel_grant: grant });
+    const ws = StreamSocket.latest;
+    ws.open();
+    expect(ws.url.search).toBe('');
+    expect(JSON.parse(String(ws.sent[0]))).toEqual({ type: 'open', stream: 'mount', panel_grant: grant, session_id: 's' });
+    ws.frame('{"type":"ready","ok":true}');
+    const stream = await open;
+    connection.signal.abort();
+    expect(stream.sendText('late')).toBe(false);
+    expect(mounted.readyState).toBe(3);
+  });
+
   it('uses browser cookies without a bearer protocol and bounds slow consumers', async () => {
     vi.stubGlobal('WebSocket', StreamSocket);
     const opening = openPluginPanelStream({ baseUrl: '', signal: new AbortController() }, 'example', 'settings', { stream: 'video' });

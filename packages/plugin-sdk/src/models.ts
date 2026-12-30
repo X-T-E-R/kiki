@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import type { PluginInvocation } from './invocation.js';
 
 export const pluginModelTargetSchema = z.union([
   z.object({ modelId: z.string().trim().min(1) }).strict(),
@@ -75,7 +76,11 @@ export interface PluginCredentialsApi {
 }
 
 /** Context for handlePanelRequest; model execution requires an admitted agent tool call. */
-export interface PluginPanelContext {
+export interface PluginPanelContext extends PluginInvocation {
+  /** Only a live, authenticated panel mount has origin 'panel'. Host RPCs do not grant human input authority. */
+  readonly origin: 'panel' | 'host';
+  readonly panelId?: string;
+  readonly panelInstanceId?: string;
   readonly settings: Readonly<Record<string, unknown>>;
   readonly kikiHome?: string;
   readonly dataDir?: string;

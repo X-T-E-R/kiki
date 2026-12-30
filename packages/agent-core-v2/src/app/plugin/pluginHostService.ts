@@ -49,6 +49,7 @@ import { PluginHost, type PluginContributionInvalidationEvent } from './host';
 import { IPluginLlmDirectoryService } from './pluginLlmDirectory';
 import { ModelCatalogChanged } from '#/app/kosongConfig/discovery';
 import type { PluginPanelStream } from './panelStream';
+import { PanelAccess, type PanelInvocation } from './panelAccess';
 export type { PluginPanelStream } from './panelStream';
 import { ISessionManager } from '#/app/sessionManager/sessionManager';
 import { IPluginUsageService } from '#/app/pluginUsage/pluginUsage';
@@ -91,6 +92,9 @@ export interface PluginMediaCallContext {
 
 export interface PluginExecutionScope {
   readonly chatId?: string;
+  readonly sessionId?: string;
+  readonly agentId?: string;
+  readonly cancelTurn?: (reason: Error) => void;
   readonly workspaceRoot?: string;
   readonly approvedPaths?: readonly string[];
   readonly imageIn?: boolean;
@@ -144,8 +148,9 @@ export interface IPluginHostService {
   requestMediaProvider(provider: string, action: 'describe' | 'submit' | 'poll' | 'cancel' | 'voices', input: unknown, signal: AbortSignal, context: PluginMediaCallContext, expected?: PluginMediaProviderRegistration): Promise<unknown>;
   execute(pluginId: string, tool: string, args: unknown, signal: AbortSignal, onProgress?: (update: ToolUpdate) => void, scope?: PluginExecutionScope, expectedDefinition?: PluginTool): Promise<ExecutableToolResult>;
   installPrerequisite(pluginId: string, prerequisiteId: string, consent: boolean): Promise<string>;
-  requestPanel(pluginId: string, panelId: string, action: string, args: unknown, signal?: AbortSignal): Promise<unknown>;
-  openPanelStream(pluginId: string, panelId: string, stream: string, args: unknown, context: { sessionId?: string; workspaceId?: string; signal?: AbortSignal }): Promise<PluginPanelStream>;
+  readonly panelAccess: PanelAccess;
+  requestPanel(pluginId: string, panelId: string, action: string, args: unknown, signal?: AbortSignal, context?: PanelInvocation): Promise<unknown>;
+  openPanelStream(pluginId: string, panelId: string, stream: string, args: unknown, context: PanelInvocation): Promise<PluginPanelStream>;
   requestSource(pluginId: string, sourceId: string, action: 'discover' | 'probe' | 'parse', args: unknown, signal: AbortSignal): Promise<unknown>;
   running(pluginId: string): boolean;
   navigation(): { readonly id: number; readonly pluginId: string; readonly sessionId: string; readonly at: number } | undefined;
@@ -158,6 +163,7 @@ export const IPluginHostService = createDecorator<IPluginHostService>('pluginHos
 
 export class PluginHostService extends Service implements IPluginHostService {
   declare readonly _serviceBrand: undefined;
+  readonly panelAccess = new PanelAccess();
   private readonly hosts = new Map<string, PluginHost>();
   private readonly hostSignatures = new Map<string, string>();
   private readonly slotRegistrations = new Map<string, { readonly signature: string; readonly registration: Promise<{ readonly generation: number; dispose(): Promise<void> }> }>();
@@ -285,7 +291,11 @@ export class PluginHostService extends Service implements IPluginHostService {
     @ref(IPluginLlmDirectoryService) private readonly llmDirectory?: LiveRef<IPluginLlmDirectoryService>,
   ) {
     super();
+    if (this.sessions?.onWillCloseSession) this._register(this.sessions.onWillCloseSession(({ sessionId }) => {
+      this.panelAccess.revoke(target => target.sessionId === sessionId, 'Panel session closed');
+    }));
     if (this.usage !== undefined) this._register(this.usage.onDidChange((event) => {
+      this.panelAccess.revokeUsage(event);
       event.waitUntil((async () => {
         try {
           if (!await this.usage!.allows(event.workspaceId, event.pluginId, event.sessionId)) return;
@@ -330,6 +340,7 @@ export class PluginHostService extends Service implements IPluginHostService {
       }));
     }
     this._register(this.plugins.onWillChange((event) => {
+      this.revokePanels(event.affected);
       if (event.affected === undefined) this.globalGate = event.finished;
       else for (const id of event.affected) this.gates.set(id, event.finished);
       const gatedIds = new Set(event.affected ?? []);
@@ -399,6 +410,7 @@ export class PluginHostService extends Service implements IPluginHostService {
       }));
     }));
     this._register(this.plugins.onDidReload((event) => {
+      this.revokePanels(event.affected);
       event.waitUntil((async () => {
         try {
           await this.reconcilePreservedHosts();
@@ -480,8 +492,14 @@ export class PluginHostService extends Service implements IPluginHostService {
     this._register(toDisposable(() => this.stopAll()));
   }
 
+  private revokePanels(ids?: readonly string[]): void {
+    const affected = this.affectedPlugins(ids);
+    this.panelAccess.revoke(target => affected === undefined || affected.includes(target.pluginId), 'Plugin changed');
+  }
+
   stopAll(): Promise<void> {
     this.closing = true;
+    this.revokePanels();
     return this.shutdown ??= this.shutdownHosts();
   }
 
@@ -1577,7 +1595,7 @@ export class PluginHostService extends Service implements IPluginHostService {
     });
   }
 
-  openPanelStream(pluginId: string, panelId: string, stream: string, args: unknown, context: { sessionId?: string; workspaceId?: string; signal?: AbortSignal }): Promise<PluginPanelStream> {
+  openPanelStream(pluginId: string, panelId: string, stream: string, args: unknown, context: PanelInvocation): Promise<PluginPanelStream> {
     return this.runRequest(pluginId, (info, settings) => {
       if (!info.enabled || info.state !== 'ok' || info.manifest?.kiki?.entry === undefined ||
         !info.manifest.kiki.panels?.some((panel) => panel.id === panelId)) {
@@ -1587,13 +1605,13 @@ export class PluginHostService extends Service implements IPluginHostService {
     }, context.signal);
   }
 
-  requestPanel(pluginId: string, panelId: string, action: string, args: unknown, signal?: AbortSignal): Promise<unknown> {
+  requestPanel(pluginId: string, panelId: string, action: string, args: unknown, signal?: AbortSignal, context: PanelInvocation = {}): Promise<unknown> {
     return this.runRequest(pluginId, (info, settings) => {
       if (!info.enabled || info.state !== 'ok' || info.manifest?.kiki?.entry === undefined ||
         !info.manifest?.kiki?.panels?.some((panel) => panel.id === panelId)) {
         throw new Error2(PluginErrors.codes.PLUGIN_LOAD_FAILED, `Plugin ${pluginId} panel ${panelId} has no enabled backend`);
       }
-      return this.getHost(info).requestPanel(action, args, settings, signal);
+      return this.getHost(info).requestPanel(action, args, settings, signal, { ...context, panelId });
     }, signal);
   }
 
@@ -1626,7 +1644,7 @@ export class PluginHostService extends Service implements IPluginHostService {
         finally { this.ownSettingsWrites.delete(info.id); }
       };
       host = new PluginHost(info.id, info.manifest!.kiki!.entry!, info.manifest!.kiki!.tools ?? [], info.manifest?.kiki?.sessionSources, info.manifest?.kiki?.mediaProviders,
-        { resident: info.manifest?.kiki?.activation === 'app', updateSettings, observeActivity: this.sessions === undefined ? undefined : (listener) => observePluginActivity(this.sessions!, listener),
+        { homeId: this.bootstrap.spaceId ?? 'main', resident: info.manifest?.kiki?.activation === 'app', updateSettings, observeActivity: this.sessions === undefined ? undefined : (listener) => observePluginActivity(this.sessions!, listener),
         focusSession: (sessionId) => {
           if (this.sessions?.get(sessionId) === undefined) throw new Error('Session is not live');
           this.navigationRequest = { id: ++this.nextNavigationId, pluginId: info.id, sessionId, at: Date.now() };
@@ -1640,7 +1658,10 @@ export class PluginHostService extends Service implements IPluginHostService {
           },
         },
       }, info.manifest?.kiki?.harnessQuotaSources, () => this.cachedHarnessQuota(), (exit) => {
-        if (!this.closing) this.logger?.current?.warn('Plugin host exited unexpectedly', exit);
+        if (!this.closing) {
+          this.revokePanels([info.id]);
+          this.logger?.current?.warn('Plugin host exited unexpectedly', exit);
+        }
       }, info.manifest?.kiki?.asrProviders, asrStringSettings(info), info.manifest?.kiki?.llmProviders, info.manifest?.kiki?.providerQuotaSources, (event) => {
         this.handleContributionInvalidated(info.id, event);
       });

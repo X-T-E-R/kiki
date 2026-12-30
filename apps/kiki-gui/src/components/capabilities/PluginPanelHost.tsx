@@ -12,10 +12,12 @@
  * bounded (rate and size) and answered with `kind:'response'`.
  */
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { matchPath, useInRouterContext, useLocation } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 
-import type { PluginUsageTarget } from '@kiki/protocol';
+import { pluginPanelTicketSchema, type PluginPanelHostRequest, type PluginUsageTarget } from '@kiki/protocol';
+import { isDarkTheme, onThemeChange } from '../../lib/theme';
 import { errorText } from '@kiki/session-core/i18n';
 import { useHost } from '../../host';
 import { openExternalUrl } from '../../host/external';
@@ -48,20 +50,10 @@ interface PinnedPanelDocument {
   readonly html: string;
   readonly url?: string;
   readonly needsFreshGrant: boolean;
+  readonly ticket?: string;
 }
 
-export function PluginPanelHost({
-  pluginId,
-  panelId,
-  label,
-  title,
-  sessionId,
-  workspaceId,
-  target,
-  variant = 'card',
-  visible = true,
-  className,
-}: {
+interface PanelProps {
   readonly pluginId: string;
   readonly panelId: string;
   readonly label?: string;
@@ -83,11 +75,26 @@ export function PluginPanelHost({
   /** Whether the hosting tab/workspace is currently visible to the user. */
   readonly visible?: boolean;
   readonly className?: string;
-}) {
+}
+
+export function PluginPanelHost(props: PanelProps) {
+  return useInRouterContext() ? <RoutedPanel {...props} /> : <PanelSurface {...props} />;
+}
+
+function RoutedPanel(props: PanelProps) {
+  const { pathname } = useLocation();
+  const agent = matchPath('/s/:id/agent/:agentId', pathname) ?? matchPath('/p/:connectionId/s/:id/agent/:agentId', pathname)
+    ?? matchPath('/h/:homeId/s/:id/agent/:agentId', pathname);
+  return <PanelSurface key={agent?.params.agentId ?? 'main'} {...props} />;
+}
+
+function PanelSurface({ pluginId, panelId, label, title, sessionId, workspaceId, target,
+  variant = 'card', visible = true, className }: PanelProps) {
   const { client, scopeId, meta } = useConnection();
   const host = useHost();
   const { t, locale } = useI18n();
   const frameRef = useRef<HTMLIFrameElement>(null);
+  const loadedFrame = useRef<HTMLIFrameElement>(null);
   const recent = useRef<number[]>([]);
   const pinnedRef = useRef<PinnedPanelDocument | null>(null);
   const lastObservedRef = useRef<{
@@ -98,38 +105,26 @@ export function PluginPanelHost({
   const [installItem, setInstallItem] = useState<PluginPrerequisiteView | null>(null);
   const answerInstall = useRef<((approved: boolean) => void) | null>(null);
   const effectiveLabel = label ?? title ?? panelId;
-  // Workspace/device-scoped plugin panels (phone, remote desktop, fleet workbench)
-  // keep a stable document & stream identity across sessionId updates and receive
-  // the active session via the `init` postMessage hook instead of reloading.
-  const keepAliveAcrossSessions = variant === 'workspace' && target === undefined;
-  const effectiveTarget: PluginUsageTarget | undefined =
-    target ??
-    (workspaceId !== undefined && workspaceId !== ''
-      ? { workspace_id: workspaceId }
-      : sessionId !== undefined && sessionId !== ''
-        ? { session_id: sessionId }
-        : undefined);
-  const stableTargetKey = keepAliveAcrossSessions
-    ? scopeKey(workspaceId !== undefined && workspaceId !== '' ? { workspace_id: workspaceId } : undefined)
-    : scopeKey(effectiveTarget);
-  const streamSessionId = sessionId !== undefined && sessionId !== ''
-    ? sessionId
-    : effectiveTarget !== undefined && 'session_id' in effectiveTarget ? effectiveTarget.session_id : undefined;
-  const streamWorkspaceId = effectiveTarget !== undefined && 'workspace_id' in effectiveTarget
-    ? effectiveTarget.workspace_id
-    : undefined;
+  const effectiveTarget: PluginUsageTarget | undefined = target ?? (sessionId ? { session_id: sessionId } : workspaceId ? { workspace_id: workspaceId } : undefined);
+  const streamSessionId = effectiveTarget && 'session_id' in effectiveTarget ? effectiveTarget.session_id : undefined;
+  const streamWorkspaceId = target === undefined ? workspaceId || undefined : 'workspace_id' in target ? target.workspace_id : undefined;
+  const stableTargetKey = scopeKey(effectiveTarget);
   const serverId = meta?.server_id ?? '';
   const baseOrigin = client.baseUrl || (typeof window !== 'undefined' ? window.location.origin : '');
-  const documentIdentity = `${scopeId}\0${serverId}\0${baseOrigin}\0${pluginId}\0${panelId}\0${stableTargetKey}`;
-  const streamIdentity = keepAliveAcrossSessions ? documentIdentity : `${documentIdentity}\0${streamSessionId ?? ''}`;
+  const documentIdentity = `${scopeId}\0${serverId}\0${baseOrigin}\0${pluginId}\0${panelId}\0${stableTargetKey}\0${streamWorkspaceId ?? ''}`;
+  const [settledIdentity, setSettledIdentity] = useState(documentIdentity);
+  useEffect(() => { setSettledIdentity(documentIdentity); }, [documentIdentity]);
+  const resident = settledIdentity === documentIdentity && (visible || pinnedRef.current?.identity === documentIdentity);
+  const [mountFailure, setMountFailure] = useState<{ ticket: string; error: Error }>();
   const resolvedClassName =
     className ??
     (variant === 'workspace'
       ? 'h-full min-h-0 min-w-0 w-full flex-1'
       : 'h-full min-h-[420px] min-w-0 w-full flex-1');
   const documentQuery = useQuery({
-    queryKey: ['plugin-panel-document', pluginId, panelId, stableTargetKey, serverId, baseOrigin],
+    queryKey: ['plugin-panel-document', pluginId, panelId, stableTargetKey, scopeId, serverId, baseOrigin],
     queryFn: () => client.getPluginPanelDocument(pluginId, panelId, effectiveTarget),
+    enabled: resident,
     staleTime: PANEL_DOCUMENT_STALE_TIME_MS,
     gcTime: PANEL_GRANT_SAFE_REUSE_MS,
     refetchOnWindowFocus: false,
@@ -146,28 +141,33 @@ export function PluginPanelHost({
   const streamBridgeRef = useRef<PluginPanelStreamBridge | null>(null);
   streamBridgeRef.current ??= new PluginPanelStreamBridge();
   const streamScopeRef = useRef<{ identity: string; document: object | undefined; version: number }>({
-    identity: streamIdentity,
+    identity: documentIdentity,
     document: undefined,
     version: 0,
   });
-  if (streamScopeRef.current.identity !== streamIdentity) {
-    streamScopeRef.current = { ...streamScopeRef.current, identity: streamIdentity, version: streamScopeRef.current.version + 1 };
+  if (streamScopeRef.current.identity !== documentIdentity) {
+    streamScopeRef.current = { ...streamScopeRef.current, identity: documentIdentity, version: streamScopeRef.current.version + 1 };
   }
 
   const visibleRef = useRef(visible);
   visibleRef.current = visible;
   const lastVisibilityRef = useRef<{ readonly loadSeq: number; readonly visible: boolean } | null>(null);
 
-  // Init once the frame document has loaded, and again when the pinned
-  // session changes under an already-loaded panel.
+  const dark = useSyncExternalStore(onThemeChange, isDarkTheme, isDarkTheme);
+  const initialized = useRef(0);
   useEffect(() => {
-    if (loadSeq === 0) return;
-    post({ channel: CHANNEL, kind: 'init', sessionId: sessionId ?? null, visible: visibleRef.current });
-  }, [loadSeq, sessionId, post]);
+    if (loadSeq === 0 || loadedFrame.current !== frameRef.current) return;
+    const presentation = { theme: dark ? 'dark' : 'light', locale };
+    if (initialized.current === loadSeq) post({ channel: CHANNEL, kind: 'presentation', presentation });
+    else {
+      initialized.current = loadSeq;
+      post({ channel: CHANNEL, kind: 'init', sessionId: streamSessionId ?? null, visible: visibleRef.current, presentation });
+    }
+  }, [loadSeq, streamSessionId, post, dark, locale]);
 
   // Notify an already-loaded panel whenever host tab/workspace visibility changes.
   useEffect(() => {
-    if (loadSeq === 0) return;
+    if (loadSeq === 0 || loadedFrame.current !== frameRef.current) return;
     const previous = lastVisibilityRef.current;
     if (previous !== null && previous.loadSeq === loadSeq && previous.visible === visible) return;
     const hadSameLoad = previous !== null && previous.loadSeq === loadSeq;
@@ -177,7 +177,7 @@ export function PluginPanelHost({
   }, [loadSeq, visible, post]);
 
   useEffect(() => {
-    const onMessage = (event: MessageEvent) => {
+    const handleMessage = async (event: MessageEvent) => {
       const frame = frameRef.current;
       if (frame === null || event.source !== frame.contentWindow || event.origin !== 'null') return;
       if (!isPanelRequest(event.data)) return;
@@ -197,6 +197,10 @@ export function PluginPanelHost({
         return;
       }
       recent.current.push(now);
+      let grant: string | undefined;
+      try { grant = await streamBridgeRef.current!.authorization(); }
+      catch (error) { respond(false, { error: errorText(locale, error) }); return; }
+      if (!isCurrent()) return;
       if (request.method === 'plugin.openStream') {
         if (!isPluginPanelStreamName(request.stream)) {
           respond(false, { error: 'invalid stream' });
@@ -207,7 +211,7 @@ export function PluginPanelHost({
           pluginId,
           panelId,
           request,
-          context: { session_id: streamSessionId, workspace_id: streamWorkspaceId },
+          context: { session_id: streamSessionId, workspace_id: streamWorkspaceId, panel_grant: grant },
           isCurrent,
           respond: (message, transfer) => isCurrent() && post(message, transfer),
         }).catch((error: unknown) => respond(false, { error: errorText(locale, error) }));
@@ -247,20 +251,24 @@ export function PluginPanelHost({
         }).catch((error: unknown) => respond(false, { error: errorText(locale, error) }));
         return;
       }
-      const body = bridgeBody(request, sessionId);
+      const body = bridgeBody(request, streamSessionId);
       if (typeof body === 'string') {
         respond(false, { error: body });
         return;
       }
-      client.callPluginPanelBridge(pluginId, panelId, body)
+      const input: PluginPanelHostRequest = grant === undefined && body.method !== 'plugin.call' ? body
+        : { panel_grant: grant, workspace_id: streamWorkspaceId, session_id: streamSessionId, ...body };
+      client.callPluginPanelBridge(pluginId, panelId, input)
         .then((response) => { respond(true, { result: response.result }); })
         .catch((error: unknown) => { respond(false, { error: errorText(locale, error) }); });
     };
+    const onMessage = (event: MessageEvent) => { void handleMessage(event); };
     window.addEventListener('message', onMessage);
     return () => { window.removeEventListener('message', onMessage); };
-  }, [client, host, pluginId, panelId, sessionId, locale, post, t, streamIdentity, streamSessionId, streamWorkspaceId]);
+  }, [client, host, pluginId, panelId, locale, post, t, streamSessionId, streamWorkspaceId]);
 
-  const panelDocument = documentQuery.data;
+  const panelDocument = documentQuery.isError || !resident ? undefined : documentQuery.data;
+  if (panelDocument === undefined) pinnedRef.current = null;
   if (panelDocument !== undefined) {
     if (lastObservedRef.current?.doc !== panelDocument) {
       lastObservedRef.current = { identity: documentIdentity, doc: panelDocument };
@@ -273,12 +281,14 @@ export function PluginPanelHost({
       currentPinned === null ||
       identityChanged ||
       currentPinned.html !== panelDocument.html ||
+      (mountFailure !== undefined && mountFailure.ticket === currentPinned.ticket && currentPinned.sourceDoc !== panelDocument) ||
       (currentPinned.url === undefined) !== (panelDocument.url === undefined) ||
       (currentPinned.needsFreshGrant && !staleFromPreviousIdentity && panelDocument !== currentPinned.sourceDoc)
     ) {
       pinnedRef.current = {
         identity: documentIdentity,
         sourceDoc: panelDocument,
+        ticket: pluginPanelTicketSchema.parse(panelDocument).panel_ticket,
         html: panelDocument.html,
         url: panelDocument.url,
         needsFreshGrant:
@@ -287,8 +297,9 @@ export function PluginPanelHost({
       };
     }
   }
+  const failed = mountFailure !== undefined && mountFailure.ticket === pinnedRef.current?.ticket;
   const activeDocument =
-    pinnedRef.current !== null && pinnedRef.current.identity === documentIdentity
+    !failed && pinnedRef.current !== null && pinnedRef.current.identity === documentIdentity
       ? pinnedRef.current
       : undefined;
   if (streamScopeRef.current.document !== activeDocument) {
@@ -298,7 +309,23 @@ export function PluginPanelHost({
       version: streamScopeRef.current.version + 1,
     };
   }
-  useEffect(() => {
+  const { refetch } = documentQuery;
+  const mount = useCallback(() => {
+    const ticket = activeDocument?.ticket;
+    if (!ticket || client.isBrokeredRemote) return;
+    const scope = streamScopeRef.current;
+    streamBridgeRef.current!.mount(client, pluginId, panelId, ticket,
+      { session_id: streamSessionId, workspace_id: streamWorkspaceId }, error => {
+        if (scope !== streamScopeRef.current) return;
+        streamScopeRef.current = { ...scope, version: scope.version + 1 };
+        frameRef.current = null;
+        streamBridgeRef.current?.closeAll();
+        setMountFailure({ ticket, error });
+        if (error.message === 'Panel mount revoked') void refetch();
+      });
+  }, [activeDocument, client, panelId, pluginId, refetch, streamSessionId, streamWorkspaceId]);
+  useLayoutEffect(() => {
+    mount();
     const scope = { ...streamScopeRef.current };
     return () => {
       if (streamScopeRef.current.identity === scope.identity && streamScopeRef.current.document === scope.document
@@ -308,7 +335,7 @@ export function PluginPanelHost({
       answerInstall.current?.(false);
       streamBridgeRef.current?.closeAll();
     };
-  }, [streamIdentity, activeDocument]);
+  }, [documentIdentity, activeDocument, mount]);
 
   if (activeDocument === undefined) {
     if (documentQuery.isPending) {
@@ -320,10 +347,10 @@ export function PluginPanelHost({
         </div>
       );
     }
-    if (documentQuery.isError) {
+    if (documentQuery.isError || failed) {
       return (
         <div className={`space-y-2 p-4 ${variant === 'workspace' ? 'min-h-0 flex-1' : ''}`} data-plugin-panel-error>
-          <InlineError error={documentQuery.error} />
+          <InlineError error={documentQuery.error ?? mountFailure?.error} />
           <button type="button" className={SECONDARY_BUTTON} onClick={() => { void documentQuery.refetch(); }}>{t('common.retry')}</button>
         </div>
       );
@@ -333,6 +360,7 @@ export function PluginPanelHost({
   return (
     <>
       <iframe
+        key={documentIdentity}
         ref={frameRef}
         title={effectiveLabel}
         src={activeDocument.url === undefined ? undefined : new URL(activeDocument.url, new URL(client.baseUrl || '/', window.location.href)).toString()}
@@ -341,11 +369,16 @@ export function PluginPanelHost({
         allow="fullscreen"
         allowFullScreen
         referrerPolicy="no-referrer"
-        onLoad={() => {
+        onLoad={event => {
+          if (event.currentTarget !== frameRef.current) return;
           recent.current = [];
-          streamScopeRef.current = { ...streamScopeRef.current, version: streamScopeRef.current.version + 1 };
-          streamBridgeRef.current?.closeAll();
-          answerInstall.current?.(false);
+          if (!activeDocument.ticket || loadedFrame.current === event.currentTarget) {
+            streamScopeRef.current = { ...streamScopeRef.current, version: streamScopeRef.current.version + 1 };
+            streamBridgeRef.current?.closeAll();
+            mount();
+            answerInstall.current?.(false);
+          }
+          loadedFrame.current = event.currentTarget;
           setLoadSeq((seq) => seq + 1);
         }}
         data-plugin-panel={`${pluginId}:${panelId}`}

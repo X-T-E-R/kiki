@@ -42,8 +42,8 @@ import {
   pluginNavigationSchema,
   pluginModelCatalogSchema,
   pluginPanelSummarySchema,
-  pluginPanelDocumentSchema,
-  pluginPanelBridgeRequestSchema,
+  pluginPanelHostDocumentSchema,
+  pluginPanelHostRequestSchema,
   pluginPanelBridgeResponseSchema,
   ErrorCode,
   installPluginRequestSchema,
@@ -67,14 +67,21 @@ import { authenticatedForwardHeaders } from '../middleware/auth';
 import type { MintPluginPanelDocument } from './pluginPanelDocuments';
 import { parseActionSuffix } from './action-suffix';
 import { resolvePluginUsageWorkspace } from './pluginUsage';
+import { peerAudience } from '../services/connections/audience';
+import { webPrincipal } from '../services/webAccess';
+import { sessionCreateConnectionScope } from '../services/sessionCreateReceipt';
+
+export function panelPrincipal(request: object): string {
+  return sessionCreateConnectionScope({ peer: peerAudience(request)?.grantId, web: webPrincipal(request)?.sessionId });
+}
 
 const pluginContextQuery = z.object({ workspace_id: z.string().min(1).optional(), session_id: z.string().min(1).optional() }).refine((query) => query.workspace_id === undefined || query.session_id === undefined);
 export async function pluginContextWorkspace(core: Scope, query: { workspace_id?: string; session_id?: string }): Promise<string | undefined> {
-  if (!core.accessor.get(IPluginUsageService).enabled()) return undefined;
-  const target = query.workspace_id !== undefined ? { workspace_id: query.workspace_id } : query.session_id !== undefined ? { session_id: query.session_id } : undefined;
+  const target = query.session_id !== undefined ? { session_id: query.session_id } : query.workspace_id !== undefined ? { workspace_id: query.workspace_id } : undefined;
   if (target === undefined) return undefined;
   const workspace = await resolvePluginUsageWorkspace(core, target);
-  if (workspace === undefined) throw new Error2(DomainErrorCodes.REQUEST_INVALID, 'Plugin workspace target was not found');
+  if (workspace === undefined) throw new Error2(DomainErrorCodes.REQUEST_INVALID, query.session_id ? 'Session not found' : 'Plugin workspace target was not found');
+  if (query.workspace_id !== undefined && query.workspace_id !== workspace.id) throw new Error2(DomainErrorCodes.REQUEST_INVALID, 'Session workspace does not match');
   return workspace.id;
 }
 
@@ -372,7 +379,7 @@ export function registerPluginsRoutes(
   const panelDocRoute = defineRoute(
     {
       method: 'GET', path: '/plugins/{plugin_id}/panels/{panel_id}/document', params: panelParams, querystring: pluginContextQuery,
-      success: { data: pluginPanelDocumentSchema }, errors: { [ErrorCode.PLUGIN_NOT_FOUND]: {}, [ErrorCode.VALIDATION_FAILED]: {} },
+      success: { data: pluginPanelHostDocumentSchema }, errors: { [ErrorCode.PLUGIN_NOT_FOUND]: {}, [ErrorCode.VALIDATION_FAILED]: {} },
       description: 'Fetch an isolated document URL and HTML for an opaque-origin sandbox iframe', tags: ['plugins'],
     },
     async (req, reply) => {
@@ -383,16 +390,17 @@ export function registerPluginsRoutes(
           reply.send(errEnvelope(ErrorCode.PLUGIN_NOT_FOUND, 'Panel is not enabled', req.id));
           return;
         }
-        if (panel.slot !== 'settings' && core.accessor.get(IPluginUsageService).enabled()) {
-          const workspaceId = await pluginContextWorkspace(core, req.query);
-          if (!await core.accessor.get(IPluginUsageService).allows(workspaceId, info.id, req.query.session_id)) {
-            reply.send(errEnvelope(ErrorCode.PLUGIN_NOT_FOUND, 'Panel is not enabled in this workspace', req.id));
-            return;
-          }
+        const workspaceId = panel.slot === 'settings' ? undefined : await pluginContextWorkspace(core, req.query);
+        if (panel.slot !== 'settings' && !await core.accessor.get(IPluginUsageService).allows(workspaceId, info.id, req.query.session_id)) {
+          reply.send(errEnvelope(ErrorCode.PLUGIN_NOT_FOUND, 'Panel is not enabled in this workspace', req.id));
+          return;
         }
+        const panel_ticket = workspaceId === undefined ? undefined : core.accessor.get(IPluginHostService).panelAccess.issue({
+          pluginId: info.id, panelId: panel.id, workspaceId, sessionId: req.query.session_id, principal: panelPrincipal(req),
+        });
         const html = await panelDocument(info.root, panel);
         const url = await opts.mintPanelDocument(html, req);
-        reply.header('cache-control', 'no-store').send(okEnvelope({ html, url, sandbox: 'allow-scripts' as const }, req.id));
+        reply.header('cache-control', 'no-store').send(okEnvelope({ html, url, panel_ticket, sandbox: 'allow-scripts' as const }, req.id));
       } catch (error) { reply.send(mapPluginError(error, req.id)); }
     },
   );
@@ -401,11 +409,12 @@ export function registerPluginsRoutes(
   const panelBridgeRoute = defineRoute(
     {
       method: 'POST', path: '/plugins/{plugin_id}/panels/{panel_id}/bridge', params: panelParams,
-      body: pluginPanelBridgeRequestSchema, success: { data: pluginPanelBridgeResponseSchema },
+      body: pluginPanelHostRequestSchema, success: { data: pluginPanelBridgeResponseSchema },
       errors: { [ErrorCode.PLUGIN_NOT_FOUND]: {}, [ErrorCode.SESSION_NOT_FOUND]: {}, [ErrorCode.VALIDATION_FAILED]: {} },
       description: 'Relay only a current-session summary, plain-text message, or this plugin backend action', tags: ['plugins'],
     },
-    async (req, reply) => {
+    (req, reply) => withReplyCloseSignal(reply, async (signal) => {
+      let release: (() => void) | undefined;
       try {
         const info = await core.accessor.get(IPluginService).getPluginInfo({ id: req.params.plugin_id });
         const panel = info.manifest?.kiki?.panels?.find((item) => item.id === req.params.panel_id);
@@ -413,7 +422,7 @@ export function registerPluginsRoutes(
           reply.send(errEnvelope(ErrorCode.PLUGIN_NOT_FOUND, 'Panel is not enabled', req.id));
           return;
         }
-        const sessionId = 'session_id' in req.body ? req.body.session_id : undefined;
+        const sessionId = req.body.session_id;
         const liveSession = sessionId === undefined ? undefined : core.accessor.get(ISessionManager)?.get(sessionId);
         const indexedSession = sessionId === undefined || liveSession !== undefined
           ? undefined
@@ -422,16 +431,23 @@ export function registerPluginsRoutes(
           reply.send(errEnvelope(ErrorCode.SESSION_NOT_FOUND, 'Session not found', req.id));
           return;
         }
-        if (panel.slot !== 'settings' && core.accessor.get(IPluginUsageService).enabled()) {
-          const workspaceId = await pluginContextWorkspace(core, { session_id: sessionId });
-          if (!await core.accessor.get(IPluginUsageService).allows(workspaceId, info.id, sessionId)) {
-            reply.send(errEnvelope(ErrorCode.PLUGIN_NOT_FOUND, 'Panel is not enabled in this workspace', req.id));
-            return;
-          }
+        if (panel.slot === 'settings' && (sessionId !== undefined || req.body.workspace_id !== undefined)) {
+          reply.send(errEnvelope(ErrorCode.VALIDATION_FAILED, 'Settings panels cannot access a session or workspace', req.id));
+          return;
         }
+        const workspaceId = await pluginContextWorkspace(core, { session_id: sessionId, workspace_id: req.body.workspace_id });
+        const hosts = core.accessor.get(IPluginHostService);
+        const target = { pluginId: info.id, panelId: panel.id, principal: panelPrincipal(req), sessionId, workspaceId };
+        const scope = hosts.panelAccess.acquire(target, req.body.panel_grant, signal);
+        release = scope.release;
+        if (panel.slot !== 'settings' && !await core.accessor.get(IPluginUsageService).allows(workspaceId, info.id, sessionId)) {
+          reply.send(errEnvelope(ErrorCode.PLUGIN_NOT_FOUND, 'Panel is not enabled in this workspace', req.id));
+          return;
+        }
+        scope.signal.throwIfAborted();
         if (req.body.method === 'plugin.call') {
-          const { action, args } = req.body;
-          const result = await withReplyCloseSignal(reply, (signal) => core.accessor.get(IPluginHostService).requestPanel(info.id, req.params.panel_id, action, args, signal), req);
+          const result = await hosts.requestPanel(info.id, panel.id, req.body.action, req.body.args, scope.signal, scope);
+          scope.signal.throwIfAborted();
           if (!reply.raw.destroyed) reply.send(okEnvelope({ result }, req.id));
           return;
         }
@@ -447,28 +463,16 @@ export function registerPluginsRoutes(
           reply.send(okEnvelope({ result: await pluginModelCatalog(core.accessor.get(IModelCatalog)) }, req.id));
           return;
         }
-        if (info.manifest?.kiki?.panels?.find((item) => item.id === req.params.panel_id)?.slot === 'settings') {
-          reply.send(errEnvelope(ErrorCode.VALIDATION_FAILED, 'Settings panels cannot read or submit conversation messages', req.id));
-          return;
-        }
-        const targetLive = liveSession ?? core.accessor.get(ISessionManager)?.get(req.body.session_id);
-        const targetIndexed = targetLive !== undefined
-          ? undefined
-          : indexedSession ?? await core.accessor.get(ISessionIndex).get(req.body.session_id);
-        if (targetLive === undefined && targetIndexed === undefined) {
-          reply.send(errEnvelope(ErrorCode.SESSION_NOT_FOUND, 'Session not found', req.id));
-          return;
-        }
         if (req.body.method === 'session.summary') {
-          if (targetLive !== undefined) {
-            const meta = await targetLive.accessor.get(ISessionMetadata).read();
+          if (liveSession !== undefined) {
+            const meta = await liveSession.accessor.get(ISessionMetadata).read();
             reply.send(okEnvelope({ result: {
               id: meta.id, title: meta.title, lastPrompt: meta.lastPrompt?.slice(0, 500),
               createdAt: meta.createdAt, updatedAt: Math.max(meta.updatedAt, meta.activityUpdatedAt ?? 0),
             } }, req.id));
             return;
           }
-          const summary = targetIndexed!;
+          const summary = indexedSession!;
           reply.send(okEnvelope({ result: {
             id: summary.id, title: summary.title, lastPrompt: summary.lastPrompt?.slice(0, 500),
             createdAt: summary.createdAt, updatedAt: summary.updatedAt,
@@ -476,7 +480,7 @@ export function registerPluginsRoutes(
           return;
         }
         if (req.body.method === 'session.sendMessage') {
-          const targetSessionId = targetLive !== undefined ? targetLive.id : targetIndexed!.id;
+          const targetSessionId = liveSession !== undefined ? liveSession.id : indexedSession!.id;
           const response = await app.inject({
             method: 'POST', url: `/api/sessions/${encodeURIComponent(targetSessionId)}/prompts`,
             headers: {
@@ -493,8 +497,8 @@ export function registerPluginsRoutes(
         }
       } catch (error) {
         if (!reply.raw.destroyed) reply.send(mapPluginError(error, req.id));
-      }
-    },
+      } finally { release?.(); }
+    }, req),
   );
   mountRoute(app, panelBridgeRoute);
 

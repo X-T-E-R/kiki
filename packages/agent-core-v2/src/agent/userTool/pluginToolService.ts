@@ -34,6 +34,7 @@ import { IAgentRuntimeService, inspectAgentRuntime, inspectAgentWorkspaceRoots }
 import { IAgentToolRegistryService } from '#/agent/toolRegistry/toolRegistry';
 import { IAgentToolExecutorService, type ToolExecutionResult } from '#/agent/toolExecutor/toolExecutor';
 import { IAgentScopeContext } from '#/agent/scopeContext/scopeContext';
+import { IAgentLoopService } from '#/agent/loop/loop';
 import { IAtomicTomlDocumentStore } from '#/persistence/interface/atomicDocumentStore';
 import { ISessionWorkspaceContext } from '#/session/workspaceContext/workspaceContext';
 import { ISessionMediaStore } from '#/agent/media/sessionMediaStore';
@@ -75,6 +76,7 @@ export class AgentPluginToolService extends Service implements IAgentPluginToolS
     @IAtomicTomlDocumentStore private readonly messageDocuments?: IAtomicTomlDocumentStore,
     @IAgentPluginModels private readonly models?: IAgentPluginModels,
     @ref(IUserMessageRouter) private readonly userRouter?: LiveRef<IUserMessageRouter>,
+    @ref(IAgentLoopService) private readonly loop?: LiveRef<IAgentLoopService>,
   ) {
     super();
     this._register(this.plugins.onDidReload((event) => {
@@ -398,6 +400,9 @@ export class AgentPluginToolService extends Service implements IAgentPluginToolS
             approvedPaths,
             imageIn: this.profile.getModelCapabilities().image_in,
             workspaceId: this.session?.workspaceId,
+            sessionId: this.session?.sessionId,
+            agentId: this.agentContext?.agentId,
+            cancelTurn: (reason: Error) => this.loop?.current?.cancel(context.turnId, reason),
             chatId: this.session === undefined ? undefined : this.userRouter?.current?.boundChatId?.(this.session.sessionId),
             media: this.media?.api(context.toolCallId, admittedRequest, context.steerSignal, context.signal, context.foregroundStartedAt),
             attachmentStore: this.attachmentStore,

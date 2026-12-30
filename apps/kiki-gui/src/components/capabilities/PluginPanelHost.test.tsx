@@ -2,6 +2,7 @@
 
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
+import { createMemoryRouter, RouterProvider } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -92,7 +93,7 @@ function panelElement(queryClient: QueryClient, props: TestPanelProps = {}) {
   );
 }
 
-async function renderPanel(document: { readonly html: string; readonly url?: string }, props: TestPanelProps = {}): Promise<HTMLIFrameElement> {
+async function renderPanel(document: { readonly html: string; readonly url?: string; readonly panel_ticket?: string }, props: TestPanelProps = {}): Promise<HTMLIFrameElement> {
   getPluginPanelDocument.mockResolvedValueOnce(document);
   const container = window.document.createElement('div');
   window.document.body.append(container);
@@ -146,7 +147,7 @@ describe('PluginPanelHost document source', () => {
     await act(async () => { frame.dispatchEvent(new Event('load')); });
     await act(async () => { frame.dispatchEvent(new Event('load')); });
     expect(post).toHaveBeenCalledTimes(2);
-    expect(post).toHaveBeenLastCalledWith({ channel: 'kiki.panel.v1', kind: 'init', sessionId: null, visible: true }, '*');
+    expect(post).toHaveBeenLastCalledWith({ channel: 'kiki.panel.v1', kind: 'init', sessionId: null, visible: true, presentation: { theme: 'light', locale: 'en' } }, '*');
   });
 
   it('keeps using srcDoc when the server document has no URL', async () => {
@@ -335,6 +336,69 @@ function makeStream() {
 }
 
 describe('PluginPanelHost streams', () => {
+  it('keeps document tickets and mount grants outside the iframe and tears down all ports on revocation', async () => {
+    const ticket = crypto.randomUUID();
+    const grant = crypto.randomUUID();
+    const mount = makeStream();
+    const active = makeStream();
+    openPluginPanelStream.mockResolvedValueOnce({ ...mount.stream, result: { panel_grant: grant } })
+      .mockResolvedValueOnce(active.stream);
+    connection.client.callPluginPanelBridge.mockResolvedValue({ result: 'observed' });
+    const frame = await renderPanel({ html: '<p>panel</p>', panel_ticket: ticket }, { sessionId: 'session-a' });
+    const post = vi.spyOn(frame.contentWindow!, 'postMessage');
+    expect(openPluginPanelStream).toHaveBeenCalledWith('plugin-id', 'panel-id', expect.objectContaining({ panel_ticket: ticket, session_id: 'session-a' }));
+    await act(async () => {
+      const base = { channel: 'kiki.panel.v1', kind: 'request', session_id: 'session-b', panel_grant: 'forged' };
+      request(frame, { ...base, id: 1, method: 'plugin.call', action: 'state' });
+      request(frame, { ...base, id: 2, method: 'plugin.openStream', stream: 'screen' });
+    });
+    const scope = { panel_grant: grant, session_id: 'session-a' };
+    expect(connection.client.callPluginPanelBridge).toHaveBeenLastCalledWith('plugin-id', 'panel-id', expect.objectContaining(scope));
+    expect(openPluginPanelStream).toHaveBeenLastCalledWith('plugin-id', 'panel-id', expect.objectContaining({ ...scope, stream: 'screen' }));
+    expect(JSON.stringify(post.mock.calls)).not.toContain(ticket);
+    expect(JSON.stringify(post.mock.calls)).not.toContain(grant);
+    getPluginPanelDocument.mockRejectedValueOnce(new Error('Panel disabled'));
+    await act(async () => { mount.emitClose(4003, 'Panel mount revoked'); });
+    expect(active.stream.close).toHaveBeenCalledOnce();
+    expect(frame.isConnected).toBe(false);
+    TestMessageChannel.instances[0]!.port1.dispatch('late');
+    expect(active.stream.sendText).not.toHaveBeenCalled();
+  });
+
+  it('closes active ports and discards the previous agent’s pending reply on a same-session route change', async () => {
+    const queryClient = new QueryClient();
+    const router = createMemoryRouter([{ path: '/s/:id/agent/:agentId', element: panelElement(queryClient, { sessionId: 's' }) }], { initialEntries: ['/s/s/agent/main'] });
+    const container = document.createElement('div');
+    document.body.append(container);
+    containers.push(container);
+    const root = createRoot(container);
+    roots.push(root);
+    getPluginPanelDocument.mockResolvedValue({ html: '<p>panel</p>' });
+    const live = makeStream();
+    openPluginPanelStream.mockResolvedValueOnce(live.stream);
+    const reply = Promise.withResolvers<{ result: string }>();
+    connection.client.callPluginPanelBridge.mockReturnValueOnce(reply.promise);
+    await act(async () => { root.render(<RouterProvider router={router} />); });
+    await vi.waitFor(async () => {
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+      expect(container.querySelector('iframe')).not.toBeNull();
+    });
+    const frame = container.querySelector('iframe')!;
+    const previous = vi.spyOn(frame.contentWindow!, 'postMessage');
+    await act(async () => {
+      request(frame, { channel: 'kiki.panel.v1', kind: 'request', id: 10, method: 'plugin.openStream', stream: 'catalog' });
+      request(frame, { channel: 'kiki.panel.v1', kind: 'request', id: 11, method: 'plugin.call', action: 'state' });
+    });
+    expect(connection.client.callPluginPanelBridge).toHaveBeenLastCalledWith('plugin-id', 'panel-id', expect.objectContaining({ session_id: 's' }));
+    await act(async () => { await router.navigate('/s/s/agent/child'); });
+    const next = container.querySelector('iframe')!;
+    expect(next).not.toBe(frame);
+    expect(live.stream.close).toHaveBeenCalledOnce();
+    const current = vi.spyOn(next.contentWindow!, 'postMessage');
+    await act(async () => { reply.resolve({ result: 'old' }); });
+    for (const post of [previous, current]) expect(post).not.toHaveBeenCalledWith(expect.objectContaining({ id: 11 }), '*');
+  });
+
   it('validates stream names at the panel boundary', () => {
     expect(isPluginPanelStreamName('camera_1')).toBe(true);
     expect(isPluginPanelStreamName('A-'.repeat(32))).toBe(true);
@@ -555,7 +619,7 @@ describe('PluginPanelHost streams', () => {
     expect(post.mock.calls.some(([message]) => (message as { id?: number }).id === 70)).toBe(false);
   });
 
-  it('keeps workspace-scoped plugin panels and active streams alive across sessionId changes', async () => {
+  it('revokes workspace-scoped ports and loads a fresh document across sessionId changes', async () => {
     const liveStream = makeStream();
     openPluginPanelStream.mockResolvedValueOnce(liveStream.stream);
     const frame = await renderPanel({ html: '<p>workspace panel</p>' }, { sessionId: 'session-a', variant: 'workspace' });
@@ -565,13 +629,16 @@ describe('PluginPanelHost streams', () => {
     });
     const channel = TestMessageChannel.instances[0]!;
     const { root, queryClient } = renderings.get(frame)!;
+    getPluginPanelDocument.mockResolvedValueOnce({ html: '<p>workspace panel</p>' });
     await act(async () => {
       root.render(panelElement(queryClient, { sessionId: 'session-b', variant: 'workspace' }));
     });
-    expect(liveStream.stream.close).not.toHaveBeenCalled();
-    expect(channel.port1.close).not.toHaveBeenCalled();
-    expect(getPluginPanelDocument).toHaveBeenCalledTimes(1);
-    expect(post).toHaveBeenLastCalledWith({ channel: 'kiki.panel.v1', kind: 'init', sessionId: 'session-b', visible: true }, '*');
+    expect(liveStream.stream.close).toHaveBeenCalledOnce();
+    expect(channel.port1.close).toHaveBeenCalledOnce();
+    expect(getPluginPanelDocument).toHaveBeenLastCalledWith('plugin-id', 'panel-id', { session_id: 'session-b' });
+    channel.port1.dispatch('late');
+    expect(liveStream.stream.sendText).not.toHaveBeenCalled();
+    expect(post).not.toHaveBeenCalledWith(expect.objectContaining({ sessionId: 'session-b' }), '*');
   });
 
   it('includes visible in init and posts visibility changes without re-initializing or closing streams', async () => {
@@ -584,7 +651,7 @@ describe('PluginPanelHost streams', () => {
     const post = vi.spyOn(frame.contentWindow!, 'postMessage');
     await act(async () => { frame.dispatchEvent(new Event('load')); });
     expect(post).toHaveBeenLastCalledWith(
-      { channel: 'kiki.panel.v1', kind: 'init', sessionId: 'session-a', visible: true },
+      { channel: 'kiki.panel.v1', kind: 'init', sessionId: 'session-a', visible: true, presentation: { theme: 'light', locale: 'en' } },
       '*',
     );
     await act(async () => {
@@ -611,16 +678,14 @@ describe('PluginPanelHost streams', () => {
     ]);
     expect(liveStream.stream.close).not.toHaveBeenCalled();
 
-    // Changing both sessionId and visible sends updated init(visible: false) and visibility(false).
     post.mockClear();
-    await act(async () => {
-      root.render(panelElement(queryClient, { sessionId: 'session-b', variant: 'workspace', visible: false }));
-    });
-    expect(post.mock.calls).toEqual([
-      [{ channel: 'kiki.panel.v1', kind: 'init', sessionId: 'session-b', visible: false }, '*'],
-      [{ channel: 'kiki.panel.v1', kind: 'visibility', visible: false }, '*'],
-    ]);
-    expect(liveStream.stream.close).not.toHaveBeenCalled();
+    try {
+      await act(async () => { document.documentElement.dataset['theme'] = 'dark'; });
+      expect(post.mock.calls).toEqual([
+        [{ channel: 'kiki.panel.v1', kind: 'presentation', presentation: { theme: 'dark', locale: 'en' } }, '*'],
+      ]);
+      expect(liveStream.stream.close).not.toHaveBeenCalled();
+    } finally { await act(async () => { delete document.documentElement.dataset['theme']; }); }
   });
 
   it('closes a pending open after iframe reload and on component unmount', async () => {

@@ -1,4 +1,4 @@
-import type { PluginPanelBridgeRequest } from '@kiki/protocol';
+import { pluginPanelMountSchema, type PluginPanelBridgeRequest } from '@kiki/protocol';
 import type { KikiClient, PluginPanelStream } from '../../lib/client';
 
 export const PANEL_CHANNEL = 'kiki.panel.v1';
@@ -98,6 +98,7 @@ export type PluginPanelStreamClient = Pick<KikiClient, 'openPluginPanelStream'>;
 export interface PluginPanelStreamContext {
   readonly session_id?: string;
   readonly workspace_id?: string;
+  readonly panel_grant?: string;
 }
 
 interface PendingPluginPanelStream {
@@ -118,8 +119,38 @@ interface ActivePluginPanelStream {
 export class PluginPanelStreamBridge {
   private readonly streams = new Set<ActivePluginPanelStream>();
   private readonly pending = new Set<PendingPluginPanelStream>();
+  private mountController?: AbortController;
+  private mountStream?: PluginPanelStream;
+  private grant?: Promise<string>;
+
+  mount(client: PluginPanelStreamClient, pluginId: string, panelId: string, ticket: string,
+    target: PluginPanelStreamContext, onLost: (error: Error) => void): void {
+    const controller = new AbortController();
+    this.mountController = controller;
+    this.grant = client.openPluginPanelStream(pluginId, panelId, {
+      stream: 'mount', panel_ticket: ticket, ...target, signal: controller.signal,
+    }).then(stream => {
+      if (controller.signal.aborted) {
+        stream.close();
+        throw new Error('Panel mount closed');
+      }
+      this.mountStream = stream;
+      stream.onClose((_code, reason) => {
+        if (!controller.signal.aborted) onLost(new Error(reason || 'Panel mount closed'));
+      });
+      return pluginPanelMountSchema.parse(stream.result).panel_grant;
+    });
+    void this.grant.catch(error => { if (!controller.signal.aborted) onLost(error); });
+  }
+
+  authorization(): Promise<string> | undefined { return this.grant; }
 
   closeAll(): void {
+    this.mountController?.abort();
+    this.mountController = undefined;
+    this.mountStream?.close();
+    this.mountStream = undefined;
+    this.grant = undefined;
     for (const pending of this.pending) this.closePending(pending);
     this.pending.clear();
     for (const active of this.streams) this.close(active);
@@ -150,6 +181,7 @@ export class PluginPanelStreamBridge {
         args: input.request.args,
         session_id: input.context.session_id,
         workspace_id: input.context.workspace_id,
+        panel_grant: input.context.panel_grant,
         signal: pending.controller.signal,
       });
     } catch (error) {
@@ -176,7 +208,7 @@ export class PluginPanelStreamBridge {
       else active.unsubscribe.push(unsubscribe);
     };
     active.hostPort.onmessage = (event: MessageEvent<unknown>) => {
-      if (active.closed) return;
+      if (active.closed || !input.isCurrent()) return;
       const data = event.data;
       if (data !== null && typeof data === 'object' && (data as Record<string, unknown>)['__kikiStreamControl'] === 'close') {
         this.close(active);
@@ -201,15 +233,15 @@ export class PluginPanelStreamBridge {
     };
     active.hostPort.start();
     subscribe(stream.onBinary((chunk) => {
-      if (active.closed) return;
+      if (active.closed || !input.isCurrent()) return;
       try { active.hostPort.postMessage(chunk, [chunk]); } catch { this.close(active); }
     }));
     subscribe(stream.onText((text) => {
-      if (active.closed) return;
+      if (active.closed || !input.isCurrent()) return;
       try { active.hostPort.postMessage(text); } catch { this.close(active); }
     }));
     subscribe(stream.onClose((code, reason) => {
-      if (active.closed) return;
+      if (active.closed || !input.isCurrent()) return;
       try { active.hostPort.postMessage({ __kikiStreamEvent: 'close', code, reason }); } catch {
         this.close(active);
         return;

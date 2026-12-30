@@ -2,6 +2,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Fastify from 'fastify';
+import { PanelAccess } from '@kiki/agent-core-v2/app/plugin/panelAccess';
 import { IPluginHostService } from '@kiki/agent-core-v2';
 import { registerPluginsRoutes } from '../src/routes/plugins';
 import { registerPluginPanelDocuments } from '../src/routes/pluginPanelDocuments';
@@ -278,7 +279,7 @@ describe('plugin usage routes', () => {
       { schemaVersion: 1, id: 'prefs', label: 'Settings', slot: 'settings', path: './panel.html', file, assetFiles: {} },
     ] } } as PluginInfo['manifest'] });
     const requestPanel = vi.fn(async () => 'service-result');
-    servicesByToken.set(IPluginHostService, { requestPanel });
+    servicesByToken.set(IPluginHostService, { requestPanel, panelAccess: new PanelAccess() });
     getSession.mockImplementation(async (id: string) => id === 'cold-session' ? { id, workspaceId: 'workspace-a' }
       : id === 'other-session' ? { id, workspaceId: 'workspace-b' } : undefined);
     plugins.listPluginCommands = vi.fn(async (workspaceId?: string) => workspaceId !== undefined && !await usage.allows(workspaceId, 'demo') ? []

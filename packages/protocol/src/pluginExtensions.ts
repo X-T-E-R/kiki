@@ -1,4 +1,15 @@
 import { z } from 'zod';
+import { pluginPanelBridgeRequestSchema, pluginPanelDocumentSchema } from './rest/plugin';
+
+export const pluginPanelMountSchema = z.object({ panel_grant: z.uuid() });
+export const pluginPanelTicketSchema = z.object({ panel_ticket: z.uuid().optional() });
+export const pluginPanelHostDocumentSchema = pluginPanelDocumentSchema.extend(pluginPanelTicketSchema.shape);
+export const pluginPanelHostRequestSchema = pluginPanelBridgeRequestSchema.and(z.object({
+  panel_grant: pluginPanelMountSchema.shape.panel_grant.optional(),
+  session_id: z.string().min(1).optional(),
+  workspace_id: z.string().min(1).optional(),
+}));
+export type PluginPanelHostRequest = z.infer<typeof pluginPanelHostRequestSchema>;
 
 /** Localized display text map keyed by locale tag (`en`, `zh`, etc.). */
 export const pluginLocalizedTextSchema = /* @__PURE__ */ z.object({

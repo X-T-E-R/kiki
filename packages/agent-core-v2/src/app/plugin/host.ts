@@ -1,4 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { createInterface } from 'node:readline';
@@ -20,6 +21,8 @@ import { AsyncEventQueue } from '#/_base/asyncEventQueue';
 import { parsePluginImEvent, pluginImDeliverySchema, pluginImIdentitySchema, type PluginImConnection } from './imAdapter';
 import { toolContributionSchema, type PluginTool } from './contributions';
 import type { ExecutableToolResult, ToolUpdate } from '#/tool/toolContract';
+import { pluginControlBindingSchema, pluginControlEventSchema, type PluginControlBinding, type PluginInvocation } from '@kiki/plugin-sdk';
+import type { PanelInvocation } from './panelAccess';
 import type { PluginExecutionScope } from './pluginHostService';
 import { PluginToolOutput } from './toolOutput';
 import { MAX_UPLOAD_CHUNK_BYTES, PanelStream, type PluginPanelStream } from './panelStream';
@@ -108,7 +111,17 @@ function validToolResult(result: unknown, references: ReadonlySet<string>): resu
   });
 }
 
+type Invocation = Omit<PluginInvocation, 'reportControl'> & {
+  readonly origin: 'tool' | 'panel' | 'host';
+  readonly agentId?: string;
+  readonly panelId?: string;
+  readonly panelInstanceId?: string;
+};
+
 interface Call {
+  readonly invocation?: Invocation;
+  readonly interruptTool?: (reason: Error) => void;
+  binding?: PluginControlBinding;
   readonly resolve: (value: unknown) => void;
   readonly reject: (reason: Error) => void;
   readonly onProgress?: (update: ToolUpdate) => void;
@@ -141,6 +154,7 @@ export class PluginHost {
   private readonly registeredImAdapters = new Set<string>();
   private readonly imListeners = new Map<string, (event: PluginImEvent) => Promise<void>>();
   private readonly imAssemblies = new Map<string, { callId: number; characters: number; received: number; chunks: string[]; listener: (event: PluginImEvent) => Promise<void>; timer: ReturnType<typeof setTimeout> }>();
+  private generation: string = randomUUID();
   private nextId = 0;
   private ready?: Promise<void>;
   private started = false;
@@ -162,7 +176,7 @@ export class PluginHost {
     private readonly definitions: readonly PluginTool[],
     private readonly sources: readonly SessionSourceDefinition[] = [],
     private readonly providers: readonly MediaProviderDefinition[] = [],
-    private readonly lifecycle?: { readonly resident: boolean; readonly updateSettings: (values: Record<string, string | number | boolean | null>) => Promise<unknown>; readonly observeActivity?: (listener: (activity: readonly import('./pluginActivity').PluginActivity[]) => void) => { dispose(): void }; readonly focusSession?: (sessionId: string) => void; readonly im?: () => PluginImBridge | undefined },
+    private readonly lifecycle?: { readonly homeId?: string; readonly resident: boolean; readonly updateSettings: (values: Record<string, string | number | boolean | null>) => Promise<unknown>; readonly observeActivity?: (listener: (activity: readonly import('./pluginActivity').PluginActivity[]) => void) => { dispose(): void }; readonly focusSession?: (sessionId: string) => void; readonly im?: () => PluginImBridge | undefined },
     private readonly kikiHome?: string,
     private readonly imAdapters: readonly PluginImAdapterDefinition[] = [],
     private readonly harnessAccountSources: readonly HarnessAccountSourceDefinition[] = [],
@@ -826,10 +840,51 @@ export class PluginHost {
   get isWarming(): boolean { return !this.stopped && (this.activating || (this.ready !== undefined && !this.started)); }
   get hasActiveLeases(): boolean { return this.harnessAccountLeases.size > 0 || this.imListeners.size > 0; }
 
+  private invocation(scope: PanelInvocation | PluginExecutionScope, origin: 'tool' | 'panel' | 'host', panelId?: string): Invocation {
+    const agentId = 'agentId' in scope ? scope.agentId : undefined;
+    return {
+      homeId: this.lifecycle?.homeId, workspaceId: scope.workspaceId, sessionId: scope.sessionId,
+      origin, principal: origin === 'tool' ? `agent:${agentId ?? 'host'}` : 'principal' in scope ? scope.principal ?? 'host' : 'host',
+      agentId, panelId, panelInstanceId: 'panelInstanceId' in scope ? scope.panelInstanceId : undefined,
+      callId: randomUUID(), generation: this.generation,
+    };
+  }
+
+  private control(id: number, action: string, input: unknown) {
+    const source = this.streamCalls.get(id) ?? this.pending.get(id);
+    const scope = source?.invocation;
+    if (this.stopped || !source || !scope || scope.origin === 'host' || source.signal?.aborted || scope.sessionId === undefined || scope.workspaceId === undefined) {
+      throw new Error('Inactive plugin control scope');
+    }
+    if (action === 'bind' && source.interruptTool) {
+      source.binding = pluginControlBindingSchema.parse(input);
+      return;
+    }
+    if (action !== 'report') throw new Error('Invalid plugin control request');
+    const event = pluginControlEventSchema.parse(input);
+    const affected = new Set(event.affectedDomains);
+    let cancelledCalls = 0;
+    for (const call of this.pending.values()) {
+      const owner = call.invocation;
+      const binding = call.binding;
+      if (!owner || !binding || !call.interruptTool || call.signal?.aborted || owner.sessionId !== scope.sessionId ||
+          owner.workspaceId !== scope.workspaceId || (scope.origin === 'tool' && owner.agentId !== scope.agentId) ||
+          binding.runtimeInstance !== event.runtimeInstance || !binding.domains.some(domain => affected.has(domain)) ||
+          BigInt(event.emergencyEpoch) <= BigInt(binding.emergencyEpoch)) continue;
+      if (!event.latched) {
+        binding.emergencyEpoch = event.emergencyEpoch;
+        continue;
+      }
+      call.interruptTool(Object.assign(new Error('Plugin emergency stop; physical cleanup unconfirmed'), { name: 'PluginControlAbortError' }));
+      cancelledCalls++;
+    }
+    return { cancelledCalls };
+  }
+
   async execute(name: string, args: unknown, signal: AbortSignal, onProgress?: (update: ToolUpdate) => void, settings: Record<string, unknown> = {}, scope: PluginExecutionScope = {}): Promise<ExecutableToolResult> {
     if (this.stopped) throw new Error(`Plugin ${this.id} has been unloaded`);
     signal.throwIfAborted();
-    await this.start();
+    await abortable(this.start(), signal);
     if (!this.registered.has(name)) throw new Error(`Plugin ${this.id} did not register ${name}`);
     this.clearIdle();
     const requestId = ++this.nextId;
@@ -842,12 +897,16 @@ export class PluginHost {
         this.scheduleIdle();
         return Promise.all([output.dispose(), this.closeModelStreams(requestId)]).then(() => undefined);
       };
-      const cancel = () => {
-        this.send({ method: 'cancel', params: { id: requestId } });
-        void cleanup().then(() => { reject(new Error('Plugin tool cancelled')); });
+      const invocation = this.invocation(scope, 'tool');
+      const interrupt = (reason?: Error) => {
+        this.send({ method: 'cancel', params: { id: requestId, control: reason?.message } });
+        void cleanup().then(() => { reject(reason ?? new Error('Plugin tool cancelled')); });
       };
+      const cancel = () => interrupt();
       signal.addEventListener('abort', cancel, { once: true });
       this.pending.set(requestId, {
+        invocation,
+        interruptTool: reason => { interrupt(reason); scope.cancelTurn?.(reason); },
         resolve: (result) => {
           void cleanup().then(() => {
             if (!validToolResult(result, output.references)) reject(new Error(`Plugin ${this.id} returned an invalid tool result`));
@@ -862,7 +921,7 @@ export class PluginHost {
         signal,
         output,
       });
-      this.send({ id: requestId, method: 'execute', params: { name, args, settings, workspaceRoot: scope.workspaceRoot, approvedPaths: scope.approvedPaths, imageIn: scope.imageIn, workspaceId: scope.workspaceId, chatId: scope.chatId, kikiHome: this.kikiHome } });
+      this.send({ id: requestId, method: 'execute', params: { name, args, settings, workspaceRoot: scope.workspaceRoot, approvedPaths: scope.approvedPaths, imageIn: scope.imageIn, invocation, chatId: scope.chatId, kikiHome: this.kikiHome } });
     });
   }
 
@@ -884,10 +943,10 @@ export class PluginHost {
     });
   }
 
-  async openPanelStream(panelId: string, stream: string, args: unknown, settings: Record<string, unknown>, context: { sessionId?: string; workspaceId?: string; signal?: AbortSignal }): Promise<PluginPanelStream> {
+  async openPanelStream(panelId: string, stream: string, args: unknown, settings: Record<string, unknown>, context: PanelInvocation): Promise<PluginPanelStream> {
     if (this.stopped) throw new Error(`Plugin ${this.id} has been unloaded`);
     if (!/^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/.test(stream)) throw new Error('Invalid panel stream name');
-    const { signal, ...scope } = context;
+    const { signal } = context;
     signal?.throwIfAborted();
     await (signal === undefined ? this.start() : abortable(this.start(), signal));
     signal?.throwIfAborted();
@@ -913,7 +972,8 @@ export class PluginHost {
     };
     const cancel = () => interrupt(signal?.reason instanceof Error ? signal.reason : abortError('Plugin panel stream cancelled'));
     signal?.addEventListener('abort', cancel, { once: true });
-    this.streamCalls.set(id, { resolve: () => {}, reject: () => controller.abort(), signal: controller.signal });
+    const invocation = this.invocation(context, context.panelInstanceId === undefined ? 'host' : 'panel', panelId);
+    this.streamCalls.set(id, { invocation, resolve: () => {}, reject: () => controller.abort(), signal: controller.signal });
     this.clearIdle();
     try {
       const opened = await new Promise<{ result: unknown; port: number; token: string }>((resolve, reject) => {
@@ -924,7 +984,7 @@ export class PluginHost {
           reject: (error) => { clearTimeout(timer); reject(error); },
         });
         const dataDir = this.kikiHome === undefined ? undefined : path.join(this.kikiHome, 'plugins', 'data', this.id);
-        this.send({ id, method: 'panel-stream-open', params: { panelId, stream, args, settings, kikiHome: this.kikiHome, dataDir, ...scope } });
+        this.send({ id, method: 'panel-stream-open', params: { invocation, stream, args, settings, kikiHome: this.kikiHome, dataDir } });
       });
       controller.signal.throwIfAborted();
       if (this.stopped || child !== this.child) throw new Error('Plugin host was withdrawn');
@@ -943,7 +1003,7 @@ export class PluginHost {
     }
   }
 
-  async requestPanel(action: string, args: unknown, settings: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> {
+  async requestPanel(action: string, args: unknown, settings: Record<string, unknown>, signal?: AbortSignal, context: PanelInvocation & { panelId?: string } = {}): Promise<unknown> {
     if (this.stopped) throw new Error(`Plugin ${this.id} has been unloaded`);
     signal?.throwIfAborted();
     await (signal === undefined ? this.start() : abortable(this.start(), signal));
@@ -971,13 +1031,15 @@ export class PluginHost {
       timer.unref();
       const cancel = () => interrupt(signal?.reason instanceof Error ? signal.reason : abortError('Plugin panel request cancelled'));
       signal?.addEventListener('abort', cancel, { once: true });
+      const invocation = this.invocation(context, context.panelInstanceId === undefined ? 'host' : 'panel', context.panelId);
       this.pending.set(requestId, {
+        invocation,
         resolve: (result) => finish(undefined, result),
         reject: (error) => finish(error),
         signal: controller.signal,
       });
       const dataDir = this.kikiHome === undefined ? undefined : path.join(this.kikiHome, 'plugins', 'data', this.id);
-      this.send({ id: requestId, method: 'panel-request', params: { action, args, settings, kikiHome: this.kikiHome, dataDir } });
+      this.send({ id: requestId, method: 'panel-request', params: { invocation, action, args, settings, kikiHome: this.kikiHome, dataDir } });
     });
   }
 
@@ -1141,6 +1203,7 @@ export class PluginHost {
         windowsHide: true,
       });
       this.child = child;
+      this.generation = randomUUID();
       this.exited = new Promise<void>((resolveExit) => {
         child.once('exit', () => resolveExit());
         child.once('error', () => resolveExit());
@@ -1328,6 +1391,14 @@ export class PluginHost {
               (result) => { if (this.child === child) this.send({ method: 'output-result', params: { callId, result } }); },
               (error) => { if (this.child === child) this.send({ method: 'output-result', params: { callId, error: String(error) } }); },
             );
+          } else if (message.method === 'control-call') {
+            const { id, callId, action, input } = message.params ?? {};
+            try {
+              const result = this.control(id, action, input);
+              this.send({ method: 'control-result', params: { callId, result } });
+            } catch {
+              this.send({ method: 'control-result', params: { callId, error: 'Control event was not admitted' } });
+            }
           } else if (message.method === 'media-call') {
             const { id, callId, action, input } = message.params ?? {};
             const call = this.pending.get(id);
