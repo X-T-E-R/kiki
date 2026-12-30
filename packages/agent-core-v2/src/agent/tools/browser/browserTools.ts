@@ -315,18 +315,8 @@ export class AgentBrowserService extends Disposable implements IAgentBrowserServ
 
   private resolveActiveSelection(browser: string, profileId: string | undefined, liveGeneration?: number): Selection | undefined {
     if (this.selections === undefined) return undefined;
-    let key = this.selectionKey(browser, profileId);
-    let current = this.selections.get(key);
-    if (current === undefined && profileId === undefined) {
-      const prefix = `${browser}\0profile:`;
-      const candidates: [string, Selection][] = [];
-      for (const entry of this.selections.entries()) {
-        if (entry[0].startsWith(prefix)) candidates.push(entry);
-      }
-      if (candidates.length === 1) {
-        [key, current] = candidates[0]!;
-      }
-    }
+    const key = this.selectionKey(browser, profileId);
+    const current = this.selections.get(key);
     if (current === undefined) return undefined;
     if (liveGeneration !== undefined && current.generation !== liveGeneration) {
       this.selections.delete(key);

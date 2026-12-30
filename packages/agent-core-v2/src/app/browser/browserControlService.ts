@@ -1367,10 +1367,10 @@ export class BrowserControlService implements IBrowserControlService {
     const activeCall = { ...input.caller, tool: input.tool, tab: label };
     this.egoActiveCalls(live).set(callToken, activeCall);
     live.status = { ...live.status, state: 'running', currentCall: activeCall };
-    const expectedSpaceId = typeof input.expectedTarget?.spaceId === 'string'
-      ? input.expectedTarget.spaceId
-      : input.spaceId;
-    if (input.expectedTarget?.spaceId === null && input.spaceId !== undefined) {
+    const expectedSpaceId: string | null | undefined = input.expectedTarget?.spaceId === null
+      ? null
+      : (typeof input.expectedTarget?.spaceId === 'string' ? input.expectedTarget.spaceId : input.spaceId);
+    if (expectedSpaceId === null && input.spaceId !== undefined) {
       throw new BrowserError('browser.requires_action', 'Ego Lite space appeared after approval; retry the call to re-approve against the updated target.', {
         details: { reason: 'space_changed', expectedSpaceId: null, actualSpaceId: input.spaceId },
       });
