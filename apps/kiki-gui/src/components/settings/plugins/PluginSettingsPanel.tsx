@@ -25,8 +25,8 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { withPluginPanelPresentation } from '@kiki/protocol';
 import { errorText } from '@kiki/session-core/i18n';
 
-import { useI18n, type Locale } from '../../../i18n';
-import { prefersDark, type ResolvedTheme } from '../../../lib/theme';
+import { useI18n } from '../../../i18n';
+import { currentPresentation, usePresentationChanges } from '../../capabilities/panelPresentation';
 import { useConnection } from '../../../state/connection';
 
 import {
@@ -45,66 +45,6 @@ import { SECONDARY_BUTTON } from '../../ui';
 
 const MAX_REQUESTS_PER_WINDOW = 20;
 const RATE_WINDOW_MS = 10_000;
-
-/**
- * The presentation context a settings panel may opt into. Locale and theme are
- * the host's current choices; tokens are the live values of the few custom
- * properties a panel needs, read from the host root so a skin or a palette
- * change carries into the frame. Every field is optional on the wire.
- */
-export interface PanelPresentation {
-  readonly locale: Locale;
-  readonly theme: ResolvedTheme;
-  readonly tokens?: Record<string, string>;
-}
-
-/** The tokens a settings panel can reasonably ask for; kept in one list so the frame contract stays explicit. */
-const PRESENTATION_TOKEN_KEYS = [
-  '--color-paper',
-  '--color-panel',
-  '--color-hairline',
-  '--color-hairline-strong',
-  '--color-ink',
-  '--color-ink-soft',
-  '--color-ink-faint',
-  '--color-accent',
-  '--color-accent-deep',
-  '--color-on-accent',
-  '--color-selected',
-  '--color-selected-ink',
-  '--color-success',
-  '--color-danger',
-] as const;
-
-function readPresentationTokens(): Record<string, string> | undefined {
-  if (typeof window === 'undefined' || typeof getComputedStyle !== 'function') return undefined;
-  const styles = getComputedStyle(document.documentElement);
-  const tokens: Record<string, string> = {};
-  for (const key of PRESENTATION_TOKEN_KEYS) {
-    const value = styles.getPropertyValue(key).trim();
-    if (value !== '') tokens[key] = value;
-  }
-  return Object.keys(tokens).length > 0 ? tokens : undefined;
-}
-
-function currentPresentation(locale: Locale): PanelPresentation {
-  const theme = document.documentElement.dataset['theme'];
-  return {
-    locale,
-    theme: theme === 'dark' || theme === 'light' ? theme : (prefersDark() ? 'dark' : 'light'),
-    tokens: readPresentationTokens(),
-  };
-}
-
-/** Repost the presentation when the resolved theme or a skin's inline tokens move on `<html>`. */
-function usePresentationChanges(onChange: () => void): void {
-  useEffect(() => {
-    if (typeof MutationObserver === 'undefined') return undefined;
-    const observer = new MutationObserver(() => { onChange(); });
-    observer.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme', 'style', 'data-skin-rev'] });
-    return () => { observer.disconnect(); };
-  }, [onChange]);
-}
 
 export function settingsPanelOf(
   manifest: unknown,

@@ -384,23 +384,30 @@ export function registerPluginsRoutes(
     },
     async (req, reply) => {
       try {
-        const info = await core.accessor.get(IPluginService).getPluginInfo({ id: req.params.plugin_id });
-        const panel = info.manifest?.kiki?.panels?.find((item) => item.id === req.params.panel_id);
-        if (!info.enabled || info.state !== 'ok' || panel === undefined) {
-          reply.send(errEnvelope(ErrorCode.PLUGIN_NOT_FOUND, 'Panel is not enabled', req.id));
+        const access = core.accessor.get(IPluginHostService).panelAccess;
+        for (;;) {
+          const changing = access.pendingChange(req.params.plugin_id);
+          if (changing) { await changing; continue; }
+          const info = await core.accessor.get(IPluginService).getPluginInfo({ id: req.params.plugin_id });
+          const panel = info.manifest?.kiki?.panels?.find((item) => item.id === req.params.panel_id);
+          if (!info.enabled || info.state !== 'ok' || panel === undefined) {
+            reply.send(errEnvelope(ErrorCode.PLUGIN_NOT_FOUND, 'Panel is not enabled', req.id));
+            return;
+          }
+          const workspaceId = panel.slot === 'settings' ? undefined : await pluginContextWorkspace(core, req.query);
+          if (panel.slot !== 'settings' && !await core.accessor.get(IPluginUsageService).allows(workspaceId, info.id, req.query.session_id)) {
+            reply.send(errEnvelope(ErrorCode.PLUGIN_NOT_FOUND, 'Panel is not enabled in this workspace', req.id));
+            return;
+          }
+          const html = await panelDocument(info.root, panel);
+          const url = await opts.mintPanelDocument(html, req);
+          if (access.pendingChange(info.id)) continue;
+          const panel_ticket = workspaceId === undefined ? undefined : access.issue({
+            pluginId: info.id, panelId: panel.id, workspaceId, sessionId: req.query.session_id, principal: panelPrincipal(req),
+          });
+          reply.header('cache-control', 'no-store').send(okEnvelope({ html, url, panel_ticket, sandbox: 'allow-scripts' as const }, req.id));
           return;
         }
-        const workspaceId = panel.slot === 'settings' ? undefined : await pluginContextWorkspace(core, req.query);
-        if (panel.slot !== 'settings' && !await core.accessor.get(IPluginUsageService).allows(workspaceId, info.id, req.query.session_id)) {
-          reply.send(errEnvelope(ErrorCode.PLUGIN_NOT_FOUND, 'Panel is not enabled in this workspace', req.id));
-          return;
-        }
-        const panel_ticket = workspaceId === undefined ? undefined : core.accessor.get(IPluginHostService).panelAccess.issue({
-          pluginId: info.id, panelId: panel.id, workspaceId, sessionId: req.query.session_id, principal: panelPrincipal(req),
-        });
-        const html = await panelDocument(info.root, panel);
-        const url = await opts.mintPanelDocument(html, req);
-        reply.header('cache-control', 'no-store').send(okEnvelope({ html, url, panel_ticket, sandbox: 'allow-scripts' as const }, req.id));
       } catch (error) { reply.send(mapPluginError(error, req.id)); }
     },
   );

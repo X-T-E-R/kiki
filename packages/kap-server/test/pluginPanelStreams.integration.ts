@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { MessageStepRequest } from '@kiki/agent-core-v2/agent/loop/stepRequest';
 import { ensureMainAgent, IAgentLoopService, IAgentToolRegistryService, IPluginHostService, IPluginService, IPluginUsageService, ISessionManager, ISessionPluginUsageService, IWorkspaceService } from '@kiki/agent-core-v2';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, onTestFinished, vi } from 'vitest';
 import WebSocket, { type RawData } from 'ws';
 import { createServerLogger } from '../src/services/pinoLoggerService';
 import { startServer, type RunningServer } from '../src/start';
@@ -260,11 +260,15 @@ describe('plugin panel binary WebSocket', () => {
     const response = await fetch(endpoint, method === 'GET' ? { headers } : { method: 'POST', headers, body: JSON.stringify(input) });
     return await response.json() as { code: number; msg: string; data?: { panel_ticket?: string; result?: Record<string, unknown> } };
   };
-  async function mounted(target: { session_id: string } | { workspace_id: string }) {
+  async function documentTicket(target: { session_id: string } | { workspace_id: string }) {
     const doc = await panel('GET', target);
     expect(doc.code, doc.msg).toBe(0);
-    const ticket = doc.data!.panel_ticket;
-    expect(ticket).toBeTypeOf('string');
+    if (!doc.data?.panel_ticket) throw new Error('Missing panel ticket');
+    return doc.data.panel_ticket;
+  }
+
+  async function mounted(target: { session_id: string } | { workspace_id: string }, cachedTicket?: string) {
+    const ticket = cachedTicket ?? await documentTicket(target);
     const mount = await connect();
     mount.ws.send(JSON.stringify({ type: 'mount', panel_ticket: ticket, ...target }));
     const opened = await mount.json() as { result: { panel_grant: string } };
@@ -276,38 +280,61 @@ describe('plugin panel binary WebSocket', () => {
       frames.ws.send(JSON.stringify({ type: 'open', stream: name, args, ...binding }));
       return frames;
     };
-    return { mount, binding, request, stream };
+    return { mount, binding, request, stream, ticket };
   }
 
-  it('binds two same-name panels and tool registrations to their real sessions, scopes emergency cancellation and revokes stale writes', async ({ onTestFinished }) => {
-    const manager = server.core.accessor.get(ISessionManager);
-    const [a, b] = await Promise.all([1, 2].map(async () => {
-      const session = await manager.create({ workDir: home, mainAgentBinding: { profile: 'agent', model: 'fixture' } });
-      const agent = await ensureMainAgent(session);
-      const registry = agent.accessor.get(IAgentToolRegistryService);
-      await registry.prepare();
-      const tool = registry.resolve('plugin__stream_fixture__InspectScope');
-      if (!tool) throw new Error('Scope fixture tool was not registered');
-      const loop = agent.accessor.get(IAgentLoopService);
-      const running = Promise.withResolvers<void>();
-      loop.hooks.onWillBeginStep.register('hold-plugin-control-turn', async (ctx) => {
-        running.resolve();
-        ctx.signal.throwIfAborted();
-        await once(ctx.signal, 'abort');
-        ctx.signal.throwIfAborted();
-      }, { before: 'context-injector' });
-      const { turn } = await loop.enqueue(new MessageStepRequest({ role: 'user', content: [{ type: 'text', text: 'Inspect.' }], toolCalls: [] }, { admission: 'newTurn' })).assigned;
-      onTestFinished(async () => { turn.cancel(); await turn.result; });
-      await Promise.race([running.promise, turn.result.then(result => { throw new Error(`Turn ended before tool: ${result.type}`); })]);
-      const invoke = async (args: unknown, signal: AbortSignal, onStarted?: () => void) => {
-        const execution = await tool.resolveExecution(args);
-        if (!('execute' in execution)) throw new Error('Scope fixture admission failed');
-        const result = await execution.execute({ turnId: turn.id, toolCallId: 'same-name', signal: AbortSignal.any([turn.signal, signal]), onUpdate: update => { if (update.text === 'pending') onStarted?.(); } });
-        if (typeof result.output !== 'string') throw new Error('Missing tool identity');
-        return JSON.parse(result.output);
-      };
-      return { session, invoke, turn, ...await mounted({ session_id: session.id }) };
-    }));
+  async function controlledSession() {
+    const session = await server.core.accessor.get(ISessionManager).create({ workDir: home, mainAgentBinding: { profile: 'agent', model: 'fixture' } });
+    const agent = await ensureMainAgent(session);
+    const registry = agent.accessor.get(IAgentToolRegistryService);
+    await registry.prepare();
+    const tool = registry.resolve('plugin__stream_fixture__InspectScope');
+    if (!tool) throw new Error('Scope fixture tool was not registered');
+    const loop = agent.accessor.get(IAgentLoopService);
+    const running = Promise.withResolvers<void>();
+    loop.hooks.onWillBeginStep.register('hold-plugin-control-turn', async (ctx) => {
+      running.resolve();
+      ctx.signal.throwIfAborted();
+      await once(ctx.signal, 'abort');
+      ctx.signal.throwIfAborted();
+    }, { before: 'context-injector' });
+    const { turn } = await loop.enqueue(new MessageStepRequest({ role: 'user', content: [{ type: 'text', text: 'Inspect.' }], toolCalls: [] }, { admission: 'newTurn' })).assigned;
+    onTestFinished(async () => { turn.cancel(); await turn.result; });
+    await Promise.race([running.promise, turn.result.then(result => { throw new Error(`Turn ended before tool: ${result.type}`); })]);
+    const invoke = async (args: unknown, signal: AbortSignal, onStarted?: () => void) => {
+      const execution = await tool.resolveExecution(args);
+      if (!('execute' in execution)) throw new Error('Scope fixture admission failed');
+      const result = await execution.execute({ turnId: turn.id, toolCallId: 'same-name', signal: AbortSignal.any([turn.signal, signal]), onUpdate: update => { if (update.text === 'pending') onStarted?.(); } });
+      if (typeof result.output !== 'string') throw new Error('Missing tool identity');
+      return JSON.parse(result.output);
+    };
+    return { session, invoke, turn, ...await mounted({ session_id: session.id }) };
+  }
+
+  it.each([
+    { epoch: '9', stop: '10', clear: undefined },
+    { epoch: '10', stop: '11', clear: '12' },
+  ])('interrupts the bound tool and its Turn at epoch $stop after baseline $epoch and clear $clear', async ({ epoch, stop, clear }) => {
+    const target = await controlledSession();
+    const started = Promise.withResolvers<void>();
+    const abortedPath = join(home, `epoch-${epoch}-abort`);
+    const pending = target.invoke({ wait: true, epoch, abortedPath }, target.turn.signal, started.resolve).catch(error => error);
+    await Promise.race([started.promise, pending.then(error => { throw new Error('Tool ended before binding', { cause: error }); })]);
+    const report = async (emergencyEpoch: string, latched: boolean) => (await target.request('control', {
+      runtimeInstance: 'device', emergencyEpoch, latched, affectedDomains: ['local'],
+    })).data?.result;
+    expect(await report(epoch, true)).toEqual({ cancelledCalls: 0 });
+    if (clear !== undefined) expect(await report(clear, false)).toEqual({ cancelledCalls: 0 });
+    expect(target.turn.signal.aborted).toBe(false);
+    expect(await report(stop, true)).toEqual({ cancelledCalls: 1 });
+    expect(await pending).toMatchObject({ name: 'PluginControlAbortError' });
+    expect(await target.turn.result).toMatchObject({ type: 'cancelled', reason: { name: 'PluginControlAbortError' } });
+    await vi.waitFor(async () => expect(await readFile(abortedPath, 'utf8')).toBe('PluginControlAbortError'));
+    target.mount.ws.close();
+  }, 30000);
+
+  it('binds two same-name panels and tool registrations to their real sessions, scopes emergency cancellation and revokes stale writes', async () => {
+    const [a, b] = await Promise.all([controlledSession(), controlledSession()]);
     const ids = new Set<unknown>();
     const calls = new Set<unknown>();
     const generations = new Set<unknown>();
@@ -406,16 +433,101 @@ describe('plugin panel binary WebSocket', () => {
     const stream = await before.stream({});
     const first = await stream.json() as { result: { generation: string; panelInstanceId: string } };
     const closed = Promise.all([stream, before.mount].map(({ ws }) => once(ws, 'close')));
-    await server.core.accessor.get(IPluginService).reloadPlugins();
-    await closed;
+    const plugins = server.core.accessor.get(IPluginService);
+    const access = server.core.accessor.get(IPluginHostService).panelAccess;
+    const release = Promise.withResolvers<void>();
+    const hold = plugins.onWillChange(event => { event.waitUntil(release.promise); });
+    const gate = vi.spyOn(access, 'pendingChange');
+    const issue = vi.spyOn(access, 'issue');
+    const reload = plugins.reloadPlugins();
+    let refreshing: Promise<string>;
+    try {
+      await closed;
+      refreshing = documentTicket(target);
+      await vi.waitFor(() => expect(gate).toHaveBeenCalledWith('stream-fixture'));
+      expect(issue).not.toHaveBeenCalled();
+    } finally {
+      hold.dispose();
+      release.resolve();
+      gate.mockRestore();
+      issue.mockRestore();
+      await reload;
+    }
     expect((await before.request('inspect', {})).code).not.toBe(0);
-    const after = await mounted(target);
+    const stale = await connect();
+    const rejected = once(stale.ws, 'close');
+    stale.ws.send(JSON.stringify({ ...target, type: 'mount', panel_ticket: before.ticket }));
+    expect((await rejected)[0]).toBe(4003);
+    expect(stale.messages).toHaveLength(0);
+    const after = await mounted(target, await refreshing);
     const second = (await after.request('inspect', {})).data!.result!;
     expect(second).toMatchObject({ origin: 'panel', sessionId, generation: expect.any(String), panelInstanceId: expect.any(String) });
     expect(second['generation']).not.toBe(first.result.generation);
     expect(second['panelInstanceId']).not.toBe(first.result.panelInstanceId);
     after.mount.ws.close();
   });
+
+  it('keeps effective session grants across explicit on and revokes only inherited access on workspace off', async () => {
+    const usage = server.core.accessor.get(IPluginUsageService);
+    const session = await server.core.accessor.get(ISessionManager).create({ workDir: home });
+    const override = session.accessor.get(ISessionPluginUsageService);
+    const pluginId = 'stream-fixture';
+    const pinned = await mounted({ session_id: session.id });
+    const inherited = await mounted({ session_id: sessionId });
+    const keep = await pinned.stream({});
+    const inputPath = join(home, 'inherited-input');
+    const retire = await inherited.stream({ inputPath });
+    const before = await keep.json() as { result: { panelInstanceId: string } };
+    expect(await retire.json()).toMatchObject({ ok: true });
+    const echo = async (text: string) => {
+      keep.ws.send(text);
+      expect((await keep.next()).data).toEqual(Buffer.from(text));
+      expect((await pinned.request('inspect', {})).data?.result?.['panelInstanceId']).toBe(before.result.panelInstanceId);
+    };
+    try {
+      await usage.set({ pluginId, workspaceId, override: 'on' });
+      await echo('workspace on');
+      await override.set(pluginId, 'on');
+      await echo('session on');
+      retire.ws.send('before');
+      expect((await retire.next()).data).toEqual(Buffer.from('before'));
+      const closed = Promise.all([retire, inherited.mount].map(({ ws }) => once(ws, 'close')));
+      const checking = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const readSession = usage.readSession.bind(usage);
+      const read = vi.spyOn(usage, 'readSession').mockImplementation(async (workspace, session) => {
+        if (session === sessionId) {
+          checking.resolve();
+          await release.promise;
+        }
+        return readSession(workspace, session);
+      });
+      const pause = vi.spyOn(WebSocket.prototype, 'pause');
+      try {
+        await usage.set({ pluginId, workspaceId, override: 'off' });
+        await checking.promise;
+        retire.ws.send('after');
+        await vi.waitFor(() => expect(pause).toHaveBeenCalled());
+        await echo('other session during recheck');
+      } finally {
+        read.mockRestore();
+        pause.mockRestore();
+        release.resolve();
+      }
+      await closed;
+      expect(await readFile(inputPath, 'utf8')).toBe('before\n');
+      await echo('session on overrides workspace off');
+      expect((await inherited.request('inspect', {})).code).not.toBe(0);
+      const remount = await mounted({ session_id: session.id }, pinned.ticket);
+      remount.mount.ws.close();
+      const revoked = Promise.all([keep, pinned.mount].map(({ ws }) => once(ws, 'close')));
+      await override.set(pluginId, 'inherit');
+      await revoked;
+      expect((await pinned.request('inspect', {})).code).not.toBe(0);
+    } finally {
+      await usage.set({ pluginId, workspaceId, override: 'inherit' });
+    }
+  }, 30000);
 
   it('cuts off writes on workspace revocation and plugin disable before the client acknowledges close', async () => {
     const usage = server.core.accessor.get(IPluginUsageService);

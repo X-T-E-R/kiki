@@ -11,7 +11,7 @@ export function register(api) {
   const definition = manifest['x-kiki'].tools.find(tool => tool.name === 'InspectScope');
   if (definition) api.registerTool(definition, async (args, context) => {
     if (args.wait) {
-      await context.bindControl({ runtimeInstance: 'device', emergencyEpoch: '9007199254740992', domains: ['local'] });
+      await context.bindControl({ runtimeInstance: 'device', emergencyEpoch: args.epoch ?? '9007199254740992', domains: ['local'] });
       context.progress({ kind: 'status', text: 'pending' });
       await new Promise(resolve => context.signal.addEventListener('abort', () => {
         writeFileSync(args.abortedPath, context.signal.reason.name);

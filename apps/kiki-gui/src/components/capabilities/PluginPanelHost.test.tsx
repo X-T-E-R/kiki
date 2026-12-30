@@ -6,6 +6,7 @@ import { createMemoryRouter, RouterProvider } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { PluginPanelStreamClosed } from '../../lib/pluginPanelStream';
 import { PluginPanelHost } from './PluginPanelHost';
 import { isPluginPanelStreamName } from './pluginPanelBridge';
 
@@ -150,6 +151,35 @@ describe('PluginPanelHost document source', () => {
     expect(post).toHaveBeenLastCalledWith({ channel: 'kiki.panel.v1', kind: 'init', sessionId: null, visible: true, presentation: { theme: 'light', locale: 'en' } }, '*');
   });
 
+  it('sends only panel colors at init, on a style edit and on a skin revision without reinitializing', async () => {
+    const root = document.documentElement;
+    const colors = ['paper', 'panel', 'hairline', 'hairline-strong', 'ink', 'ink-soft', 'ink-faint', 'accent', 'accent-deep',
+      'on-accent', 'selected', 'selected-ink', 'success', 'danger'];
+    const tokens = Object.fromEntries(colors.map((key, i) => [`--color-${key}`, `rgb(${i}, 1, 2)`]));
+    vi.stubGlobal('matchMedia', () => ({ matches: true }));
+    try {
+      for (const [key, value] of Object.entries(tokens)) root.style.setProperty(key, value);
+      root.style.setProperty('--color-private', 'red');
+      const frame = await renderPanel({ html: '<p>panel</p>' }, { variant: 'workspace' });
+      const post = vi.spyOn(frame.contentWindow!, 'postMessage');
+      const presentation = { locale: 'en', theme: 'dark', tokens };
+      await act(async () => { frame.dispatchEvent(new Event('load')); });
+      expect(post).toHaveBeenCalledExactlyOnceWith({ channel: 'kiki.panel.v1', kind: 'init', visible: true, sessionId: null, presentation }, '*');
+      post.mockClear();
+      await act(async () => { root.style.setProperty('--color-paper', '#123456'); });
+      const updated = { ...presentation, tokens: { ...tokens, '--color-paper': '#123456' } };
+      expect(post).toHaveBeenCalledExactlyOnceWith({ channel: 'kiki.panel.v1', kind: 'presentation', presentation: updated }, '*');
+      post.mockClear();
+      await act(async () => { root.dataset['skinRev'] = '2'; });
+      expect(post).toHaveBeenCalledExactlyOnceWith({ channel: 'kiki.panel.v1', kind: 'presentation', presentation: updated }, '*');
+      expect(frame.isConnected).toBe(true);
+    } finally {
+      for (const key of Object.keys(tokens)) root.style.removeProperty(key);
+      root.style.removeProperty('--color-private');
+      delete root.dataset['skinRev'];
+    }
+  });
+
   it('keeps using srcDoc when the server document has no URL', async () => {
     const html = '<!doctype html><html><body><p>legacy panel</p></body></html>';
     const frame = await renderPanel({ html });
@@ -214,7 +244,7 @@ describe('PluginPanelHost document source', () => {
   it('adopts a refreshed grant after remounting with a cached document older than the reuse window', async () => {
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     queryClient.setQueryData(
-      ['plugin-panel-document', 'plugin-id', 'panel-id', ''],
+      ['plugin-panel-document', 'plugin-id', 'panel-id', '', undefined, '', connection.client.baseUrl],
       { html: '<p>v1</p>', url: '/plugin-panel/expired-grant' },
       { updatedAt: Date.now() - 11 * 60_000 },
     );
@@ -363,6 +393,72 @@ describe('PluginPanelHost streams', () => {
     expect(frame.isConnected).toBe(false);
     TestMessageChannel.instances[0]!.port1.dispatch('late');
     expect(active.stream.sendText).not.toHaveBeenCalled();
+  });
+
+  it('recovers a revoked cached ticket on session return once, then resumes the new grant', async () => {
+    const old = { html: '<p>panel</p>', panel_ticket: crypto.randomUUID() };
+    const fresh = { ...old, panel_ticket: crypto.randomUUID() };
+    const grant = crypto.randomUUID();
+    openPluginPanelStream.mockResolvedValueOnce({ ...makeStream().stream, result: { panel_grant: crypto.randomUUID() } })
+      .mockRejectedValueOnce(new PluginPanelStreamClosed(4003, '过期'))
+      .mockResolvedValueOnce({ ...makeStream().stream, result: { panel_grant: grant } });
+    const frame = await renderPanel(old, { sessionId: 'a' });
+    const { root, queryClient } = renderings.get(frame)!;
+    const container = frame.parentElement!;
+    await act(async () => { root.render(panelElement(queryClient, { sessionId: 'b', visible: false })); });
+    expect(frame.isConnected).toBe(false);
+    getPluginPanelDocument.mockResolvedValueOnce(fresh);
+    await act(async () => { root.render(panelElement(queryClient, { sessionId: 'a' })); });
+    await vi.waitFor(async () => {
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+      expect(openPluginPanelStream.mock.calls.map(call => call[2].panel_ticket)).toEqual([old.panel_ticket, old.panel_ticket, fresh.panel_ticket]);
+    });
+    expect(getPluginPanelDocument).toHaveBeenCalledTimes(2);
+    const restored = container.querySelector('iframe')!;
+    connection.client.callPluginPanelBridge.mockResolvedValue({ result: 'observed' });
+    await act(async () => { request(restored, { channel: 'kiki.panel.v1', kind: 'request', id: 4, method: 'plugin.call', action: 'inspect' }); });
+    expect(connection.client.callPluginPanelBridge).toHaveBeenLastCalledWith('plugin-id', 'panel-id', expect.objectContaining({ panel_grant: grant }));
+  });
+
+  it('bounds automatic recovery after a live revoke and a second rejected ticket', async () => {
+    const first = makeStream();
+    openPluginPanelStream.mockResolvedValueOnce({ ...first.stream, result: { panel_grant: crypto.randomUUID() } })
+      .mockRejectedValue(new PluginPanelStreamClosed(4003, 'not authorized'));
+    const doc = { html: '<p>panel</p>', panel_ticket: crypto.randomUUID() };
+    const frame = await renderPanel(doc, { sessionId: 'a' });
+    const container = frame.parentElement!;
+    getPluginPanelDocument.mockResolvedValueOnce({ ...doc, panel_ticket: crypto.randomUUID() });
+    await act(async () => { first.emitClose(4003, '重新加载'); });
+    await vi.waitFor(async () => {
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+      expect(openPluginPanelStream).toHaveBeenCalledTimes(2);
+    });
+    expect(getPluginPanelDocument).toHaveBeenCalledTimes(2);
+    expect(container.querySelector('[data-plugin-panel-error]')).not.toBeNull();
+    expect(frame.isConnected).toBe(false);
+  });
+
+  it('keeps the live mount during a background refresh and uses the latest ticket on iframe reload', async () => {
+    const first = makeStream();
+    openPluginPanelStream.mockResolvedValueOnce({ ...first.stream, result: { panel_grant: crypto.randomUUID() } })
+      .mockResolvedValueOnce({ ...makeStream().stream, result: { panel_grant: crypto.randomUUID() } });
+    const doc = { html: '<p>panel</p>', url: '/plugin-panel/grant-1', panel_ticket: crypto.randomUUID() };
+    const fresh = { ...doc, url: '/plugin-panel/grant-2', panel_ticket: crypto.randomUUID() };
+    const frame = await renderPanel(doc, { sessionId: 'a' });
+    await act(async () => { frame.dispatchEvent(new Event('load')); });
+    const { queryClient } = renderings.get(frame)!;
+    getPluginPanelDocument.mockResolvedValueOnce(fresh);
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: ['plugin-panel-document'] });
+      await new Promise(resolve => setTimeout(resolve, 0));
+    });
+    expect(frame.isConnected).toBe(true);
+    expect(frame.src).toBe('https://server.example.test/plugin-panel/grant-1');
+    expect(first.stream.close).not.toHaveBeenCalled();
+    expect(openPluginPanelStream).toHaveBeenCalledTimes(1);
+    await act(async () => { frame.dispatchEvent(new Event('load')); });
+    expect(first.stream.close).toHaveBeenCalledOnce();
+    expect(openPluginPanelStream.mock.calls.map(call => call[2].panel_ticket)).toEqual([doc.panel_ticket, fresh.panel_ticket]);
   });
 
   it('closes active ports and discards the previous agent’s pending reply on a same-session route change', async () => {

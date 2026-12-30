@@ -83,6 +83,16 @@ describe('plugin stream WebSocket client', () => {
     expect(mounted.readyState).toBe(3);
   });
 
+  it('preserves mount close codes even before a ready frame', async () => {
+    vi.stubGlobal('WebSocket', StreamSocket);
+    const opening = openPluginPanelStream({ baseUrl: '', signal: new AbortController() }, 'example', 'screen', {
+      stream: 'mount', panel_ticket: crypto.randomUUID(),
+    });
+    StreamSocket.latest.open();
+    StreamSocket.latest.close(4003, '票据已过期');
+    await expect(opening).rejects.toMatchObject({ code: 4003, message: '票据已过期' });
+  });
+
   it('uses browser cookies without a bearer protocol and bounds slow consumers', async () => {
     vi.stubGlobal('WebSocket', StreamSocket);
     const opening = openPluginPanelStream({ baseUrl: '', signal: new AbortController() }, 'example', 'settings', { stream: 'video' });

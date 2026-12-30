@@ -1,5 +1,6 @@
 import { pluginPanelMountSchema, type PluginPanelBridgeRequest } from '@kiki/protocol';
 import type { KikiClient, PluginPanelStream } from '../../lib/client';
+import { PluginPanelStreamClosed } from '../../lib/pluginPanelStream';
 
 export const PANEL_CHANNEL = 'kiki.panel.v1';
 export type PanelRequestMethod =
@@ -124,7 +125,7 @@ export class PluginPanelStreamBridge {
   private grant?: Promise<string>;
 
   mount(client: PluginPanelStreamClient, pluginId: string, panelId: string, ticket: string,
-    target: PluginPanelStreamContext, onLost: (error: Error) => void): void {
+    target: PluginPanelStreamContext, onLost: (error: Error) => void): Promise<string> {
     const controller = new AbortController();
     this.mountController = controller;
     this.grant = client.openPluginPanelStream(pluginId, panelId, {
@@ -135,12 +136,12 @@ export class PluginPanelStreamBridge {
         throw new Error('Panel mount closed');
       }
       this.mountStream = stream;
-      stream.onClose((_code, reason) => {
-        if (!controller.signal.aborted) onLost(new Error(reason || 'Panel mount closed'));
+      stream.onClose((code, reason) => {
+        if (!controller.signal.aborted) onLost(new PluginPanelStreamClosed(code, reason));
       });
       return pluginPanelMountSchema.parse(stream.result).panel_grant;
     });
-    void this.grant.catch(error => { if (!controller.signal.aborted) onLost(error); });
+    return this.grant;
   }
 
   authorization(): Promise<string> | undefined { return this.grant; }

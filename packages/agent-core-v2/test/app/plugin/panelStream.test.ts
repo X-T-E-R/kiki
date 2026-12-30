@@ -5,9 +5,25 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { expect, it, vi } from 'vitest';
 import { PluginHost } from '#/app/plugin/host';
+import { PanelAccess } from '#/app/plugin/panelAccess';
 import { PanelStream } from '#/app/plugin/panelStream';
 
 const entry = fileURLToPath(new URL('../../fixtures/plugin-host/panel-stream.mjs', import.meta.url));
+
+it('expires and evicts reusable tickets without interrupting an existing live grant', async () => {
+  const access = new PanelAccess({ maxTickets: 1, ticketTtlMs: 100 });
+  const target = { pluginId: 'stream-fixture', panelId: 'screen', principal: 'local', workspaceId: 'a' };
+  const controller = new AbortController();
+  const first = access.issue(target);
+  const grant = access.mount(target, first, controller.signal);
+  const second = access.issue(target);
+  expect(() => access.mount(target, first, controller.signal)).toThrow('invalid or expired');
+  expect(access.mount(target, second, controller.signal).key).not.toBe(grant.key);
+  await vi.waitFor(() => expect(() => access.mount(target, second, controller.signal)).toThrow('invalid or expired'));
+  expect(access.acquire(target, grant.key, controller.signal).signal.aborted).toBe(false);
+  controller.abort();
+  expect(() => access.acquire(target, grant.key, controller.signal)).toThrow('no longer active');
+});
 
 it('streams immediate frames, metadata, binary views, text and close through a real runner without an idle timer', async () => {
   const root = await mkdtemp(join(tmpdir(), 'panel-stream-'));

@@ -49,6 +49,7 @@ import { PluginHost, type PluginContributionInvalidationEvent } from './host';
 import { IPluginLlmDirectoryService } from './pluginLlmDirectory';
 import { ModelCatalogChanged } from '#/app/kosongConfig/discovery';
 import type { PluginPanelStream } from './panelStream';
+import { parsePositiveIntEnv } from '#/_base/utils/env';
 import { PanelAccess, type PanelInvocation } from './panelAccess';
 export type { PluginPanelStream } from './panelStream';
 import { ISessionManager } from '#/app/sessionManager/sessionManager';
@@ -163,7 +164,11 @@ export const IPluginHostService = createDecorator<IPluginHostService>('pluginHos
 
 export class PluginHostService extends Service implements IPluginHostService {
   declare readonly _serviceBrand: undefined;
-  readonly panelAccess = new PanelAccess();
+  readonly panelAccess = new PanelAccess({
+    maxTickets: parsePositiveIntEnv(process.env['KIKI_PANEL_MAX_TICKETS']),
+    ticketTtlMs: parsePositiveIntEnv(process.env['KIKI_PANEL_TICKET_TTL_MS']),
+    pendingChange: id => this.globalGate ?? this.gates.get(id),
+  });
   private readonly hosts = new Map<string, PluginHost>();
   private readonly hostSignatures = new Map<string, string>();
   private readonly slotRegistrations = new Map<string, { readonly signature: string; readonly registration: Promise<{ readonly generation: number; dispose(): Promise<void> }> }>();
@@ -294,11 +299,11 @@ export class PluginHostService extends Service implements IPluginHostService {
     if (this.sessions?.onWillCloseSession) this._register(this.sessions.onWillCloseSession(({ sessionId }) => {
       this.panelAccess.revoke(target => target.sessionId === sessionId, 'Panel session closed');
     }));
-    if (this.usage !== undefined) this._register(this.usage.onDidChange((event) => {
-      this.panelAccess.revokeUsage(event);
+    if (usage !== undefined) this._register(usage.onDidChange((event) => {
+      event.waitUntil(this.panelAccess.revokeUsage(event, usage));
       event.waitUntil((async () => {
         try {
-          if (!await this.usage!.allows(event.workspaceId, event.pluginId, event.sessionId)) return;
+          if (!await usage.allows(event.workspaceId, event.pluginId, event.sessionId)) return;
           const info = await this.plugins.getPluginInfo({ id: event.pluginId });
           if (info.manifest?.kiki?.activation !== 'app') return;
           await this.runRequest(event.pluginId, async () => undefined);
@@ -340,10 +345,10 @@ export class PluginHostService extends Service implements IPluginHostService {
       }));
     }
     this._register(this.plugins.onWillChange((event) => {
-      this.revokePanels(event.affected);
+      const gatedIds = new Set(this.affectedPlugins(event.affected) ?? []);
       if (event.affected === undefined) this.globalGate = event.finished;
-      else for (const id of event.affected) this.gates.set(id, event.finished);
-      const gatedIds = new Set(event.affected ?? []);
+      else for (const id of gatedIds) this.gates.set(id, event.finished);
+      this.revokePanels(event.affected);
       const retiredResidents = new Set<string>();
       let reloaded = false;
       const reloadedSubscription = this.plugins.onDidReload(() => { reloaded = true; });

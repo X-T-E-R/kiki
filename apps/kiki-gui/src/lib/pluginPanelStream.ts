@@ -1,3 +1,9 @@
+export class PluginPanelStreamClosed extends Error {
+  constructor(readonly code: number, reason: string) {
+    super(reason || 'Plugin stream closed');
+  }
+}
+
 export interface PluginPanelStream {
   readonly result: unknown;
   sendBinary(chunk: ArrayBuffer | ArrayBufferView): boolean;
@@ -137,7 +143,7 @@ export function openPluginPanelStream(
       clearTimer();
       removeAbortListeners();
       closeEvent = event;
-      if (!ready) settleReject(new Error(event.reason || 'Plugin stream closed before opening'));
+      if (!ready) settleReject(new PluginPanelStreamClosed(event.code, event.reason));
       for (const listener of closed) listener(event.code, event.reason);
       binary.clear();
       text.clear();

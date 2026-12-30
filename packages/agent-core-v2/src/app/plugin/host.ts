@@ -862,6 +862,7 @@ export class PluginHost {
     }
     if (action !== 'report') throw new Error('Invalid plugin control request');
     const event = pluginControlEventSchema.parse(input);
+    if (!event.latched) return { cancelledCalls: 0 };
     const affected = new Set(event.affectedDomains);
     let cancelledCalls = 0;
     for (const call of this.pending.values()) {
@@ -871,10 +872,6 @@ export class PluginHost {
           owner.workspaceId !== scope.workspaceId || (scope.origin === 'tool' && owner.agentId !== scope.agentId) ||
           binding.runtimeInstance !== event.runtimeInstance || !binding.domains.some(domain => affected.has(domain)) ||
           BigInt(event.emergencyEpoch) <= BigInt(binding.emergencyEpoch)) continue;
-      if (!event.latched) {
-        binding.emergencyEpoch = event.emergencyEpoch;
-        continue;
-      }
       call.interruptTool(Object.assign(new Error('Plugin emergency stop; physical cleanup unconfirmed'), { name: 'PluginControlAbortError' }));
       cancelledCalls++;
     }

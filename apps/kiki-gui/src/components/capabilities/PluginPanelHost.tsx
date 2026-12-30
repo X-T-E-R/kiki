@@ -12,12 +12,13 @@
  * bounded (rate and size) and answered with `kind:'response'`.
  */
 
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { matchPath, useInRouterContext, useLocation } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 
 import { pluginPanelTicketSchema, type PluginPanelHostRequest, type PluginUsageTarget } from '@kiki/protocol';
-import { isDarkTheme, onThemeChange } from '../../lib/theme';
+import { PluginPanelStreamClosed } from '../../lib/pluginPanelStream';
+import { currentPresentation, usePresentationChanges } from './panelPresentation';
 import { errorText } from '@kiki/session-core/i18n';
 import { useHost } from '../../host';
 import { openExternalUrl } from '../../host/external';
@@ -115,7 +116,8 @@ function PanelSurface({ pluginId, panelId, label, title, sessionId, workspaceId,
   const [settledIdentity, setSettledIdentity] = useState(documentIdentity);
   useEffect(() => { setSettledIdentity(documentIdentity); }, [documentIdentity]);
   const resident = settledIdentity === documentIdentity && (visible || pinnedRef.current?.identity === documentIdentity);
-  const [mountFailure, setMountFailure] = useState<{ ticket: string; error: Error }>();
+  const [mountFailure, setMountFailure] = useState<{ identity: string; ticket: string; error: Error }>();
+  const latestTicket = useRef<string | undefined>(undefined);
   const resolvedClassName =
     className ??
     (variant === 'workspace'
@@ -153,17 +155,18 @@ function PanelSurface({ pluginId, panelId, label, title, sessionId, workspaceId,
   visibleRef.current = visible;
   const lastVisibilityRef = useRef<{ readonly loadSeq: number; readonly visible: boolean } | null>(null);
 
-  const dark = useSyncExternalStore(onThemeChange, isDarkTheme, isDarkTheme);
   const initialized = useRef(0);
-  useEffect(() => {
+  const present = useCallback(() => {
     if (loadSeq === 0 || loadedFrame.current !== frameRef.current) return;
-    const presentation = { theme: dark ? 'dark' : 'light', locale };
+    const presentation = currentPresentation(locale);
     if (initialized.current === loadSeq) post({ channel: CHANNEL, kind: 'presentation', presentation });
     else {
       initialized.current = loadSeq;
       post({ channel: CHANNEL, kind: 'init', sessionId: streamSessionId ?? null, visible: visibleRef.current, presentation });
     }
-  }, [loadSeq, streamSessionId, post, dark, locale]);
+  }, [loadSeq, streamSessionId, post, locale]);
+  useEffect(present, [present]);
+  usePresentationChanges(present);
 
   // Notify an already-loaded panel whenever host tab/workspace visibility changes.
   useEffect(() => {
@@ -268,8 +271,11 @@ function PanelSurface({ pluginId, panelId, label, title, sessionId, workspaceId,
   }, [client, host, pluginId, panelId, locale, post, t, streamSessionId, streamWorkspaceId]);
 
   const panelDocument = documentQuery.isError || !resident ? undefined : documentQuery.data;
-  if (panelDocument === undefined) pinnedRef.current = null;
-  if (panelDocument !== undefined) {
+  const ticket = panelDocument && pluginPanelTicketSchema.parse(panelDocument).panel_ticket;
+  latestTicket.current = ticket;
+  const failed = mountFailure !== undefined && mountFailure.identity === documentIdentity && mountFailure.ticket === ticket;
+  if (panelDocument === undefined || failed) pinnedRef.current = null;
+  if (panelDocument !== undefined && !failed) {
     if (lastObservedRef.current?.doc !== panelDocument) {
       lastObservedRef.current = { identity: documentIdentity, doc: panelDocument };
     }
@@ -281,14 +287,14 @@ function PanelSurface({ pluginId, panelId, label, title, sessionId, workspaceId,
       currentPinned === null ||
       identityChanged ||
       currentPinned.html !== panelDocument.html ||
-      (mountFailure !== undefined && mountFailure.ticket === currentPinned.ticket && currentPinned.sourceDoc !== panelDocument) ||
+      (currentPinned.ticket === undefined) !== (ticket === undefined) ||
       (currentPinned.url === undefined) !== (panelDocument.url === undefined) ||
       (currentPinned.needsFreshGrant && !staleFromPreviousIdentity && panelDocument !== currentPinned.sourceDoc)
     ) {
       pinnedRef.current = {
         identity: documentIdentity,
         sourceDoc: panelDocument,
-        ticket: pluginPanelTicketSchema.parse(panelDocument).panel_ticket,
+        ticket,
         html: panelDocument.html,
         url: panelDocument.url,
         needsFreshGrant:
@@ -297,11 +303,7 @@ function PanelSurface({ pluginId, panelId, label, title, sessionId, workspaceId,
       };
     }
   }
-  const failed = mountFailure !== undefined && mountFailure.ticket === pinnedRef.current?.ticket;
-  const activeDocument =
-    !failed && pinnedRef.current !== null && pinnedRef.current.identity === documentIdentity
-      ? pinnedRef.current
-      : undefined;
+  const activeDocument = pinnedRef.current ?? undefined;
   if (streamScopeRef.current.document !== activeDocument) {
     streamScopeRef.current = {
       ...streamScopeRef.current,
@@ -310,19 +312,27 @@ function PanelSurface({ pluginId, panelId, label, title, sessionId, workspaceId,
     };
   }
   const { refetch } = documentQuery;
+  const retrying = useRef<string | undefined>(undefined);
   const mount = useCallback(() => {
-    const ticket = activeDocument?.ticket;
-    if (!ticket || client.isBrokeredRemote) return;
+    const nextTicket = latestTicket.current;
+    if (!activeDocument || !nextTicket || client.isBrokeredRemote) return;
     const scope = streamScopeRef.current;
-    streamBridgeRef.current!.mount(client, pluginId, panelId, ticket,
-      { session_id: streamSessionId, workspace_id: streamWorkspaceId }, error => {
-        if (scope !== streamScopeRef.current) return;
-        streamScopeRef.current = { ...scope, version: scope.version + 1 };
-        frameRef.current = null;
-        streamBridgeRef.current?.closeAll();
-        setMountFailure({ ticket, error });
-        if (error.message === 'Panel mount revoked') void refetch();
-      });
+    const lost = (error: Error) => {
+      if (scope !== streamScopeRef.current) return;
+      streamScopeRef.current = { ...scope, version: scope.version + 1 };
+      frameRef.current = null;
+      pinnedRef.current = null;
+      streamBridgeRef.current?.closeAll();
+      setMountFailure({ identity: scope.identity, ticket: latestTicket.current ?? nextTicket, error });
+      if (error instanceof PluginPanelStreamClosed && error.code === 4003 && retrying.current !== scope.identity) {
+        retrying.current = scope.identity;
+        void refetch();
+      }
+    };
+    void streamBridgeRef.current!.mount(client, pluginId, panelId, nextTicket,
+      { session_id: streamSessionId, workspace_id: streamWorkspaceId }, lost).then(() => {
+        if (scope === streamScopeRef.current) retrying.current = undefined;
+      }, lost);
   }, [activeDocument, client, panelId, pluginId, refetch, streamSessionId, streamWorkspaceId]);
   useLayoutEffect(() => {
     mount();
@@ -338,7 +348,7 @@ function PanelSurface({ pluginId, panelId, label, title, sessionId, workspaceId,
   }, [documentIdentity, activeDocument, mount]);
 
   if (activeDocument === undefined) {
-    if (documentQuery.isPending) {
+    if (documentQuery.isPending || (failed && documentQuery.isFetching)) {
       return (
         <div className={variant === 'workspace' ? 'flex min-h-0 flex-1 items-start p-4' : 'p-4'}>
           <p className="flex items-center gap-2 text-[13px] text-ink-faint" role="status">
@@ -351,7 +361,7 @@ function PanelSurface({ pluginId, panelId, label, title, sessionId, workspaceId,
       return (
         <div className={`space-y-2 p-4 ${variant === 'workspace' ? 'min-h-0 flex-1' : ''}`} data-plugin-panel-error>
           <InlineError error={documentQuery.error ?? mountFailure?.error} />
-          <button type="button" className={SECONDARY_BUTTON} onClick={() => { void documentQuery.refetch(); }}>{t('common.retry')}</button>
+          <button type="button" className={SECONDARY_BUTTON} onClick={() => { retrying.current = undefined; void refetch(); }}>{t('common.retry')}</button>
         </div>
       );
     }
@@ -360,7 +370,7 @@ function PanelSurface({ pluginId, panelId, label, title, sessionId, workspaceId,
   return (
     <>
       <iframe
-        key={documentIdentity}
+        key={activeDocument.ticket ?? documentIdentity}
         ref={frameRef}
         title={effectiveLabel}
         src={activeDocument.url === undefined ? undefined : new URL(activeDocument.url, new URL(client.baseUrl || '/', window.location.href)).toString()}

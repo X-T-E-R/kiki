@@ -29,6 +29,7 @@ export function createPluginPanelStreamServer(core: Scope): { server: WebSocketS
   const closers = new WeakMap<WebSocket, (code: number, reason: string) => void>();
   server.on('connection', (ws, request) => {
     let stream: PluginPanelStream | undefined;
+    let pendingUsage: (() => Promise<void> | undefined) | undefined;
     let state: 'waiting' | 'opening' | 'mounted' | 'ready' | 'closed' = 'waiting';
     const subscriptions: Array<() => void> = [];
     const controller = new AbortController();
@@ -58,9 +59,11 @@ export function createPluginPanelStreamServer(core: Scope): { server: WebSocketS
     };
     const open = async (data: RawData, isBinary: boolean) => {
       let admitted = false;
+      let mounting = false;
       try {
         if (isBinary) throw new Error('Expected a text open frame');
         const message = openSchema.parse(JSON.parse(textOf(data)));
+        mounting = message.type === 'mount';
         const match = PLUGIN_PANEL_STREAM_PATH.exec(request.url ?? '')!;
         const pluginId = decodeURIComponent(match[1]!);
         const panelId = decodeURIComponent(match[2]!);
@@ -95,6 +98,7 @@ export function createPluginPanelStreamServer(core: Scope): { server: WebSocketS
           return;
         }
         stream = opened;
+        pendingUsage = lease.pendingUsage;
         state = 'ready';
         clearTimeout(timer);
         send(JSON.stringify({ type: 'ready', ok: true, result: opened.result }), false);
@@ -105,19 +109,31 @@ export function createPluginPanelStreamServer(core: Scope): { server: WebSocketS
       } catch (error) {
         if (ws.readyState !== WebSocket.OPEN) return;
         const message = error instanceof Error ? error.message : String(error);
+        if (mounting) {
+          close(4003, message);
+          return;
+        }
         send(JSON.stringify({ type: 'ready', ok: false, error: message }), false);
         close(admitted ? 1011 : 1008, message);
       }
     };
-    ws.on('message', (data, isBinary) => {
+    const receive = (data: RawData, isBinary: boolean) => {
       if (ws.readyState !== WebSocket.OPEN) { close(1000, 'Connection closing'); return; }
       if (state === 'waiting') { state = 'opening'; void open(data, isBinary); }
       else if (state === 'ready') {
-        if (isBinary) stream!.sendBinary(Array.isArray(data) ? Buffer.concat(data) : data instanceof ArrayBuffer ? new Uint8Array(data) : data);
+        const checking = pendingUsage?.();
+        if (checking) {
+          ws.pause();
+          void checking.then(() => {
+            receive(data, isBinary);
+            if (!pendingUsage?.()) ws.resume();
+          }, () => close(1011, 'Panel usage check failed'));
+        } else if (isBinary) stream!.sendBinary(Array.isArray(data) ? Buffer.concat(data) : data instanceof ArrayBuffer ? new Uint8Array(data) : data);
         else stream!.sendText(textOf(data));
       } else if (state === 'opening') close(1008, 'Wait for the stream ready frame');
       else if (state === 'mounted') close(1008, 'Panel mount does not carry input');
-    });
+    };
+    ws.on('message', receive);
     ws.on('error', () => close(1011, 'Plugin stream connection failed'));
     ws.once('close', () => close(1000, 'Client closed'));
   });
