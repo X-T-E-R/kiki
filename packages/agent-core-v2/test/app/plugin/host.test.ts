@@ -1,4 +1,5 @@
-import { spawn } from 'node:child_process';
+import { ChildProcess, spawn } from 'node:child_process';
+import { channel } from 'node:diagnostics_channel';
 import { once } from 'node:events';
 import { createServer, type Socket } from 'node:net';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -1245,7 +1246,7 @@ describe('PluginHostService extension port bridge', () => {
     }
   });
 
-  it.runIf(process.platform === 'win32').each(['disable', 'stopAll'] as const)('stops a detached export before %s returns', async (scenario) => {
+  it.runIf(process.platform === 'win32').each(['disable', 'stopAll', 'concurrent exit during stopAll'] as const)('stops a detached export before %s returns', async (scenario) => {
     const harness = await createExtensionBridgeHarness();
     const pluginId = 'ordinary-export';
     const source = join(harness.root, pluginId);
@@ -1300,7 +1301,22 @@ describe('PluginHostService extension port bridge', () => {
       expect(process.kill(runner, 0)).toBe(true);
       expect(process.kill(pid, 0)).toBe(true);
       if (scenario === 'disable') await harness.plugins.setPluginEnabled({ id: pluginId, enabled: false });
-      else await harness.hosts.stopAll();
+      else if (scenario === 'stopAll') await harness.hosts.stopAll();
+      else {
+        const spawning = channel('tracing:child_process.spawn:start');
+        const codes: (number | null)[] = [];
+        const finishExport = (event: unknown) => {
+          if (!event || typeof event !== 'object' || !('process' in event) || !(event.process instanceof ChildProcess)) return;
+          const child = event.process;
+          if (child.spawnfile !== 'taskkill' || child.spawnargs.at(-1) !== String(runner)) return;
+          child.once('spawn', () => { process.kill(pid, 'SIGKILL'); });
+          child.once('close', code => { codes.push(code); });
+        };
+        spawning.subscribe(finishExport);
+        try { await harness.hosts.stopAll(); }
+        finally { spawning.unsubscribe(finishExport); }
+        expect(codes).toEqual([128]);
+      }
       for (const id of [runner, pid]) {
         expect.soft(() => process.kill(id, 0)).toThrowError(expect.objectContaining({ code: 'ESRCH' }));
       }

@@ -11,7 +11,7 @@ import { ProcessTask } from '#/agent/tools/os/bash/process-task';
 import type { IHostProcess } from '#/os/interface/hostProcess';
 import { connectWindowsHelperPipe } from '#/os/backends/node-local/windowsProcessTree';
 
-import { EventEmitter } from 'node:events';
+import { EventEmitter, once } from 'node:events';
 import { PassThrough, Readable } from 'node:stream';
 
 import { DisposableStore, toDisposable } from '#/_base/di/lifecycle';
@@ -191,7 +191,7 @@ describe('HostProcessService', () => {
 
 describe('HostProcessService Windows taskkill settlement', () => {
   let platform: NodeJS.Platform;
-  let killer: EventEmitter & { kill: ReturnType<typeof vi.fn>; unref: ReturnType<typeof vi.fn> };
+  let killer: EventEmitter & { stderr: PassThrough; kill: ReturnType<typeof vi.fn>; unref: ReturnType<typeof vi.fn> };
   let root: EventEmitter & { stdin: PassThrough; stdout: PassThrough; stderr: PassThrough };
   let autoSpawn: boolean;
   let disposables: DisposableStore;
@@ -279,9 +279,9 @@ describe('HostProcessService Windows taskkill settlement', () => {
     await proc.dispose();
   });
 
-  it('preserves taskkill EPERM even if the root exits during cleanup', async () => {
+  it.each(['EPERM', 'ENOENT'])('preserves taskkill %s even if the root exits during cleanup', async (code) => {
     const proc = await service.spawn('node', ['-e', 'owned-test']);
-    const denied = Object.assign(new Error('access denied'), { code: 'EPERM' });
+    const denied = Object.assign(new Error(`spawn taskkill ${code}`), { code });
     const pending = proc.kill();
     const check = expect(pending).rejects.toMatchObject({
       code: 'os.process.kill_failed',
@@ -293,6 +293,25 @@ describe('HostProcessService Windows taskkill settlement', () => {
     await check;
     expect(vi.getTimerCount()).toBe(0);
     await proc.dispose();
+  });
+
+  it('rejects taskkill 128 if a previously exited PID is live again', async () => {
+    const { killWindowsProcessTree } = await import('#/os/backends/node-local/windowsProcessTree');
+    const live = execFile(process.execPath, ['-e', 'process.stdin.resume()'], { windowsHide: true });
+    await once(live, 'spawn');
+    const pid = live.pid!;
+    try {
+      const pending = killWindowsProcessTree(pid, { pid, exitCode: 0 });
+      const stderr = `ERROR: The process "${pid}" not found.`;
+      killer.stderr.write(`${stderr}\r\n`);
+      killer.emit('close', 128);
+      await expect(pending).rejects.toMatchObject({ code: 'os.process.kill_failed',
+        details: { cleanupComplete: false, phase: 'terminate', pid, exitCode: 128, stderr } });
+      expect(process.kill(pid, 0)).toBe(true);
+    } finally {
+      live.stdin?.end();
+      if (live.exitCode === null) await once(live, 'exit');
+    }
   });
 
   it.each(['close', 'error'])('settles an early taskkill %s without killing it or leaving a deadline', async (event) => {

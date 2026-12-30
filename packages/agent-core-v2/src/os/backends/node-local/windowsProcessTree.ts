@@ -29,18 +29,33 @@ function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void; reje
   return { promise, resolve, reject };
 }
 
-export async function killWindowsProcessTree(pid: number): Promise<void> {
-  const killer = spawn('taskkill', ['/T', '/F', '/PID', String(pid)], { stdio: 'ignore', windowsHide: true });
+export async function killWindowsProcessTree(pid: number, gracefulRoot?: Pick<ChildProcess, 'pid' | 'exitCode'>): Promise<void> {
+  const killer = spawn('taskkill', ['/T', '/F', '/PID', String(pid)], { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true });
+  let stderr = '';
+  killer.stderr.setEncoding('utf8').on('data', (text: string) => { stderr += text; });
   let timeout: ReturnType<typeof setTimeout> | undefined;
   try {
     await new Promise<void>((resolve, reject) => {
       const failure = (phase: string, cause?: unknown, exitCode?: number | null): void => {
         reject(new HostProcessError(HostProcessErrorCode.KillFailed, `Failed to terminate process ${pid} with taskkill.`, {
-          details: { cleanupComplete: false, phase, pid, exitCode }, cause,
+          details: { cleanupComplete: false, phase, pid, exitCode, stderr: stderr.trim() }, cause,
         }));
       };
       killer.once('error', (error) => { failure('control', error); });
-      killer.once('close', (code) => { if (code === 0) resolve(); else failure('terminate', undefined, code); });
+      killer.once('close', (code) => {
+        if (code === 0) return resolve();
+        if (code === 128 && gracefulRoot?.pid === pid && gracefulRoot.exitCode === 0) {
+          const targets = [...stderr.matchAll(/^[^\d\r\n]*(\d+)/gm)];
+          if (targets.length === 1 && targets[0]?.[1] === String(pid)) {
+            try { process.kill(pid, 0); }
+            catch (error) {
+              if (error instanceof Error && 'code' in error && error.code === 'ESRCH') return resolve();
+              return failure('terminate', error, code);
+            }
+          }
+        }
+        failure('terminate', undefined, code);
+      });
       timeout = setTimeout(() => {
         killer.kill();
         killer.unref();

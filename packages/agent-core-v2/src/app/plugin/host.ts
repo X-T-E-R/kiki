@@ -1086,7 +1086,7 @@ export class PluginHost {
     await this.waitForExit(graceMs);
     if (process.platform === 'win32' && this.pending.size > 0 && this.child === child && child.pid !== undefined &&
         child.exitCode === null && child.signalCode === null && !child.killed) {
-      await killWindowsProcessTree(child.pid);
+      await killWindowsProcessTree(child.pid, child);
     }
   }
 
