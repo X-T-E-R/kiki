@@ -428,6 +428,85 @@ describe('desktop-managed shared lifecycle', () => {
     }
   });
 
+  it.runIf(process.platform === 'win32').each(['disconnect', 'quit'] as const)('reaps an in-flight HTTP plugin export on %s before the desktop service exits', async (scenario) => {
+    const root = await mkdtemp(join(tmpdir(), 'kiki-lifecycle-export-'));
+    const output = join(root, 'export.txt');
+    const journal = join(root, 'starts.txt');
+    const client = new AbortController();
+    let server: RunningServer | undefined;
+    try {
+      const source = await mkdtemp(join(root, 'ordinary-export-'));
+      await writeFile(join(source, 'kimi.plugin.json'), JSON.stringify({
+        name: 'ordinary-export', version: '1.0.0',
+        'x-kiki': { engines: { kiki: '^0.4.3' }, entry: './entry.mjs', activation: 'app',
+          routes: [{ method: 'POST', subpath: '/export', scopeAcl: 'session' }] },
+      }));
+      const worker = `
+        const { appendFileSync } = require('node:fs');
+        let n = 0;
+        const timer = setInterval(() => {
+          appendFileSync(${JSON.stringify(output)}, process.pid + '\\n');
+          if (++n === 26) clearInterval(timer);
+        }, 150);
+      `;
+      await writeFile(join(source, 'entry.mjs'), `
+        import { spawn } from 'node:child_process';
+        import { once } from 'node:events';
+        import { appendFileSync } from 'node:fs';
+        let pending;
+        export function register() {}
+        export function activate() {}
+        export const slots = { 'E12:server-gui-slots': async payload => {
+          if (payload.kind !== 'http-route') return {};
+          appendFileSync(${JSON.stringify(journal)}, process.pid + '\\n');
+          const child = spawn(process.execPath, ['-e', ${JSON.stringify(worker)}], { detached: true, windowsHide: true });
+          pending = once(child, 'exit');
+          await pending;
+          return { status: 200, data: {} };
+        } };
+        export async function deactivate() { await pending; }
+      `);
+      server = await startServer({ hostIdentity: TEST_HOST_IDENTITY, host: '127.0.0.1', port: 0,
+        homeDir: join(root, 'home'), env: { ...process.env, KIKI_DESKTOP_BUNDLED: '1' }, logLevel: 'silent' });
+      const preview = await call(server, '/api/plugins:preview', { source });
+      expect(preview.code).toBe(0);
+      const { fingerprint } = preview.data as { fingerprint: string };
+      expect((await call(server, '/api/plugins', { source, fingerprint, consent: true, defaultEnabled: true })).code).toBe(0);
+      const session = await call(server, '/api/sessions', { metadata: { cwd: root } });
+      expect(session.code).toBe(0);
+      const { id } = session.data as { id: string };
+      const state = desktopLifecycleStateSchema.parse((await call(server, '/api/desktop-lifecycle')).data);
+      const request = authedFetch(server, `http://127.0.0.1:${server.port}`, `/api/plugins/ordinary-export/routes/export?session_id=${id}`, {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}', signal: client.signal,
+      }).then(response => response.json(), () => undefined);
+      const writes = () => readFile(output, 'utf8');
+      await vi.waitFor(async () => expect((await writes()).trim()).toMatch(/^\d+/), { timeout: 5_000 });
+      const runner = Number((await readFile(journal, 'utf8')).trim());
+      const workerPid = Number((await writes()).split('\n')[0]);
+      expect(process.kill(runner, 0)).toBe(true);
+      expect(process.kill(workerPid, 0)).toBe(true);
+      if (scenario === 'disconnect') {
+        client.abort();
+        await request;
+        await vi.waitFor(() => expect(() => process.kill(runner, 0)).toThrowError(expect.objectContaining({ code: 'ESRCH' })), { timeout: 5_000 });
+      }
+      expect((await call(server, '/api/desktop-lifecycle', { action: 'quit', server_id: state.server_id, consent: true, interrupt_work: true })).code).toBe(0);
+      await server.closed;
+      const atExit = await writes();
+      for (const pid of [runner, workerPid]) expect.soft(() => process.kill(pid, 0)).toThrowError(expect.objectContaining({ code: 'ESRCH' }));
+      await vi.waitFor(() => expect(() => process.kill(workerPid, 0)).toThrowError(expect.objectContaining({ code: 'ESRCH' })), { timeout: 5_000 });
+      await expect(server.exitReceipt).resolves.toMatchObject({ callerOutcome: 'resolved', cleanupOutcome: 'closed', resourcesAfter: 0 });
+      await request;
+      expect(await readFile(journal, 'utf8')).toBe(`${runner}\n`);
+      expect(await writes()).toBe(atExit);
+      expect(atExit.trim().split('\n').length).toBeLessThan(26);
+    } finally {
+      client.abort();
+      await server?.close();
+      await rm(root, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
+    }
+  }, 30_000);
+
   it('bounds desktop-lifecycle quit when a session close or half-open websocket stalls', async () => {
     const root = await mkdtemp(join(tmpdir(), 'kiki-lifecycle-bounded-'));
     let server: RunningServer | undefined;

@@ -184,6 +184,7 @@ export class PluginHost {
   private readonly registeredProviderQuotaSources = new Set<string>();
   private readonly harnessAccountLeases = new Set<number>();
   private shutdown?: Promise<void>;
+  private interruption?: Promise<void>;
 
   async describeLlmProvider(
     providerId: string,
@@ -1038,13 +1039,10 @@ export class PluginHost {
     if (this.stopped) throw new Error(`Plugin ${this.id} has been unloaded`);
     let rejectInterrupted!: (reason: Error) => void;
     const interrupted = new Promise<never>((_, reject) => { rejectInterrupted = reject; });
-    let terminatedByInterrupt = false;
     const interrupt = (reason: Error) => {
       rejectInterrupted(reason);
       if (this.stopped || this.activating || !this.started) return;
-      terminatedByInterrupt = true;
-      this.child?.kill('SIGKILL');
-      this.terminate(reason);
+      this.interruption ??= this.interruptSlot(reason, signal);
     };
     const abort = () => interrupt(signal?.reason instanceof Error ? signal.reason : abortError('Plugin slot invocation cancelled'));
     const timer = setTimeout(() => interrupt(new Error('Plugin slot invocation timed out; its side effects were not replayed')), timeoutMs);
@@ -1060,8 +1058,22 @@ export class PluginHost {
     } finally {
       clearTimeout(timer);
       signal?.removeEventListener('abort', abort);
-      if (terminatedByInterrupt && !this.child) await this.waitForExit(INTERRUPT_EXIT_GRACE_MS);
+      if (this.interruption) await this.interruption;
     }
+  }
+
+  private async interruptSlot(reason: Error, signal?: AbortSignal): Promise<void> {
+    const child = this.child;
+    try {
+      if (signal?.aborted && process.platform === 'win32' && child?.pid !== undefined &&
+          child.exitCode === null && child.signalCode === null && !child.killed) {
+        await killWindowsProcessTree(child.pid);
+      }
+    } finally {
+      if (this.child === child) this.terminate(reason);
+      await this.waitForExit(INTERRUPT_EXIT_GRACE_MS);
+    }
+    this.interruption = undefined;
   }
 
   stopAndWait(): Promise<void> {
@@ -1073,6 +1085,10 @@ export class PluginHost {
   private async shutdownChild(): Promise<void> {
     const child = this.child;
     try {
+      if (this.interruption) {
+        await this.interruption;
+        return;
+      }
       if (child === undefined) return;
       this.send({ id: ++this.nextId, method: 'shutdown', params: {} });
       await this.waitForExit(SHUTDOWN_LIFECYCLE_TIMEOUT_MS + SHUTDOWN_EXIT_GRACE_MS);
@@ -1149,6 +1165,8 @@ export class PluginHost {
   }
 
   private async start(): Promise<void> {
+    if (this.interruption) await this.interruption;
+    if (this.stopped) throw new Error(`Plugin ${this.id} has been unloaded`);
     if (this.ready !== undefined) return this.ready;
     if (this.handshakeCooldownUntil > Date.now() && this.lastHandshakeError !== undefined) {
       throw this.lastHandshakeError;

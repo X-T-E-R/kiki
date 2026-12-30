@@ -157,9 +157,15 @@ export async function registerApiV1Routes(
   opts: RegisterApiV1RoutesOptions,
 ): Promise<MintPluginPanelDocument> {
   const mintPanelDocument = registerPluginPanelDocuments(app);
+  const desktopShutdown = new AbortController();
   if (opts.enableShutdown !== false) {
-    registerDesktopLifecycleRoutes(app, core,
-      { serverId: opts.serverId, onShutdown: opts.onShutdown, pathPrefix: '/api', explicitExitPath: opts.explicitExitPath, pid: opts.pid, startedAt: Date.parse(opts.startedAt) });
+    registerDesktopLifecycleRoutes(app, core, {
+      serverId: opts.serverId, pathPrefix: '/api', explicitExitPath: opts.explicitExitPath, pid: opts.pid, startedAt: Date.parse(opts.startedAt),
+      onShutdown: reason => {
+        desktopShutdown.abort();
+        opts.onShutdown(reason);
+      },
+    });
   }
   const desktopBootstrap = core.accessor.get(IBootstrapService);
   const desktopMainHome = desktopBootstrap.baseHomeDir ?? desktopBootstrap.homeDir;
@@ -317,7 +323,7 @@ export async function registerApiV1Routes(
         serverToken: opts.pluginBridgeServerToken,
         mintPanelDocument,
       });
-      registerPluginBrokerRoutes(apiV1, core);
+      registerPluginBrokerRoutes(apiV1, core, desktopShutdown.signal);
       registerHarnessQuotaRoutes(apiV1, core);
       registerPluginUsageRoutes(apiV1, core);
       registerOptionalCapabilityRoutes(apiV1, core);

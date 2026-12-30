@@ -250,7 +250,7 @@ async function filterAllowedGuiSlots(
 }
 
 /** Registers `GET /api/plugins/gui-slots` and `/api/plugins/:pluginId/routes/*` on the v1 `/api` router. */
-export function registerPluginBrokerRoutes(app: RouteHost, core: Scope): void {
+export function registerPluginBrokerRoutes(app: RouteHost, core: Scope, shutdownSignal?: AbortSignal): void {
   const guiSlotsRoute = defineRoute(
     {
       method: 'GET',
@@ -443,7 +443,7 @@ export function registerPluginBrokerRoutes(app: RouteHost, core: Scope): void {
                 spaceId: currentSpaceId,
                 sessionId: requestedSessionId,
                 workspaceId,
-                signal,
+                signal: shutdownSignal ? AbortSignal.any([signal, shutdownSignal]) : signal,
               };
               return port.invokeHttpRoute(handlerCtx);
             },
