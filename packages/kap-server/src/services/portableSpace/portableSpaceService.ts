@@ -57,8 +57,10 @@ import {
   assertSafeRemoteCredentialBindings,
   collectAuthorizedProviderEndpointChanges,
   needsReconcilePolicyUpgrade,
+  readSubscriptionAuth,
   reconcileSubscriptionUnits,
   sanitizeEtag,
+  verifiedManagedIds,
 } from './urlSubscription';
 
 /** Optional runtime collaborators for Subscription Center persistence and change notifications. */
@@ -696,17 +698,19 @@ export class PortableSpaceService {
     const liveTree = await this.endpoints.load(liveEndpoint, { includeMemories: false, includeCredentials: true });
     if (signal?.aborted) throw new Error('Subscription sync cancelled');
     const targetUnits = commonUnits(liveTree.units);
-    const localAuthProviderIds = liveTree.localAuthProviderIds;
     const priorBase = await this.loadBase(recordId);
-    const merged = reconcileSubscriptionUnits(upstreamUnits, targetUnits, previousManagedIds, priorBase, isFirstSubscribe, { localAuthProviderIds });
+    const key = await this.hashKey();
+    const auth = readSubscriptionAuth(this.endpoints.live.config, liveTree.localAuthProviderIds);
+    const managed = verifiedManagedIds(targetUnits, previousManagedIds, priorBase?.hashes, key);
+    const merged = reconcileSubscriptionUnits(upstreamUnits, targetUnits, managed, priorBase, isFirstSubscribe, auth);
     assertNoRemoteExecutableMcp(merged.nextUnits, targetUnits, [...merged.appliedIds, ...merged.deletedIds]);
-    assertSafeRemoteCredentialBindings(merged.nextUnits, targetUnits, upstreamUnits, previousManagedIds, { localAuthProviderIds });
+    assertSafeRemoteCredentialBindings(merged.nextUnits, targetUnits, upstreamUnits, managed, auth);
     const authorizedProviderEndpointChanges = collectAuthorizedProviderEndpointChanges(
       merged.nextUnits,
       targetUnits,
       upstreamUnits,
-      previousManagedIds,
-      { localAuthProviderIds },
+      managed,
+      auth,
     );
     const errors = modelDependencies(merged.nextUnits);
     if (errors.length > 0) throw new Error(errors.join('; '));
@@ -762,7 +766,6 @@ export class PortableSpaceService {
       for (const heldId of result.heldIds) heldPluginIdsOut.add(heldId);
       if (result.errors.length > 0) pluginErrors.push(...result.errors);
     }
-    const key = await this.hashKey();
     await this.saveBase(recordId, effectiveNextBaseUnits, key);
     return {
       nextManagedIds: merged.nextManagedIds,

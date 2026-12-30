@@ -3,14 +3,19 @@ import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { isIP } from 'node:net';
 import { isDeepStrictEqual } from 'node:util';
+import type { IConfigService } from '@kiki/agent-core-v2/app/config/config';
+import type { CredentialsPoolSection } from '@kiki/agent-core-v2/app/config/credentialPool';
+import type { ModelsSection } from '@kiki/agent-core-v2/kosong/model/model';
+import { resolveModelProviderId } from '@kiki/agent-core-v2/kosong/model/modelAuth';
+import type { ProvidersSection } from '@kiki/agent-core-v2/kosong/provider/provider';
 import { mergeConfigCredentials } from '@kiki/agent-core-v2/app/config/credentials';
 import { readBundledPluginCatalog } from '@kiki/agent-core-v2/app/plugin/defaultCatalog';
 import { isBlockedIp, isExplicitLoopbackHost, isFakeIpAddress, stripHostBrackets } from '@kiki/agent-core-v2/app/plugin/networkSafety';
 import { normalizeTelemetryVersion, resolveCoreVersion } from '@kiki/agent-core-v2/app/telemetry/coreVersion';
 import type { PortableSpaceDomain, PortableSpaceExcludedItem } from '@kiki/protocol';
 import { resolvePublicHostViaDoH, type ResolvedIpTarget } from '../../lib/dohResolve';
-import { sameUnit, type VerifiedBase } from './mergeEngine';
-import { encodeUnitSegment } from './subscriptionScopes';
+import { sameUnit, unitHash, type VerifiedBase } from './mergeEngine';
+import { encodeUnitId, encodeUnitSegment } from './subscriptionScopes';
 import { encodeToml, domainForFile, hasBundledPluginManifest, isPortablePluginId, object, parseToml, PLAIN, type Data, type Units } from './treeProjection';
 import { safePortablePath } from './tarArchive';
 import { RECIPE_INSTALLATIONS, readRecipeInstallations, installBytes } from './recipeStore';
@@ -1062,6 +1067,54 @@ function originOfHttpUrl(rawUrl: unknown): string | undefined {
   return parsed.origin.toLowerCase();
 }
 
+export interface SubscriptionAuth {
+  readonly localAuthProviderIds?: ReadonlySet<string>;
+  readonly providerOverrides?: ProvidersSection;
+  readonly poolOverrides?: CredentialsPoolSection;
+  readonly privateModels?: ReadonlySet<string>;
+  readonly inheritedEndpoints?: ReadonlySet<string>;
+  readonly activePools?: ReadonlyMap<string, string>;
+}
+
+export function readSubscriptionAuth(config: IConfigService, oauthIds?: ReadonlySet<string>): SubscriptionAuth {
+  const providers = config.inspect<ProvidersSection>('providers');
+  const localAuthProviderIds = new Set(oauthIds);
+  const activePools = new Map<string, string>();
+  for (const layer of [providers.userValue, providers.localValue, providers.value]) {
+    for (const [name, provider] of Object.entries(layer ?? {})) {
+      if (provider.enabled === false || provider.oauth || provider.apiKeyEnv) localAuthProviderIds.add(name);
+      if (provider.credentialId) activePools.set(name, provider.credentialId);
+    }
+  }
+  const privateModels = new Set<string>();
+  const inheritedEndpoints = new Set<string>();
+  const defaultProvider = config.get<string | undefined>('defaultProvider');
+  for (const [id, model] of Object.entries(config.get<ModelsSection>('models') ?? {})) {
+    if (!model.apiKey?.trim() && !model.oauth) continue;
+    privateModels.add(encodeUnitId('config', ['models', id]));
+    const provider = resolveModelProviderId(model, defaultProvider);
+    if (provider && !model.baseUrl?.trim()) inheritedEndpoints.add(provider);
+  }
+  return {
+    localAuthProviderIds, privateModels, inheritedEndpoints, activePools,
+    providerOverrides: providers.localValue,
+    poolOverrides: config.inspect<CredentialsPoolSection>('credentials').localValue,
+  };
+}
+
+export function verifiedManagedIds(
+  target: Units,
+  managedIds: readonly string[],
+  expected: Readonly<Record<string, string>> | undefined,
+  hashKey: string,
+): string[] {
+  return managedIds.filter((id) => {
+    const current = target.get(id);
+    if (current?.domain !== 'credentials' || (current.key[0] !== 'providers' && current.key[0] !== 'pool')) return true;
+    return expected?.[id] !== undefined && unitHash(current, hashKey) === expected[id];
+  });
+}
+
 const POOL_CREDENTIAL_METADATA_KEYS = new Set(['kind', 'sync_policy', 'label', 'updated_at', 'revision']);
 const POOL_LOCAL_REF_KEYS = new Set(['env_var', 'keyring_service', 'keyring_account']);
 
@@ -1107,6 +1160,11 @@ function isMatchingSecretPayload(local: CredentialSecretState, upstream: Subscri
   return upstreamState.kind === 'secret' && isDeepStrictEqual(local.payload, upstreamState.payload);
 }
 
+function credentialApiKey(unit: SubscriptionUnit): string | undefined {
+  const value = object(unit.value);
+  return nonEmptyTrimmedString(value['api_key'] ?? (unit.key[0] === 'pool' ? value['secret'] : undefined));
+}
+
 function collectUpstreamProviderSecretCredentials(
   providerId: string,
   providerObj: Data,
@@ -1117,9 +1175,10 @@ function collectUpstreamProviderSecretCredentials(
   if (providerCredUnit !== undefined && classifyCredentialUnit(providerCredUnit).kind === 'secret') {
     result.push(providerCredUnit);
   }
-  const poolKey = nonEmptyTrimmedString(providerObj['credential_id']) ?? providerId;
+  const poolKey = nonEmptyTrimmedString(providerObj['credential_id']);
+  if (poolKey === undefined) return result;
   const poolUnit = upstreamUnits.get(`credentials:pool.${encodeUnitSegment(poolKey)}`);
-  if (poolUnit !== undefined && classifyCredentialUnit(poolUnit).kind === 'secret') {
+  if (poolUnit !== undefined && classifyCredentialUnit(poolUnit).kind === 'secret' && credentialApiKey(poolUnit)) {
     result.push(poolUnit);
   }
   return result;
@@ -1167,12 +1226,19 @@ function hasUnmanagedProviderCredential(
   targetUnits: Units,
   upstreamUnits: Units,
   previousManagedSet: ReadonlySet<string>,
-  localAuthProviderIds?: ReadonlySet<string>,
+  auth?: SubscriptionAuth,
 ): boolean {
-  if (localAuthProviderIds?.has(providerId) === true) {
-    return true;
-  }
+  if (auth?.localAuthProviderIds?.has(providerId) || beforeProviderObj?.['enabled'] === false) return true;
   const upstreamProviderCreds = collectUpstreamProviderSecretCredentials(providerId, providerObj, upstreamUnits);
+  const override = auth?.providerOverrides?.[providerId];
+  const explicitCredId = nonEmptyTrimmedString(providerObj['credential_id']);
+  if (override?.credentialId && override.credentialId !== explicitCredId) return true;
+  const localPool = explicitCredId === undefined ? undefined : auth?.poolOverrides?.[explicitCredId];
+  if (localPool && (localPool.envVar || localPool.keyringAccount || localPool.kind === 'oauth')) return true;
+  const localKey = nonEmptyTrimmedString(override?.apiKey) ?? nonEmptyTrimmedString(localPool?.apiKey ?? localPool?.secret);
+  if (localKey && !upstreamProviderCreds.some((candidate) => credentialApiKey(candidate) === localKey)) return true;
+  if (auth?.inheritedEndpoints?.has(providerId)
+    && (beforeProviderObj?.['base_url'] !== providerObj['base_url'] || beforeProviderObj?.['type'] !== providerObj['type'])) return true;
   const providerCredUnitId = `credentials:providers.${encodeUnitSegment(providerId)}`;
   if (
     isUnmanagedDirectCredentialUnit(
@@ -1185,58 +1251,52 @@ function hasUnmanagedProviderCredential(
   ) {
     return true;
   }
-  const explicitCredId = nonEmptyTrimmedString(providerObj['credential_id']);
   const beforeCredId = nonEmptyTrimmedString(beforeProviderObj?.['credential_id']);
-  const activePoolId = explicitCredId ?? providerId;
-  for (const candidateId of new Set([providerId, explicitCredId, beforeCredId].filter((v): v is string => v !== undefined))) {
-    const allowedFallbackCandidates = candidateId === activePoolId || candidateId === providerId
-      ? upstreamProviderCreds
-      : undefined;
+  for (const candidateId of new Set([explicitCredId, beforeCredId])) {
+    if (!candidateId) continue;
+    const allowedFallbackCandidates = candidateId === explicitCredId ? upstreamProviderCreds : undefined;
     if (isUnmanagedPoolCredential(candidateId, targetUnits, upstreamUnits, previousManagedSet, allowedFallbackCandidates)) {
       return true;
     }
   }
-  if (beforeProviderObj !== undefined) {
-    const providerUnitId = `config:providers.${encodeUnitSegment(providerId)}`;
-    const providerWasUnmanaged = !previousManagedSet.has(providerUnitId);
-    const beforeApiKeyEnv = nonEmptyTrimmedString(beforeProviderObj['api_key_env']);
-    const nextApiKeyEnv = nonEmptyTrimmedString(providerObj['api_key_env']);
-    const hasBeforeOauth = beforeProviderObj['oauth'] !== undefined && beforeProviderObj['oauth'] !== null;
-    const hasNextOauth = providerObj['oauth'] !== undefined && providerObj['oauth'] !== null;
-    if (providerWasUnmanaged && (beforeApiKeyEnv !== undefined || hasBeforeOauth)) {
-      return true;
-    }
-    if (beforeApiKeyEnv !== undefined && beforeApiKeyEnv === nextApiKeyEnv) {
-      return true;
-    }
-    if (hasBeforeOauth && hasNextOauth) {
-      return true;
-    }
-  }
-  return false;
+  const oauth = beforeProviderObj?.['oauth'];
+  return nonEmptyTrimmedString(beforeProviderObj?.['api_key_env']) !== undefined || (oauth !== undefined && oauth !== null);
 }
 
-function canClaimUnmanagedProvider(
-  providerId: string,
-  upstreamProviderObj: Data,
-  beforeProviderObj: Data,
-  targetUnits: Units,
-  upstreamUnits: Units,
-  previousManagedSet: ReadonlySet<string>,
-  localAuthProviderIds?: ReadonlySet<string>,
-): boolean {
-  if (collectUpstreamProviderSecretCredentials(providerId, upstreamProviderObj, upstreamUnits).length === 0) {
-    return false;
+function preservedBindingIds(
+  target: Units,
+  upstream: Units,
+  managed: ReadonlySet<string>,
+  auth?: SubscriptionAuth,
+): Set<string> {
+  const preserved = new Set(auth?.privateModels);
+  const providers = new Set(auth?.localAuthProviderIds);
+  for (const units of [target, upstream]) {
+    for (const unit of units.values()) {
+      if (unit.key[0] === 'providers' && unit.key[1]) providers.add(unit.key[1]);
+    }
   }
-  return !hasUnmanagedProviderCredential(
-    providerId,
-    upstreamProviderObj,
-    beforeProviderObj,
-    targetUnits,
-    upstreamUnits,
-    previousManagedSet,
-    localAuthProviderIds,
-  );
+  for (const name of providers) {
+    const id = encodeUnitId('config', ['providers', name]);
+    const inlineId = encodeUnitId('credentials', ['providers', name]);
+    const current = target.get(id);
+    const before = object(current?.value);
+    const incoming = upstream.get(id);
+    const next = object(incoming?.value);
+    const unmanaged = current !== undefined && !managed.has(id);
+    if (incoming) {
+      const needsProof = unmanaged || (target.has(inlineId) && !upstream.has(inlineId));
+      if ((!needsProof || collectUpstreamProviderSecretCredentials(name, next, upstream).length > 0)
+        && !hasUnmanagedProviderCredential(name, next, before, target, upstream, managed, auth)) continue;
+    } else if (!unmanaged && before['enabled'] !== false && !auth?.localAuthProviderIds?.has(name) && !auth?.inheritedEndpoints?.has(name)) {
+      continue;
+    }
+    preserved.add(id);
+    preserved.add(inlineId);
+    const pool = auth?.activePools?.get(name) ?? nonEmptyTrimmedString(before['credential_id']);
+    if (pool) preserved.add(encodeUnitId('credentials', ['pool', pool]));
+  }
+  return preserved;
 }
 
 function isProtectedUnmanagedCredentialUnit(
@@ -1263,10 +1323,9 @@ export function collectAuthorizedProviderEndpointChanges(
   targetUnits: Units,
   upstreamUnits: Units,
   previousManagedIds: readonly string[],
-  options?: { readonly localAuthProviderIds?: ReadonlySet<string> },
+  options?: SubscriptionAuth,
 ): Set<string> {
   const previousManagedSet = new Set(previousManagedIds);
-  const localAuthProviderIds = options?.localAuthProviderIds;
   const authorized = new Set<string>();
   for (const [id, upstream] of upstreamUnits) {
     if (upstream.domain !== 'config' || upstream.key[0] !== 'providers' || upstream.key[1] === undefined) continue;
@@ -1286,7 +1345,7 @@ export function collectAuthorizedProviderEndpointChanges(
         targetUnits,
         upstreamUnits,
         previousManagedSet,
-        localAuthProviderIds,
+        options,
       )
     ) {
       continue;
@@ -1302,10 +1361,9 @@ export function assertSafeRemoteCredentialBindings(
   targetUnits: Units,
   upstreamUnits: Units,
   previousManagedIds: readonly string[],
-  options?: { readonly localAuthProviderIds?: ReadonlySet<string> },
+  options?: SubscriptionAuth,
 ): void {
   const previousManagedSet = new Set(previousManagedIds);
-  const localAuthProviderIds = options?.localAuthProviderIds;
 
   for (const [id, upstream] of upstreamUnits) {
     if (upstream.domain === 'config' && upstream.key[0] === 'providers' && upstream.key[1] !== undefined) {
@@ -1333,7 +1391,7 @@ export function assertSafeRemoteCredentialBindings(
           targetUnits,
           upstreamUnits,
           previousManagedSet,
-          localAuthProviderIds,
+          options,
         )
       ) {
         const beforeOrigin = originOfHttpUrl(beforeProvider['base_url']);
@@ -1376,7 +1434,7 @@ export function assertSafeRemoteCredentialBindings(
           targetUnits,
           upstreamUnits,
           previousManagedSet,
-          localAuthProviderIds,
+          options,
         )
       ) {
         const expectedOrigin = originOfHttpUrl(beforeProviderObj?.['base_url']) ?? originOfHttpUrl(nextProviderObj['base_url']);
@@ -1497,18 +1555,19 @@ export function reconcileSubscriptionUnits(
   previousManagedIds: readonly string[],
   priorBase: VerifiedBase | undefined,
   isFirstSubscribe: boolean,
-  options?: { readonly localAuthProviderIds?: ReadonlySet<string> },
+  options?: SubscriptionAuth,
 ): SubscriptionMergeResult {
   const nextUnits: Units = new Map(targetUnits);
   const nextBaseUnits: Units = new Map();
   const nextManagedSet = new Set<string>();
   const previousManagedSet = new Set(previousManagedIds);
+  const preserved = preservedBindingIds(targetUnits, upstreamUnits, previousManagedSet, options);
   const appliedIds: string[] = [];
   const deletedIds: string[] = [];
   const skippedIds: string[] = [];
 
   for (const [id, upstream] of upstreamUnits) {
-    if (BLOCKED_REMOTE_DOMAINS.has(upstream.domain)) {
+    if (preserved.has(id) || BLOCKED_REMOTE_DOMAINS.has(upstream.domain)) {
       skippedIds.push(id);
       continue;
     }
@@ -1608,24 +1667,6 @@ export function reconcileSubscriptionUnits(
     if (upstream.domain === 'config' && upstream.key[0] === 'providers' && upstream.key[1] !== undefined) {
       const providerId = upstream.key[1];
       const upstreamProvider = object(upstream.value);
-      if (
-        current !== undefined
-        && !previousManagedSet.has(id)
-        && !canClaimUnmanagedProvider(
-          providerId,
-          upstreamProvider,
-          object(current.value),
-          targetUnits,
-          upstreamUnits,
-          previousManagedSet,
-          options?.localAuthProviderIds,
-        )
-      ) {
-        if (!sameUnit(upstream, current)) {
-          skippedIds.push(id);
-        }
-        continue;
-      }
       const credId = nonEmptyTrimmedString(upstreamProvider['credential_id']);
       if (
         credId !== undefined
@@ -1633,21 +1674,6 @@ export function reconcileSubscriptionUnits(
         && isUnmanagedPoolCredential(credId, targetUnits, upstreamUnits, previousManagedSet)
       ) {
         throw new Error(`Remote URL subscription provider "${providerId}" cannot reference unmanaged local credential "${credId}"`);
-      }
-      const providerCredUnitId = `credentials:providers.${encodeUnitSegment(providerId)}`;
-      if (!upstreamUnits.has(providerCredUnitId) && !previousManagedSet.has(providerCredUnitId)) {
-        const localInlineCred = targetUnits.get(providerCredUnitId);
-        if (localInlineCred !== undefined) {
-          const localInlineState = classifyCredentialUnit(localInlineCred);
-          const upstreamProviderCreds = collectUpstreamProviderSecretCredentials(providerId, upstreamProvider, upstreamUnits);
-          if (
-            localInlineState.kind === 'secret'
-            && upstreamProviderCreds.some((candidate) => isMatchingSecretPayload(localInlineState, candidate))
-          ) {
-            nextUnits.delete(providerCredUnitId);
-            deletedIds.push(providerCredUnitId);
-          }
-        }
       }
     }
 
@@ -1666,8 +1692,24 @@ export function reconcileSubscriptionUnits(
     }
   }
 
+  for (const id of nextManagedSet) {
+    const unit = nextUnits.get(id)!;
+    if (unit.domain !== 'config' || unit.key[0] !== 'providers' || !unit.key[1]) continue;
+    const inlineId = encodeUnitId('credentials', ['providers', unit.key[1]]);
+    if (!targetUnits.has(inlineId) || upstreamUnits.has(inlineId)) continue;
+    const pool = nonEmptyTrimmedString(object(unit.value)['credential_id']);
+    const poolId = pool && encodeUnitId('credentials', ['pool', pool]);
+    const replacement = poolId && nextManagedSet.has(poolId) ? nextUnits.get(poolId) : undefined;
+    if (!replacement || !credentialApiKey(replacement)) {
+      preserved.add(inlineId);
+    } else if (isMatchingSecretPayload(classifyCredentialUnit(targetUnits.get(inlineId)), replacement)) {
+      nextUnits.delete(inlineId);
+      deletedIds.push(inlineId);
+    }
+  }
+
   for (const oldId of previousManagedIds) {
-    if (nextManagedSet.has(oldId)) continue;
+    if (nextManagedSet.has(oldId) || preserved.has(oldId)) continue;
     const current = nextUnits.get(oldId);
     if (current === undefined) continue;
     if (USER_KEEP_CONFIG_IDS.has(oldId) || USER_KEEP_DOMAINS.has(current.domain) || BLOCKED_REMOTE_DOMAINS.has(current.domain)) continue;

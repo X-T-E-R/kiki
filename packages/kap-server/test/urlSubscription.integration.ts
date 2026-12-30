@@ -37,6 +37,7 @@ import {
 import { type RunningServer, startServer } from '../src/start';
 import { authHeaders } from './helpers/auth';
 import { TEST_HOST_IDENTITY } from './helpers/hostIdentity';
+import { verifySubscriptionCredentialUpgrade } from './helpers/subscriptionCredentialUpgrade';
 
 type Envelope<T> = { code: number; msg: string; data: T; request_id: string };
 
@@ -2046,6 +2047,11 @@ cost = "cheap"
       });
       await rm(legacyHome, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
     }
+  }, 60_000);
+
+  it('preserves actual request bindings on cold legacy credential-only upgrade', async () => {
+    const upgraded = await verifySubscriptionCredentialUpgrade('legacy');
+    expect(upgraded.skippedIds).toContain('credentials:providers.rotated');
   }, 60_000);
 
   it('re-evaluates cached-ETag legacy subscriptions once on force:false after policy upgrade, retries after 500, and then restores 304', async () => {

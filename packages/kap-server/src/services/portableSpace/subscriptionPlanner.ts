@@ -23,6 +23,8 @@ import {
   collectAuthorizedProviderEndpointChanges,
   reconcileSubscriptionUnits,
   USER_KEEP_CONFIG_IDS,
+  verifiedManagedIds,
+  type SubscriptionAuth,
 } from './urlSubscription';
 
 export interface PendingTransferRecord {
@@ -298,9 +300,9 @@ export function planRelinquishment(input: {
   readonly peers: readonly SubscriptionSourcePlanState[];
   readonly hashKey: string;
   readonly deleteUnmodified: boolean;
-  readonly localAuthProviderIds?: ReadonlySet<string>;
+  readonly auth?: SubscriptionAuth;
 }): RelinquishmentPlan {
-  const { source, relinquishUnitIds, targetUnits, peers, hashKey, deleteUnmodified, localAuthProviderIds } = input;
+  const { source, relinquishUnitIds, targetUnits, peers, hashKey, deleteUnmodified, auth } = input;
   const nextUnits: Units = new Map(targetUnits);
   const remainingManagedBySource = new Map<string, Set<string>>();
   const updatedExpectedHashesBySource = new Map<string, Record<string, string>>();
@@ -377,6 +379,14 @@ export function planRelinquishment(input: {
       const liveUnit = targetUnits.get(id);
       if (liveUnit === undefined) return true;
       if (id === 'config:error_telemetry' && object(liveUnit.value)['enabled'] === false) return true;
+      if (auth?.privateModels?.has(id)) return true;
+      if (liveUnit.key[0] === 'providers' && liveUnit.key[1]) {
+        const name = liveUnit.key[1];
+        const providerId = encodeUnitId('config', ['providers', name]);
+        if (auth?.localAuthProviderIds?.has(name) || auth?.inheritedEndpoints?.has(name)) return true;
+        if (object(targetUnits.get(providerId)?.value)['enabled'] === false) return true;
+        if (targetUnits.has(providerId) && !relinquishSet.has(providerId)) return true;
+      }
       const expectedDigest = source.appliedExpectedHashes[id] ?? source.base?.hashes[id];
       if (expectedDigest === undefined) return true;
       return unitHash(liveUnit, hashKey) !== expectedDigest;
@@ -458,7 +468,7 @@ export function planRelinquishment(input: {
               if (unit !== undefined) peerOriginCheckUnits.set(id, unit);
             }
             assertNoRemoteExecutableMcp(projectedCandidate, targetUnits, groupIds);
-            assertSafeRemoteCredentialBindings(projectedCandidate, targetUnits, peerOriginCheckUnits, winningPeer.managedIds, { localAuthProviderIds });
+            assertSafeRemoteCredentialBindings(projectedCandidate, targetUnits, peerOriginCheckUnits, winningPeer.managedIds, auth);
             const depErrors = modelDependencies(projectedCandidate);
             if (depErrors.length === 0) {
               for (const id of groupIds) {
@@ -579,7 +589,7 @@ export function planSubscriptionApply(input: {
   readonly isFirstSubscribe: boolean;
   readonly cleanupDeselected: boolean;
   readonly strictBindings?: boolean;
-  readonly localAuthProviderIds?: ReadonlySet<string>;
+  readonly auth?: SubscriptionAuth;
 }): SubscriptionApplyPlan {
   const {
     source,
@@ -592,7 +602,7 @@ export function planSubscriptionApply(input: {
     isFirstSubscribe,
     cleanupDeselected,
     strictBindings = true,
-    localAuthProviderIds,
+    auth,
   } = input;
 
   const graph = buildSubscriptionDependencyGraph(upstreamUnits, targetUnits);
@@ -630,12 +640,10 @@ export function planSubscriptionApply(input: {
   ];
   const winnerIndex = computeWinnerIndex(allSourcesForWinner);
 
-  const peerManagedIds = new Set<string>();
   const higherPriorityWinnerIds = new Set<string>();
   const lowerPriorityPeerByUnitId = new Map<string, SubscriptionSourcePlanState>();
   for (const peer of peers) {
     if (peer.id === source.id) continue;
-    for (const id of peer.managedIds) peerManagedIds.add(id);
     if (peer.priority > source.priority) {
       for (const id of peer.managedIds) lowerPriorityPeerByUnitId.set(id, peer);
     }
@@ -682,91 +690,41 @@ export function planSubscriptionApply(input: {
     }
   }
 
-  const effectiveTarget: Units = new Map(targetUnits);
   const relinquishedFromSelection = source.managedIds.filter((id) => !winningIncomingUnits.has(id));
   const relinqPlan = planRelinquishment({
     source,
     relinquishUnitIds: relinquishedFromSelection,
-    targetUnits: effectiveTarget,
+    targetUnits,
     peers,
     hashKey,
     deleteUnmodified: cleanupDeselected,
-    localAuthProviderIds,
+    auth,
   });
 
   const afterRelinquishUnits = relinqPlan.nextUnits;
-  const remainingManagedForSource = [
-    ...new Set([
-      ...(relinqPlan.remainingManagedBySource.get(source.id) ?? new Set<string>()),
-      ...verifiedTransferIds,
-    ]),
-  ];
-  const priorBaseForReconcile: VerifiedBase | undefined = source.base === undefined
-    ? undefined
-    : {
-        hashes: { ...source.base.hashes, ...source.appliedExpectedHashes },
-        units: source.base.units,
-      };
+  const remainingManagedForSource = verifiedManagedIds(
+    afterRelinquishUnits,
+    [...relinqPlan.remainingManagedBySource.get(source.id)!],
+    { ...source.base?.hashes, ...source.appliedExpectedHashes },
+    hashKey,
+  );
+  const effectiveManagedIds = [...new Set([...remainingManagedForSource, ...verifiedTransferIds])];
 
   const merged = reconcileSubscriptionUnits(
     winningIncomingUnits,
     afterRelinquishUnits,
-    remainingManagedForSource,
-    priorBaseForReconcile,
+    effectiveManagedIds,
+    source.base,
     isFirstSubscribe,
-    { localAuthProviderIds },
+    auth,
   );
 
-  const nextUnits = new Map(merged.nextUnits);
-  const nextManagedSet = new Set(merged.nextManagedIds);
-  const appliedSet = new Set(merged.appliedIds);
-  const deletedSet = new Set(merged.deletedIds);
-  const skippedSet = new Set(merged.skippedIds);
+  const { nextUnits, nextManagedIds, appliedIds: finalAppliedIds, deletedIds: finalDeletedIds } = merged;
+  const finalSkippedIds = [...merged.skippedIds, ...blockedTransferIds];
   const preservedFromCreds = new Set<string>(blockedTransferIds);
-  for (const id of blockedTransferIds) skippedSet.add(id);
-
-  for (const id of verifiedTransferIds) {
-    const incoming = winningIncomingUnits.get(id);
-    if (incoming === undefined) continue;
-    nextUnits.set(id, incoming);
-    nextManagedSet.add(id);
-    appliedSet.add(id);
-    skippedSet.delete(id);
-    deletedSet.delete(id);
+  for (const id of merged.skippedIds) {
+    if (afterRelinquishUnits.get(id)?.domain === 'credentials' && source.managedIds.includes(id)) preservedFromCreds.add(id);
   }
-
-  for (const [id, incoming] of winningIncomingUnits) {
-    if (incoming.domain !== 'credentials') continue;
-    if (verifiedTransferIds.has(id) || blockedTransferIds.has(id)) continue;
-    const liveCurrent = afterRelinquishUnits.get(id);
-    if (liveCurrent === undefined) {
-      if (selection === undefined || selection.includeCredentials) {
-        nextUnits.set(id, incoming);
-        nextManagedSet.add(id);
-        appliedSet.add(id);
-        skippedSet.delete(id);
-      }
-      continue;
-    }
-    if (appliedSet.has(id)) {
-      nextManagedSet.add(id);
-      continue;
-    }
-    if (source.managedIds.includes(id)) {
-      const expected = source.appliedExpectedHashes[id];
-      if (expected !== undefined && unitHash(liveCurrent, hashKey) === expected) {
-        nextManagedSet.add(id);
-      } else if (expected !== undefined) {
-        nextManagedSet.delete(id);
-        preservedFromCreds.add(id);
-      }
-    }
-  }
-
-  const nextManagedIds = [...nextManagedSet].toSorted();
-  const finalAppliedIds = [...appliedSet].toSorted();
-  const finalDeletedIds = [...deletedSet].toSorted();
-  const finalSkippedIds = [...skippedSet].toSorted();
 
   const peerManagedUpdates = new Map<string, Set<string>>(relinqPlan.remainingManagedBySource);
   const peerExpectedHashUpdates = new Map<string, Record<string, string>>(relinqPlan.updatedExpectedHashesBySource);
@@ -779,15 +737,15 @@ export function planSubscriptionApply(input: {
     }
   }
 
-  const effectiveManagedIds = [...new Set([...source.managedIds, ...verifiedTransferIds])];
+  peerExpectedHashUpdates.delete(source.id);
   assertNoRemoteExecutableMcp(nextUnits, targetUnits, [...finalAppliedIds, ...finalDeletedIds]);
-  assertSafeRemoteCredentialBindings(nextUnits, targetUnits, winningIncomingUnits, effectiveManagedIds, { localAuthProviderIds });
+  assertSafeRemoteCredentialBindings(nextUnits, targetUnits, winningIncomingUnits, effectiveManagedIds, auth);
   const authorizedProviderEndpointChanges = collectAuthorizedProviderEndpointChanges(
     nextUnits,
     targetUnits,
     winningIncomingUnits,
     effectiveManagedIds,
-    { localAuthProviderIds },
+    auth,
   );
   const depErrors = modelDependencies(nextUnits);
   if (depErrors.length > 0) throw new Error(depErrors.join('; '));
@@ -846,7 +804,7 @@ export function planOnceImport(input: {
   readonly peers: readonly SubscriptionSourcePlanState[];
   readonly selection: PortableSpaceSubscriptionSelection;
   readonly bindingChoices: PortableSpaceBindingChoices;
-  readonly localAuthProviderIds?: ReadonlySet<string>;
+  readonly auth?: SubscriptionAuth;
 }): {
   readonly nextUnits: Units;
   readonly appliedIds: string[];
@@ -857,7 +815,7 @@ export function planOnceImport(input: {
   readonly clearedHoldTargets: { readonly targetKind: 'profile' | 'persona' | 'recipe'; readonly targetName: string; readonly sourceModelId: string }[];
   readonly authorizedProviderEndpointChanges: ReadonlySet<string>;
 } {
-  const { upstreamUnits, targetUnits, peers, selection, bindingChoices, localAuthProviderIds } = input;
+  const { upstreamUnits, targetUnits, peers, selection, bindingChoices, auth } = input;
   const graph = buildSubscriptionDependencyGraph(upstreamUnits, targetUnits);
   const selected = selectPhysicalUnitsForSelection(upstreamUnits, graph, selection, bindingChoices);
   const projection = projectModelBindingsForSelection({
@@ -883,15 +841,15 @@ export function planOnceImport(input: {
     filteredIncoming.set(id, unit);
   }
 
-  const merged = reconcileSubscriptionUnits(filteredIncoming, targetUnits, [], undefined, true, { localAuthProviderIds });
+  const merged = reconcileSubscriptionUnits(filteredIncoming, targetUnits, [], undefined, true, auth);
   assertNoRemoteExecutableMcp(merged.nextUnits, targetUnits, merged.appliedIds);
-  assertSafeRemoteCredentialBindings(merged.nextUnits, targetUnits, filteredIncoming, [], { localAuthProviderIds });
+  assertSafeRemoteCredentialBindings(merged.nextUnits, targetUnits, filteredIncoming, [], auth);
   const authorizedProviderEndpointChanges = collectAuthorizedProviderEndpointChanges(
     merged.nextUnits,
     targetUnits,
     filteredIncoming,
     [],
-    { localAuthProviderIds },
+    auth,
   );
   const depErrors = modelDependencies(merged.nextUnits);
   if (depErrors.length > 0) throw new Error(depErrors.join('; '));

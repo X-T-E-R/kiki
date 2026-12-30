@@ -32,6 +32,7 @@ import { packTarGz } from '../src/services/portableSpace/tarArchive';
 import { CURRENT_RECONCILE_POLICY_VERSION, fetchSubscriptionArchive } from '../src/services/portableSpace/urlSubscription';
 import { type RunningServer, startServer } from '../src/start';
 import { TEST_HOST_IDENTITY } from './helpers/hostIdentity';
+import { verifySubscriptionCredentialUpgrade } from './helpers/subscriptionCredentialUpgrade';
 
 function buildMultiProfilePack(options: {
   readonly implementerBody?: string;
@@ -1522,6 +1523,11 @@ describe('Subscription Center v1 backend, protocol, klient & multi-source invari
     expect(providersAfter?.['custom-env']?.apiKeyEnv).toBe('CUSTOM_PRIVATE_KEY');
     expect(providersAfter?.['oauth-protected']?.baseUrl).toBe('https://oauth.example.test/v1');
     expect(providersAfter?.['oauth-protected']?.oauth).toMatchObject({ storage: 'file', key: 'oauth/claude' });
+  }, 60_000);
+
+  it('preserves actual request bindings on cold Center credential-only upgrade', async () => {
+    const upgraded = await verifySubscriptionCredentialUpgrade('center-v1');
+    expect(upgraded.skippedIds).toContain('credentials:providers.rotated');
   }, 60_000);
 
   it('re-evaluates cached-ETag Subscription Center v1 sources once on force:false after policy upgrade, retries after 500, and then restores 304', async () => {
