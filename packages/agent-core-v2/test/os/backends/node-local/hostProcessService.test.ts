@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { ProcessTask } from '#/agent/tools/os/bash/process-task';
 import type { IHostProcess } from '#/os/interface/hostProcess';
-import { connectWindowsHelperPipe } from '#/os/backends/node-local/windowsProcessTree';
+import { connectWindowsHelperPipe, killWindowsProcessTree } from '#/os/backends/node-local/windowsProcessTree';
 
 import { EventEmitter, once } from 'node:events';
 import { PassThrough, Readable } from 'node:stream';
@@ -189,6 +189,15 @@ describe('HostProcessService', () => {
   });
 });
 
+it.runIf(process.platform === 'win32')('reports real taskkill 128 after a clean root exit without a plugin shutdown receipt', async () => {
+  const child = execFile(process.execPath, ['-e', 'process.exit(0)'], { windowsHide: true });
+  const [code] = await once(child, 'exit');
+  expect(code).toBe(0);
+  await expect(killWindowsProcessTree(child.pid!)).rejects.toMatchObject({
+    code: 'os.process.kill_failed', details: { cleanupComplete: false, phase: 'terminate', pid: child.pid, exitCode: 128 },
+  });
+});
+
 describe('HostProcessService Windows taskkill settlement', () => {
   let platform: NodeJS.Platform;
   let killer: EventEmitter & { stderr: PassThrough; kill: ReturnType<typeof vi.fn>; unref: ReturnType<typeof vi.fn> };
@@ -301,7 +310,7 @@ describe('HostProcessService Windows taskkill settlement', () => {
     await once(live, 'spawn');
     const pid = live.pid!;
     try {
-      const pending = killWindowsProcessTree(pid, { pid, exitCode: 0 });
+      const pending = killWindowsProcessTree(pid, () => true);
       const stderr = `ERROR: The process "${pid}" not found.`;
       killer.stderr.write(`${stderr}\r\n`);
       killer.emit('close', 128);

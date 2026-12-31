@@ -10,6 +10,7 @@ import { mergeChildEnv } from '@kiki/kaos/exec-env';
 import { abortable, abortError } from '#/_base/utils/abort';
 import { kikiChildDefaults } from '#/app/bootstrap/childEnvironment';
 import { killWindowsProcessTree } from '#/os/backends/node-local/windowsProcessTree';
+import { HostProcessError, HostProcessErrorCode } from '#/os/interface/hostProcess';
 
 import {
   PLUGIN_IM_COMPLETE_LIMITS, PLUGIN_IM_DIAGNOSTIC_LIMITS,
@@ -101,6 +102,7 @@ interface Call {
   readonly resolve: (value: unknown) => void;
   readonly reject: (reason: Error) => void;
   readonly onProgress?: (update: ToolUpdate) => void;
+  readonly onShutdownScope?: (isolated: boolean) => void;
   readonly media?: PluginMediaApi;
   readonly messages?: PluginMessagesApi;
   readonly output?: PluginToolOutput;
@@ -1042,7 +1044,8 @@ export class PluginHost {
     const interrupt = (reason: Error) => {
       rejectInterrupted(reason);
       if (this.stopped || this.activating || !this.started) return;
-      this.interruption ??= this.interruptSlot(reason, signal);
+      this.interruption ??= this.interruptSlot(reason, signal?.aborted === true ||
+        (process.platform === 'win32' && request.slot === 'E12:server-gui-slots'));
     };
     const abort = () => interrupt(signal?.reason instanceof Error ? signal.reason : abortError('Plugin slot invocation cancelled'));
     const timer = setTimeout(() => interrupt(new Error('Plugin slot invocation timed out; its side effects were not replayed')), timeoutMs);
@@ -1062,15 +1065,15 @@ export class PluginHost {
     }
   }
 
-  private async interruptSlot(reason: Error, signal?: AbortSignal): Promise<void> {
+  private async interruptSlot(reason: Error, drain: boolean): Promise<void> {
     const child = this.child;
     try {
-      if (signal?.aborted) await this.drainChild(SHUTDOWN_EXIT_GRACE_MS);
+      if (drain) await this.drainChild(SHUTDOWN_EXIT_GRACE_MS);
     } finally {
       if (this.child === child) this.terminate(reason);
       await this.waitForExit(INTERRUPT_EXIT_GRACE_MS);
+      this.interruption = undefined;
     }
-    this.interruption = undefined;
   }
 
   stopAndWait(): Promise<void> {
@@ -1082,11 +1085,32 @@ export class PluginHost {
   private async drainChild(graceMs: number): Promise<void> {
     const child = this.child;
     if (child === undefined) return;
-    this.send({ id: ++this.nextId, method: 'shutdown', params: {} });
+    const id = ++this.nextId;
+    let confirmed = false;
+    let failure: Error | undefined;
+    let scope: 'tree' | 'workers' | undefined;
+    this.clearIdle();
+    this.pending.set(id, {
+      resolve: value => { confirmed = value === true; },
+      reject: error => { failure = error; },
+      onShutdownScope: isolated => { scope = isolated ? 'tree' : 'workers'; },
+    });
+    this.send({ id, method: 'shutdown', params: {} });
     await this.waitForExit(graceMs);
-    if (process.platform === 'win32' && this.pending.size > 0 && this.child === child && child.pid !== undefined &&
+    const pid = child.pid;
+    const shutdownConfirmed = () => confirmed && child.exitCode === 0;
+    if (process.platform === 'win32' && this.child === child && pid !== undefined &&
         child.exitCode === null && child.signalCode === null && !child.killed) {
-      await killWindowsProcessTree(child.pid, child);
+      if (scope === 'tree') await killWindowsProcessTree(pid, shutdownConfirmed);
+      else if (scope === 'workers') {
+        this.send({ method: 'cancel', params: { id } });
+        await this.waitForExit(SHUTDOWN_EXIT_GRACE_MS);
+      }
+    }
+    if (!shutdownConfirmed()) {
+      throw new HostProcessError(HostProcessErrorCode.KillFailed, `Plugin ${this.id} shutdown incomplete`, {
+        details: { cleanupComplete: false, phase: 'shutdown', pid, exitCode: child.exitCode }, cause: failure,
+      });
     }
   }
 
@@ -1341,6 +1365,8 @@ export class PluginHost {
             this.scheduleIdle();
           } else if (message.method === 'register-error') {
             throw new Error(message.params?.message ?? 'Plugin registration failed');
+          } else if (message.method === 'shutdown-scope') {
+            this.pending.get(message.params?.id)?.onShutdownScope?.(message.params.isolated === true);
           } else if (message.method === 'progress') {
             this.pending.get(message.params?.id)?.onProgress?.(message.params.update);
           } else if (message.method === 'settings-update') {

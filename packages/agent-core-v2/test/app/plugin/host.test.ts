@@ -598,10 +598,12 @@ describe('PluginHostService extension port bridge', () => {
       hosts: host.app.accessor.get(IPluginHostService),
       usage: host.app.accessor.get(IPluginUsageService),
       dispose: async () => {
-        await host.app.accessor.get(IPluginHostService).stopAll();
-        await registry.dispose();
-        await host.dispose();
-        await rm(root, { recursive: true, force: true, maxRetries: 4, retryDelay: 25 });
+        try { await host.app.accessor.get(IPluginHostService).stopAll(); }
+        finally {
+          await registry.dispose();
+          try { await host.dispose(); }
+          finally { await rm(root, { recursive: true, force: true, maxRetries: 4, retryDelay: 25 }); }
+        }
       },
     };
   }
@@ -1246,6 +1248,59 @@ describe('PluginHostService extension port bridge', () => {
     }
   });
 
+  const shutdownFailure = { code: 'os.process.kill_failed', details: { phase: 'shutdown', cleanupComplete: false } };
+  const shutdownFailures = { message: expect.stringContaining('Plugin process cleanup failed'), errors: [shutdownFailure] };
+
+  it.runIf(process.platform === 'win32').each(['throw', 'late throw', 'unconfirmed', 'exit without receipt', 'slot timeout'] as const)('rejects %s during stopAndWait and reaps a live export', async scenario => {
+    const root = await mkdtemp(join(tmpdir(), 'plugin-export-'));
+    const entry = join(root, 'entry.mjs');
+    const output = join(root, 'export.txt');
+    const marker = join(root, 'shutdown');
+    const host = new PluginHost('export', entry, []);
+    const worker = `
+      const file = ${JSON.stringify(output)};
+      const timer = setInterval(() => require('node:fs').appendFileSync(file, process.pid + '\\n'), 40);
+      setTimeout(() => clearInterval(timer), 8000).unref();
+    `;
+    try {
+      await writeFile(entry, `
+        import { spawn } from 'node:child_process';
+        import { writeFileSync } from 'node:fs';
+        import { once } from 'node:events';
+        export const slots = { 'E12:server-gui-slots': async () => {
+          const child = spawn(process.execPath, ['-e', ${JSON.stringify(worker)}], { stdio: 'ignore', detached: true, windowsHide: true });
+          await once(child, 'exit');
+        } };
+        export async function deactivate() {
+          writeFileSync(${JSON.stringify(marker)}, String(process.pid));
+          if (${scenario === 'exit without receipt'}) process.exit(0);
+          if (${scenario === 'unconfirmed'}) return;
+          if (${scenario === 'slot timeout'}) await new Promise(() => {});
+          if (${scenario === 'late throw'}) await new Promise(resolve => setTimeout(resolve, 2010));
+          throw new Error('export failed');
+        }
+      `);
+      const task = host.invokeSlot({ pluginId: 'export', generation: 1, slot: 'E12:server-gui-slots',
+        payload: { kind: 'http-route' }, timeoutMs: scenario === 'slot timeout' ? 1000 : undefined }, {});
+      const result = Promise.allSettled([task]);
+      await vi.waitFor(async () => expect((await readFile(output, 'utf8')).trim().split('\n').length).toBeGreaterThan(1));
+      const pid = Number((await readFile(output, 'utf8')).split('\n')[0]);
+      expect(process.kill(pid, 0)).toBe(true);
+      if (scenario === 'slot timeout') await vi.waitFor(async () => expect(Number(await readFile(marker, 'utf8'))).toBeGreaterThan(0), { timeout: 3000 });
+      await expect(host.stopAndWait()).rejects.toMatchObject(scenario === 'late throw'
+        ? { code: 'os.process.kill_failed', details: { cleanupComplete: false } } : shutdownFailure);
+      const runner = Number(await readFile(marker, 'utf8'));
+      for (const id of [runner, pid]) expect(() => process.kill(id, 0)).toThrowError(expect.objectContaining({ code: 'ESRCH' }));
+      const atReturn = await readFile(output, 'utf8');
+      expect(await result).toMatchObject([{ status: 'rejected' }]);
+      await new Promise(resolve => setTimeout(resolve, 150));
+      expect(await readFile(output, 'utf8')).toBe(atReturn);
+    } finally {
+      host.stop();
+      await rm(root, { recursive: true, force: true, maxRetries: 4, retryDelay: 25 });
+    }
+  }, 10_000);
+
   it.runIf(process.platform === 'win32').each(['disable', 'stopAll', 'concurrent exit during stopAll'] as const)('stops a detached export before %s returns', async (scenario) => {
     const harness = await createExtensionBridgeHarness();
     const pluginId = 'ordinary-export';
@@ -1269,19 +1324,20 @@ describe('PluginHostService extension port bridge', () => {
         import { spawn } from 'node:child_process';
         import { once } from 'node:events';
         import { appendFileSync } from 'node:fs';
-        let pending;
+        let pending, worker;
         export function activate() {}
         export function register() {}
         export const slots = { 'E12:server-gui-slots': async payload => {
           if (payload.kind !== 'http-route') return {};
           appendFileSync(${JSON.stringify(journal)}, process.pid + '\\n');
-          const worker = spawn(process.execPath, ['-e', ${JSON.stringify(worker)}], { windowsHide: true, detached: true });
+          worker = spawn(process.execPath, ['-e', ${JSON.stringify(worker)}], { windowsHide: true, detached: true });
           pending = once(worker, 'exit');
           await pending;
           return { status: 200, data: {} };
         } };
         export async function deactivate() {
           appendFileSync(${JSON.stringify(journal)}, 'deactivating\\n');
+          if (${scenario === 'disable'}) worker.kill('SIGKILL');
           await pending;
         }
       `);
@@ -1301,7 +1357,7 @@ describe('PluginHostService extension port bridge', () => {
       expect(process.kill(runner, 0)).toBe(true);
       expect(process.kill(pid, 0)).toBe(true);
       if (scenario === 'disable') await harness.plugins.setPluginEnabled({ id: pluginId, enabled: false });
-      else if (scenario === 'stopAll') await harness.hosts.stopAll();
+      else if (scenario === 'stopAll') await expect(harness.hosts.stopAll()).rejects.toMatchObject(shutdownFailures);
       else {
         const spawning = channel('tracing:child_process.spawn:start');
         const codes: (number | null)[] = [];
@@ -1331,11 +1387,13 @@ describe('PluginHostService extension port bridge', () => {
       expect(await readFile(output, 'utf8')).toBe(atReturn);
       expect(atReturn.trim().split('\n').length).toBeLessThan(26);
     } finally {
-      await harness.dispose();
+      if (scenario === 'stopAll') await expect(harness.dispose()).rejects.toMatchObject(shutdownFailures);
+      else await harness.dispose();
     }
   }, 15_000);
 
-  it.each(['disable', 'nonresident', 'hung', 'disconnect', 'abort-stopAll'] as const)('reaps the runner without killing a separately leased daemon on %s shutdown', async (scenario) => {
+  const mixed = process.platform === 'win32' ? ['export throw', 'export timeout'] as const : [];
+  it.each(['disable', 'nonresident', 'hung', 'disconnect', 'abort-stopAll', ...mixed] as const)('reaps the runner without killing a separately leased daemon on %s shutdown', async (scenario) => {
     const harness = await createExtensionBridgeHarness();
     const pluginId = 'leased-daemon';
     const source = join(harness.root, pluginId);
@@ -1343,6 +1401,12 @@ describe('PluginHostService extension port bridge', () => {
     const marker = join(harness.root, 'deactivated');
     const entered = join(harness.root, 'in-flight');
     const interrupt = scenario === 'disconnect' || scenario === 'abort-stopAll';
+    const exporting = scenario === 'export throw' || scenario === 'export timeout';
+    const output = join(harness.root, 'export.txt');
+    const worker = `
+      const timer = setInterval(() => require('node:fs').appendFileSync(${JSON.stringify(output)}, process.pid + '\\n'), 50);
+      setTimeout(() => clearInterval(timer), 8000).unref();
+    `;
     let lease: Socket | undefined;
     let received = '';
     const server = createServer((socket) => {
@@ -1379,13 +1443,15 @@ describe('PluginHostService extension port bridge', () => {
         }, 'E12:server-gui-slots': async payload => {
           if (payload.kind !== 'http-route') return {};
           appendFileSync(${JSON.stringify(entered)}, String(process.pid));
+          if (${exporting}) spawn(process.execPath, ['-e', ${JSON.stringify(worker)}], { stdio: 'ignore', detached: true, windowsHide: true });
           await new Promise(() => {});
         } };
         export async function deactivate() {
           const mark = text => appendFileSync(${JSON.stringify(marker)}, text);
           mark(String(process.pid));
           process.once('exit', () => mark(':exit'));
-          if (${scenario === 'hung'}) await new Promise(() => {});
+          if (${scenario === 'export throw'}) throw new Error('export cleanup failed');
+          if (${scenario === 'hung' || scenario === 'export timeout'}) await new Promise(() => {});
           if (${interrupt}) await new Promise(resolve => setTimeout(resolve, 250));
           child.stdin.end();
         }
@@ -1409,7 +1475,20 @@ describe('PluginHostService extension port bridge', () => {
       await vi.waitFor(() => { expect(received).toBe('attached'); }, { timeout: 3_000 });
       expect(process.kill(pids.runner, 0)).toBe(true);
       const started = performance.now();
-      if (interrupt) {
+      if (exporting) {
+        const task = harness.registry.invokeHttpRoute({ pluginId, method: 'GET', subpath: '/state', query: {}, headers: {},
+          spaceId: 'main', sessionId: 'test-local', body: undefined, signal: new AbortController().signal });
+        await vi.waitFor(async () => expect((await readFile(output, 'utf8')).trim().split('\n').length).toBeGreaterThan(1));
+        expect(await readFile(entered, 'utf8')).toBe(String(pids.runner));
+        const pid = Number((await readFile(output, 'utf8')).split('\n')[0]);
+        expect(process.kill(pid, 0)).toBe(true);
+        await expect(harness.hosts.stopAll()).rejects.toMatchObject(shutdownFailures);
+        expect(() => process.kill(pid, 0)).toThrowError(expect.objectContaining({ code: 'ESRCH' }));
+        const atReturn = await readFile(output, 'utf8');
+        await expect(task).resolves.toMatchObject({ status: 500 });
+        await new Promise(resolve => setTimeout(resolve, 150));
+        expect(await readFile(output, 'utf8')).toBe(atReturn);
+      } else if (interrupt) {
         const client = new AbortController();
         const task = harness.registry.invokeHttpRoute({ pluginId, method: 'GET', subpath: '/state', query: {}, headers: {},
           spaceId: 'main', sessionId: 'test-local', body: undefined, signal: client.signal });
@@ -1422,7 +1501,7 @@ describe('PluginHostService extension port bridge', () => {
         }, { timeout: 3_000 });
         await cancelled;
       } else if (host) await host.stopAndWait();
-      else if (scenario === 'hung') await harness.hosts.stopAll();
+      else if (scenario === 'hung') await expect(harness.hosts.stopAll()).rejects.toMatchObject(shutdownFailures);
       else await harness.plugins.setPluginEnabled({ id: pluginId, enabled: false });
       expect(performance.now() - started).toBeLessThan(6_000);
       expect(() => process.kill(pids.runner, 0)).toThrowError(expect.objectContaining({ code: 'ESRCH' }));
@@ -1437,7 +1516,8 @@ describe('PluginHostService extension port bridge', () => {
       lease?.destroy();
       server.close();
       await host?.stopAndWait();
-      await harness.dispose();
+      if (scenario === 'hung' || exporting) await expect(harness.dispose()).rejects.toMatchObject(shutdownFailures);
+      else await harness.dispose();
     }
   }, 15_000);
 });
