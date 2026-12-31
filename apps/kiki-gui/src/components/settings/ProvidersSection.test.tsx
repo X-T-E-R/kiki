@@ -29,10 +29,13 @@ const getMemoryAdvisorSettings = vi.fn();
 const updateProvider = vi.fn();
 const deleteProviderEntity = vi.fn();
 const probeDecisionSource = vi.fn();
+const panelBridge = vi.fn();
 
 vi.mock('../../state/connection', () => ({
   useConnection: () => ({
     client: {
+      listPlugins: async () => ({ plugins: [{ id: 'magpie-bridge', enabled: true }] }),
+      klient: { rest: { plugins: { panelBridge } } },
       listProviders,
       listModels,
       listOAuthMethods,
@@ -130,13 +133,14 @@ afterAll(() => {
   vi.unstubAllGlobals();
 });
 
-async function render(node: React.ReactElement = <ProvidersSection />, initialEntries: string[] = ['/settings/ai']): Promise<HTMLDivElement> {
+async function render(node: React.ReactElement = <ProvidersSection />, initialEntries: string[] = ['/settings/ai'],
+  queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } }),
+): Promise<HTMLDivElement> {
   const container = document.createElement('div');
   document.body.append(container);
   containers.push(container);
   const root = createRoot(container);
   roots.push(root);
-  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   await act(async () => {
     root.render(
       <QueryClientProvider client={queryClient}>
@@ -317,6 +321,25 @@ describe('Models status card, attention, and tabs', () => {
     const legacy = await render(<AiSection />, ['/settings/ai?tab=providers#st-card-decision-connections']);
     await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
     expect(legacy.querySelector('#st-card-decision-judges')).not.toBeNull();
+  });
+
+  it('restores the server list after leaving a stopped gateway and connecting elsewhere', async () => {
+    listProviders.mockResolvedValue({ items: [] });
+    listOAuthMethods.mockResolvedValue([]);
+    panelBridge.mockResolvedValueOnce({ result: { ok: false, canStart: true, message: 'Stopped' } });
+    const queryClient = new QueryClient();
+    const container = await render(<ProvidersSection />, ['/settings/ai'], queryClient);
+    const click = async (selector: string) => act(async () => { container.querySelector<HTMLButtonElement>(selector)!.click(); });
+    await click('[data-first-run-lane="magpie"]');
+    await click('[data-first-run-magpie-local]');
+    expect(container.textContent).toContain('Start Magpie and connect');
+    await click('[data-first-run-switch]');
+    expect(container.querySelector('[data-first-run-card="lanes"]')).not.toBeNull();
+    listProviders.mockResolvedValue({ items: [API_PROVIDER] });
+    await act(async () => { await queryClient.invalidateQueries({ queryKey: ['providers'] }); });
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+    expect(container.querySelector('[data-first-run-card]')).toBeNull();
+    expect(connectionRows(container)).toEqual(['openai-api']);
   });
 
   it('keeps the two new connection routes available when the OAuth backend is offline', async () => {

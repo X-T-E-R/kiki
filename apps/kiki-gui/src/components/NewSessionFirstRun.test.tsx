@@ -905,7 +905,10 @@ describe('Magpie on the Kiki server', () => {
       details: { statusText: 'One model', source: 'test', items: [{ id: 'example', reason: '', protocol: 'openai' }] },
     } });
     kosong.listProviders.mockResolvedValue([{ id: 'magpie-bridge', plugin: { plugin_id: 'magpie-bridge', readiness: 'ready' } }]);
-    kosong.listModels.mockResolvedValue([{ id, remote_id: 'example', provider_id: 'magpie-bridge', protocol_source: 'plugin', effective_protocol: 'openai' }]);
+    kosong.listModels.mockResolvedValue([
+      { id, remote_id: 'example', provider_id: 'magpie-bridge', protocol_source: 'plugin', effective_protocol: 'openai' },
+      { id: 'other/default', remote_id: 'default', provider_id: 'other' },
+    ]);
     kosong.setDefaultModel.mockResolvedValue({ default_model: id });
     rest.providerQuotas.snapshot.mockResolvedValue({ sources: [source] });
     rest.providerQuotas.refresh.mockResolvedValue({ sources: [{ ...source, status: 'ready' }] });
@@ -933,6 +936,34 @@ describe('Magpie on the Kiki server', () => {
     expect(rest.providerQuotas.refresh).toHaveBeenCalledExactlyOnceWith(source.id);
     expect(kosong.setDefaultModel).toHaveBeenCalledExactlyOnceWith(id);
     expect(connected).toHaveBeenCalledExactlyOnceWith(undefined);
+  });
+
+  it('releases the seat when the gateway is stopped, but keeps it during a request and an unresolved choice', async () => {
+    const connected = vi.fn();
+    const held = vi.fn();
+    const card = await mountCard(connected, held);
+    await openGateway(card);
+    const pending = Promise.withResolvers<unknown>();
+    rest.plugins.panelBridge.mockReturnValueOnce(pending.promise);
+    await pressLocal(card);
+    expect(held).toHaveBeenLastCalledWith(true);
+    await act(async () => { pending.resolve({ result: { ok: false, canStart: true, message: 'Stopped' } }); });
+    expect(held).toHaveBeenLastCalledWith(false);
+    const names = ['example', 'second'];
+    rest.plugins.panelBridge.mockResolvedValueOnce({ result: {
+      ok: true, connection: { configured: true, baseUrl: 'http://127.0.0.1:1234', auth: 'attribution' },
+      details: { statusText: 'Two models', source: 'test', items: names.map(name => ({ id: name, reason: '', protocol: 'openai' })) },
+    } });
+    kosong.listModels.mockResolvedValue(names.map(name => ({
+      id: `magpie-bridge/test/${name}`, remote_id: name, provider_id: 'magpie-bridge', protocol_source: 'plugin', effective_protocol: 'openai',
+    })));
+    await pressLocal(card);
+    expect(card.querySelector('[aria-label="Choose a default model"]')).not.toBeNull();
+    expect(held).toHaveBeenLastCalledWith(true);
+    expect(connected).not.toHaveBeenCalled();
+    await act(async () => { card.querySelector<HTMLButtonElement>('[data-first-run-switch]')!.click(); });
+    expect(held).toHaveBeenLastCalledWith(false);
+    expect(card.querySelector('[data-first-run-card="lanes"]')).not.toBeNull();
   });
 
   it('shows the default model without exposing plugin or binding IDs under the composer', async () => {
@@ -1001,12 +1032,16 @@ describe('the key lane counts a key as connected only once it answers', () => {
   }
 
   it('checks the saved key with a real request before the composer comes back', async () => {
-    firstRun.client.testProviderConnection.mockResolvedValue(passes);
+    const check = Promise.withResolvers<typeof passes>();
+    firstRun.client.testProviderConnection.mockReturnValueOnce(check.promise);
     const onConnected = vi.fn();
     const onHold = vi.fn();
     const card = await mountCard(onConnected, onHold);
     await connectWithKey(card, 'YOUR_API_KEY');
-    expect(onHold).toHaveBeenCalledTimes(1);
+    expect(onHold).toHaveBeenCalledExactlyOnceWith(true);
+    expect(onConnected).not.toHaveBeenCalled();
+    await act(async () => { check.resolve(passes); });
+    expect(onHold).toHaveBeenLastCalledWith(false);
     expect(firstRun.client.importCatalogProvider).toHaveBeenCalledWith({ catalog_id: 'example-ai', api_key: 'YOUR_API_KEY' });
     expect(firstRun.client.testProviderConnection).toHaveBeenCalledWith('example-ai');
     expect(onConnected).toHaveBeenCalledWith('Example AI');

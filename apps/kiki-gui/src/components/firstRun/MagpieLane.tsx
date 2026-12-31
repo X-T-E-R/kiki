@@ -13,8 +13,9 @@ import { pluginDefaultOn } from '../settings/plugins/pluginState';
 import { KEEP_SECRET, SecretField, type SecretDraft } from '../settings/SecretField';
 import { TEXT_BUTTON } from '../settings/SettingsPrimitives';
 import { PRIMARY_BUTTON } from '../ui';
+import { useConnectionHold } from './useConnectionHold';
 
-export function MagpieLane({ onHold, onConnected }: { onHold: () => void; onConnected: () => void }) {
+export function MagpieLane({ onHold, onConnected }: { onHold?: (held: boolean) => void; onConnected: () => void }) {
   const { client, sshLabel } = useConnection();
   const { locale, t } = useI18n();
   const zh = locale === 'zh';
@@ -29,6 +30,7 @@ export function MagpieLane({ onHold, onConnected }: { onHold: () => void; onConn
   const [available, setAvailable] = useState(false);
   const [preparing, setPreparing] = useState(false);
   const [error, setError] = useState(false);
+  useConnectionHold(preparing || busy || result?.state === 'choose', onHold);
   const disabled = preparing || busy || !!install;
   const key = secret.mode === 'set' ? secret.value.trim() : '';
   const start = result?.state === 'not-running';
@@ -44,7 +46,6 @@ export function MagpieLane({ onHold, onConnected }: { onHold: () => void; onConn
         else setMissing(true);
         return;
       }
-      onHold();
       if (!plugin.enabled) {
         await client.setPluginState(MAGPIE_ID, { enabled: true, defaultEnabled: pluginDefaultOn(plugin) });
         await invalidate();
@@ -100,7 +101,7 @@ export function MagpieLane({ onHold, onConnected }: { onHold: () => void; onConn
       </p>}
       {feedback && <div className="px-4 pb-3">{feedback}</div>}
       {available && result && !['ready', 'choose', 'not-running'].includes(result.state) && (
-        <PluginSettingsPanel pluginId={MAGPIE_ID} panelId={MAGPIE_PANEL} label="Magpie" onConnected={onConnected} />
+        <PluginSettingsPanel pluginId={MAGPIE_ID} panelId={MAGPIE_PANEL} label="Magpie" onMagpieCommit={commit} />
       )}
       {install && <InstallFlow request={install} onClose={() => { setInstall(undefined); }} onInstalled={id => {
         setInstall(undefined);

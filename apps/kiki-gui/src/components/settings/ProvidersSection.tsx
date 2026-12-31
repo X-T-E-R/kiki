@@ -228,7 +228,7 @@ export function ProvidersSection() {
   ) : (
     <ModelConnectCard
       surface="settings"
-      onHold={() => { if (empty) setHoldInline(true); }}
+      onHold={empty ? setHoldInline : undefined}
       onConnected={async () => {
         await refreshProviderData();
         closeAdd();

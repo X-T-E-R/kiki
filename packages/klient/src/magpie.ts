@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { modelProtocolSchema, type ProviderQuotaSnapshot } from '@kiki/protocol';
+import { modelEntitySchema, modelProtocolSchema, type ProviderQuotaSnapshot } from '@kiki/protocol';
 import type { Klient } from './core/klient.js';
 
 export const MAGPIE_ID = 'magpie-bridge';
@@ -11,6 +11,7 @@ export type MagpieRequest =
   | { action: 'status' | 'refresh' | 'usage' | 'disconnect' }
   | { action: 'select'; model: string };
 
+const configuredAliases = modelEntitySchema.pick({ aliases: true });
 const count = z.int().nonnegative();
 const reply = z.object({
   ok: z.boolean(), message: z.string().optional(), canStart: z.boolean().optional(),
@@ -79,7 +80,7 @@ export async function finishMagpie(client: Klient, action: string, result: unkno
     const models = items.filter(item => item.provider_id === MAGPIE_ID && item.protocol_source === 'plugin' && item.enabled !== false);
     if (models.length !== expected.size || models.some(item => !expected.has(item.remote_id)
       || item.id !== `${MAGPIE_ID}/${details.source}/${item.remote_id}` || expected.get(item.remote_id) !== item.effective_protocol)) return undefined;
-    return { models: models.map(item => ({ id: item.id, label: item.display_name ?? item.remote_id })), gatewayDefault: provider.default_model };
+    return { items, models: models.map(item => ({ id: item.id, label: item.display_name ?? item.remote_id })), gatewayDefault: provider.default_model };
   };
   let catalog = await readCatalog();
   if (!catalog && (action === 'refresh' || action === 'override')) {
@@ -91,12 +92,16 @@ export async function finishMagpie(client: Klient, action: string, result: unkno
     }
   }
   if (!catalog) return unavailable;
-  const { models, gatewayDefault } = catalog;
   assertCurrent?.();
   const before = source(await rest.providerQuotas.snapshot());
   assertCurrent?.();
   const after = binding && before?.enabled ? source(await rest.providerQuotas.refresh(before.id)) : before;
-  if (after?.revision !== before?.revision || (binding && !(await readCatalog()))) return unavailable;
+  if (after?.revision !== before?.revision) return unavailable;
+  if (binding) {
+    catalog = await readCatalog();
+    if (!catalog) return unavailable;
+  }
+  const { items, models, gatewayDefault } = catalog;
   const quota = after && { enabled: after.enabled, status: after.status, meters: after.meters.length };
   const summary = { connection, managed, models, quota };
   if (models.length === 0 || details.readOnly) {
@@ -104,7 +109,29 @@ export async function finishMagpie(client: Klient, action: string, result: unkno
     const next = details.readOnly ? '请换用可对话的网关密钥。' : details.items.length > 0 ? '请补全模型接口或上下文。' : '请在 Magpie 中添加模型后刷新。';
     return { ...summary, ok: !binding && action !== 'select', state, message: `${details.statusText}。${next}` };
   }
-  let defaultModel = (await rest.config.get()).default_model;
+  const config = await rest.config.get();
+  const current = config.default_model;
+  const available = (id: string) => items.some(item => item.id === id && item.enabled !== false);
+  let defaultModel = current;
+  if (current && !available(current)) {
+    const alias = (await rest.modelAliases.list()).items.find(item => item.name === current);
+    const primary = alias?.targets[0];
+    const slash = current.lastIndexOf('/');
+    const prefix = current.slice(0, slash);
+    const resolved = alias
+      ? primary?.resolved && available(primary.model)
+      : items.some(item => {
+          if (item.enabled === false) return false;
+          const record = config.models?.[item.id];
+          if (record && configuredAliases.safeParse(record).data?.aliases?.includes(current)) return true;
+          // Configured models also accept short or provider-qualified names; plugin IDs are exact.
+          if (item.protocol_source === 'plugin') return false;
+          return slash < 0
+            ? item.id.endsWith(`/${current}`) || item.remote_id === current || item.remote_id.endsWith(`/${current}`)
+            : item.id === current.slice(slash + 1) && (item.provider_id === prefix || item.provider_id.endsWith(`:${prefix}`));
+        });
+    if (!resolved) defaultModel = undefined;
+  }
   if (action === 'select' && defaultModel && defaultModel !== choice) {
     return { ...summary, ok: false, state: 'failed', defaultModel, message: '已有默认模型，未更改。' };
   }

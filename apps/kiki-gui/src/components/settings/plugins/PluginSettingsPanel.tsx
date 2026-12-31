@@ -105,7 +105,7 @@ interface PluginSettingsPanelProps {
   readonly pluginId: string;
   readonly panelId: string;
   readonly label: string;
-  readonly onConnected?: () => void;
+  readonly onMagpieCommit?: ReturnType<typeof useMagpieResult>['commit'];
 }
 
 export function PluginSettingsPanel(props: PluginSettingsPanelProps) {
@@ -113,8 +113,8 @@ export function PluginSettingsPanel(props: PluginSettingsPanelProps) {
   return <PluginSettingsDocument key={`${scopeId}:${meta?.server_id ?? ''}:${props.pluginId}:${props.panelId}`} {...props} />;
 }
 
-function PluginSettingsDocument({ pluginId, panelId, label, onConnected }: PluginSettingsPanelProps) {
-  const { feedback, commit } = useMagpieResult(onConnected);
+function PluginSettingsDocument({ pluginId, panelId, label, onMagpieCommit }: PluginSettingsPanelProps) {
+  const { feedback, commit } = useMagpieResult();
   const { client, scopeId, meta } = useConnection();
   const { t, locale } = useI18n();
   const queryClient = useQueryClient();
@@ -333,20 +333,22 @@ function PluginSettingsDocument({ pluginId, panelId, label, onConnected }: Plugi
         respond(false, { error: body });
         return;
       }
-      void client.callPluginPanelBridge(pluginId, panelId, body)
-        .then((response) => {
-          if (!stillHere()) return;
-          respond(true, { result: response.result });
-          if (pluginId === MAGPIE_ID && panelId === MAGPIE_PANEL && body.method === 'plugin.call'
-            && ['connect', 'start', 'refresh', 'override', 'disconnect'].includes(body.action)) {
-            void commit(finishMagpie(client.klient, body.action, response.result));
-          }
-        })
-        .catch((error: unknown) => { if (stillHere()) respond(false, { error: errorText(locale, error) }); });
+      const receipt = client.callPluginPanelBridge(pluginId, panelId, body).then(response => {
+        if (!stillHere()) return undefined;
+        respond(true, { result: response.result });
+        return response;
+      }, (error: unknown) => {
+        if (stillHere()) respond(false, { error: errorText(locale, error) });
+        return undefined;
+      });
+      if (pluginId === MAGPIE_ID && panelId === MAGPIE_PANEL && body.method === 'plugin.call'
+        && ['connect', 'start', 'refresh', 'override', 'disconnect'].includes(body.action)) {
+        void (onMagpieCommit ?? commit)(receipt.then(response => response && finishMagpie(client.klient, body.action, response.result)));
+      }
     };
     window.addEventListener('message', onMessage);
     return () => { window.removeEventListener('message', onMessage); };
-  }, [client, commit, locale, panelId, pluginId, queryClient, scopeId, serverId]);
+  }, [client, commit, locale, onMagpieCommit, panelId, pluginId, queryClient, scopeId, serverId]);
 
   return (
     <>

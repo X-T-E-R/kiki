@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { runMagpie, type MagpieResult } from '@kiki/klient/magpie';
 import { useI18n } from '../../i18n';
@@ -13,12 +13,13 @@ export function useMagpieResult(onConnected?: () => void) {
   const [result, setResult] = useState<MagpieResult>();
   const [busy, setBusy] = useState(false);
   const current = useRef(0);
-  const commit = async (task: Promise<MagpieResult>) => {
+  useLayoutEffect(() => () => { current.current++; }, []);
+  const commit = async (task: Promise<MagpieResult | undefined>) => {
     const attempt = ++current.current;
     setBusy(true);
     try {
       const next = await task;
-      if (attempt !== current.current) return;
+      if (!next || attempt !== current.current) return;
       setResult(next);
       if (next.state === 'ready') onConnected?.();
     } catch {

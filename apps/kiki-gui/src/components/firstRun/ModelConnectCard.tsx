@@ -28,6 +28,7 @@ import { FORM_SELECT_TRIGGER, SettingsSegmented } from '../settings/SettingsPrim
 import { CopyButton } from '../timeline/ContentCopyButton';
 import { PRIMARY_BUTTON, SECONDARY_BUTTON } from '../ui';
 import { MagpieLane } from './MagpieLane';
+import { useConnectionHold } from './useConnectionHold';
 
 /** Settings' add-connection form, for a service or address the key lane does not list. */
 const CONNECT_ELSEWHERE_HREF = '/settings/ai?tab=providers#st-card-providers-add';
@@ -37,18 +38,13 @@ const LANE_ROW =
 
 export function ModelConnectCard({
   onConnected,
-  onHold = () => {},
+  onHold,
   surface = 'firstRun',
   onOpenCustomForm,
 }: {
   /** A way in connected something, named when the lane knows its name. Called before the model queries refresh. */
   readonly onConnected: (name: string | undefined) => void | Promise<void>;
-  /**
-   * A way in saved something that is not checked yet: keep the card here even
-   * if the saved models would otherwise bring the composer back. Released by
-   * `onConnected`.
-   */
-  readonly onHold?: () => void;
+  readonly onHold?: (held: boolean) => void;
   /** `settings` omits the first-run title, locale switch and outer composer seat. */
   readonly surface?: 'firstRun' | 'settings';
   /** Inside Settings, opens the full custom-provider form in place instead of navigating to Settings. */
@@ -175,7 +171,7 @@ function LaneLabel({ title, line }: { readonly title: string; readonly line: str
  */
 function KeyLane({ onConnected, onHold, onOpenCustomForm }: {
   readonly onConnected: (name: string | undefined) => Promise<void>;
-  readonly onHold: () => void;
+  readonly onHold?: (held: boolean) => void;
   readonly onOpenCustomForm?: () => void;
 }) {
   const { client } = useConnection();
@@ -197,6 +193,7 @@ function KeyLane({ onConnected, onHold, onOpenCustomForm }: {
   const [serviceId, setServiceId] = useState('');
   const [key, setKey] = useState<SecretDraft>(KEEP_SECRET);
   const [step, setStep] = useState<'idle' | 'saving' | 'checking'>('idle');
+  useConnectionHold(step !== 'idle', onHold);
   const [feedback, setFeedback] = useState<Feedback>(null);
   const [leftBehind, setLeftBehind] = useState<Feedback>(null);
   // Connections this card added and could not take back: a later press that
@@ -209,7 +206,6 @@ function KeyLane({ onConnected, onHold, onOpenCustomForm }: {
     setStep('saving');
     setFeedback(null);
     setLeftBehind(null);
-    onHold();
     let created: string | undefined;
     try {
       const existing = await client.listProviders();

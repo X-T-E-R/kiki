@@ -534,7 +534,7 @@ describe('ConnectionProvider Klient ownership', () => {
         expect(active.getQueryState(key)?.isInvalidated).toBe(true);
         expect(other.getQueryState(key)?.isInvalidated).toBe(false);
       }
-      expect(active.getQueryState(['config'])?.isInvalidated).toBe(true);
+      expect(active.getQueryState(['config'])?.isInvalidated).toBe(false);
       expect(other.getQueryState(['config'])?.isInvalidated).toBe(false);
 
       active.setQueryData(['remote-connections', 'list'], []);
@@ -562,6 +562,14 @@ describe('ConnectionProvider Klient ownership', () => {
       expect(invalidate).toHaveBeenCalledWith({ queryKey: ['providers'] });
       expect(invalidate).toHaveBeenCalledWith({ queryKey: ['model-entity'] });
       expect(invalidate).toHaveBeenCalledWith({ queryKey: ['provider-entity'] });
+      const section = client.events.on.mock.calls.find(([name]) => name === 'config.sectionChanged')!;
+      invalidate.mockClear();
+      await act(async () => { section[1]({ domain: 'permission', source: 'set' }); });
+      expect(invalidate).not.toHaveBeenCalled();
+      await act(async () => { section[1]({ domain: 'defaultModel', source: 'set', value: 'new/model' }); });
+      expect(invalidate).toHaveBeenCalledWith({ queryKey: ['config'] });
+      expect(invalidate).toHaveBeenCalledWith({ queryKey: ['auth'] });
+      expect(invalidate).not.toHaveBeenCalledWith({ queryKey: ['models'] });
     } finally { invalidate.mockRestore(); }
   });
 

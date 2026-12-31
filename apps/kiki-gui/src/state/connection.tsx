@@ -135,7 +135,6 @@ export function handleGlobalConnectionFrame(
     return true;
   }
   if (frame.type !== 'event.model_catalog.changed') return false;
-  void queryClient.invalidateQueries({ queryKey: ['config'] });
   void queryClient.invalidateQueries({ queryKey: ['auth'] });
   void queryClient.invalidateQueries({ queryKey: ['models'] });
   void queryClient.invalidateQueries({ queryKey: ['providers'] });
@@ -1647,6 +1646,12 @@ export function ConnectionProvider({ children }: { children: ReactNode }) {
     const catalog = klient.events.on('kosong.changed', () => {
       handleGlobalConnectionFrame({ type: 'event.model_catalog.changed' }, queryClient);
     });
+    // The default is committed separately, after the catalog can already be visible.
+    const defaultModel = klient.events.on('config.sectionChanged', ({ domain }) => {
+      if (domain !== 'defaultModel') return;
+      void queryClient.invalidateQueries({ queryKey: ['config'] });
+      void queryClient.invalidateQueries({ queryKey: ['auth'] });
+    });
     // Forward remote-connection and portable-space mutations as soon as the event facade emits them.
     let remoteConnectionsSub: { dispose(): void } | undefined;
     let portableSpacesSub: { dispose(): void } | undefined;
@@ -1674,6 +1679,7 @@ export function ConnectionProvider({ children }: { children: ReactNode }) {
       pendingWorkChanges.clear();
       offStatus();
       catalog.dispose();
+      defaultModel.dispose();
       remoteConnectionsSub?.dispose();
       portableSpacesSub?.dispose();
       searchIndex.dispose();

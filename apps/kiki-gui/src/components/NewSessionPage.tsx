@@ -475,11 +475,6 @@ function NewSessionPageContent({
   const [connectedName, setConnectedName] = useState<string | undefined>(undefined);
   useEffect(() => { if (connectFirst) setCardShown(true); }, [connectFirst]);
   const justConnected = cardShown && !connectFirst;
-  const onConnected = useCallback((name: string | undefined) => {
-    setConnectedName(name);
-    setCardHeld(false);
-  }, []);
-  const holdCard = useCallback(() => { setCardHeld(true); }, []);
   const [tourDone, setTourDone] = useState(() => isFirstRunHintDone('tourLine'));
   const stateSend = state.send;
   const send = useCallback((...args: Parameters<NewSessionDraftState['send']>) => {
@@ -522,7 +517,7 @@ function NewSessionPageContent({
         // hand-off below. Downloaded on first need; until it arrives the seat
         // stays empty rather than suspending the whole page.
         <Suspense fallback={null}>
-          <ModelConnectCard onConnected={onConnected} onHold={holdCard} />
+          <ModelConnectCard onConnected={setConnectedName} onHold={setCardHeld} />
         </Suspense>
       ) : (
         // Keep the seat's top-level element type identical to the session
@@ -572,8 +567,6 @@ function NewSessionPageContent({
     }),
     [
       connectFirst,
-      onConnected,
-      holdCard,
       state.busy,
       composerDisabled,
       sendDisabled,

@@ -18,6 +18,8 @@ let readOnly = false;
 let items: { id: string; reason: string; protocol?: string }[];
 let published: ReturnType<typeof model>[];
 let gatewayDefault: string | undefined;
+let legacy: boolean;
+let virtualAlias: string | undefined;
 let defaultModel: string | undefined;
 let client: ReturnType<typeof createKlient>;
 const server = createServer((req, res) => { void respond(req, res); });
@@ -33,12 +35,15 @@ async function respond(req: IncomingMessage, res: ServerResponse) {
     data = [{ id, type: 'plugin', has_api_key: false, status: 'connected', default_model: gatewayDefault,
       models: published.map(item => item.id), plugin: { plugin_id: id, readiness: 'ready', model_count: published.length } }];
   } else if (path === '/api/klient/call' && operation === 'listModels') {
-    data = published;
+    data = legacy ? [...published, { id: 'shared-kimi', provider_id: 'managed:kimi-code', remote_id: 'kimi', max_context_size: 4096 }] : published;
   } else if (path === '/api/klient/call' && operation === 'setDefaultModel') {
     defaultModel = body!.params?.[0];
     data = { default_model: defaultModel, model: published.find(item => item.id === defaultModel) };
   } else if (path === '/api/config') {
-    data = { default_model: defaultModel };
+    data = { default_model: defaultModel, models: legacy ? { 'shared-kimi': { aliases: ['short-name'] } } : {} };
+  } else if (path === '/api/model-aliases') {
+    data = { items: virtualAlias ? [{ name: virtualAlias, strategy: 'off', revision: '1', primary_model: 'shared-kimi',
+      targets: [{ model: 'shared-kimi', resolved: legacy }] }] : [] };
   } else if (path === '/api/usage/provider-quotas' || (path === '/api/usage/provider-quotas/refresh' && body?.source_id === sourceId && enabled)) {
     data = { schema_version: '1', generated_at: new Date().toISOString(), sources: [{
       id: sourceId, label: 'Magpie', kind: 'provider', provider_id: id, account_label: 'Gateway',
@@ -62,7 +67,8 @@ beforeEach(async () => {
   client = createKlient({ endpoint: `http://127.0.0.1:${address.port}`, token: 'test-owner', batch: false });
   items = ['one', 'two'].map(name => ({ id: name, reason: '', protocol: 'openai' }));
   published = [model('one'), model('two')];
-  defaultModel = gatewayDefault = undefined;
+  defaultModel = gatewayDefault = virtualAlias = undefined;
+  legacy = false;
   enabled = true;
   readOnly = false;
   calls.length = 0;
@@ -90,12 +96,37 @@ describe('Magpie catalog handoff', () => {
     expect(calls.filter(call => call === refresh)).toHaveLength(1);
     expect(calls).not.toContain('setDefaultModel');
   });
-  it('respects disabled quotas and an existing default', async () => {
+  it.each(['shared-kimi', 'legacy-choice', 'short-name', 'kimi', 'kimi-code/shared-kimi'])('respects disabled quotas and the live default %s', async name => {
     enabled = false;
-    defaultModel = 'other/model';
-    expect(await connect()).toMatchObject({ state: 'ready', defaultModel: 'other/model' });
+    legacy = true;
+    virtualAlias = 'legacy-choice';
+    defaultModel = name;
+    expect(await connect()).toMatchObject({ state: 'ready', defaultModel: name });
+    expect(await runMagpie(client, { action: 'select', model: model('one').id })).toMatchObject({ ok: false });
+    expect(defaultModel).toBe(name);
     expect(calls).not.toContain(refresh);
     expect(calls).not.toContain('setDefaultModel');
+  });
+  it.each([model('two').id, model('one', 'old-gateway').id])('repairs a removed default %s only on a write action', async stale => {
+    defaultModel = stale;
+    published = [model('one')];
+    items = items.slice(0, 1);
+    expect(await runMagpie(client, { action: 'status' })).toMatchObject({ state: 'choose' });
+    expect(defaultModel).toBe(stale);
+    expect(await connect()).toMatchObject({ state: 'ready', defaultModel: model('one').id });
+    expect(defaultModel).toBe(model('one').id);
+  });
+  it('does not report ready for a stale alias and lets the user repair a missing default with either action', async () => {
+    defaultModel = virtualAlias = 'legacy-choice';
+    expect(await connect()).toMatchObject({ state: 'choose' });
+    expect(defaultModel).toBe('legacy-choice');
+    expect(await runMagpie(client, { action: 'select', model: model('one', 'old').id })).toMatchObject({ ok: false });
+    expect(defaultModel).toBe('legacy-choice');
+    expect(await runMagpie(client, { action: 'select', model: model('one').id })).toMatchObject({ state: 'ready' });
+    expect(defaultModel).toBe(model('one').id);
+    defaultModel = model('two', 'old').id;
+    expect(await runMagpie(client, { action: 'connect', args: { mode: 'local' }, model: model('two').id })).toMatchObject({ state: 'ready' });
+    expect(defaultModel).toBe(model('two').id);
   });
   it('applies only a published gateway default after the quota read', async () => {
     gatewayDefault = model('two').id;
