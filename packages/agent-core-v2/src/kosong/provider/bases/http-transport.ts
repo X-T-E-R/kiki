@@ -1,4 +1,5 @@
-import { Agent, type Dispatcher, getGlobalDispatcher } from 'undici';
+import { Agent, buildConnector, type Dispatcher, getGlobalDispatcher } from 'undici';
+import type { GatewayListener } from '#/kosong/contract/provider';
 
 import { isProxyConfigured, isProxyDispatcher } from '#/_base/utils/proxy';
 
@@ -164,6 +165,32 @@ async function fetchWithDispatcher(
       retireSharedLlmAgent(dispatcher);
     }
     throw error;
+  }
+}
+
+export async function localGatewayFetch(request: Request, listener: GatewayListener): Promise<Response> {
+  const connect = buildConnector({ timeout: LLM_HTTP_AGENT_OPTIONS.connectTimeout });
+  const agent = createLlmHttpAgent({
+    connect(options, done) {
+      connect({ ...options, hostname: listener.address }, (error, socket) => {
+        if (error) return done(error, null);
+        const port = socket.localPort;
+        const reject = (cause?: unknown) => {
+          socket.destroy();
+          done(new Error('Local gateway listener changed before dispatch', { cause }), null);
+        };
+        if (!port || socket.remoteAddress !== listener.address) return reject();
+        void listener.matches(request.signal, port).then((matches) => {
+          if (!matches || socket.destroyed || request.signal.aborted) return reject();
+          done(null, socket);
+        }, reject);
+      });
+    },
+  });
+  try {
+    return await fetchWithDispatcher(request, agent);
+  } finally {
+    void agent.close();
   }
 }
 

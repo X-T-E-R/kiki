@@ -1,7 +1,6 @@
 import type {
   LlmProviderContributionDefinition,
   PluginLlmProviderDescription,
-  NativePluginLlmProviderDescription,
   ProviderQuotaSourceDefinition,
 } from '@kiki/protocol';
 import { Disposable, toDisposable } from '#/_base/di/lifecycle';
@@ -15,6 +14,7 @@ import { LifecycleScope } from '#/app/scopes';
 import type { ChatProvider } from '#/kosong/contract/provider';
 import {
   IPluginLlmDirectoryService,
+  type NativePluginLlmProviderDescription,
   type PluginLlmDirectoryChangeEvent,
   type PluginLlmProviderEntry,
   type PluginLlmProviderRuntime,
@@ -199,6 +199,7 @@ export class PluginLlmDirectoryService extends Disposable implements IPluginLlmD
       ...current,
       readiness: description.readiness,
       target: 'target' in description ? description.target : undefined,
+      listener: 'target' in description ? description.listener : undefined,
       statusText,
       accountSummary: description.accountSummary,
       models,

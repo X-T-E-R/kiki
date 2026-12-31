@@ -6,6 +6,8 @@ export function register(api) {
   handle = api.registerLlmProvider(manifest.llmProviders[0], {
     async describe({ settings, signal }) {
       const { baseUrl, auth, key, revision } = JSON.parse(settings.connection);
+      const identity = await fetch(`${baseUrl}/identity`, { signal, redirect: 'error' });
+      if (!identity.ok || await identity.text() !== 'relay') throw new Error('Not a relay');
       const response = await fetch(`${baseUrl}/catalog`, {
         signal, redirect: 'error', headers: key ? { authorization: `Bearer ${key}` } : {},
       });

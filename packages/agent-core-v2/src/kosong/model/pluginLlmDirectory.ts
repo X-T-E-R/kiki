@@ -1,7 +1,7 @@
 import type {
   LlmProviderContributionDefinition,
   PluginLlmProviderDescription,
-  NativePluginLlmProviderDescription,
+  NativePluginLlmProviderDescription as NativeDescription,
   NativePluginModelDescriptor,
   PluginLlmTarget,
   PluginLlmProviderReadiness,
@@ -14,7 +14,9 @@ import type {
 } from '@kiki/protocol';
 import { createDecorator, type ServiceIdentifier } from '#/_base/di/instantiation';
 import type { Event } from '#/_base/event';
-import type { ChatProvider } from '#/kosong/contract/provider';
+import type { ChatProvider, GatewayListener } from '#/kosong/contract/provider';
+
+export type NativePluginLlmProviderDescription = NativeDescription & { readonly listener?: GatewayListener };
 
 export interface PluginLlmProviderRuntime {
   describe(signal?: AbortSignal): Promise<{ readonly description: PluginLlmProviderDescription | NativePluginLlmProviderDescription; readonly supportsForceRefreshAuth: boolean }>;
@@ -38,6 +40,7 @@ export interface PluginLlmProviderEntry {
   readonly accountSummary?: string;
   readonly models: readonly (PluginModelDescriptor | NativePluginModelDescriptor)[];
   readonly target?: PluginLlmTarget;
+  readonly listener?: GatewayListener;
   readonly supportsForceRefreshAuth: boolean;
   readonly runtime: PluginLlmProviderRuntime;
 }

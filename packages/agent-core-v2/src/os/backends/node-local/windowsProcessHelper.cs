@@ -4,6 +4,7 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.IO.Pipes;
+using System.Net;
 using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Cryptography;
@@ -384,6 +385,58 @@ public static class WindowsProcessHelper
         }
     }
 
+    [DllImport("iphlpapi.dll")]
+    static extern int GetExtendedTcpTable([Out] byte[] table, ref int size, bool order, int family, int tableClass, int reserved);
+
+    static int TcpPort(byte[] table, int offset)
+    {
+        return (table[offset] << 8) | table[offset + 1];
+    }
+
+    static string TcpOwner(string host, int port, int peerPort)
+    {
+        const int AF_INET = 2, AF_INET6 = 23, TCP_TABLE_OWNER_PID_ALL = 5, ERROR_INSUFFICIENT_BUFFER = 122;
+        const int LISTEN = 2, ESTABLISHED = 5;
+        uint owner = 0, peer = 0;
+        string address = null;
+        foreach (int family in new[] { AF_INET, AF_INET6 })
+        {
+            bool v6 = family == AF_INET6;
+            string target = host == "localhost" ? (v6 ? "::1" : "127.0.0.1") : host;
+            if (target.Contains(":") != v6) continue;
+            int size = 0, result;
+            byte[] table = null;
+            while ((result = GetExtendedTcpTable(table, ref size, false, family, TCP_TABLE_OWNER_PID_ALL, 0)) == ERROR_INSUFFICIENT_BUFFER)
+                table = new byte[size];
+            if (result != 0) throw new Win32Exception(result);
+            int count = BitConverter.ToInt32(table, 0);
+            int rowSize = v6 ? 56 : 24;
+            for (int i = 0, row = 4; i < count; i++, row += rowSize)
+            {
+                if (TcpPort(table, row + (v6 ? 20 : 8)) != port) continue;
+                int state = BitConverter.ToInt32(table, row + (v6 ? 48 : 0));
+                byte[] bytes = new byte[v6 ? 16 : 4];
+                Buffer.BlockCopy(table, row + (v6 ? 0 : 4), bytes, 0, bytes.Length);
+                string ip = new IPAddress(bytes).ToString();
+                uint pid = BitConverter.ToUInt32(table, row + rowSize - 4);
+                if (state == LISTEN && (ip == target || ip == (v6 ? "::" : "0.0.0.0")))
+                {
+                    if (owner != 0 && owner != pid) return "";
+                    owner = pid;
+                    address = target;
+                }
+                if (peerPort != 0 && state == ESTABLISHED && ip == target && TcpPort(table, row + (v6 ? 44 : 16)) == peerPort)
+                {
+                    if (peer != 0 && peer != pid) return "";
+                    peer = pid;
+                }
+            }
+        }
+        if (owner == 0 || (peerPort != 0 && owner != peer)) return "";
+        string created = ProcessCreationFileTime(owner);
+        return created == "dead" || created == "denied" ? "" : address + "\t" + owner + ":" + created;
+    }
+
     static int RunSparseWorker()
     {
         var utf8NoBom = new UTF8Encoding(false);
@@ -403,6 +456,11 @@ public static class WindowsProcessHelper
                     if (cmd == "ping")
                     {
                         writer.WriteLine("ok\t1");
+                        continue;
+                    }
+                    if (cmd == "tcpowner")
+                    {
+                        writer.WriteLine("ok\t" + TcpOwner(parts[1], int.Parse(parts[2]), int.Parse(parts[3])));
                         continue;
                     }
                     if (cmd == "proctime")

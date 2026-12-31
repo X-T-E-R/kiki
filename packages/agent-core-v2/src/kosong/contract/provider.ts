@@ -75,8 +75,17 @@ export interface StreamedMessage {
   cancel?(): void | Promise<void>;
 }
 
+export interface GatewayListener {
+  readonly address: string;
+  matches(signal?: AbortSignal, peerPort?: number): Promise<boolean>;
+}
+
 export interface ProviderRequestAuth {
-  readonly gateway?: import('@kiki/protocol').PluginLlmTarget & { readonly protocol: import('@kiki/protocol').ModelProtocol; readonly session?: string };
+  readonly gateway?: import('@kiki/protocol').PluginLlmTarget & {
+    readonly protocol: import('@kiki/protocol').ModelProtocol;
+    readonly session?: string;
+    readonly listener?: GatewayListener;
+  };
   apiKey?: string;
   headers?: Record<string, string>;
 }

@@ -16,6 +16,7 @@ import { generate, readGenerateFailureFacts, type GenerateResult } from '#/koson
 import type {
   ChatProvider,
   GenerateOptions,
+  GatewayListener,
   ImageUploadInput,
   ProviderRequestAuth,
   StreamDecodeStats,
@@ -76,6 +77,7 @@ export class ModelRequesterImpl implements ModelRequester {
   private cachedChatProvider: ChatProvider | undefined;
   private readonly adapterBindingKey: string | undefined;
   private readonly nativeProvider?: PluginLlmProviderEntry;
+  private renewedListener?: GatewayListener;
 
   constructor(
     readonly model: Model,
@@ -542,6 +544,25 @@ export class ModelRequesterImpl implements ModelRequester {
     }
   }
 
+  private async localListener(signal?: AbortSignal): Promise<GatewayListener> {
+    const provider = this.nativeProvider;
+    const listener = this.renewedListener ?? provider?.listener;
+    if (!provider?.target || !listener) throw new Error2(CONFIG_INVALID_ERROR_CODE, 'Missing local gateway identity');
+    if (await listener.matches(signal)) return listener;
+    const { description } = await provider.runtime.describe(signal).catch((error: unknown) => {
+      signal?.throwIfAborted();
+      throw new Error2(CONFIG_INVALID_ERROR_CODE, 'Local gateway unavailable or unverified', { cause: error });
+    });
+    this.assertAdapterBinding();
+    if (!('target' in description) || !description.listener || description.readiness !== 'ready' ||
+      description.target.sessionHeader !== provider.target.sessionHeader ||
+      !description.models.some(({ id, wireModel, protocol }) => id === this.model.id && wireModel === this.model.name && protocol === this.model.protocol)) {
+      throw new Error2(CONFIG_INVALID_ERROR_CODE, 'Could not verify the restarted local gateway and selected model');
+    }
+    this.renewedListener = description.listener;
+    return description.listener;
+  }
+
   private async runWithAuthRefresh<T>(
     run: (auth: ProviderRequestAuth | undefined, signal: AbortSignal | undefined) => Promise<T>,
     signal?: AbortSignal,
@@ -551,6 +572,10 @@ export class ModelRequesterImpl implements ModelRequester {
   ): Promise<T> {
     const auth = await awaitAuthOrYield(() => this.authProvider.getAuth(), signal, preDispatchAbortSignal);
     try {
+      if (auth?.gateway?.baseUrl.startsWith('http:')) {
+        const listener = await this.localListener(signal);
+        return await run({ ...auth, gateway: { ...auth.gateway, listener } }, signal);
+      }
       return await run(auth, signal);
     } catch (error) {
       if (isModelRequestPreDispatchYieldError(error)) throw error;

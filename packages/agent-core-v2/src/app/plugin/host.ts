@@ -15,7 +15,7 @@ import { HostProcessError, HostProcessErrorCode } from '#/os/interface/hostProce
 
 import {
   PLUGIN_IM_COMPLETE_LIMITS, PLUGIN_IM_DIAGNOSTIC_LIMITS,
-  decodeLlmBinding, managedProcessRequestSchema, nativePluginLlmProviderDescriptionSchema, type NativePluginLlmProviderDescription,
+  decodeLlmBinding, managedProcessRequestSchema, nativePluginLlmProviderDescriptionSchema,
   type ManagedProcessRequest, type ManagedProcessStatus,
   asrProviderDefinitionSchema, asrTranscribeInputSchema, asrTranscribeResultSchema, harnessAccountConnectionSchema, harnessAccountListSchema, harnessAccountSourceDefinitionSchema, harnessQuotaActionResponseSchema, harnessQuotaBatchSchema, harnessQuotaSourceDefinitionSchema, llmProviderContributionDefinitionSchema, mediaProviderDefinitionSchema,
   pluginImAdapterDefinitionSchema, pluginImDiagnosticReportSchema, pluginImHistoryPageSchema, pluginImHistoryRequestSchema, pluginLlmProviderDescriptionSchema, pluginLlmStreamEventSchema, pluginProviderQuotaReadResultSchema, pluginProviderQuotaTargetDescriptorSchema, providerQuotaSourceDefinitionSchema, sessionSourceDefinitionSchema,
@@ -29,6 +29,9 @@ import { toolContributionSchema, type PluginTool } from './contributions';
 import type { ExecutableToolResult, ToolUpdate } from '#/tool/toolContract';
 import { pluginControlBindingSchema, pluginControlEventSchema, type PluginControlBinding, type PluginInvocation } from '@kiki/plugin-sdk';
 import type { PanelInvocation } from './panelAccess';
+import type { NativePluginLlmProviderDescription } from './pluginLlmDirectory';
+import type { GatewayListener } from '#/kosong/contract/provider';
+import { tcpOwner } from '#/os/backends/node-local/tcpOwner';
 import type { PluginExecutionScope } from './pluginHostService';
 import { PluginToolOutput } from './toolOutput';
 import { MAX_UPLOAD_CHUNK_BYTES, PanelStream, type PluginPanelStream } from './panelStream';
@@ -67,6 +70,21 @@ export interface PluginHostUnexpectedExit {
   readonly activeImListeners: number;
   readonly pendingCalls: number;
   readonly stderrTail?: string;
+}
+
+async function pinGatewayListener(baseUrl: string, signal?: AbortSignal): Promise<GatewayListener> {
+  const url = new URL(baseUrl);
+  const host = url.hostname === '[::1]' ? '::1' : url.hostname;
+  const port = Number(url.port || 80);
+  const owner = await tcpOwner(host, port, 0, signal);
+  if (!owner) throw new Error('Local gateway listener unavailable or ambiguous');
+  return {
+    address: owner.address,
+    async matches(signal, peerPort) {
+      const current = await tcpOwner(host, port, peerPort, signal);
+      return current?.identity === owner.identity && current.address === owner.address;
+    },
+  };
 }
 
 function sanitizePluginStderr(text: string): string {
@@ -236,6 +254,9 @@ export class PluginHost {
     dataDir: string,
     signal?: AbortSignal,
   ): Promise<{ readonly description: PluginLlmProviderDescription | NativePluginLlmProviderDescription; readonly supportsForceRefreshAuth: boolean }> {
+    const definition = this.llmProviders.find((item) => item.id === providerId);
+    const binding = definition?.schemaVersion === 2 ? decodeLlmBinding(settings[definition.bindingSetting]) : undefined;
+    const listener = binding?.baseUrl.startsWith('http:') ? await pinGatewayListener(binding.baseUrl, signal) : undefined;
     const raw = await this.requestCancellable(
       'llm-provider-describe',
       { providerId, settings, dataDir, kikiHome: this.kikiHome },
@@ -247,9 +268,8 @@ export class PluginHost {
         }
       },
     );
-    const definition = this.llmProviders.find((item) => item.id === providerId);
-    if (definition?.schemaVersion === 2) {
-      const binding = decodeLlmBinding(settings[definition.bindingSetting]);
+    if (binding) {
+      if (listener && !await listener.matches(signal)) throw new Error('Local gateway changed during description');
       const native = nativePluginLlmProviderDescriptionSchema.safeParse(raw);
       if (!native.success || native.data.target.baseUrl !== binding.baseUrl || native.data.target.auth !== binding.auth ||
         native.data.target.revision !== binding.revision || native.data.models.some((model) => !model.id.startsWith(`${providerId}/`))) {
@@ -265,7 +285,7 @@ export class PluginHost {
         for (const effort of model.supportEfforts ?? []) assertPublicId(effort, keys);
         if (model.defaultEffort) assertPublicId(model.defaultEffort, keys);
       }
-      return { description: native.data, supportsForceRefreshAuth: false };
+      return { description: { ...native.data, listener }, supportsForceRefreshAuth: false };
     }
     const parsed = pluginLlmProviderDescriptionSchema.safeParse(raw);
     if (!parsed.success) {

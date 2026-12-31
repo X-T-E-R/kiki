@@ -663,6 +663,11 @@ export async function detectOrphanedSparseJournal(
   return fullUnitScan === true;
 }
 
+export async function queryWin32TcpOwner(host: string, port: number, peerPort: number, signal?: AbortSignal) {
+  const [address, identity] = await runWin32Command(`tcpowner\t${host}\t${port}\t${peerPort}`, signal);
+  return address && identity ? { address, identity } : undefined;
+}
+
 export async function queryWin32ProcessCreationFileTime(
   pid: number,
   signal?: AbortSignal,

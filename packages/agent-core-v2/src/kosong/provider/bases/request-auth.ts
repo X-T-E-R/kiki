@@ -6,7 +6,7 @@ import {
   SUPPRESS_USER_AGENT_HEADER,
 } from '#/kosong/requestIdentity/requestIdentityProjector';
 import { REQUEST_IDENTITY_RESERVED_HEADERS } from '#/kosong/requestIdentity/requestIdentityPolicy';
-import { llmFetch } from './http-transport';
+import { llmFetch, localGatewayFetch } from './http-transport';
 
 const STABLE_ACCOUNT_HEADERS = [
   'chatgpt-account-id',
@@ -335,6 +335,10 @@ async function fetchWithRequestIdentity(
       else headers.set('authorization', `Bearer ${key}`);
     }
     if (gateway.sessionHeader && gateway.session) headers.set(gateway.sessionHeader, gateway.session);
+    if (gateway.baseUrl.startsWith('http:')) {
+      if (!gateway.listener) throw new ChatProviderError('Missing local gateway identity');
+      return guardSseLineLengthResponse(await localGatewayFetch(finalRequest, gateway.listener));
+    }
   }
   const response = await llmFetch(finalRequest, init);
   return guardSseLineLengthResponse(response);

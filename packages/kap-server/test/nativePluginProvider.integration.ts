@@ -13,6 +13,7 @@ import {
 import { toErrorPayload } from '@kiki/agent-core-v2/_base/errors/serialize';
 import { createToolMessage, createUserMessage, type Message } from '@kiki/agent-core-v2/kosong/contract/message';
 import type { ModelRequester } from '@kiki/agent-core-v2/kosong/model/modelRequester';
+import { requestIdentityFetchForAuth } from '@kiki/agent-core-v2/kosong/provider/bases/request-auth';
 import { encodeLlmBinding, modelEntitySchema, nativeModelProtocolSchema, providerQuotaSnapshotSchema } from '@kiki/protocol';
 import { startServer, type RunningServer } from '../src/start';
 import { TEST_HOST_IDENTITY } from './helpers/hostIdentity';
@@ -79,6 +80,8 @@ const selected = 'relay/primary/openai_responses';
 const user = createUserMessage('Get x');
 
 async function fixture(debugEndpoints = false) {
+  vi.stubEnv('KIKI_WINDOWS_PROCESS_HELPER', undefined);
+  onTestFinished(() => { vi.unstubAllEnvs(); });
   const home = await mkdtemp(join(tmpdir(), 'native-relay-'));
   const posts: { path: string; headers: IncomingHttpHeaders; body: unknown }[] = [];
   const discovery: IncomingHttpHeaders[] = [];
@@ -88,6 +91,7 @@ async function fixture(debugEndpoints = false) {
     catalogOverride?: Record<string, unknown>; quota: unknown; quotaReads: number;
   } = { failure: 0, quota: { ok: true, meters: [meter] }, quotaReads: 0 };
   const gateway = createServer((req, res) => {
+    if (req.url === '/proxy/identity') { res.end('relay'); return; }
     if (req.url === '/proxy/catalog') {
       discovery.push(req.headers);
       void Promise.resolve(state.coldGate).then(() => res.end(JSON.stringify({ models, sessionHeader: 'X-Relay-Session', ...state.catalogOverride })));
@@ -122,7 +126,11 @@ async function fixture(debugEndpoints = false) {
       res.end(frames(protocol, raw.includes('value-42')));
     });
   });
-  const other = createServer((req, res) => { receivedAtB.push(req.headers); res.writeHead(403).end(); });
+  const other = createServer((req, res) => {
+    if (req.url === '/proxy/identity') { res.end('relay'); return; }
+    receivedAtB.push(req.headers);
+    res.writeHead(403).end();
+  });
   const listen = async (server: typeof gateway) => {
     server.listen(0, '127.0.0.1');
     await once(server, 'listening');
@@ -357,6 +365,72 @@ it('binds a native mixed gateway through the panel, restores the default and rev
     if (external.exitCode === null) { external.kill(); await once(external, 'exit'); }
   }
 }, 90_000);
+
+it('refuses a recycled HTTP port and revalidates only the restarted native provider on the next request', async () => {
+  const { first, state, baseUrl, bind, discovery, posts, api } = await fixture();
+  const start = async (port: number) => {
+    const child = spawn(process.execPath, [join(import.meta.dirname, 'fixtures/native-relay.mjs'), baseUrl, String(port)], {
+      stdio: ['ignore', 'ignore', 'inherit', 'ipc'], windowsHide: true,
+    });
+    const stop = async () => {
+      if (child.exitCode === null && child.signalCode === null) { child.kill(); await once(child, 'exit'); }
+    };
+    onTestFinished(stop);
+    const [bound] = await once(child, 'message');
+    return { port: Number(bound), pid: child.pid, stop };
+  };
+  const original = await start(0);
+  const url = `http://127.0.0.1:${original.port}/proxy`;
+  await bind(encodeLlmBinding({ baseUrl: url, auth: 'key', key: secret, revision: 'one' }));
+  const catalog = first.core.accessor.get(IModelCatalog);
+  const pinned = catalog.getRequester(selected);
+  const listener = first.core.accessor.get(IPluginLlmDirectoryService).getProvider('relay')!.listener;
+  const dispatch = requestIdentityFetchForAuth({ apiKey: secret, gateway: {
+    baseUrl: url, auth: 'key', revision: 'one', protocol: 'openai_responses', sessionHeader: 'X-Relay-Session', session: 's-one', listener,
+  } });
+  await request(pinned, [user]);
+  expect(posts).toMatchObject([{ headers: { authorization: `Bearer ${secret}`, 'x-relay-session': 's-one' } }]);
+  await original.stop();
+  await expect(request(pinned, [user])).rejects.toMatchObject({ code: 'config.invalid' });
+  const received: { path: string; auth?: string; session?: string | string[]; body: string }[] = [];
+  const trap = createServer((req, res) => {
+    let body = '';
+    req.setEncoding('utf8');
+    req.on('data', (chunk: string) => { body += chunk; });
+    req.on('end', () => {
+      received.push({ path: req.url!, auth: req.headers.authorization, session: req.headers['x-relay-session'], body });
+      res.writeHead(400).end('ordinary');
+    });
+  });
+  let connections = 0;
+  trap.on('connection', () => { connections++; });
+  trap.listen(original.port, '127.0.0.1');
+  await once(trap, 'listening');
+  try {
+    await expect(dispatch(`${url}/v1/responses`, { method: 'POST', body: 'sensitive prompt' })).rejects.toThrow();
+    expect(connections).toBe(1);
+    expect(received).toHaveLength(0);
+    await expect(request(pinned, [user])).rejects.toThrow();
+    expect(received).toEqual([{ path: '/proxy/identity', auth: undefined, session: undefined, body: '' }]);
+  } finally {
+    trap.closeAllConnections();
+    await new Promise<void>((resolve) => trap.close(() => resolve()));
+  }
+  const restarted = await start(original.port);
+  expect(restarted.pid).not.toBe(original.pid);
+  const gate = Promise.withResolvers<void>();
+  state.coldGate = gate.promise;
+  const next = request(pinned, [user]);
+  try {
+    await vi.waitFor(() => expect(discovery).toHaveLength(2), { timeout: 5000 });
+    await first.core.accessor.get(IConfigService).replace('providers', { direct: { type: 'openai', baseUrl: 'https://example.test/v1', apiKey: 'direct-only' } });
+    expect(await api('/api/providers/direct')).toMatchObject({ id: 'direct' });
+    expect(posts).toHaveLength(1);
+  } finally { gate.resolve(); }
+  await next;
+  expect(posts).toHaveLength(2);
+  expect(posts[1]?.headers).toMatchObject({ authorization: `Bearer ${secret}`, 'x-relay-session': 's-one' });
+}, 30_000);
 
 function expectRedacted(text: string) {
   expect(text).toContain('Rejected');

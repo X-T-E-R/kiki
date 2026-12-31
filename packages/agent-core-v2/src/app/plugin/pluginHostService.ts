@@ -4,7 +4,7 @@ import { COMPUTER_CONFIG_SECTION, type ComputerConfig } from '#/app/computer/con
 import { computerToolDescription } from '#/mcpCore/computer';
 import { createHash } from 'node:crypto';
 import {
-  decodeLlmBinding, type NativePluginLlmProviderDescription, type PluginLlmBinding,
+  decodeLlmBinding, type PluginLlmBinding,
   asrTranscribeInputSchema, asrTranscribeResultSchema, harnessAccountListInputSchema, harnessAccountPrepareInputSchema, pluginGuiSlotDeclarationSchema, pluginHttpRouteDeclarationSchema, pluginWsTopicDeclarationSchema,
   type AsrProviderDefinition, type AsrProviderRegistration, type AsrTranscribeInput, type AsrTranscribeResult,
   type HarnessAccount, type HarnessAccountConnection, type HarnessAccountPrepareInput,
@@ -50,7 +50,7 @@ import type { ExecutableToolResult, ToolUpdate } from '#/tool/toolContract';
 import type { ISessionMediaStore } from '#/agent/media/sessionMediaStore';
 
 import { PluginHost, type PluginContributionInvalidationEvent } from './host';
-import { IPluginLlmDirectoryService } from './pluginLlmDirectory';
+import { IPluginLlmDirectoryService, type NativePluginLlmProviderDescription } from './pluginLlmDirectory';
 import { ModelCatalogChanged } from '#/app/kosongConfig/discovery';
 import type { PluginPanelStream } from './panelStream';
 import { parsePositiveIntEnv } from '#/_base/utils/env';
