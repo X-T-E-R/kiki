@@ -8,6 +8,7 @@ import type { CredentialsPoolSection } from '@kiki/agent-core-v2/app/config/cred
 import type { ModelsSection } from '@kiki/agent-core-v2/kosong/model/model';
 import { resolveModelProviderId } from '@kiki/agent-core-v2/kosong/model/modelAuth';
 import type { ProvidersSection } from '@kiki/agent-core-v2/kosong/provider/provider';
+import { resolveProviderApiKey } from '@kiki/agent-core-v2/kosong/provider/providerDefinition';
 import { mergeConfigCredentials } from '@kiki/agent-core-v2/app/config/credentials';
 import { readBundledPluginCatalog } from '@kiki/agent-core-v2/app/plugin/defaultCatalog';
 import { isBlockedIp, isExplicitLoopbackHost, isFakeIpAddress, stripHostBrackets } from '@kiki/agent-core-v2/app/plugin/networkSafety';
@@ -16,7 +17,7 @@ import type { PortableSpaceDomain, PortableSpaceExcludedItem } from '@kiki/proto
 import { resolvePublicHostViaDoH, type ResolvedIpTarget } from '../../lib/dohResolve';
 import { sameUnit, unitHash, type VerifiedBase } from './mergeEngine';
 import { encodeUnitId, encodeUnitSegment } from './subscriptionScopes';
-import { encodeToml, domainForFile, hasBundledPluginManifest, isPortablePluginId, object, parseToml, PLAIN, type Data, type Units } from './treeProjection';
+import { encodeToml, domainForFile, hasBundledPluginManifest, isPortablePluginId, isSecretProviderHeader, object, parseToml, PLAIN, type Data, type Units } from './treeProjection';
 import { safePortablePath } from './tarArchive';
 import { RECIPE_INSTALLATIONS, readRecipeInstallations, installBytes } from './recipeStore';
 
@@ -1086,6 +1087,11 @@ export function readSubscriptionAuth(config: IConfigService, oauthIds?: Readonly
       if (provider.credentialId) activePools.set(name, provider.credentialId);
     }
   }
+  for (const [name, provider] of Object.entries(providers.value ?? {})) {
+    if (!provider.env) continue;
+    const { apiKey, envName } = resolveProviderApiKey(provider);
+    if (apiKey && envName && Object.hasOwn(provider.env, envName)) localAuthProviderIds.add(name);
+  }
   const privateModels = new Set<string>();
   const inheritedEndpoints = new Set<string>();
   const defaultProvider = config.get<string | undefined>('defaultProvider');
@@ -1240,6 +1246,13 @@ function hasUnmanagedProviderCredential(
   if (auth?.inheritedEndpoints?.has(providerId)
     && (beforeProviderObj?.['base_url'] !== providerObj['base_url'] || beforeProviderObj?.['type'] !== providerObj['type'])) return true;
   const providerCredUnitId = `credentials:providers.${encodeUnitSegment(providerId)}`;
+  if (override?.customHeaders) {
+    const supplied = object(upstreamUnits.get(providerCredUnitId)?.value);
+    const headers = Object.entries(object(supplied['custom_headers'] ?? supplied['customHeaders']));
+    for (const [name, value] of Object.entries(override.customHeaders)) {
+      if (isSecretProviderHeader(name, value) && !headers.some(([key, entry]) => key.toLowerCase() === name.toLowerCase() && entry === value)) return true;
+    }
+  }
   if (
     isUnmanagedDirectCredentialUnit(
       providerCredUnitId,
@@ -1294,7 +1307,10 @@ function preservedBindingIds(
     preserved.add(id);
     preserved.add(inlineId);
     const pool = auth?.activePools?.get(name) ?? nonEmptyTrimmedString(before['credential_id']);
-    if (pool) preserved.add(encodeUnitId('credentials', ['pool', pool]));
+    if (pool) {
+      const poolId = encodeUnitId('credentials', ['pool', pool]);
+      if (!upstream.has(poolId)) preserved.add(poolId);
+    }
   }
   return preserved;
 }

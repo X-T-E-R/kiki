@@ -71,6 +71,10 @@ export function encodeToml(data: Data): Buffer {
   return Buffer.from(stringify(data as Parameters<typeof stringify>[0]));
 }
 
+export function isSecretProviderHeader(key: string, value: unknown): boolean {
+  return SECRET_KEY.test(key) || (typeof value === 'string' && /^(?:bearer|basic|token)\s+\S+|^sk-[\w-]{8,}/i.test(value));
+}
+
 export function configProjection(raw: Data, registry?: RegistryView, options?: { unknownSectionScope?: 'portable' | 'machine' }): { config: Data; credentials: Data } {
   const pool = object(raw['credentials']);
   const { config, credentials } = splitConfigCredentials(raw);
@@ -84,7 +88,7 @@ export function configProjection(raw: Data, registry?: RegistryView, options?: {
       const headers = object(provider[name]);
       const hidden = { ...object(secrets[name]) };
       for (const [key, entry] of Object.entries(headers)) {
-        if (SECRET_KEY.test(key) || (typeof entry === 'string' && /^(?:bearer|basic|token)\s+\S+|^sk-[\w-]{8,}/i.test(entry))) {
+        if (isSecretProviderHeader(key, entry)) {
           hidden[key] = entry;
           delete headers[key];
         }

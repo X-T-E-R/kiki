@@ -8,7 +8,7 @@ import { createKlient } from '@kiki/klient/http';
 import { providerConnectionTestResultSchema } from '@kiki/protocol';
 import { expect, vi } from 'vitest';
 import { packTarGz } from '../../src/services/portableSpace/tarArchive';
-import { encodeToml, parseToml, PLAIN } from '../../src/services/portableSpace/treeProjection';
+import { encodeToml, object, parseToml, PLAIN } from '../../src/services/portableSpace/treeProjection';
 import { type RunningServer, startServer } from '../../src/start';
 import { authedFetch } from './auth';
 import { TEST_HOST_IDENTITY } from './hostIdentity';
@@ -56,7 +56,8 @@ export async function verifySubscriptionCredentialUpgrade(view: 'legacy' | 'cent
   const homeDir = await mkdtemp(join(tmpdir(), 'subscription-auth-'));
   const received: string[] = [];
   const receiver = (name: string) => createServer((req, res) => {
-    received.push(`${name} ${req.method} ${req.url} ${req.headers.authorization}`);
+    const headers = ['x-api-key', 'x-client-name'].flatMap((key) => (req.headersDistinct[key] ?? []).map((value) => ` ${key}=${value}`));
+    received.push(`${name} ${req.method} ${req.url} ${req.headers.authorization}${headers.join('')}`);
     res.writeHead(400, { 'content-type': 'application/json' });
     res.end('{"error":{"message":"probe complete"}}');
   });
@@ -77,16 +78,28 @@ export async function verifySubscriptionCredentialUpgrade(view: 'legacy' | 'cent
   try {
     const [a, b, packOrigin] = await Promise.all([listen(oldHost), listen(newHost), listen(packHost)]);
     const url = `${packOrigin}/pack.tgz`;
-    const protectedIds = ['machine', 'independent', 'rotated', 'envhome', 'oauthhome', 'disabled', 'implicit'];
-    const claimedIds = ['same', 'empty', 'explicit', 'localmatch', 'pinned'];
+    const protectedIds = ['machine', 'independent', 'rotated', 'envhome', 'oauthhome', 'disabled', 'implicit', 'header', 'envbag'];
+    const claimedIds = ['same', 'empty', 'explicit', 'localmatch', 'pinned', 'public', 'plainenv', 'headeragree'];
     const ids = [...protectedIds, ...claimedIds];
     const providers = (origin: string) => Object.fromEntries(ids.map((id) => [id, { type: 'openai', base_url: `${origin}/${id}/v1` }]));
     const pool = { implicit: { api_key: 'implicit-value' }, explicit: { api_key: 'explicit-value' } };
     const next = providers(b);
-    const pack = (same: string) => packTarGz(new Map([
-      ['config.toml', encodeToml({ providers: { ...next, explicit: { ...next['explicit'], credential_id: 'explicit' } } })],
-      [PLAIN, encodeToml({ pool, providers: Object.fromEntries(ids.filter((id) => !(id in pool)).map((id) => [id, { api_key: id === 'same' ? same : `pack-${id}` }])) })],
-    ]));
+    const poolBindings = { p: 'slot', ctrl: 'solo', conflict: 'clash' };
+    const connection = (origin: string, name: string, slot: string) => ({ type: 'openai', base_url: `${origin}/${name}/v1`, credential_id: slot });
+    const pack = (same: string, poolHost?: string) => {
+      const poolProviders = Object.entries(poolBindings).map(([name, slot]) => [name, connection(poolHost ?? a, name, slot)]);
+      const slots = Object.values(poolBindings).map((slot) => [slot, { api_key: `${poolHost === b ? 'new' : 'old'}-${slot}` }]);
+      const inline = Object.fromEntries(ids.filter((id) => !(id in pool)).map((id) => [id, { api_key: id === 'same' ? same : `pack-${id}` }]));
+      return packTarGz(new Map([
+        ['config.toml', encodeToml({
+          providers: { ...next, explicit: { ...next['explicit'], credential_id: 'explicit' }, ...Object.fromEntries(poolHost ? poolProviders : []) },
+        })],
+        [PLAIN, encodeToml({
+          pool: { ...pool, ...Object.fromEntries(poolHost ? slots : []) },
+          providers: { ...inline, headeragree: { api_key: 'pack-headeragree', custom_headers: { 'X-API-Key': 'shared-header' } } },
+        })],
+      ]));
+    };
     archive = pack('same-value');
     server = await boot();
     const first = client(server);
@@ -113,9 +126,19 @@ export async function verifySubscriptionCredentialUpgrade(view: 'legacy' | 'cent
         pinned: { provider: 'pinned', model: 'probe', max_context_size: 32000, base_url: `${a}/pinned/v1` },
       },
     }));
-    await writeFile(join(homeDir, 'config.local.toml'), encodeToml({ providers: { machine: { api_key: 'machine-private' }, localmatch: { api_key: 'pack-localmatch' } } }));
+    await writeFile(join(homeDir, 'config.local.toml'), encodeToml({ providers: {
+      machine: { api_key: 'machine-private' }, localmatch: { api_key: 'pack-localmatch' },
+      header: { custom_headers: { 'X-API-Key': 'private-header' } },
+      public: { custom_headers: { 'X-Client-Name': 'client-label' } },
+      headeragree: { api_key: 'pack-headeragree', custom_headers: { 'X-API-Key': 'shared-header' } },
+      envbag: { env: { OPENAI_API_KEY: 'local-adapter' } },
+      plainenv: { env: { CLIENT_NAME: 'client-label' } },
+    } }));
     await writeFile(join(homeDir, PLAIN), encodeToml({
-      providers: { ...pool, rotated: { api_key: 'user-rotation' }, same: { api_key: 'same-value' }, disabled: { api_key: 'pack-disabled' } },
+      providers: {
+        ...pool, rotated: { api_key: 'user-rotation' }, same: { api_key: 'same-value' }, disabled: { api_key: 'pack-disabled' },
+        header: { api_key: 'pack-header' }, public: { api_key: 'pack-public' }, plainenv: { api_key: 'pack-plainenv' },
+      },
       models: { independent: { api_key: 'model-private' }, pinned: { api_key: 'pinned-private' } },
     }));
     server = await boot();
@@ -123,7 +146,8 @@ export async function verifySubscriptionCredentialUpgrade(view: 'legacy' | 'cent
     const config = running.core.accessor.get(IConfigService);
     await config.ready;
     const probe = async (name: string) => {
-      const response = await authedFetch(running, `http://127.0.0.1:${running.port}`, `/api/providers/${name}:test`, { method: 'POST' });
+      if (!server) throw new Error('Expected a running KAP server');
+      const response = await authedFetch(server, `http://127.0.0.1:${server.port}`, `/api/providers/${name}:test`, { method: 'POST' });
       const envelope = await response.json() as { code: number; data: unknown };
       expect(envelope.code).toBe(0);
       return providerConnectionTestResultSchema.parse(envelope.data);
@@ -134,6 +158,8 @@ export async function verifySubscriptionCredentialUpgrade(view: 'legacy' | 'cent
       for (const [name, key] of Object.entries({
         machine: 'machine-private', independent: 'model-private', rotated: 'user-rotation', envhome: 'from-env',
         implicit: 'implicit-value', explicit: 'explicit-value', same: 'same-value', localmatch: 'pack-localmatch', pinned: 'pinned-private',
+        header: 'pack-header x-api-key=private-header', public: 'pack-public x-client-name=client-label',
+        headeragree: 'pack-headeragree x-api-key=shared-header', envbag: 'local-adapter', plainenv: 'pack-plainenv',
         ...(after ? { empty: 'pack-empty' } : {}),
       })) {
         await probe(name);
@@ -160,6 +186,7 @@ export async function verifySubscriptionCredentialUpgrade(view: 'legacy' | 'cent
     expect.soft(config.get<ProvidersSection>('providers')['disabled']).toBeUndefined();
     expect.soft(secrets).not.toMatch(/machine-private|pack-(envhome|oauthhome|rotated|machine|independent)/);
     expect.soft(secrets).toContain('user-rotation');
+    expect.soft(secrets).not.toMatch(/private-header|local-adapter|pack-envbag/);
     expect.soft(upgraded.deletedIds).not.toContain('credentials:providers.implicit');
     expect.soft(upgraded.deletedIds).toContain('credentials:providers.explicit');
     for (const name of protectedIds) {
@@ -179,13 +206,53 @@ export async function verifySubscriptionCredentialUpgrade(view: 'legacy' | 'cent
     expect(applied['credentials:providers.rotated']).toBeUndefined();
     expect((await sync()).status).toBe('not_modified');
     expect(requests).toEqual([undefined, etag]);
-    archive = pack('rotated-upstream');
+    archive = pack('rotated-upstream', a);
     etag = '"new-archive"';
     expect((await sync()).status).toBe('updated');
     received.length = 0;
     await probe('same');
     await probe('rotated');
     expect(received).toEqual(['new POST /same/v1/chat/completions Bearer rotated-upstream', 'old POST /rotated/v1/chat/completions Bearer user-rotation']);
+    await server.close();
+    server = undefined;
+    const saved = parseToml(await readFile(join(homeDir, 'config.toml')));
+    await writeFile(join(homeDir, 'config.toml'), encodeToml({
+      ...saved,
+      providers: { ...object(saved['providers']), alias: connection(a, 'alias', 'slot') },
+      models: {
+        ...object(saved['models']),
+        ...Object.fromEntries([...Object.keys(poolBindings), 'alias'].map((name) => [name, { provider: name, model: 'probe', max_context_size: 32000 }])),
+      },
+    }));
+    const credentials = await readFile(join(homeDir, PLAIN), 'utf8');
+    expect(credentials).toContain('old-clash');
+    await writeFile(join(homeDir, PLAIN), credentials.replace('old-clash', 'user-clash'));
+    server = await boot();
+    const restarted = client(server);
+    const checkPools = async (after: boolean) => {
+      received.length = 0;
+      for (const name of ['p', 'ctrl', 'alias', 'conflict']) await probe(name);
+      const active = after ? 'new' : 'old';
+      expect.soft(received).toEqual([
+        `${active} POST /p/v1/chat/completions Bearer ${active}-slot`,
+        `${active} POST /ctrl/v1/chat/completions Bearer ${active}-solo`,
+        `old POST /alias/v1/chat/completions Bearer ${active}-slot`,
+        'old POST /conflict/v1/chat/completions Bearer user-clash',
+      ]);
+    };
+    await checkPools(false);
+    archive = pack('rotated-upstream', b);
+    etag = '"pool-rotation"';
+    const rotated = view === 'legacy'
+      ? await restarted.syncSubscription(id, { force: false, createBackup: false })
+      : await restarted.syncSubscription(id, { force: false, createBackup: false }, { view });
+    expect(rotated.status).toBe('updated');
+    if (!('source' in rotated)) throw new Error('Expected a subscription');
+    await checkPools(true);
+    expect.soft(rotated.source.managedIds).toContain('credentials:pool.slot');
+    expect.soft(rotated.source.managedIds).not.toContain('config:providers.alias');
+    expect.soft(rotated.source.managedIds).not.toContain('credentials:pool.clash');
+    expect.soft(await readFile(join(homeDir, PLAIN), 'utf8')).toContain('new-slot');
     return upgraded;
   } finally {
     vi.unstubAllEnvs();
