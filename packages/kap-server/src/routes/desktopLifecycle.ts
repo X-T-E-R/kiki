@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { IBootstrapService, ISessionManager, ISessionActivityView, IAgentLifecycleService, IAgentActivityView, IAgentLoopService, IAgentPromptService, IAgentExecutionService, IAgentTaskService, ISessionExecutionControl, IWorkAdmissionService, type Scope } from '@kiki/agent-core-v2';
+import { ISessionManager, ISessionActivityView, IAgentLifecycleService, IAgentActivityView, IAgentLoopService, IAgentPromptService, IAgentExecutionService, IAgentTaskService, ISessionExecutionControl, type IWorkAdmissionService, type Scope } from '@kiki/agent-core-v2';
 import { desktopLifecycleRequestSchema, desktopLifecycleStateSchema, ErrorCode, type DesktopLifecycleState } from '@kiki/protocol';
 import { defineRoute } from '../middleware/defineRoute';
 import { mountRoute, type RouteHost } from '../middleware/routeHost';
@@ -53,17 +53,19 @@ export function desktopPendingWork(core: Scope): string[] {
 
 export function registerDesktopLifecycleRoutes(
   app: RouteHost,
-  core: Scope,
+  host: { managed: boolean; homeId: string; pendingWork: () => string[]; admission?: IWorkAdmissionService },
   opts: { serverId: string; onShutdown: (reason?: 'shutdown' | 'desktop-lifecycle') => void; pathPrefix?: string; explicitExitPath: string; pid: number; startedAt: number },
-): void {
-  const bootstrap = core.accessor.get(IBootstrapService);
-  const admission = core.accessor.get(IWorkAdmissionService);
+): () => boolean {
+  const { admission } = host;
   const prepareOperationId = `desktop-prepare:${opts.serverId}`;
   let draining = false;
   let prepared = false;
   let ownedFence = false;
-  const isManaged = () => bootstrap.getEnv('KIKI_DESKTOP_BUNDLED') === '1' || bootstrap.getEnv('KIKI_RUNTIME_MANAGED') === '1';
-  const state = (): DesktopLifecycleState => ({ server_id: opts.serverId, home_id: bootstrap.spaceId ?? 'main', managed: isManaged(), draining, hot_switch_prepared: prepared, work_pending: desktopPendingWork(core), impact: 'all-windows-in-this-space' });
+  const state = (): DesktopLifecycleState => ({
+    server_id: opts.serverId, home_id: host.homeId, managed: host.managed,
+    draining, hot_switch_prepared: prepared,
+    work_pending: host.pendingWork(), impact: 'all-windows-in-this-space',
+  });
   app.addHook('preHandler', (req, reply, done) => {
     const body = typeof req.body === 'object' && req.body !== null
       ? (req.body as { procedure?: { scope?: string; service?: string; method?: string } })
@@ -89,7 +91,11 @@ export function registerDesktopLifecycleRoutes(
     const current = state();
     if (!current.managed) { reply.send(errEnvelope(ErrorCode.CAPABILITY_UNSUPPORTED, 'This service is externally managed; stop it through its owner', req.id)); return; }
     if (req.body.server_id !== opts.serverId) { reply.send(errEnvelope(ErrorCode.VALIDATION_FAILED, 'The service changed; review the affected space again', req.id)); return; }
-    if (req.body.action === 'cancel-update') {
+    if (admission === undefined && (req.body.action !== 'quit' || current.work_pending.length > 0)) {
+      reply.send(errEnvelope(ErrorCode.CAPABILITY_UNSUPPORTED, 'Only quit is available during storage maintenance, after the current operation settles.', req.id));
+      return;
+    }
+    if (admission !== undefined && req.body.action === 'cancel-update') {
       prepared = false;
       if (ownedFence) {
         ownedFence = false;
@@ -102,7 +108,7 @@ export function registerDesktopLifecycleRoutes(
       reply.send(errEnvelope(ErrorCode.CAPABILITY_UNSUPPORTED, 'Some work is still settling; wait for its saved outcome before stopping this service', req.id));
       return;
     }
-    if (req.body.action === 'prepare-update') {
+    if (admission !== undefined && req.body.action === 'prepare-update') {
       prepared = true;
       if (admission.state().operationId === undefined) {
         admission.fence(prepareOperationId);
@@ -125,4 +131,5 @@ export function registerDesktopLifecycleRoutes(
     setImmediate(() => opts.onShutdown('desktop-lifecycle'));
   });
   mountRoute(app, mutate);
+  return () => draining;
 }

@@ -15,6 +15,7 @@ import {
   IAgentPermissionModeService,
   IAppendLogStore,
   IAtomicDocumentStore,
+  IBootstrapService,
   IConfigRegistry,
   IConfigService,
   IErrorTelemetryService,
@@ -42,6 +43,7 @@ import {
   IHomeRuntimeService,
   ISessionManager,
   ISessionMetadata,
+  IWorkAdmissionService,
   IWorktreeService,
   IThreadCommunicationService,
   IThreadMailboxStore,
@@ -80,6 +82,8 @@ import { installErrorHandler } from './error-handler';
 import { createInstanceRegistry, loadOrCreateServerHomeId, type InstanceRegistration } from './instanceRegistry';
 import { transformOpenApiDocument } from './openapi/transforms';
 import { registerRequestLogging } from './requestLogging';
+import { IAgentBlobCache } from '@kiki/agent-core-v2/agent/blob/agentBlobService';
+import { IBlobStore } from '@kiki/agent-core-v2/persistence/interface/blobStore';
 import { registerEventLoopDiagnostics } from './services/eventLoopDiagnostics';
 import { resolveRequestId } from './request-id';
 import { registerApiV1Routes } from './routes/registerApiV1Routes';
@@ -135,7 +139,7 @@ import { RemoteConnectionsChanged } from './services/connections/events';
 import { WebAccess, webPrincipal, setWebPrincipal, type WebPrincipal } from './services/webAccess';
 import { startWebListener } from './webListener';
 import { registerWebAccessRoutes } from './routes/webAccess';
-import { IBootstrapService } from '@kiki/agent-core-v2';
+import { desktopPendingWork } from './routes/desktopLifecycle';
 import { IWorkspacePersistence } from '@kiki/agent-core-v2/app/workspace/workspacePersistence';
 import { registerSpaceThreadBridge, isSpaceThreadBridgeDataRequest, authorizeSpaceThreadBridgeRequest, isPeerRequestBridgeRequest, authorizePeerRequestBridgeRequest, type SpaceThreadBridge } from './services/threadBridge/bridge';
 import { OutboundPeerBridgeClient } from './services/threadBridge/outboundPeerBridgeClient';
@@ -504,8 +508,11 @@ export async function startServer(opts: ServerStartOptions): Promise<RunningServ
     owner.update({ serverId: running.serverId, port: running.port, phase: 'ready' });
     const receipt = running.exitReceipt.then(value => { owner.finish(value); return value; });
     void receipt.catch(() => undefined);
-    return { ...running, exitReceipt: receipt,
-      close: async () => { try { await running.close(); } finally { await receipt; } } };
+    const close = running.close.bind(running);
+    return Object.assign(running, {
+      exitReceipt: receipt,
+      close: async () => { try { await close(); } finally { await receipt; } },
+    });
   } catch (error) {
     const completed = new Set<number>();
     const cleanup = async (): Promise<void> => {
@@ -664,7 +671,7 @@ async function bootServer(shutdownController: AbortController, opts: ServerStart
     authFailureLimiter?.dispose();
     if (continuation !== undefined) { await remoteConnections.close(); throw error; }
     return startStorageMaintenance({ options: opts, homeDir, serverHomeId, serverVersion, startedAt, host, port, registration,
-      authTokenService, validateCredential, localOwnerToken, admission, remoteConnections, logger,
+      authTokenService, validateCredential, localOwnerToken, admission, remoteConnections, logger, enableShutdown, managedOwner,
       service: createMailboxMigrationService(homeDir),
       startNormal: async (boundPort, sharedRegistration, releaseListener, signal) => {
         const attempt: StartupAttempt = {};
@@ -815,7 +822,10 @@ async function bootServer(shutdownController: AbortController, opts: ServerStart
   }
   app.server.requestTimeout = 0;
   registerRequestLogging(app);
-  registerEventLoopDiagnostics(app, core.accessor.get(ILogService));
+  registerEventLoopDiagnostics(app, core.accessor.get(ILogService), {
+    blobs: core.accessor.get(IBlobStore),
+    blobCache: core.accessor.get(IAgentBlobCache),
+  });
   app.setValidatorCompiler(() => () => true);
   app.setSerializerCompiler(() => (data) => JSON.stringify(data));
   installErrorHandler(app);
@@ -1231,6 +1241,7 @@ async function bootServer(shutdownController: AbortController, opts: ServerStart
     logger,
     transcriptService,
   });
+  app.addHook('onClose', () => broadcaster.close());
   const roomChangeSubscription = core.accessor.get(IRoomService).onDidChange((change) => {
     broadcaster.publishRoomChanged(change);
   });
@@ -1492,7 +1503,9 @@ async function bootServer(shutdownController: AbortController, opts: ServerStart
     })
     : undefined;
   const switchOwner = managedOwner ?? unmanagedSwitchOwner;
-  if (switchOwner !== undefined) registerRuntimeSwitchRoutes(app, core, switchOwner,
+  if (switchOwner !== undefined) registerRuntimeSwitchRoutes(app, {
+    admission: core.accessor.get(IWorkAdmissionService), pendingWork: () => desktopPendingWork(core),
+  }, switchOwner,
     () => { void close().catch(() => logger.error({ event_type: 'server_close_failed' }, 'server close failed')); }, shutdownController.signal);
   const providerQuota = createProviderQuotaService(core);
   const mintPanelDocument = await registerApiV1Routes(app, core, {
@@ -2296,7 +2309,6 @@ async function bootServer(shutdownController: AbortController, opts: ServerStart
     } finally {
       clearTimeout(forceTerminateTimer);
     }
-    await broadcaster.close();
   });
 
   app.get('/asyncapi.json', async (_req, reply) => {

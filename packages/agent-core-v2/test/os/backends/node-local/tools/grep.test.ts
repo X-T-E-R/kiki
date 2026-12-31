@@ -1604,6 +1604,14 @@ describe('GrepTool', () => {
     );
   });
 
+  it('does not report a miss when the first rg record exceeds the output cap', async () => {
+    const stdout = `/workspace/src/a.ts:1:hit${'x'.repeat(10 * 1024 * 1024)}\n`;
+    const tool = new GrepTool(createFakeKaos({ exec: async () => processWithOutput(stdout) }), workspace);
+    const result = await executeTool(tool, context({ pattern: 'hit', output_mode: 'content' }));
+    expect(result.output).toContain('Output truncated at');
+    expect(result.output).not.toContain('No matches found');
+  });
+
   it('marks pagination totals as partial when rg output hit the byte cap', async () => {
     const line = (i: number) => `/workspace/src/f${String(i)}.ts:1:${'x'.repeat(11_000)}`;
     const stdout = `${Array.from({ length: 1000 }, (_, i) => line(i)).join('\n')}\n`;
@@ -2342,7 +2350,7 @@ describe('GrepTool', () => {
     expect(spawn).toHaveBeenCalledWith(
       '/mock/rg',
       expect.arrayContaining(['--glob', 'src/**', '--', 'hit', '.']),
-      { cwd: '/workspace/pkg' },
+      { cwd: '/workspace/pkg', signal: expect.any(AbortSignal) },
     );
     expect(result.output).toBe('pkg/src/a.ts');
   });
@@ -2536,6 +2544,27 @@ describe('GrepTool native search engine integration', () => {
     expect(spawnSpy).not.toHaveBeenCalled();
   });
 
+  it('falls back to real rg on native scan exhaustion without losing the tail match', async () => {
+    dir = await createTestTempDir();
+    await writeFile(join(dir, 'sample.ts'), 'x'.repeat(128 * 1024) + '\nfirst\nsecond\n');
+    const { tool, processService } = createNativeLocalTool(dir);
+    const spawnSpy = vi.spyOn(processService, 'spawn');
+    vi.mocked(ensureRgPath).mockResolvedValueOnce({ path: 'rg', source: 'system-path' });
+    const args = { pattern: 'first.*second', multiline: true, output_mode: 'files_with_matches' } as const;
+    try {
+      vi.stubEnv('KIKI_GREP_HEAP_BYTES', '65536');
+      const result = await executeTool(tool, context(args));
+      expect(result.output).toBe('sample.ts');
+      expect(spawnSpy.mock.calls[0]?.[1]).toContain('-j');
+      vi.stubEnv('KIKI_GREP_HEAP_BYTES', '0');
+      expect((await executeTool(tool, context(args))).output).toBe('sample.ts');
+      await writeFile(join(dir, 'sample.ts'), 'x'.repeat(9 * 1024 * 1024) + '\nfirst\nsecond\n');
+      vi.stubEnv('KIKI_GREP_HEAP_BYTES', String(16 * 1024 * 1024));
+      expect((await executeTool(tool, context(args))).output).toBe('sample.ts');
+      expect(spawnSpy).toHaveBeenCalledTimes(1);
+    } finally { vi.unstubAllEnvs(); }
+  });
+
   it('falls back transparently to rg when the native binding is unavailable', async () => {
     dir = await createTestTempDir();
     await writeFile(join(dir, 'sample.ts'), 'fallback_marker\n');
@@ -2619,34 +2648,33 @@ describe('GrepTool native search engine integration', () => {
     }
   }, 15_000);
 
-  it('handles 134 MiB multiline file natively and surfaces stderr errors without returning No matches found or falling back to rg', async () => {
+  it('hands oversized multiline files to rg and reports unrelated native read errors without retrying', async () => {
     dir = await createTestTempDir();
     const largePath = join(dir, 'large.txt');
-    const chunk = 'x'.repeat(1024 * 1024);
-    const largeBuf = Buffer.concat([
-      Buffer.from('needle\nsecond\n'),
-      ...Array.from({ length: 128 }, () => Buffer.from(chunk)),
-    ]);
-    await writeFile(largePath, largeBuf);
+    await writeFile(largePath, 'x'.repeat(128 * 1024 * 1024) + '\nneedle\nsecond\n');
     await writeFile(join(dir, 'normal.txt'), 'needle\nsecond\n');
 
     const { tool, processService } = createNativeLocalTool(dir);
     const spawnSpy = vi.spyOn(processService, 'spawn');
 
+    vi.mocked(ensureRgPath).mockResolvedValueOnce({ path: 'rg', source: 'system-path' });
     const largeRes = await executeTool(
       tool,
       context({ path: 'large.txt', pattern: 'needle.*?second', multiline: true, output_mode: 'files_with_matches' }),
     );
     expect(largeRes.isError).not.toBe(true);
     expect(largeRes.output).toBe('large.txt');
+    expect(spawnSpy).toHaveBeenCalledTimes(1);
 
+    vi.mocked(ensureRgPath).mockResolvedValueOnce({ path: 'rg', source: 'system-path' });
     const mixedRes = await executeTool(
       tool,
       context({ pattern: 'needle.*?second', multiline: true, output_mode: 'files_with_matches' }),
     );
     expect(mixedRes.isError).not.toBe(true);
     expect(toolContentString(mixedRes).split('\n').toSorted()).toEqual(['large.txt', 'normal.txt']);
-    expect(spawnSpy).not.toHaveBeenCalled();
+    expect(spawnSpy).toHaveBeenCalledTimes(2);
+    spawnSpy.mockClear();
 
     setSearchNativeLoaderForTest(() => ({
       isNativeSearchAvailable: () => true,

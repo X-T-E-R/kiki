@@ -8,7 +8,7 @@ import { DisposableStore } from '#/_base/di/lifecycle';
 import { createServices } from '#/_base/di/test';
 import type { ISessionScopeHandle } from '#/_base/di/scope';
 import { Emitter, Event } from '#/_base/event';
-import { computeMainHeapMb, hostMemoryPressureThresholdBytes, RESOURCE_DEFAULTS, SHARED_POINTER_CAGE_WORKER_IDLE_MS, isSharedPointerCage, mobilePlatformOf, resourceDefaults, workerResourceLimits } from '#/_base/node/resourceDefaults';
+import { cacheMemoryPressure, computeMainHeapMb, hostMemoryPressureThresholdBytes, RESOURCE_DEFAULTS, SHARED_POINTER_CAGE_WORKER_IDLE_MS, isSharedPointerCage, mobilePlatformOf, resourceDefaults, workerResourceLimits } from '#/_base/node/resourceDefaults';
 import { IConfigService } from '#/app/config/config';
 import { IFlagService } from '#/app/flag/flag';
 import { CpuWorkersConfigSchema } from '#/app/cpuWorker/configSection';
@@ -51,6 +51,22 @@ it('computes single-source main heap budget across uncaged and shared-cage hosts
   expect(computeMainHeapMb(4 * GiB, true)).toBe(1536);
   expect(computeMainHeapMb(8 * GiB, true)).toBe(2048);
   expect(computeMainHeapMb(64 * GiB, true)).toBe(2048);
+});
+
+it('trims caches on independent host and RSS signals; only explicit zero disables each', () => {
+  const total = 64 * GiB;
+  for (const value of [undefined, '', '-1', '0.5', 'NaN', '9007199254740992']) {
+    const env = { KIKI_CACHE_RSS_BYTES: value, KIKI_CACHE_MIN_FREE_BYTES: value };
+    expect(cacheMemoryPressure(3 * GiB - 1, total, total, env)).toBe(false);
+    expect(cacheMemoryPressure(3 * GiB, total, total, env)).toBe(true);
+    expect(cacheMemoryPressure(3 * GiB + 1, total, total, env)).toBe(true);
+    expect(cacheMemoryPressure(1, 2 * GiB, total, env)).toBe(true);
+  }
+  const env = { KIKI_CACHE_RSS_BYTES: '0', KIKI_CACHE_MIN_FREE_BYTES: '1024' };
+  expect(cacheMemoryPressure(total, 1023, total, env)).toBe(true);
+  expect(cacheMemoryPressure(total, 1024, total, env)).toBe(false);
+  expect(cacheMemoryPressure(total, 1025, total, env)).toBe(false);
+  expect(cacheMemoryPressure(total, 1, total, { ...env, KIKI_CACHE_MIN_FREE_BYTES: '0' })).toBe(false);
 });
 
 it('computes host memory pressure threshold across small and large memory hosts', () => {

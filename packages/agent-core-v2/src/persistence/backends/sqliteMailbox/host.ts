@@ -8,6 +8,7 @@ import { MAILBOX_QUEUE_FULL, mailboxWorkerEntry, type MailboxOperation, type Mai
 
 const MAILBOX_MAX_WAITING = RESOURCE_DEFAULTS.workerQueue;
 export const MAILBOX_WORKER_REQUEST_TIMEOUT_MS = 30_000;
+export class MailboxWorkerTimeoutError extends Error {}
 
 interface Pending {
   readonly operation: MailboxOperation;
@@ -113,7 +114,7 @@ export class MailboxWorker {
     if (pending.operation.type !== 'close' && Number.isFinite(this.requestTimeoutMs) && this.requestTimeoutMs > 0) {
       pending.watchdog = setTimeout(() => {
         if (this.active === pending) {
-          this.fail(new Error(`Canonical mailbox worker request timed out after ${this.requestTimeoutMs}ms (${pending.operation.type})`));
+          this.fail(new MailboxWorkerTimeoutError(`Canonical mailbox worker request timed out after ${this.requestTimeoutMs}ms (${pending.operation.type})`));
         }
       }, this.requestTimeoutMs);
       pending.watchdog.unref?.();
@@ -135,6 +136,10 @@ export class MailboxWorker {
     for (const pending of [this.active, ...this.waiting]) {
       if (pending === undefined) continue;
       this.release(pending);
+      if (pending === this.active && pending.operation.type === 'quick_check') {
+        pending.reject(error);
+        continue;
+      }
       pending.reject(Object.assign(new Error(`${error.message}; ${pending === this.active ? 'outcome unknown; reopen and read the persisted request receipt' : 'request was not dispatched'}`, { cause: error }), { committed: pending === this.active ? undefined : false }));
     }
     this.active = undefined;

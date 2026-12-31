@@ -1,4 +1,5 @@
-import { availableParallelism, totalmem } from 'node:os';
+import { availableParallelism, freemem, totalmem } from 'node:os';
+import { parseNonNegativeIntEnv } from '#/_base/utils/env';
 import { getHeapStatistics } from 'node:v8';
 import { isMainThread, type ResourceLimits } from 'node:worker_threads';
 
@@ -23,6 +24,14 @@ export function hostMemoryPressureThresholdBytes(totalMemBytes: number): number 
   if (!Number.isFinite(totalMemBytes) || totalMemBytes <= 0) return 0;
   const tenPercent = Math.floor(totalMemBytes * 0.1);
   return totalMemBytes >= 16 * GIB ? Math.max(4 * GIB, tenPercent) : tenPercent;
+}
+
+export function cacheMemoryPressure(
+  rss = process.memoryUsage.rss(), free = freemem(), total = totalmem(), env = process.env,
+): boolean {
+  const rssBytes = parseNonNegativeIntEnv(env['KIKI_CACHE_RSS_BYTES']) ?? Math.min(3 * GIB, Math.floor(total / 4));
+  const minFree = parseNonNegativeIntEnv(env['KIKI_CACHE_MIN_FREE_BYTES']) ?? hostMemoryPressureThresholdBytes(total);
+  return (rssBytes > 0 && rss >= rssBytes) || (minFree > 0 && free < minFree);
 }
 
 export function isSharedPointerCage(

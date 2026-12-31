@@ -2,6 +2,7 @@ import { LRUCache } from 'lru-cache';
 
 export class ByteLruCache {
   private readonly cache: LRUCache<string, Buffer> | undefined;
+  generation = 0;
 
   constructor(private readonly maxBytes: number) {
     if (maxBytes > 0) {
@@ -30,7 +31,9 @@ export class ByteLruCache {
       this.cache.delete(key);
       return;
     }
-    this.cache.set(key, value);
+    const retained = value.buffer.byteLength === value.byteLength ? value : Buffer.allocUnsafeSlow(value.byteLength);
+    if (retained !== value) value.copy(retained);
+    this.cache.set(key, retained);
   }
 
   delete(key: string): boolean {
@@ -50,6 +53,7 @@ export class ByteLruCache {
   }
 
   clear(): void {
+    this.generation++;
     this.cache?.clear();
   }
 }

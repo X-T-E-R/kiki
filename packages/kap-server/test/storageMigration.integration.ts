@@ -38,14 +38,14 @@ afterEach(async () => {
   } finally { vi.restoreAllMocks(); vi.unstubAllEnvs(); }
 });
 
-async function boot(): Promise<{ old: LegacyClusterFixture; base: string }> {
+async function boot(runtimeManaged = false): Promise<{ old: LegacyClusterFixture; base: string }> {
   for (const key of Object.keys(process.env)) if (key.startsWith('KIKI_EXTERNAL_')) vi.stubEnv(key, undefined);
   vi.stubEnv('KIKI_SEARCH_DISABLED', '1');
   home = await mkdtemp(join(tmpdir(), 'kiki-storage-maintenance-'));
   const old = await LegacyClusterFixture.open(join(home, 'store/thread-mailbox-v3'), 2);
   owned.push(old);
   await old.partitionBatch('w/example', [{ op: 'set', key: 'w/example/override', value: { kind: 'workspace_override', workspaceId: 'example', enabled: true, updatedAt: 1 } }]);
-  server = await startServer({ hostIdentity: TEST_HOST_IDENTITY, host: '127.0.0.1', port: 0, homeDir: home, logLevel: 'silent', externalDelegation: undefined });
+  server = await startServer({ hostIdentity: TEST_HOST_IDENTITY, host: '127.0.0.1', port: 0, homeDir: home, logLevel: 'silent', externalDelegation: undefined, runtimeManaged });
   return { old, base: `http://127.0.0.1:${server.port}` };
 }
 
@@ -68,11 +68,45 @@ async function until<T>(read: () => Promise<T>, accept: (value: T) => boolean, t
   }
 }
 
+async function control(base: string, route: string, body?: object) {
+  const response = await fetch(`${base}/api/${route}`, {
+    method: 'POST', headers: { authorization: `Bearer ${server!.localOwnerToken}`, ...(body ? { 'content-type': 'application/json' } : {}) },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  return { status: response.status, ...await response.json() as { code: number; data: unknown } };
+}
+
 describe('pre-core storage maintenance', () => {
-  it('keeps status and writer waiting ahead of engine bootstrap, then starts normally with the same home, identity and listener', async () => {
+  it('keeps the managed maintenance writer alive for non-quit lifecycle actions and verifies identity and consent', async () => {
+    const { base } = await boot(true);
+    const server_id = server!.serverId;
+    const quit = { action: 'quit', consent: true, server_id };
+    for (const body of [{ ...quit, server_id: 'stale' }, { ...quit, consent: false }, ...['prepare-update', 'cancel-update', 'update', 'restart'].map(action => ({ ...quit, action }))]) {
+      expect((await control(base, 'desktop-lifecycle', body)).code).not.toBe(0);
+      expect(await (await request(base, '/api/desktop-lifecycle')).json()).toMatchObject({ code: 0, data: { managed: true, server_id, draining: false } });
+    }
+    expect((await control(base, 'desktop-lifecycle', quit)).code).toBe(0);
+    await server!.closed;
+    expect(server!.app.server.listening).toBe(false);
+    expect(JSON.parse(await readFile(join(home!, 'server/explicit-exit.json'), 'utf8'))).toMatchObject({ action: 'quit', serverId: server_id });
+  });
+
+  it('fences new migrations and permits a matching switch cancellation before stopping the managed maintenance writer', async () => {
+    const { base } = await boot(true);
+    const id = { operationId: 'upgrade', serverId: server!.serverId };
+    expect((await control(base, 'runtime-switch', { ...id, action: 'fence' })).data).toMatchObject({ writer: { phase: 'draining', ...id } });
+    expect((await control(base, 'storage', { action: 'migrate' })).code).toBe(40901);
+    expect((await control(base, 'runtime-switch', { ...id, action: 'cancel', operationId: 'stale' })).code).not.toBe(0);
+    expect((await control(base, 'runtime-switch', { ...id, action: 'cancel' })).data).toMatchObject({ writer: { phase: 'ready' } });
+    expect((await view(base)).actions).toContain('migrate');
+    expect((await control(base, 'shutdown')).code).toBe(0);
+    await server!.closed;
+    expect(server!.app.server.listening).toBe(false);
+  });
+  it.each([false, true])('keeps status and writer waiting ahead of engine bootstrap, then starts normally with the same home, identity and listener (managed=%s)', async (managed) => {
     const originalBootstrap = engine.bootstrap;
     const bootstrap = vi.spyOn(engine, 'bootstrap');
-    const { old, base } = await boot();
+    const { old, base } = await boot(managed);
     const summaries = vi.fn();
     const unsubscribe = server!.subscribeTurnSummary(summaries);
     const retired = vi.fn();
@@ -119,6 +153,14 @@ describe('pre-core storage maintenance', () => {
       await request(base, '/api/storage', 'start');
       await preparing;
       expect((await view(base)).actions).toContain('cancel');
+      if (managed) {
+        expect(await control(base, 'shutdown')).toMatchObject({ status: 409, code: 40901 });
+        expect((await control(base, 'desktop-lifecycle', { action: 'quit', server_id: server!.serverId, consent: true, interrupt_work: true })).code).not.toBe(0);
+        const switchId = { operationId: 'pending', serverId: server!.serverId };
+        expect((await control(base, 'runtime-switch', { ...switchId, action: 'prepare' })).data).toMatchObject({ writer: { phase: 'draining' }, workPending: ['storage-migration'] });
+        expect((await view(base)).transition.state).toBe('starting');
+        expect((await control(base, 'runtime-switch', { ...switchId, action: 'cancel' })).data).toMatchObject({ writer: { phase: 'ready' } });
+      }
       await request(base, '/api/storage', 'cancel');
       const cancelled = await until(() => view(base), (value) => value.transition.state === 'failed' && value.actions.includes('start'));
       expect(cancelled.transition).toMatchObject({ failure: { code: 'mailbox.start_cancelled' }, cleanupPending: false });

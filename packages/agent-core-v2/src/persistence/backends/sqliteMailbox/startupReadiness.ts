@@ -70,12 +70,17 @@ export function assertMailboxStartupReadySync(homeDir: string): void {
   inspectMailboxStartup(homeDir, (database) => database);
 }
 
-export function inspectRuntimeMailbox(homeDir: string, expected?: string): string | undefined {
-  let deferred: string | undefined;
+export interface DeferredMailbox {
+  readonly database: string;
+  readonly bytes: number;
+}
+
+export function inspectRuntimeMailbox(homeDir: string, expected?: string): DeferredMailbox | undefined {
+  let deferred: DeferredMailbox | undefined;
   const result = inspectMailboxStartup(homeDir, (database) => {
     if (expected !== undefined && database !== expected) throw migrationRequired(homeDir);
     return database;
-  }, (database) => { deferred = database; });
+  }, (target) => { deferred = target; });
   if (expected !== undefined && result === undefined) throw migrationRequired(homeDir);
   return deferred;
 }
@@ -94,7 +99,7 @@ export function readMailboxStatusSync(homeDir: string): { hasNewWrites: boolean 
   });
 }
 
-function inspectMailboxStartup(homeDir: string, location: (database: string) => string, deferLarge?: (database: string) => void): { hasNewWrites: boolean } | undefined {
+function inspectMailboxStartup(homeDir: string, location: (database: string) => string, deferLarge?: (target: DeferredMailbox) => void): { hasNewWrites: boolean } | undefined {
   checkLocalHome(homeDir);
   const manifest = readOptionalJsonSync<StartupMigrationManifest>(migrationPath(homeDir));
   if (manifest !== undefined && (manifest === null || typeof manifest !== 'object' || Array.isArray(manifest))) {
@@ -133,9 +138,10 @@ function inspectMailboxStartup(homeDir: string, location: (database: string) => 
         throw new Error('Mailbox migration identity does not match its authority');
       }
       const size = db.prepare('SELECT page_count * page_size AS bytes FROM pragma_page_count, pragma_page_size').get();
-      if (deferLarge && Number(size?.['bytes']) >= 16 * 1024 * 1024) {
+      const bytes = Number(size?.['bytes']);
+      if (deferLarge && bytes >= 16 * 1024 * 1024) {
         db.prepare('SELECT key, json, kind, expire_at, peer_group, peer_order FROM records LIMIT 1').get();
-        deferLarge(database);
+        deferLarge({ database, bytes });
       } else {
         const checkValue = db.prepare('PRAGMA quick_check(1)').get()?.['quick_check'];
         if (checkValue !== 'ok') {

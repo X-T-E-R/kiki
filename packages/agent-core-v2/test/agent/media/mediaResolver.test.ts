@@ -19,6 +19,7 @@ import { IAgentBlobService, MISSING_MEDIA_PLACEHOLDER } from '#/agent/blob/agent
 import { AgentBlobServiceImpl } from '#/agent/blob/agentBlobServiceImpl';
 import { IAgentScopeContext } from '#/agent/scopeContext/scopeContext';
 import { closeCpuPool } from '#/app/cpuWorker/runtime';
+import { trimMediaMemo } from '#/agent/media/mediaMemo';
 import { IAgentMediaResolverService } from '#/agent/media/mediaResolver';
 import { AgentMediaResolverService } from '#/agent/media/mediaResolverService';
 import {
@@ -287,6 +288,46 @@ function resolver(
 }
 
 describe('AgentMediaResolverService audio strategy', () => {
+  it('shares an encoded-byte budget across agents without cross-agent hits or stale async writes', async () => {
+    const bytes = VALID_WAV_BYTES;
+    const expected = `data:audio/wav;base64,${bytes.toString('base64')}`;
+    const blobs = blobStore();
+    const open = vi.fn(async () => ({
+      name: 'voice.wav', mediaType: 'audio/wav', size: bytes.length,
+      stream: async function* () { yield bytes; },
+    }));
+    const media = { ...stubMediaStore(), open };
+    const request = requester({ audioIn: true });
+    const message: Message = { role: 'user', toolCalls: [], content: [{ type: 'audio_url', audioUrl: { url: buildKimiFileUrl(FILE_ID) } }] };
+    const resolve = async (agent: IAgentMediaResolverService) => {
+      expect(firstPart(await agent.resolve([message], request))).toMatchObject({ type: 'audio_url', audioUrl: { url: expected } });
+    };
+    vi.stubEnv('KIKI_MEDIA_MEMO_BYTES', String(expected.length));
+    try {
+      const a = resolver(new Map(), undefined, media, blobs);
+      const b = resolver(new Map(), undefined, media, blobs);
+      await resolve(a);
+      await resolve(a);
+      expect(open).toHaveBeenCalledTimes(1);
+      await resolve(b);
+      await resolve(a);
+      expect(open).toHaveBeenCalledTimes(3);
+      const deferred = Promise.withResolvers<void>();
+      open.mockImplementationOnce(async () => {
+        await deferred.promise;
+        return { name: 'voice.wav', mediaType: 'audio/wav', size: bytes.length, stream: async function* () { yield bytes; } };
+      });
+      const late = resolve(b);
+      expect(trimMediaMemo(blobs)).toBe(expected.length);
+      deferred.resolve();
+      await late;
+      await resolve(b);
+      expect(open).toHaveBeenCalledTimes(5);
+      await resolve(b);
+      expect(open).toHaveBeenCalledTimes(5);
+    } finally { vi.unstubAllEnvs(); }
+  });
+
   it('sends the WAV derivative to an audio model without changing the original playback reference', async () => {
     const bytes = VALID_WAV_BYTES;
     const media = {

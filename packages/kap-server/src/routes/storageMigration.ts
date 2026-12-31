@@ -12,7 +12,16 @@ export class StorageMigrationController {
   private transition: StorageMigrationView['transition'] = { state: 'idle' };
   private activation?: AbortController;
 
-  constructor(readonly service: MailboxMigrationService, private readonly mode: 'maintenance' | 'normal', private readonly activate?: (signal: AbortSignal) => Promise<void>) {}
+  constructor(
+    readonly service: MailboxMigrationService,
+    private readonly mode: 'maintenance' | 'normal',
+    private readonly activate?: (signal: AbortSignal) => Promise<void>,
+    private readonly fenced?: () => boolean,
+  ) {}
+
+  get busy(): boolean {
+    return this.operation !== undefined || this.activation !== undefined || this.cleanup !== undefined;
+  }
 
   async view(): Promise<StorageMigrationView> {
     const status = await this.service.status();
@@ -21,7 +30,7 @@ export class StorageMigrationController {
     if (this.mode === 'maintenance' && this.cleanup !== undefined && this.operation === undefined) actions.push('retry_cleanup');
     if (this.mode === 'maintenance' && this.transition.state !== 'starting' && this.transition.cleanupPending !== true) {
       if (status.canCancel) actions.push('cancel');
-      if (this.operation === undefined && status.failure?.code !== 'mailbox.status_failed' && !['running', 'cancelling'].includes(status.state)) {
+      if (!this.fenced?.() && this.operation === undefined && status.failure?.code !== 'mailbox.status_failed' && !['running', 'cancelling'].includes(status.state)) {
         if (status.phase === 'rolling_back') actions.push('rollback');
         else if (status.authority === 'sqlite' && status.state === 'complete') {
           actions.push('start');
@@ -38,6 +47,7 @@ export class StorageMigrationController {
   async action(action: StorageMigrationAction['action']): Promise<boolean> {
     const view = await this.view();
     if (!view.actions.includes(action) || this.operation !== undefined && action !== 'cancel') return false;
+    if (this.fenced?.() && action !== 'cancel' && action !== 'retry_cleanup') return false;
     if (this.transition.state === 'starting') {
       if (action !== 'cancel') return false;
       this.activation?.abort(new DOMException('Normal startup cancelled; the SQLite upgrade is preserved', 'AbortError'));
@@ -86,7 +96,8 @@ export class StorageMigrationController {
   }
 
   private launch(run: () => Promise<unknown>): void {
-    const current = Promise.resolve().then(run).catch((error: unknown) => { this.failure = failure(error); }).finally(() => { if (this.operation === current) this.operation = undefined; });
+    const next = Promise.resolve().then(run).catch((error: unknown) => { this.failure = failure(error); });
+    const current = Promise.all([this.operation, next]).finally(() => { if (this.operation === current) this.operation = undefined; });
     this.operation = current;
   }
 

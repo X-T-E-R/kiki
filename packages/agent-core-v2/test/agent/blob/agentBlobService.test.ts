@@ -277,6 +277,16 @@ describe('agent blob service (offload/load of inline media)', () => {
         return { agentId, scope, service: scope.accessor.get(IAgentBlobService) };
       });
 
+      const agent = agents[0]!.service;
+      const pending = agent.offloadBytes!('image/png', Buffer.alloc(64, 3));
+      sharedCache.clear();
+      const durable = await pending;
+      expect(sharedCache.sizeBytes).toBe(0);
+      const loading = agent.loadParts([imagePart(durable)]);
+      sharedCache.clear();
+      expect(await loading).toEqual([imagePart(dataUri('image/png', Buffer.alloc(64, 3).toString('base64')))]);
+      expect(sharedCache.sizeBytes).toBe(0);
+
       const chunkBytes = 512 * 1024;
       const refs: string[][] = [];
       for (let agentIndex = 0; agentIndex < agents.length; agentIndex += 1) {

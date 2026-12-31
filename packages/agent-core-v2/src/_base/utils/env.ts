@@ -10,9 +10,14 @@ export function parseBooleanEnv(value: string | undefined): boolean | undefined 
 }
 
 export function parsePositiveIntEnv(value: string | undefined): number | undefined {
+  const parsed = parseNonNegativeIntEnv(value);
+  return parsed === 0 ? undefined : parsed;
+}
+
+export function parseNonNegativeIntEnv(value: string | undefined, max = Number.MAX_SAFE_INTEGER): number | undefined {
   if (value === undefined) return undefined;
   const trimmed = value.trim();
   if (trimmed.length === 0 || !/^\d+$/.test(trimmed)) return undefined;
   const parsed = Number(trimmed);
-  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
+  return Number.isSafeInteger(parsed) && parsed <= max ? parsed : undefined;
 }

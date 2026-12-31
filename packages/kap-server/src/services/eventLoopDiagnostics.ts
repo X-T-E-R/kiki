@@ -1,6 +1,10 @@
 import { monitorEventLoopDelay, performance } from 'node:perf_hooks';
 import type { FastifyInstance } from 'fastify';
 import type { ILogService } from '@kiki/agent-core-v2/_base/log/log';
+import { cacheMemoryPressure } from '@kiki/agent-core-v2/_base/node/resourceDefaults';
+import type { IAgentBlobCache } from '@kiki/agent-core-v2/agent/blob/agentBlobService';
+import { trimMediaMemo } from '@kiki/agent-core-v2/agent/media/mediaMemo';
+import type { IBlobStore } from '@kiki/agent-core-v2/persistence/interface/blobStore';
 
 const RESOLUTION_MS = 20;
 const INTERVAL_MS = 30_000;
@@ -10,6 +14,7 @@ const MAX_WARN_MS = 500;
 export function registerEventLoopDiagnostics(
   app: Pick<FastifyInstance, 'addHook'>,
   logger: Pick<ILogService, 'warn'>,
+  caches?: { blobs: IBlobStore; blobCache: IAgentBlobCache },
 ): void {
   let stop: (() => void) | undefined;
   app.addHook('onReady', async () => {
@@ -21,6 +26,12 @@ export function registerEventLoopDiagnostics(
       const now = performance.now();
       const utilization = performance.eventLoopUtilization();
       const elapsedUtilization = performance.eventLoopUtilization(utilization, utilizationStart);
+      if (caches !== undefined && cacheMemoryPressure()) {
+        const blobBytes = caches.blobCache.sizeBytes;
+        const mediaBytes = trimMediaMemo(caches.blobs);
+        caches.blobCache.clear();
+        if (blobBytes + mediaBytes > 0) logger.warn('server cache pressure trim', { blobBytes, mediaBytes, rss: process.memoryUsage.rss() });
+      }
       const p99Ms = histogram.percentile(99) / 1e6;
       const maxMs = histogram.max / 1e6;
       if (histogram.count > 0 && (p99Ms >= P99_WARN_MS || maxMs >= MAX_WARN_MS)) {

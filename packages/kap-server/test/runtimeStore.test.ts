@@ -306,10 +306,12 @@ describe('durable natural switch reconciliation', () => {
       await f.controller.reconcile();
       expect(f.controller.status().operation).toMatchObject({ id: first.id, phase: 'draining' });
       expect(f.launches).toEqual(['old']);
-      await f.controller.cancel(first.id);
+      await Promise.all([f.controller.cancel(first.id), f.controller.reconcile()]);
+      expect(f.controller.status().operation).toMatchObject({ id: first.id, phase: 'cancelled' });
       expect(f.owner.state()).toMatchObject({ phase: 'ready', operationId: undefined });
       const second = await f.controller.activate(f.release('next'));
       f.stop();
+      await expect(f.controller.cancel(second.id)).rejects.toThrow('already exited');
       await f.controller.reconcile();
       expect(f.launches).toEqual(['old', 'next']);
       expect(f.controller.status()).toMatchObject({ active: { releaseId: 'next' }, operation: { id: second.id, phase: 'completed' } });
