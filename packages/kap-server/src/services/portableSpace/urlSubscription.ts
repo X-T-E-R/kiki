@@ -5,10 +5,9 @@ import { isIP } from 'node:net';
 import { isDeepStrictEqual } from 'node:util';
 import type { IConfigService } from '@kiki/agent-core-v2/app/config/config';
 import type { CredentialsPoolSection } from '@kiki/agent-core-v2/app/config/credentialPool';
-import type { ModelsSection } from '@kiki/agent-core-v2/kosong/model/model';
-import { resolveModelProviderId } from '@kiki/agent-core-v2/kosong/model/modelAuth';
-import type { ProvidersSection } from '@kiki/agent-core-v2/kosong/provider/provider';
-import { resolveProviderApiKey } from '@kiki/agent-core-v2/kosong/provider/providerDefinition';
+import type { ModelRecord, ModelsSection } from '@kiki/agent-core-v2/kosong/model/model';
+import { explainModelAuthOrigin, resolveModelProviderId } from '@kiki/agent-core-v2/kosong/model/modelAuth';
+import type { ProviderConfig, ProvidersSection } from '@kiki/agent-core-v2/kosong/provider/provider';
 import { mergeConfigCredentials } from '@kiki/agent-core-v2/app/config/credentials';
 import { readBundledPluginCatalog } from '@kiki/agent-core-v2/app/plugin/defaultCatalog';
 import { isBlockedIp, isExplicitLoopbackHost, isFakeIpAddress, stripHostBrackets } from '@kiki/agent-core-v2/app/plugin/networkSafety';
@@ -1077,6 +1076,12 @@ export interface SubscriptionAuth {
   readonly activePools?: ReadonlyMap<string, string>;
 }
 
+function usesProviderEnv(provider: ProviderConfig, model: ModelRecord = {}): boolean {
+  if (!provider.env) return false;
+  const { envName } = explainModelAuthOrigin(model, provider);
+  return envName !== undefined && Object.hasOwn(provider.env, envName);
+}
+
 export function readSubscriptionAuth(config: IConfigService, oauthIds?: ReadonlySet<string>): SubscriptionAuth {
   const providers = config.inspect<ProvidersSection>('providers');
   const localAuthProviderIds = new Set(oauthIds);
@@ -1088,18 +1093,20 @@ export function readSubscriptionAuth(config: IConfigService, oauthIds?: Readonly
     }
   }
   for (const [name, provider] of Object.entries(providers.value ?? {})) {
-    if (!provider.env) continue;
-    const { apiKey, envName } = resolveProviderApiKey(provider);
-    if (apiKey && envName && Object.hasOwn(provider.env, envName)) localAuthProviderIds.add(name);
+    if (provider.type !== undefined && usesProviderEnv(provider)) localAuthProviderIds.add(name);
   }
   const privateModels = new Set<string>();
   const inheritedEndpoints = new Set<string>();
   const defaultProvider = config.get<string | undefined>('defaultProvider');
   for (const [id, model] of Object.entries(config.get<ModelsSection>('models') ?? {})) {
-    if (!model.apiKey?.trim() && !model.oauth) continue;
-    privateModels.add(encodeUnitId('config', ['models', id]));
-    const provider = resolveModelProviderId(model, defaultProvider);
-    if (provider && !model.baseUrl?.trim()) inheritedEndpoints.add(provider);
+    const providerId = resolveModelProviderId(model, defaultProvider);
+    if (model.apiKey?.trim() || model.oauth) {
+      privateModels.add(encodeUnitId('config', ['models', id]));
+      if (providerId && !model.baseUrl?.trim()) inheritedEndpoints.add(providerId);
+    } else if (providerId && model.protocol) {
+      const provider = providers.value?.[providerId];
+      if (provider && provider.type === undefined && usesProviderEnv(provider, model)) localAuthProviderIds.add(providerId);
+    }
   }
   return {
     localAuthProviderIds, privateModels, inheritedEndpoints, activePools,

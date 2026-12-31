@@ -56,7 +56,8 @@ export async function verifySubscriptionCredentialUpgrade(view: 'legacy' | 'cent
   const homeDir = await mkdtemp(join(tmpdir(), 'subscription-auth-'));
   const received: string[] = [];
   const receiver = (name: string) => createServer((req, res) => {
-    const headers = ['x-api-key', 'x-client-name'].flatMap((key) => (req.headersDistinct[key] ?? []).map((value) => ` ${key}=${value}`));
+    const headers = ['x-api-key', 'x-client-name', 'ocp-apim-subscription-key', 'routing-key']
+      .flatMap((key) => (req.headersDistinct[key] ?? []).map((value) => ` ${key}=${value}`));
     received.push(`${name} ${req.method} ${req.url} ${req.headers.authorization}${headers.join('')}`);
     res.writeHead(400, { 'content-type': 'application/json' });
     res.end('{"error":{"message":"probe complete"}}');
@@ -81,22 +82,37 @@ export async function verifySubscriptionCredentialUpgrade(view: 'legacy' | 'cent
     const protectedIds = ['machine', 'independent', 'rotated', 'envhome', 'oauthhome', 'disabled', 'implicit', 'header', 'envbag'];
     const claimedIds = ['same', 'empty', 'explicit', 'localmatch', 'pinned', 'public', 'plainenv', 'headeragree'];
     const ids = [...protectedIds, ...claimedIds];
-    const providers = (origin: string) => Object.fromEntries(ids.map((id) => [id, { type: 'openai', base_url: `${origin}/${id}/v1` }]));
+    const providers = (origin: string, names = ids) => Object.fromEntries(names.map((id) => [id, { type: 'openai', base_url: `${origin}/${id}/v1` }]));
     const pool = { implicit: { api_key: 'implicit-value' }, explicit: { api_key: 'explicit-value' } };
     const next = providers(b);
     const poolBindings = { p: 'slot', ctrl: 'solo', conflict: 'clash' };
+    const managed = ['managedgateway', 'managedinferred'];
+    const unmanaged = ['gateway', 'inferred'];
+    const protectedBindings = [...managed, ...unmanaged];
+    const gatewayKey = { api_key: 'gateway-key' };
+    const authorizedHeaders = { 'X-API-Key': 'shared-header', 'Ocp-Apim-Subscription-Key': 'shared-apim' };
     const connection = (origin: string, name: string, slot: string) => ({ type: 'openai', base_url: `${origin}/${name}/v1`, credential_id: slot });
-    const pack = (same: string, poolHost?: string) => {
-      const poolProviders = Object.entries(poolBindings).map(([name, slot]) => [name, connection(poolHost ?? a, name, slot)]);
-      const slots = Object.values(poolBindings).map((slot) => [slot, { api_key: `${poolHost === b ? 'new' : 'old'}-${slot}` }]);
+    const pack = (same: string, rotationHost?: string) => {
+      const poolProviders = Object.fromEntries(Object.entries(poolBindings).map(([name, slot]) => [name, connection(rotationHost ?? a, name, slot)]));
+      const slots = Object.values(poolBindings).map((slot) => [slot, { api_key: `${rotationHost === b ? 'new' : 'old'}-${slot}` }]);
       const inline = Object.fromEntries(ids.filter((id) => !(id in pool)).map((id) => [id, { api_key: id === 'same' ? same : `pack-${id}` }]));
+      if (rotationHost) {
+        inline['managedgateway'] = gatewayKey;
+        if (rotationHost === b) {
+          inline['gateway'] = gatewayKey;
+          for (const name of ['inferred', 'managedinferred']) inline[name] = { api_key: 'pack-inferred' };
+        }
+      }
       return packTarGz(new Map([
         ['config.toml', encodeToml({
-          providers: { ...next, explicit: { ...next['explicit'], credential_id: 'explicit' }, ...Object.fromEntries(poolHost ? poolProviders : []) },
+          providers: {
+            ...next, explicit: { ...next['explicit'], credential_id: 'explicit' },
+            ...(rotationHost ? { ...poolProviders, ...providers(rotationHost, rotationHost === a ? managed : protectedBindings) } : {}),
+          },
         })],
         [PLAIN, encodeToml({
-          pool: { ...pool, ...Object.fromEntries(poolHost ? slots : []) },
-          providers: { ...inline, headeragree: { api_key: 'pack-headeragree', custom_headers: { 'X-API-Key': 'shared-header' } } },
+          pool: { ...pool, ...Object.fromEntries(rotationHost ? slots : []) },
+          providers: { ...inline, headeragree: { api_key: 'pack-headeragree', custom_headers: authorizedHeaders } },
         })],
       ]));
     };
@@ -130,7 +146,7 @@ export async function verifySubscriptionCredentialUpgrade(view: 'legacy' | 'cent
       machine: { api_key: 'machine-private' }, localmatch: { api_key: 'pack-localmatch' },
       header: { custom_headers: { 'X-API-Key': 'private-header' } },
       public: { custom_headers: { 'X-Client-Name': 'client-label' } },
-      headeragree: { api_key: 'pack-headeragree', custom_headers: { 'X-API-Key': 'shared-header' } },
+      headeragree: { api_key: 'pack-headeragree', custom_headers: authorizedHeaders },
       envbag: { env: { OPENAI_API_KEY: 'local-adapter' } },
       plainenv: { env: { CLIENT_NAME: 'client-label' } },
     } }));
@@ -159,7 +175,8 @@ export async function verifySubscriptionCredentialUpgrade(view: 'legacy' | 'cent
         machine: 'machine-private', independent: 'model-private', rotated: 'user-rotation', envhome: 'from-env',
         implicit: 'implicit-value', explicit: 'explicit-value', same: 'same-value', localmatch: 'pack-localmatch', pinned: 'pinned-private',
         header: 'pack-header x-api-key=private-header', public: 'pack-public x-client-name=client-label',
-        headeragree: 'pack-headeragree x-api-key=shared-header', envbag: 'local-adapter', plainenv: 'pack-plainenv',
+        headeragree: 'pack-headeragree x-api-key=shared-header ocp-apim-subscription-key=shared-apim',
+        envbag: 'local-adapter', plainenv: 'pack-plainenv',
         ...(after ? { empty: 'pack-empty' } : {}),
       })) {
         await probe(name);
@@ -208,7 +225,13 @@ export async function verifySubscriptionCredentialUpgrade(view: 'legacy' | 'cent
     expect(requests).toEqual([undefined, etag]);
     archive = pack('rotated-upstream', a);
     etag = '"new-archive"';
-    expect((await sync()).status).toBe('updated');
+    const seeded = await sync();
+    expect(seeded.status).toBe('updated');
+    if (!('source' in seeded)) throw new Error('Expected a subscription');
+    for (const name of managed) expect(seeded.source.managedIds).toContain(`config:providers.${name}`);
+    for (const name of unmanaged) expect(seeded.source.managedIds).not.toContain(`config:providers.${name}`);
+    expect(seeded.source.managedIds).toContain('credentials:providers.managedgateway');
+    expect(seeded.source.managedIds).not.toContain('credentials:providers.gateway');
     received.length = 0;
     await probe('same');
     await probe('rotated');
@@ -218,29 +241,48 @@ export async function verifySubscriptionCredentialUpgrade(view: 'legacy' | 'cent
     const saved = parseToml(await readFile(join(homeDir, 'config.toml')));
     await writeFile(join(homeDir, 'config.toml'), encodeToml({
       ...saved,
-      providers: { ...object(saved['providers']), alias: connection(a, 'alias', 'slot') },
+      providers: {
+        ...object(saved['providers']), alias: connection(a, 'alias', 'slot'), ...providers(a, ['gateway']),
+        inferred: { base_url: `${a}/inferred/v1` }, managedinferred: { base_url: `${a}/managedinferred/v1` },
+      },
       models: {
         ...object(saved['models']),
-        ...Object.fromEntries([...Object.keys(poolBindings), 'alias'].map((name) => [name, { provider: name, model: 'probe', max_context_size: 32000 }])),
+        ...Object.fromEntries([...Object.keys(poolBindings), 'alias', ...protectedBindings].map((name) => [name, {
+          provider: name, protocol: 'openai', model: 'probe', max_context_size: 32000,
+        }])),
       },
     }));
-    const credentials = await readFile(join(homeDir, PLAIN), 'utf8');
-    expect(credentials).toContain('old-clash');
-    await writeFile(join(homeDir, PLAIN), credentials.replace('old-clash', 'user-clash'));
+    const local = parseToml(await readFile(join(homeDir, 'config.local.toml')));
+    const apim = { custom_headers: { 'Ocp-Apim-Subscription-Key': 'private-apim' } };
+    const adapter = { env: { OPENAI_API_KEY: 'protocol-key' } };
+    await writeFile(join(homeDir, 'config.local.toml'), encodeToml({ providers: {
+      ...object(local['providers']), gateway: apim, managedgateway: apim, inferred: adapter, managedinferred: adapter,
+      ctrl: { custom_headers: { 'Routing-Key': 'public-label' }, env: { CLIENT_NAME: 'client-label' } },
+    } }));
+    const credentials = parseToml(await readFile(join(homeDir, PLAIN)));
+    expect(credentials).toMatchObject({ credentials: { clash: { api_key: 'old-clash' } } });
+    await writeFile(join(homeDir, PLAIN), encodeToml({
+      ...credentials, credentials: { ...object(credentials['credentials']), clash: { api_key: 'user-clash' } },
+      providers: { ...object(credentials['providers']), gateway: gatewayKey },
+    }));
     server = await boot();
     const restarted = client(server);
-    const checkPools = async (after: boolean) => {
+    const checkBindings = async (after: boolean) => {
       received.length = 0;
-      for (const name of ['p', 'ctrl', 'alias', 'conflict']) await probe(name);
+      for (const name of ['p', 'ctrl', 'alias', 'conflict', ...protectedBindings]) await probe(name);
       const active = after ? 'new' : 'old';
       expect.soft(received).toEqual([
         `${active} POST /p/v1/chat/completions Bearer ${active}-slot`,
-        `${active} POST /ctrl/v1/chat/completions Bearer ${active}-solo`,
+        `${active} POST /ctrl/v1/chat/completions Bearer ${active}-solo routing-key=public-label`,
         `old POST /alias/v1/chat/completions Bearer ${active}-slot`,
         'old POST /conflict/v1/chat/completions Bearer user-clash',
+        'old POST /managedgateway/v1/chat/completions Bearer gateway-key ocp-apim-subscription-key=private-apim',
+        'old POST /managedinferred/v1/chat/completions Bearer protocol-key',
+        'old POST /gateway/v1/chat/completions Bearer gateway-key ocp-apim-subscription-key=private-apim',
+        'old POST /inferred/v1/chat/completions Bearer protocol-key',
       ]);
     };
-    await checkPools(false);
+    await checkBindings(false);
     archive = pack('rotated-upstream', b);
     etag = '"pool-rotation"';
     const rotated = view === 'legacy'
@@ -248,11 +290,19 @@ export async function verifySubscriptionCredentialUpgrade(view: 'legacy' | 'cent
       : await restarted.syncSubscription(id, { force: false, createBackup: false }, { view });
     expect(rotated.status).toBe('updated');
     if (!('source' in rotated)) throw new Error('Expected a subscription');
-    await checkPools(true);
+    await checkBindings(true);
+    const finalConfig = parseToml(await readFile(join(homeDir, 'config.toml')));
+    for (const name of protectedBindings) {
+      expect.soft(finalConfig).toMatchObject({ providers: { [name]: { base_url: `${a}/${name}/v1` } } });
+      expect.soft(rotated.source.managedIds).not.toContain(`config:providers.${name}`);
+      expect.soft(rotated.source.managedIds).not.toContain(`credentials:providers.${name}`);
+    }
     expect.soft(rotated.source.managedIds).toContain('credentials:pool.slot');
     expect.soft(rotated.source.managedIds).not.toContain('config:providers.alias');
     expect.soft(rotated.source.managedIds).not.toContain('credentials:pool.clash');
-    expect.soft(await readFile(join(homeDir, PLAIN), 'utf8')).toContain('new-slot');
+    const finalSecrets = await readFile(join(homeDir, PLAIN), 'utf8');
+    expect.soft(finalSecrets).toContain('new-slot');
+    expect.soft(finalSecrets).not.toMatch(/pack-inferred|protocol-key|private-apim/);
     return upgraded;
   } finally {
     vi.unstubAllEnvs();

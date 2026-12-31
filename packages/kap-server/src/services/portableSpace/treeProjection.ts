@@ -4,7 +4,7 @@ import { extractPortableConfigLayer, type IConfigRegistry } from '@kiki/agent-co
 
 type RegistryView = Pick<IConfigRegistry, 'getSection'>;
 import { splitConfigCredentials, mergeConfigCredentials } from '@kiki/agent-core-v2/app/config/credentials';
-import type { PortableSpaceDomain, PortableSpaceExcludedItem, PortableSpaceFormat, PortableSpaceSecretMode } from '@kiki/protocol';
+import { isSensitiveNativeToolKey, type PortableSpaceDomain, type PortableSpaceExcludedItem, type PortableSpaceFormat, type PortableSpaceSecretMode } from '@kiki/protocol';
 import { safePortablePath } from './tarArchive';
 import { parseRecipients } from './ageCodec';
 import { installBytes, readRecipeInstallations, RECIPE_INSTALLATIONS, RECIPE_STORE, type PortableRecipeInstallation } from './recipeStore';
@@ -71,8 +71,12 @@ export function encodeToml(data: Data): Buffer {
   return Buffer.from(stringify(data as Parameters<typeof stringify>[0]));
 }
 
-export function isSecretProviderHeader(key: string, value: unknown): boolean {
+function isSecretProviderField(key: string, value: unknown): boolean {
   return SECRET_KEY.test(key) || (typeof value === 'string' && /^(?:bearer|basic|token)\s+\S+|^sk-[\w-]{8,}/i.test(value));
+}
+
+export function isSecretProviderHeader(key: string, value: unknown): boolean {
+  return isSensitiveNativeToolKey(key, { inHeaders: true }) || isSecretProviderField(key, value);
 }
 
 export function configProjection(raw: Data, registry?: RegistryView, options?: { unknownSectionScope?: 'portable' | 'machine' }): { config: Data; credentials: Data } {
@@ -87,8 +91,9 @@ export function configProjection(raw: Data, registry?: RegistryView, options?: {
     for (const name of ['headers', 'custom_headers', 'customHeaders', 'env']) {
       const headers = object(provider[name]);
       const hidden = { ...object(secrets[name]) };
+      const isSecret = name === 'env' ? isSecretProviderField : isSecretProviderHeader;
       for (const [key, entry] of Object.entries(headers)) {
-        if (isSecretProviderHeader(key, entry)) {
+        if (isSecret(key, entry)) {
           hidden[key] = entry;
           delete headers[key];
         }
