@@ -42,6 +42,7 @@ import {
   type WireJournalIdentity,
   type WireJournalProgress,
   type WireJournalReadOptions,
+  type WireTranscriptReplayVerifier,
 } from './wire';
 import { WireError, WireErrors } from './errors';
 import { hasValidRecordsAfterLine, repairWireJournal } from './repair';
@@ -120,6 +121,7 @@ export class WireService extends Service implements IWireService {
     readonly state: WireDigestState;
     readonly boundary: Buffer;
   } | undefined;
+  private replayBase?: { readonly size: number; readonly sha256: string };
   private epochAcceptedRecords = 0;
   private epochExpectedHash: Hash | undefined;
   private epochExpectedSize = 0;
@@ -408,9 +410,9 @@ export class WireService extends Service implements IWireService {
         boundary: base.boundary,
       };
       this.verifiedJournal = undefined;
-      this.epochAcceptedRecords = concurrent?.records ?? 0;
-      this.epochExpectedHash = trusted ? (concurrent?.hash ?? createHash('sha256')) : undefined;
-      this.epochExpectedSize = base.size + (trusted ? (concurrent?.bytes ?? 0) : 0);
+      this.epochAcceptedRecords = concurrent.records;
+      this.epochExpectedHash = concurrent.hash;
+      this.epochExpectedSize = base.size + concurrent.bytes;
       this.verifiedAcceptedRecords = -1;
     } finally {
       this.openingEpoch = false;
@@ -538,6 +540,47 @@ export class WireService extends Service implements IWireService {
   isTranscriptLiveEpochVerified(): boolean {
     return this.transcriptEpoch?.state === 'open' && this.transcriptEpoch.trusted &&
       this.persistFailure === undefined && this.epochAcceptedRecords === this.verifiedAcceptedRecords;
+  }
+
+  async prepareTranscriptRewrite(): Promise<void> {
+    if (this.replayBase !== undefined) return;
+    const base = this.epochBase;
+    if (base === undefined || this.transcriptEpoch?.state !== 'open') return;
+    const generation = this.journalGeneration;
+    const migrated = base.generation !== generation;
+    let size = base.state.size;
+    if (migrated) {
+      await this.flush();
+      const accepted = this.epochAcceptedRecords;
+      const current = await this.journalSize();
+      if (current === undefined || accepted !== this.epochAcceptedRecords) return;
+      size = current;
+      this.epochExpectedSize = size;
+      this.epochExpectedHash = createHash('sha256');
+    }
+    const sha256 = !migrated && size === base.boundary.length
+      ? createHash('sha256').update(base.boundary).digest('hex')
+      : await this.journalSha256(size);
+    if (sha256 !== undefined && generation === this.journalGeneration) this.replayBase = { size, sha256 };
+  }
+
+  createTranscriptReplayVerifier(): WireTranscriptReplayVerifier | undefined {
+    const base = this.replayBase;
+    if (base === undefined) return undefined;
+    const prefix = createHash('sha256');
+    const appended = createHash('sha256');
+    let size = 0;
+    return {
+      accept: (raw) => {
+        const split = Math.max(0, base.size - size);
+        if (split > 0) prefix.update(raw.subarray(0, split));
+        if (split < raw.length) appended.update(raw.subarray(split));
+        size += raw.length;
+      },
+      matches: (endOffset) => this.replayBase === base && this.transcriptEpoch?.state === 'open' &&
+        this.persistFailure === undefined && size === endOffset && size === this.epochExpectedSize && size > base.size &&
+        prefix.digest('hex') === base.sha256 && appended.digest('hex') === this.epochExpectedHash?.copy().digest('hex'),
+    };
   }
 
   appendRecord(record: WireRecord, dehydrate?: RecordDehydrator): void {
@@ -1082,6 +1125,7 @@ export class WireService extends Service implements IWireService {
   }
 
   private resetJournalPrefix(): void {
+    this.replayBase = undefined;
     this.freshInitialization = undefined;
     this.verifiedJournal = undefined;
     this.journalGeneration += 1;
@@ -1301,27 +1345,21 @@ export class WireService extends Service implements IWireService {
       });
     }
     const isOpen = this.transcriptEpoch?.state === 'open';
-    const shouldHash = (isOpen && this.transcriptEpoch?.trusted && this.epochExpectedHash !== undefined) ||
-      this.openingAppends !== undefined;
     this.log.append(this.wireScope, AGENT_WIRE_RECORD_KEY, record, {
       encodedLine,
       onError: (error) => { this.epochAppendFailed = true; onUnexpectedError(error); },
     });
     if (isOpen) {
       this.epochAcceptedRecords += 1;
+      this.epochExpectedHash!.update(encodedLine);
+      this.epochExpectedSize += encodedLine.byteLength;
     } else if (this.openingAppends !== undefined) {
       this.openingAppends.records += 1;
-      if (shouldHash) {
-        this.openingAppends.hash.update(encodedLine);
-        this.openingAppends.bytes += encodedLine.byteLength;
-      }
+      this.openingAppends.hash.update(encodedLine);
+      this.openingAppends.bytes += encodedLine.byteLength;
     }
     this.appendedBytes += encodedLine.byteLength;
     for (const listener of this.appendListeners) listener(this.appendedBytes);
-    if (isOpen && shouldHash && this.epochExpectedHash !== undefined) {
-      this.epochExpectedHash.update(encodedLine);
-      this.epochExpectedSize += encodedLine.byteLength;
-    }
   }
 }
 

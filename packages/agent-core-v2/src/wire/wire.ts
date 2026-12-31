@@ -42,6 +42,12 @@ export class JournalTailUnreadableError extends Error {
   }
 }
 
+/** A new verifier consumes the exact source bytes of each replay attempt, never the projected fields. */
+export interface WireTranscriptReplayVerifier {
+  accept(raw: Uint8Array): void;
+  matches(endOffset: number): boolean;
+}
+
 export interface IWireService {
   readonly _serviceBrand: undefined;
 
@@ -59,6 +65,9 @@ export interface IWireService {
   sealTranscriptEpoch?(): Promise<void>;
   verifyTranscriptLiveEpoch?(): Promise<boolean>;
   isTranscriptLiveEpochVerified?(): boolean;
+  /** Pin the pre-epoch bytes before rewriting; accepted appends are tracked independently of coverage. */
+  prepareTranscriptRewrite?(): Promise<void>;
+  createTranscriptReplayVerifier?(): WireTranscriptReplayVerifier | undefined;
   appendRecord(record: WireRecord, dehydrate?: RecordDehydrator): void;
   readJournal(options?: WireJournalReadOptions): AsyncIterable<WireRecord>;
   journalIdentity?(): Promise<WireJournalIdentity>;

@@ -11,6 +11,7 @@ import {
   IAgentPromptService,
   IConfigService,
   IEventService,
+  IWireService,
   ISessionAgentProfileCatalog,
   ISessionHistoryMutationService,
   ISessionMetadata,
@@ -88,6 +89,7 @@ interface PendingRewriteReconcile {
   readonly targetMessageId: string;
   readonly branch: boolean;
   readonly replacement: ContextMessage;
+  readonly promptId: string;
   metadataUpdated: boolean;
   transcriptReconciled: boolean;
   transcriptRefreshed: boolean;
@@ -191,7 +193,7 @@ async function completePostCommitReconcile(
   }
   let justReconciled = false;
   if (!pending.transcriptReconciled) {
-    const reconciled = await deps.transcriptService.reconcileAfterRewrite(pending.sessionId, pending.agentId);
+    const reconciled = await deps.transcriptService.reconcileAfterRewrite(pending.sessionId, pending.agentId, pending.promptId);
     if (reconciled) {
       pending.transcriptReconciled = true;
       justReconciled = true;
@@ -368,6 +370,7 @@ async function rewriteMessage(
           priority: 'front',
           historyMutationLease: activeLease, alreadyMaterialized: true, parentReceiptManaged: branch,
           commitHistoryRewrite: async (record) => {
+            await agent.accessor.get(IWireService).prepareTranscriptRewrite?.();
             await agent.accessor.get(IAgentConversationUndoService).undo(plan.turns, activeLease, record);
             const pending: PendingRewriteReconcile = {
               sessionId: session.id,
@@ -376,6 +379,7 @@ async function rewriteMessage(
               targetMessageId,
               branch,
               replacement,
+              promptId: record.promptId,
               metadataUpdated: branch,
               transcriptReconciled: false,
               transcriptRefreshed: false,

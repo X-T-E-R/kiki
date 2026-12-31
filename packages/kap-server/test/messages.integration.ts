@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -56,6 +56,7 @@ import { createSessionTransport } from '../../session-core/src/session/klientTra
 import { agentTranscriptToBlocks, assistantMessageIdFromBlock } from '../../session-core/src/session/transcript';
 import { projectMessageView } from '../../session-core/src/session/messageView';
 import type { TranscriptResponse } from '@kiki/transcript';
+import * as wireRecords from '@kiki/transcript-live/wireRecords';
 
 import { type RunningServer, startServer } from '../src/start';
 import { TranscriptService } from '../src/services/transcript/transcriptService';
@@ -113,6 +114,7 @@ describe('server-v2 /api/sessions/{sid}/messages', () => {
   let base: string;
   let seeds: ScopeSeed | undefined;
   let modelRequestCount = 0;
+  let modelAnswer = 'fixture answer';
   let lastModelInput: readonly ContextMessage[] = [];
   let modelRequestMode: 'complete' | 'pending' | 'fail' = 'complete';
   let modelRequestStarted: (() => void) | undefined;
@@ -120,6 +122,7 @@ describe('server-v2 /api/sessions/{sid}/messages', () => {
 
   beforeEach(async () => {
     modelRequestCount = 0;
+    modelAnswer = 'fixture answer';
     lastModelInput = [];
     modelRequestMode = 'complete';
     modelRequestStarted = undefined;
@@ -173,7 +176,7 @@ describe('server-v2 /api/sessions/{sid}/messages', () => {
           }
           yield {
             type: 'finish' as const,
-            message: { role: 'assistant' as const, content: [{ type: 'text' as const, text: 'fixture answer' }], toolCalls: [] },
+            message: { role: 'assistant' as const, content: [{ type: 'text' as const, text: modelAnswer }], toolCalls: [] },
             providerFinishReason: 'completed' as const,
           };
         },
@@ -2204,6 +2207,189 @@ describe('server-v2 /api/sessions/{sid}/messages', () => {
       expect(requestCount()).toBe(7);
     } finally {
       unsubscribe();
+      controller.close();
+      await client.close();
+    }
+  });
+
+  type ReplayFault = 'missing undo' | 'missing retained answer' | 'shortened answer' | 'changed answer' |
+    'wrong replacement' | 'metadata' | 'metadata and binding' | 'three-line prefix' | 'empty wire' |
+    'partial tail' | 'missing new answer' | 'truncated new answer';
+
+  function damageRewrite(source: Buffer, fault: ReplayFault, promptId: string): Buffer {
+    const lines = source.toString('utf8').split('\n');
+    expect(lines.pop()).toBe('');
+    const records: {
+      type: string;
+      replacementPrompt?: { promptId: string; message: { content: { text: string }[] } };
+      event?: { type: string; part: { text: string } };
+    }[] = lines.map(line => JSON.parse(line));
+    const undo = records.filter(r => r.type === 'context.undo' && r.replacementPrompt?.promptId === promptId);
+    expect(undo).toHaveLength(1);
+    expect(undo[0]!.replacementPrompt!.message.content).toMatchObject([{ text: 'fresh' }]);
+    const prefix = (n: number) => Buffer.from(lines.slice(0, n).join('\n') + '\n');
+    if (fault === 'empty wire') return Buffer.alloc(0);
+    if (fault === 'metadata') return prefix(1);
+    if (fault === 'metadata and binding') return prefix(2);
+    if (fault === 'three-line prefix') {
+      expect(records.slice(0, 3).map(r => r.type)).toEqual(['metadata', 'runtime.set_binding', 'permission.set_mode']);
+      return prefix(3);
+    }
+    if (fault === 'partial tail') return Buffer.concat([source, Buffer.from('{"type":')]);
+    const newAnswer = fault === 'missing new answer' || fault === 'truncated new answer';
+    const answers = records.filter(r => r.type === 'context.append_loop_event' && r.event?.type === 'content.part');
+    const target = fault === 'missing undo' || fault === 'wrong replacement' ? undo[0]!
+      : newAnswer ? answers.at(-1)! : answers[0]!;
+    const index = records.indexOf(target);
+    expect(index).toBeGreaterThan(0);
+    if (newAnswer) {
+      expect(index).toBeGreaterThan(records.indexOf(undo[0]!));
+      expect(target.event?.part.text).toBe('fixture answer');
+    }
+    if (fault === 'truncated new answer') return Buffer.concat([prefix(index), Buffer.from(lines[index]!).subarray(0, 15)]);
+    if (fault === 'wrong replacement') {
+      target.replacementPrompt!.message.content[0]!.text = 'wrong';
+      lines[index] = JSON.stringify(target);
+    } else if (fault === 'shortened answer' || fault === 'changed answer') {
+      expect(target.event?.part.text).toBe('1010');
+      target.event!.part.text = fault === 'shortened answer' ? '10' : '2010';
+      lines[index] = JSON.stringify(target);
+    } else {
+      const [removed] = lines.splice(index, 1);
+      expect(lines.length).toBe(records.length - 1);
+      const restored = lines.toSpliced(index, 0, removed!);
+      expect(Buffer.from(restored.join('\n') + '\n').equals(source)).toBe(true);
+    }
+    const damaged = prefix(lines.length);
+    if (fault === 'wrong replacement' || fault === 'changed answer') expect(damaged.byteLength).toBe(source.byteLength);
+    expect(damaged.at(-1)).toBe(10);
+    return damaged;
+  }
+
+  it.each<{ name: string; faults: ReplayFault[]; turns?: number; editFirst?: boolean; resume?: boolean }>([
+    { name: 'missing undo at full EOF', faults: ['missing undo'], editFirst: true },
+    { name: 'missing retained answer', faults: ['missing retained answer'] },
+    { name: 'legitimate repeated text', faults: ['shortened answer'] },
+    { name: 'same-size answer corruption', faults: ['changed answer'] },
+    { name: 'same-id wrong replacement', faults: ['wrong replacement'] },
+    { name: 'same-size corruption before the current epoch', faults: ['changed answer'], resume: true },
+    { name: 'initialization prefixes', faults: ['metadata', 'metadata and binding'] },
+    { name: 'three-line prefix', faults: ['three-line prefix'] },
+    { name: 'empty file', faults: ['empty wire'] },
+    { name: 'missing or partial new answer on retry', faults: ['missing undo', 'missing new answer', 'truncated new answer'] },
+    { name: 'partial tail after undo', faults: ['partial tail'] },
+    { name: 'evicted history', turns: 21, faults: ['missing undo'] },
+    { name: 'intact rewrite', faults: [] },
+  ])('proves rewrite replay across $name', async ({ faults, turns = 2, editFirst, resume }) => {
+    modelAnswer = '1010';
+    const { id, main: first, submitted, requestCount } = await createTerminalPrompt('keep');
+    if (resume) await closeSessionById(server!.core.accessor, id);
+    const main = resume ? await ensureMainAgent((await resumeSessionById(server!.core.accessor, id))!) : first;
+    modelAnswer = 'fixture answer';
+    let last = submitted.data;
+    for (let i = 1; i < turns; i++) {
+      const next = await postJson<PromptWire>(`/api/sessions/${id}/prompts`, { content: [{ type: 'text', text: `prior-${i}` }] });
+      expect(next.code).toBe(0);
+      await waitForTerminal(main);
+      last = next.data;
+    }
+    const target = editFirst ? submitted.data : last;
+    const read = async () => {
+      const { body } = await getJson<TranscriptResponse>(`/api/sessions/${id}/transcript?agent_id=main&transcript_coverage_version=2`);
+      expect(body.code).toBe(0);
+      return body.data.items.filter(item => item.kind === 'turn').map(turn => ({
+        prompt: turn.prompt, state: turn.state, id: turn.message?.messageId,
+        answers: turn.steps.flatMap(step => step.frames.flatMap(frame => frame.kind === 'text' && frame.role === 'assistant' ? [frame.text] : [])),
+      }));
+    };
+    const client = createKlient({ endpoint: base, token: server!.localOwnerToken });
+    const open = () => new SessionController(createSessionTransport(client), client.session(id).view, id);
+    let controller = open();
+    const assertView = async (texts: string[]) => vi.waitFor(() => {
+      controller.flushFrames();
+      const { blocks, resyncFailed } = controller.getState();
+      expect(resyncFailed).toBe(false);
+      expect(blocks.flatMap(b => b.kind === 'user' || b.kind === 'assistant' ? [b.text] : []).slice(-texts.length)).toEqual(texts);
+      expect(blocks.findLast(b => b.kind === 'user')?.userMessageId).toBe(target.user_message_id);
+    }, { timeout: 5_000 });
+    const operation_id = 'edit-with-replay-proof';
+    const path = `/api/sessions/${id}/messages/${target.user_message_id}:edit`;
+    const attempts: { accepted: boolean; changedEpoch: boolean; complete: boolean }[] = [];
+    const restored: boolean[] = [];
+    const original = TranscriptService.prototype.reconcileAfterRewrite;
+    const reconcile = vi.spyOn(TranscriptService.prototype, 'reconcileAfterRewrite').mockImplementation(async function (this: TranscriptService, ...args) {
+      const fault = faults[attempts.length];
+      if (turns === 21) {
+        await vi.waitFor(() => {
+          expect(this.forSessionLive(id)?.getAgent('main')?.residentReport().turns).toBe(20);
+        });
+      }
+      const { wirePath } = (await this.historyWireLocation(id, 'main'))!;
+      await main.accessor.get(IWireService).flush();
+      const source = await readFile(wirePath);
+      const before = this.getTranscriptCursor(id, 'main');
+      const stream = vi.spyOn(wireRecords, 'streamWireRecords');
+      try {
+        if (fault) {
+          const damaged = damageRewrite(source, fault, operation_id);
+          await writeFile(wirePath, damaged);
+          expect((await readFile(wirePath)).equals(damaged)).toBe(true);
+        }
+        const accepted = await original.apply(this, args);
+        const call = stream.mock.calls.findIndex(([file]) => file === wirePath);
+        const { complete } = await stream.mock.results[call]!.value;
+        attempts.push({ accepted, complete, changedEpoch: before.epoch !== this.getTranscriptCursor(id, 'main').epoch });
+        return accepted;
+      } finally {
+        stream.mockRestore();
+        if (fault) {
+          await writeFile(wirePath, source);
+          restored.push((await readFile(wirePath)).equals(source));
+        }
+      }
+    });
+    try {
+      await controller.open();
+      await vi.waitFor(() => {
+        controller.flushFrames();
+        expect(controller.getState().blocks.findLast(b => b.kind === 'user')?.text).toBe(`prior-${turns - 1}`);
+      }, { timeout: 5_000 });
+      const initial = await read();
+      if (turns === 21) expect(initial).toHaveLength(20);
+      else expect(initial[0]).toMatchObject({ prompt: 'keep', answers: ['1010'], state: 'completed' });
+      const body = { operation_id, content: [{ type: 'text', text: 'fresh' }], expected_cursor: await stableCursor(id) };
+      let receipt: PromptWire | undefined;
+      const expected = [
+        ...(editFirst ? [] : initial.slice(0, -1)),
+        { prompt: 'fresh', id: target.user_message_id, state: 'completed', answers: ['fixture answer'] },
+      ];
+      const texts = expected.flatMap(turn => [turn.prompt!, ...turn.answers]);
+      for (let index = 0; index < faults.length + 2; index++) {
+        const result = await postJson<PromptWire>(path, body);
+        expect(result.code, JSON.stringify(result)).toBe(0);
+        receipt ??= result.data;
+        expect(result.data).toEqual(receipt);
+        await waitForTerminal(main);
+        const fault = faults[index];
+        if (fault) expect(restored[index]).toBe(true);
+        expect(attempts).toHaveLength(Math.min(index + 1, faults.length + 1));
+        if (index <= faults.length) expect(attempts[index]).toEqual({
+          accepted: !fault, changedEpoch: !fault, complete: fault !== 'partial tail' && fault !== 'truncated new answer',
+        });
+        expect(requestCount()).toBe(turns + 1);
+        expect(await read()).toEqual(expected);
+        await assertView(texts);
+      }
+      expect(reconcile).toHaveBeenCalledTimes(faults.length + 1);
+      controller.close();
+      await closeSessionById(server!.core.accessor, id);
+      const cold = await read();
+      expect(turns === 21 ? cold.slice(-expected.length) : cold).toEqual(expected);
+      controller = open();
+      await controller.open();
+      await assertView(texts);
+    } finally {
+      reconcile.mockRestore();
       controller.close();
       await client.close();
     }
