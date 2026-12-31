@@ -7298,6 +7298,9 @@ export class TranscriptService {
       });
     };
     const verifier = rewrite?.wire?.createTranscriptReplayVerifier?.();
+    const capture = rewrite === undefined && captureReplayState !== undefined && checkpoint === undefined
+      ? this.live.get(sessionId)?.agentWires.get(agentId)?.captureTranscriptReplayBase?.() : undefined;
+    const evidence = verifier ?? capture;
     let sawReplacement = false;
     const onColdRecord: WireRecordsStreamOptions['onRecord'] = (record, span, raw) => {
       const started = performance.now();
@@ -7310,13 +7313,11 @@ export class TranscriptService {
             initState.onlyInit = false;
           }
         }
-        if (verifier !== undefined) {
-          if (raw !== undefined) verifier.accept(raw);
-          if (record.type === 'context.undo') {
-            const replacement = record['replacementPrompt'];
-            if (replacement !== null && typeof replacement === 'object' && 'promptId' in replacement &&
-                replacement.promptId === rewrite?.promptId) sawReplacement = true;
-          }
+        if (raw !== undefined) evidence?.accept(raw);
+        if (verifier !== undefined && record.type === 'context.undo') {
+          const replacement = record['replacementPrompt'];
+          if (replacement !== null && typeof replacement === 'object' && 'promptId' in replacement &&
+              replacement.promptId === rewrite?.promptId) sawReplacement = true;
         }
         return reducer.apply(adapter.add(record));
       } finally {
@@ -7345,7 +7346,7 @@ export class TranscriptService {
           maxLineBytes: sliceOversized ? undefined : readLimits.maxLineBytes,
           signal,
           decodeRecord: transcriptWindowRecord,
-          includeRawRecord: verifier !== undefined,
+          includeRawRecord: evidence !== undefined,
           onRecord: onColdRecord,
         });
         bytesRead += read.bytesRead;
@@ -7376,6 +7377,9 @@ export class TranscriptService {
       this.coldReadDurationMs += Date.now() - startedAt;
       if (!read.complete && read.incompleteReason !== 'partial_tail') this.coldReadsFenced += 1;
       complete = read.complete;
+      if (complete && capture !== undefined) {
+        await capture.finish(read.nextByteOffset).catch(error => { this.logTranscriptFailure(sessionId, agentId, error); });
+      }
     } catch (error) {
       flushReplayDiagnostics();
       if (signal.aborted) {
@@ -7529,6 +7533,7 @@ export class TranscriptService {
     let replayState: TranscriptReplayState | undefined;
     entry.binding.beginReplay(agentId);
     try {
+      if (promptId !== undefined) await wire?.flush();
       snapshot = await this.readColdSnapshot(
         sessionId,
         agentId,

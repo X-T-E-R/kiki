@@ -290,6 +290,39 @@ describe('WireService seal', () => {
     }
   });
 
+  it.each([
+    { distance: 773, changed: true },
+    { distance: 7610, changed: true },
+    { distance: 7610, changed: false },
+  ])('checks the rewrite base $distance bytes before the opening EOF (changed: $changed)', async ({ distance, changed }) => {
+    await wire.seal();
+    const scope = testWireScope(SCOPE, KEY);
+    const read = async () => Buffer.from((await storage.read(scope, AGENT_WIRE_RECORD_KEY))!);
+    wire.appendRecord({ type: 'turn.prompt', turnId: 0, text: 'x'.repeat(8192) });
+    wire.appendRecord({ type: 'context.append_loop_event', event: { type: 'content.part', part: { type: 'text', text: '1010' } } });
+    await wire.flush();
+    const first = await read();
+    const offset = first.lastIndexOf('1010');
+    const next = { type: 'turn.prompt', turnId: 1, text: '' };
+    next.text = 'x'.repeat(distance - (first.length - offset) - Buffer.byteLength(`${JSON.stringify(next)}\n`));
+    wire.appendRecord(next);
+    await wire.beginTranscriptEpoch!();
+    const original = await read();
+    expect(original.length - offset).toBe(distance);
+    if (changed) {
+      original[offset] = 0x32;
+      await storage.write(scope, AGENT_WIRE_RECORD_KEY, original);
+    }
+    await wire.prepareTranscriptRewrite!();
+    wire.appendRecord({ type: 'context.undo', count: 1 });
+    await wire.flush();
+    const replay = await read();
+    expect(replay.subarray(0, original.length).equals(original)).toBe(true);
+    const verifier = wire.createTranscriptReplayVerifier!();
+    verifier?.accept(replay);
+    expect(verifier?.matches(replay.length) ?? false).toBe(!changed);
+  });
+
   it('detects an external prefix rewrite before a managed append can mask its metadata change', async () => {
     await wire.seal();
     wire.appendRecord({ type: 'turn.prompt', turnId: 0, text: `original-prefix${'x'.repeat(8192)}` });

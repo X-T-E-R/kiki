@@ -67,6 +67,7 @@ export interface IWireService {
   isTranscriptLiveEpochVerified?(): boolean;
   /** Pin the pre-epoch bytes before rewriting; accepted appends are tracked independently of coverage. */
   prepareTranscriptRewrite?(): Promise<void>;
+  captureTranscriptReplayBase?(): { accept(raw: Uint8Array): void; finish(endOffset: number): Promise<void> } | undefined;
   createTranscriptReplayVerifier?(): WireTranscriptReplayVerifier | undefined;
   appendRecord(record: WireRecord, dehydrate?: RecordDehydrator): void;
   readJournal(options?: WireJournalReadOptions): AsyncIterable<WireRecord>;

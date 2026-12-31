@@ -542,6 +542,38 @@ export class WireService extends Service implements IWireService {
       this.persistFailure === undefined && this.epochAcceptedRecords === this.verifiedAcceptedRecords;
   }
 
+  captureTranscriptReplayBase() {
+    const base = this.epochBase;
+    if (this.replayBase !== undefined || base === undefined || base.generation !== this.journalGeneration ||
+        base.state.size === base.boundary.length || this.transcriptEpoch?.state !== 'open') return undefined;
+    const size = base.state.size;
+    const boundaryStart = size - base.boundary.length;
+    const hash = createHash('sha256');
+    let consumed = 0;
+    let sameBoundary = true;
+    return {
+      accept: (raw: Uint8Array) => {
+        const start = consumed;
+        consumed += raw.length;
+        if (start >= size) return;
+        const bytes = raw.subarray(0, size - start);
+        hash.update(bytes);
+        if (consumed > boundaryStart) {
+          const overlap = Math.max(start, boundaryStart);
+          sameBoundary &&= base.boundary.subarray(overlap - boundaryStart, consumed - boundaryStart).equals(bytes.subarray(overlap - start));
+        }
+      },
+      finish: async (endOffset: number) => {
+        if (!sameBoundary || consumed < size || consumed !== endOffset) return;
+        if (base.identity !== undefined) {
+          const source = await this.log.sourceRevision?.(this.wireScope, AGENT_WIRE_RECORD_KEY);
+          if (source?.identity !== base.identity.identity || source?.unexplained !== base.identity.unexplained) return;
+        }
+        if (base.generation === this.journalGeneration) this.replayBase ??= { size, sha256: hash.digest('hex') };
+      },
+    };
+  }
+
   async prepareTranscriptRewrite(): Promise<void> {
     if (this.replayBase !== undefined) return;
     const base = this.epochBase;
@@ -557,10 +589,13 @@ export class WireService extends Service implements IWireService {
       size = current;
       this.epochExpectedSize = size;
       this.epochExpectedHash = createHash('sha256');
+    } else if (size > base.boundary.length) {
+      const capture = this.captureTranscriptReplayBase()!;
+      for await (const chunk of this.journalBytes({ start: 0, end: size - 1 })) capture.accept(chunk);
+      await capture.finish(size);
+      return;
     }
-    const sha256 = !migrated && size === base.boundary.length
-      ? createHash('sha256').update(base.boundary).digest('hex')
-      : await this.journalSha256(size);
+    const sha256 = migrated ? await this.journalSha256(size) : createHash('sha256').update(base.boundary).digest('hex');
     if (sha256 !== undefined && generation === this.journalGeneration) this.replayBase = { size, sha256 };
   }
 

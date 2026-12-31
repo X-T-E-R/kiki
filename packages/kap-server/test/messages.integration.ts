@@ -2214,7 +2214,7 @@ describe('server-v2 /api/sessions/{sid}/messages', () => {
 
   type ReplayFault = 'missing undo' | 'missing retained answer' | 'shortened answer' | 'changed answer' |
     'wrong replacement' | 'metadata' | 'metadata and binding' | 'three-line prefix' | 'empty wire' |
-    'partial tail' | 'missing new answer' | 'truncated new answer';
+    'partial tail' | 'missing new answer' | 'truncated new answer' | 'before edit';
 
   function damageRewrite(source: Buffer, fault: ReplayFault, promptId: string): Buffer {
     const lines = source.toString('utf8').split('\n');
@@ -2266,13 +2266,15 @@ describe('server-v2 /api/sessions/{sid}/messages', () => {
     return damaged;
   }
 
-  it.each<{ name: string; faults: ReplayFault[]; turns?: number; editFirst?: boolean; resume?: boolean }>([
+  it.each<{ name: string; faults: ReplayFault[]; turns?: number; editFirst?: boolean; reopenAfter?: number }>([
     { name: 'missing undo at full EOF', faults: ['missing undo'], editFirst: true },
     { name: 'missing retained answer', faults: ['missing retained answer'] },
     { name: 'legitimate repeated text', faults: ['shortened answer'] },
     { name: 'same-size answer corruption', faults: ['changed answer'] },
     { name: 'same-id wrong replacement', faults: ['wrong replacement'] },
-    { name: 'same-size corruption before the current epoch', faults: ['changed answer'], resume: true },
+    { name: 'same-size corruption before the current epoch', faults: ['changed answer'], reopenAfter: 1 },
+    { name: 'before edit inside the opening boundary', faults: ['before edit'], reopenAfter: 1 },
+    { name: 'before edit outside the opening boundary', faults: ['before edit'], turns: 4, reopenAfter: 3 },
     { name: 'initialization prefixes', faults: ['metadata', 'metadata and binding'] },
     { name: 'three-line prefix', faults: ['three-line prefix'] },
     { name: 'empty file', faults: ['empty wire'] },
@@ -2280,15 +2282,22 @@ describe('server-v2 /api/sessions/{sid}/messages', () => {
     { name: 'partial tail after undo', faults: ['partial tail'] },
     { name: 'evicted history', turns: 21, faults: ['missing undo'] },
     { name: 'intact rewrite', faults: [] },
-  ])('proves rewrite replay across $name', async ({ faults, turns = 2, editFirst, resume }) => {
+  ])('proves rewrite replay across $name', async ({ faults, turns = 2, editFirst, reopenAfter }) => {
     modelAnswer = '1010';
     const { id, main: first, submitted, requestCount } = await createTerminalPrompt('keep');
-    if (resume) await closeSessionById(server!.core.accessor, id);
-    const main = resume ? await ensureMainAgent((await resumeSessionById(server!.core.accessor, id))!) : first;
+    let main = first;
+    const file = join(home!, first.accessor.get(IAgentScopeContext).scope(), AGENT_WIRE_RECORD_KEY);
+    let opening: Buffer | undefined;
+    let offset = -1;
     modelAnswer = 'fixture answer';
     let last = submitted.data;
     for (let i = 1; i < turns; i++) {
-      const next = await postJson<PromptWire>(`/api/sessions/${id}/prompts`, { content: [{ type: 'text', text: `prior-${i}` }] });
+      if (i === reopenAfter) {
+        await closeSessionById(server!.core.accessor, id);
+        opening = await readFile(file);
+        main = await ensureMainAgent((await resumeSessionById(server!.core.accessor, id))!);
+      }
+      const next = await postJson<PromptWire>(`/api/sessions/${id}/prompts`, { content: [{ type: 'text', text: i < (reopenAfter ?? 1) ? `mid${i - 1}` : `prior-${i}` }] });
       expect(next.code).toBe(0);
       await waitForTerminal(main);
       last = next.data;
@@ -2309,7 +2318,8 @@ describe('server-v2 /api/sessions/{sid}/messages', () => {
       controller.flushFrames();
       const { blocks, resyncFailed } = controller.getState();
       expect(resyncFailed).toBe(false);
-      expect(blocks.flatMap(b => b.kind === 'user' || b.kind === 'assistant' ? [b.text] : []).slice(-texts.length)).toEqual(texts);
+      const visible = blocks.flatMap(b => b.kind === 'user' || b.kind === 'assistant' ? [b.text] : []);
+      expect(turns === 21 ? visible.slice(-texts.length) : visible).toEqual(texts);
       expect(blocks.findLast(b => b.kind === 'user')?.userMessageId).toBe(target.user_message_id);
     }, { timeout: 5_000 });
     const operation_id = 'edit-with-replay-proof';
@@ -2330,7 +2340,11 @@ describe('server-v2 /api/sessions/{sid}/messages', () => {
       const before = this.getTranscriptCursor(id, 'main');
       const stream = vi.spyOn(wireRecords, 'streamWireRecords');
       try {
-        if (fault) {
+        if (fault === 'before edit') {
+          expect(source[offset]).toBe(0x32);
+          source[offset] = 0x31;
+          expect(source.subarray(0, opening!.length).equals(opening!)).toBe(true);
+        } else if (fault) {
           const damaged = damageRewrite(source, fault, operation_id);
           await writeFile(wirePath, damaged);
           expect((await readFile(wirePath)).equals(damaged)).toBe(true);
@@ -2358,6 +2372,22 @@ describe('server-v2 /api/sessions/{sid}/messages', () => {
       if (turns === 21) expect(initial).toHaveLength(20);
       else expect(initial[0]).toMatchObject({ prompt: 'keep', answers: ['1010'], state: 'completed' });
       const body = { operation_id, content: [{ type: 'text', text: 'fresh' }], expected_cursor: await stableCursor(id) };
+      if (faults[0] === 'before edit') {
+        await assertView(initial.flatMap(turn => [turn.prompt!, ...turn.answers]));
+        const line = opening!.toString('utf8').split('\n').find(raw => {
+          const record = JSON.parse(raw);
+          return record.type === 'context.append_loop_event' && record.event.type === 'content.part' && record.event.part.text === '1010';
+        })!;
+        offset = opening!.indexOf(line) + Buffer.from(line).indexOf('"text":"1010"') + Buffer.byteLength('"text":"');
+        expect(opening!.subarray(offset, offset + 4).toString()).toBe('1010');
+        expect(opening!.length - offset > 4096).toBe(reopenAfter === 3);
+        await main.accessor.get(IWireService).flush();
+        const bytes = await readFile(file);
+        expect(bytes.subarray(0, opening!.length).equals(opening!)).toBe(true);
+        bytes[offset] = 0x32;
+        await writeFile(file, bytes);
+        expect((await readFile(file)).equals(bytes)).toBe(true);
+      }
       let receipt: PromptWire | undefined;
       const expected = [
         ...(editFirst ? [] : initial.slice(0, -1)),
@@ -2392,6 +2422,69 @@ describe('server-v2 /api/sessions/{sid}/messages', () => {
       reconcile.mockRestore();
       controller.close();
       await client.close();
+    }
+  });
+
+  it.each(['retained', 'manual', 'idle'] as const)('retires pending branch replay on %s lifecycle', async release => {
+    if (release === 'idle') vi.stubEnv('KIKI_SUBAGENT_RELEASE_GRACE_MS', '4500');
+    try {
+      const { id, root, lifecycle, agentId, path, send, branch } = await branchForRewrite();
+      await send('prior');
+      const read = async (prompt: string) => {
+        const { body } = await getJson<TranscriptResponse>(`${root}/transcript?agent_id=${agentId}&transcript_coverage_version=2`);
+        expect(body.code).toBe(0);
+        const turns = body.data.items.filter(item => item.kind === 'turn');
+        expect(turns.at(-1)).toMatchObject({ prompt, state: 'completed' });
+        expect(turns.at(-1)!.steps.flatMap(step => step.frames.flatMap(frame => frame.kind === 'text' && frame.role === 'assistant' ? [frame.text] : []))).toEqual(['fixture answer']);
+      };
+      await read('prior');
+      const body = { operation_id: 'branch-replay-proof', expected_cursor: await stableCursor(id), content: [{ type: 'text', text: 'fresh' }] };
+      const original = TranscriptService.prototype.reconcileAfterRewrite;
+      const reconcile = vi.spyOn(TranscriptService.prototype, 'reconcileAfterRewrite').mockImplementationOnce(async function (this: TranscriptService, ...args) {
+        const { wirePath } = (await this.historyWireLocation(id, agentId))!;
+        await branch.accessor.get(IWireService).flush();
+        const source = await readFile(wirePath);
+        const damaged = damageRewrite(source, 'missing undo', body.operation_id);
+        try {
+          await writeFile(wirePath, damaged);
+          expect((await readFile(wirePath)).equals(damaged)).toBe(true);
+          return await original.apply(this, args);
+        } finally {
+          await writeFile(wirePath, source);
+          expect((await readFile(wirePath)).equals(source)).toBe(true);
+        }
+      });
+      const stream = vi.spyOn(wireRecords, 'streamWireRecords');
+      try {
+        const submit = () => postJson<PromptWire>(`${path}:edit`, body);
+        const edited = await submit();
+        expect(edited.code, JSON.stringify(edited)).toBe(0);
+        await waitForTerminal(branch);
+        expect(await reconcile.mock.results[0]!.value).toBe(false);
+        expect(stream.mock.calls.some(([file, options]) => file.includes(agentId) && options?.includeRawRecord)).toBe(true);
+        expect(lifecycle.get(agentId)).toBe(branch);
+        await read('fresh');
+        if (release === 'manual') await lifecycle.remove(agentId);
+        if (release !== 'retained') await vi.waitFor(() => { expect(lifecycle.get(agentId)).toBeUndefined(); }, { timeout: 15_000 });
+        expect((await submit()).data).toEqual(edited.data);
+        const current = lifecycle.get(agentId);
+        expect(current).toBeDefined();
+        expect(current === branch).toBe(release === 'retained');
+        await read('fresh');
+        stream.mockClear();
+        expect((await submit()).data).toEqual(edited.data);
+        const results = await Promise.all(reconcile.mock.results.map(result => result.value));
+        expect({ results, reads: stream.mock.calls.filter(([file]) => file.includes(agentId)).length }).toEqual({
+          results: release === 'retained' ? [false, true] : [false], reads: 0,
+        });
+        await read('fresh');
+        expect(modelRequestCount).toBe(3);
+      } finally {
+        stream.mockRestore();
+        reconcile.mockRestore();
+      }
+    } finally {
+      vi.unstubAllEnvs();
     }
   });
 

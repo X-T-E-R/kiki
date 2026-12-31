@@ -7,6 +7,7 @@ import {
   IAgentBlobService,
   IAgentContextMemoryService,
   IAgentConversationUndoService,
+  IAgentLifecycleService,
   IAgentProfileService,
   IAgentPromptService,
   IConfigService,
@@ -87,10 +88,8 @@ interface PendingRewriteReconcile {
   readonly agentId: string;
   readonly action: 'edit_resend' | 'regenerate';
   readonly targetMessageId: string;
-  readonly branch: boolean;
-  readonly replacement: ContextMessage;
   readonly promptId: string;
-  metadataUpdated: boolean;
+  lastPrompt?: ContextMessage;
   transcriptReconciled: boolean;
   transcriptRefreshed: boolean;
   historyCursor?: { seq: number; epoch: string };
@@ -102,7 +101,7 @@ interface InFlightMessageAction {
   readonly promise: Promise<MessageActionResult>;
 }
 
-const pendingRewriteReconciles = new WeakMap<Scope, Map<string, PendingRewriteReconcile>>();
+const pendingRewriteReconciles = new WeakMap<ISessionScopeHandle, Map<string, PendingRewriteReconcile>>();
 const inFlightMessageActions = new WeakMap<Scope, Map<string, InFlightMessageAction>>();
 const agentLastStructuralSeq = new WeakMap<Scope, Map<string, { readonly epoch: string; readonly seq: number }>>();
 const pendingRewriteLifecycleScopes = new WeakSet<Scope>();
@@ -120,12 +119,6 @@ function ensureRewriteLifecycleCleanup(core: Scope): void {
   pendingRewriteLifecycleScopes.add(core);
   followSessionLifecycles(core.accessor, (service) => service.onDidCloseSession(({ sessionId }) => {
     const prefix = `${sessionId}\0`;
-    const map = pendingRewriteReconciles.get(core);
-    if (map !== undefined) {
-      for (const key of map.keys()) {
-        if (key.startsWith(prefix)) map.delete(key);
-      }
-    }
     const inFlight = inFlightMessageActions.get(core);
     if (inFlight !== undefined) {
       for (const key of inFlight.keys()) {
@@ -141,13 +134,24 @@ function ensureRewriteLifecycleCleanup(core: Scope): void {
   }));
 }
 
-function getPendingReconcileMap(core: Scope): Map<string, PendingRewriteReconcile> {
-  ensureRewriteLifecycleCleanup(core);
-  let map = pendingRewriteReconciles.get(core);
-  if (map === undefined) {
-    map = new Map();
-    pendingRewriteReconciles.set(core, map);
-  }
+function reconcileComplete(pending: PendingRewriteReconcile): boolean {
+  return pending.lastPrompt === undefined && pending.transcriptReconciled && pending.transcriptRefreshed &&
+    pending.historyCursor !== undefined && pending.resyncBroadcast;
+}
+
+function getPendingReconcileMap(session: ISessionScopeHandle): Map<string, PendingRewriteReconcile> {
+  const existing = pendingRewriteReconciles.get(session);
+  if (existing !== undefined) return existing;
+  const map = new Map<string, PendingRewriteReconcile>();
+  pendingRewriteReconciles.set(session, map);
+  session.accessor.get(IAgentLifecycleService).onDidDispose((agentId) => {
+    if (agentId === MAIN_AGENT_ID) return;
+    for (const [key, pending] of map) {
+      if (pending.agentId !== agentId) continue;
+      pending.transcriptReconciled = true;
+      if (reconcileComplete(pending)) map.delete(key);
+    }
+  });
   return map;
 }
 
@@ -187,9 +191,9 @@ async function completePostCommitReconcile(
   session: ISessionScopeHandle,
   pending: PendingRewriteReconcile,
 ): Promise<boolean> {
-  if (!pending.metadataUpdated) {
-    await updateLastPrompt(deps.core, session, pending.replacement);
-    pending.metadataUpdated = true;
+  if (pending.lastPrompt !== undefined) {
+    await updateLastPrompt(deps.core, session, pending.lastPrompt);
+    pending.lastPrompt = undefined;
   }
   let justReconciled = false;
   if (!pending.transcriptReconciled) {
@@ -216,7 +220,7 @@ async function completePostCommitReconcile(
     deps.broadcaster.broadcastHistoryResync(pending.sessionId, pending.historyCursor);
     pending.resyncBroadcast = true;
   }
-  return pending.metadataUpdated && pending.transcriptReconciled && pending.transcriptRefreshed && pending.historyCursor !== undefined && pending.resyncBroadcast;
+  return reconcileComplete(pending);
 }
 
 async function repairPendingReconcile(
@@ -225,7 +229,7 @@ async function repairPendingReconcile(
   agentId: string,
   operationId: string,
 ): Promise<void> {
-  const map = pendingRewriteReconciles.get(deps.core);
+  const map = pendingRewriteReconciles.get(session);
   const key = reconcileKey(session.id, agentId, operationId);
   const pending = map?.get(key);
   if (pending === undefined) return;
@@ -258,7 +262,7 @@ export async function replayMessageOperation(
   const prompt = agent.accessor.get(IAgentPromptService);
   const receipt = await promptRetryFor(prompt).lookup(body.operation_id, fingerprint);
   if (receipt === undefined) return undefined;
-  if (pendingRewriteReconciles.get(deps.core)?.has(key) === true) {
+  if (pendingRewriteReconciles.get(session)?.has(key) === true) {
     const lease = await session.accessor.get(ISessionHistoryMutationService).acquire();
     try {
       await repairPendingReconcile(deps, session, agent.id, body.operation_id);
@@ -293,7 +297,7 @@ async function rewriteMessage(
   const runPromise = promptRetryFor(prompt).run(id, fingerprint, async () => {
     const receipt = await promptRetryFor(prompt).lookup(id, fingerprint);
     if (receipt !== undefined) {
-      if (pendingRewriteReconciles.get(deps.core)?.has(key) === true) {
+      if (pendingRewriteReconciles.get(session)?.has(key) === true) {
         const repairLease = await session.accessor.get(ISessionHistoryMutationService).acquire();
         try {
           await repairPendingReconcile(deps, session, agent.id, id);
@@ -377,15 +381,13 @@ async function rewriteMessage(
               agentId: agent.id,
               action,
               targetMessageId,
-              branch,
-              replacement,
               promptId: record.promptId,
-              metadataUpdated: branch,
+              lastPrompt: branch ? undefined : replacement,
               transcriptReconciled: false,
               transcriptRefreshed: false,
               resyncBroadcast: false,
             };
-            const map = getPendingReconcileMap(deps.core);
+            const map = getPendingReconcileMap(session);
             map.set(key, pending);
             const complete = await completePostCommitReconcile(deps, session, pending);
             if (complete && map.get(key) === pending) map.delete(key);
