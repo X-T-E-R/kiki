@@ -1,6 +1,8 @@
+import { sanitizeProviderError } from '@kiki/oauth';
 import type { RawResponseObserver } from '#/kosong/contract/provider';
 
-export function observeResponseFetch(fetchImpl: typeof fetch, observer: RawResponseObserver): typeof fetch {
+export function observeResponseFetch(fetchImpl: typeof fetch, observer: RawResponseObserver, apiKey?: string): typeof fetch {
+  const diagnostic = (value: string | null) => value && apiKey ? sanitizeProviderError(value, { apiKey }) : value;
   const notify = (action: () => void): void => { try { action(); } catch {} };
   return async (input, init) => {
     let response: Response;
@@ -11,8 +13,13 @@ export function observeResponseFetch(fetchImpl: typeof fetch, observer: RawRespo
       throw error;
     }
     const contentType = response.headers.get('content-type');
-    notify(() => observer.start({ status: response.status, contentType,
-      requestId: response.headers.get('request-id'), alternateRequestId: response.headers.get('x-request-id'), traceId: response.headers.get('x-trace-id') }));
+    notify(() => observer.start({
+      status: response.status,
+      contentType: diagnostic(contentType),
+      requestId: diagnostic(response.headers.get('request-id')),
+      alternateRequestId: diagnostic(response.headers.get('x-request-id')),
+      traceId: diagnostic(response.headers.get('x-trace-id')),
+    }));
     if (response.body === null || !response.ok || !contentType?.toLowerCase().startsWith('text/event-stream')) {
       notify(() => observer.end('not-sse'));
       return response;

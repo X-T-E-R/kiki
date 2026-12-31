@@ -78,7 +78,7 @@ function alive(pid: number) {
 const selected = 'relay/primary/openai_responses';
 const user = createUserMessage('Get x');
 
-async function fixture() {
+async function fixture(debugEndpoints = false) {
   const home = await mkdtemp(join(tmpdir(), 'native-relay-'));
   const posts: { path: string; headers: IncomingHttpHeaders; body: unknown }[] = [];
   const discovery: IncomingHttpHeaders[] = [];
@@ -100,8 +100,13 @@ async function fixture() {
     req.on('end', () => {
       const path = req.url!;
       posts.push({ path, headers: req.headers, body: JSON.parse(raw) });
-      const protocol = path.startsWith('/proxy/v1beta/') ? 'google-genai' : nativeModelProtocolSchema.options.find((key) => routes[key] === path);
       const { failure } = state;
+      if (failure === 400 && path === `${routes.anthropic}?beta=true`) {
+        res.writeHead(400, { 'content-type': 'application/json', 'request-id': 'control-req-001', 'x-request-id': secret, 'x-trace-id': 'control-trace-001' })
+          .end(JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', message: `Rejected ${secret}` } }));
+        return;
+      }
+      const protocol = path.startsWith('/proxy/v1beta/') ? 'google-genai' : nativeModelProtocolSchema.options.find((key) => routes[key] === path);
       if (!protocol) { res.writeHead(404).end(); return; }
       if (failure === 'sse') {
         res.writeHead(200, { 'content-type': 'text/event-stream' }).end(failureFrame(protocol, secret));
@@ -138,7 +143,7 @@ async function fixture() {
     await rm(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
   });
   const boot = async () => {
-    server = await startServer({ homeDir: home, host: '127.0.0.1', port: 0, hostIdentity: TEST_HOST_IDENTITY, logLevel: 'silent' });
+    server = await startServer({ homeDir: home, host: '127.0.0.1', port: 0, hostIdentity: TEST_HOST_IDENTITY, logLevel: 'silent', debugEndpoints });
     return server;
   };
   const rpc = async (path: string, body?: unknown, method = body === undefined ? 'GET' : 'POST') => {
@@ -355,6 +360,10 @@ it('binds a native mixed gateway through the panel, restores the default and rev
 
 function expectRedacted(text: string) {
   expect(text).toContain('Rejected');
+  expectNoSecret(text);
+}
+
+function expectNoSecret(text: string) {
   expect(text).not.toContain(secret);
   expect(text).not.toContain(Buffer.from(secret).toString('base64'));
 }
@@ -370,10 +379,57 @@ it('preserves provider error classes while sanitizing stream errors before retry
     expect(posts.slice(before).map((post) => post.path)).toEqual([routes[protocol]]);
     expect(payload.code).toBe(protocol.startsWith('openai') ? 'provider.api_error' : 'provider.auth_error');
   }
-  await api(`/api/models/${encodeURIComponent(selected)}:set_default`, {});
+  const { id, main } = await openTurn(first, api, selected);
+  const start = posts.length;
+  await expectFailedPrompt(api, id, main);
+  expect(posts.length - start).toBeGreaterThan(1);
+  for (const post of posts.slice(start)) {
+    expect(post.path).toBe(routes.openai_responses);
+    expect(post.headers['x-relay-session']).toBe(id);
+  }
+  await close();
+  await expectRedactedLogs(home, id, true);
+}, 90_000);
+
+it('redacts echoed gateway credentials before persisting Anthropic HTTP 400 diagnostics', async () => {
+  const { state, first, posts, api, connect, close, home } = await fixture(true);
+  await connect();
+  state.failure = 400;
+  const modelId = 'relay/primary/anthropic';
+  const { model } = first.core.accessor.get(IModelCatalog).getRequester(modelId);
+  const { id, main } = await openTurn(first, api, modelId);
+  const route = `/api/debug/session/${id}/agent/main/agentLLMRequesterService/`;
+  const lease = await api(`${route}armAnthropicResponseCapture`, {
+    sessionId: id, agentId: 'main', providerId: model.providerName, model: model.name,
+    thinkingEffort: 'high', expiresAt: Date.now() + 180_000, maxResponses: 1,
+  }) as { enabled: boolean; key: string };
+  expect(lease.enabled).toBe(true);
+  expect(lease.key).toMatch(/^anthropic-response-.+\.jsonl$/);
+  await expectFailedPrompt(api, id, main);
+  expect(posts).toMatchObject([{ path: `${routes.anthropic}?beta=true`, headers: { 'x-relay-session': id, 'x-api-key': secret } }]);
+  expect(await api(`${route}anthropicResponseCaptureStatus`)).toMatchObject({
+    key: lease.key, responses: 1, completed: 1, flushed: true, storageFailed: false,
+  });
+  await close();
+  const files = await expectRedactedLogs(home, id, false);
+  const captures = files.filter((path) => path.endsWith(lease.key));
+  expect(captures).toHaveLength(1);
+  const text = await readFile(join(home, captures[0]!), 'utf8');
+  const starts = text.trim().split('\n').map((line) => JSON.parse(line)).filter((row) => row.type === 'response.start');
+  expect(starts).toMatchObject([{ status: 400, requestId: 'control-req-001', traceId: 'control-trace-001' }]);
+  expectNoSecret(text);
+}, 90_000);
+
+type Api = Awaited<ReturnType<typeof fixture>>['api'];
+
+async function openTurn(first: RunningServer, api: Api, modelId: string) {
+  await api(`/api/models/${encodeURIComponent(modelId)}:set_default`, {});
   const { id } = await api('/api/sessions', {}) as { id: string };
   const main = await ensureMainAgent(getLiveSessionById(first.core.accessor, id)!);
-  const start = posts.length;
+  return { id, main };
+}
+
+async function expectFailedPrompt(api: Api, id: string, main: Awaited<ReturnType<typeof ensureMainAgent>>) {
   const { prompt_id } = await api(`/api/sessions/${id}/prompts`, { content: [{ type: 'text', text: 'check' }] }) as { prompt_id: string };
   await main.accessor.get(IAgentLoopService).settled();
   const prompts = main.accessor.get(IAgentPromptService);
@@ -381,21 +437,19 @@ it('preserves provider error classes while sanitizing stream errors before retry
   const terminal = prompts.lookup(prompt_id)?.terminal;
   expect(terminal?.state).toBe('failed');
   expectRedacted(JSON.stringify(terminal));
-  expect(posts.length - start).toBeGreaterThan(1);
-  for (const post of posts.slice(start)) {
-    expect(post.path).toBe(routes.openai_responses);
-    expect(post.headers['x-relay-session']).toBe(id);
-  }
-  await close();
+}
+
+async function expectRedactedLogs(home: string, id: string, retry: boolean) {
   const files = await readdir(home, { recursive: true });
   for (const file of ['kimi-code.log', 'wire.jsonl', `${id}.jsonl`]) {
     const paths = files.filter((path) => path.endsWith(file));
     expect(paths.length).toBeGreaterThan(0);
     const text = (await Promise.all(paths.map((path) => readFile(join(home, path), 'utf8')))).join('\n');
     expectRedacted(text);
-    if (file === 'wire.jsonl') expect(text).toContain('turn.step.retrying');
+    if (retry && file === 'wire.jsonl') expect(text).toContain('turn.step.retrying');
   }
-}, 90_000);
+  return files;
+}
 
 it('partitions Gemini signatures and Responses prompt keys by binding identity, not just session', async () => {
   const { first, posts, connect } = await fixture();

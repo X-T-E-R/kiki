@@ -2878,7 +2878,7 @@ export class AnthropicChatProvider implements ChatProvider {
       authToken: null,
       baseURL: this._baseUrl ?? null,
       defaultHeaders: this._buildDefaultHeaders(apiKey),
-      fetch: observer === undefined ? fetchImpl : observeResponseFetch(fetchImpl, observer),
+      fetch: observer === undefined ? fetchImpl : observeResponseFetch(fetchImpl, observer, auth?.gateway ? auth.apiKey : undefined),
       maxRetries: 0,
     });
   }
