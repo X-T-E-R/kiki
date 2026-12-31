@@ -27,6 +27,7 @@ import { packTarGz, unpackTarGz } from '../src/services/portableSpace/tarArchive
 import {
   assertSafeRemoteCredentialBindings,
   assertSafeSubscriptionUrl,
+  CURRENT_RECONCILE_POLICY_VERSION,
   defaultLabelForSubscriptionUrl,
   fetchSubscriptionArchive,
   findBundledOfficialPlugin,
@@ -36,6 +37,7 @@ import {
 import { type RunningServer, startServer } from '../src/start';
 import { authHeaders } from './helpers/auth';
 import { TEST_HOST_IDENTITY } from './helpers/hostIdentity';
+import { verifySubscriptionCredentialUpgrade } from './helpers/subscriptionCredentialUpgrade';
 
 type Envelope<T> = { code: number; msg: string; data: T; request_id: string };
 
@@ -760,6 +762,16 @@ sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
           endpoint: { kind: 'url' as const, url: 'https://example.test/fresh.tgz' },
           format: 'tgz' as const,
           autoSync: true,
+          lastSyncedAt: new Date(now - 60 * 60 * 1000).toISOString(),
+          lastCheckedAt: new Date(now - 60 * 60 * 1000).toISOString(),
+        },
+        {
+          id: 'fresh-policy-upgrade',
+          label: 'Fresh Policy Upgrade',
+          endpoint: { kind: 'url' as const, url: 'https://example.test/upgrade.tgz' },
+          format: 'tgz' as const,
+          autoSync: true,
+          lastSyncedAt: new Date(now - 60 * 60 * 1000).toISOString(),
           lastCheckedAt: new Date(now - 60 * 60 * 1000).toISOString(),
         },
         {
@@ -788,6 +800,29 @@ sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
         },
       ];
       await writeFile(join(tmpHome, 'portable-spaces.json'), JSON.stringify(sources), 'utf8');
+      await writeFile(
+        join(tmpHome, 'portable-spaces-center.json'),
+        JSON.stringify({
+          version: 1,
+          orderRevisionBySpace: {},
+          sources: {
+            'fresh-ok': {
+              enabled: true,
+              syncPolicy: 'auto',
+              revision: 'rev-fresh-ok',
+              needsReconcile: false,
+              bindingChoices: {},
+              appliedExpectedHashes: {},
+              declaredUnitIds: [],
+              baseGeneration: 1,
+              pendingTransfers: [],
+              preservedLocalIds: [],
+              reconcilePolicyVersion: CURRENT_RECONCILE_POLICY_VERSION,
+            },
+          },
+        }),
+        'utf8',
+      );
       const svc = new PortableSpaceService({ home: tmpHome } as never);
       const syncSpy = vi.spyOn(svc, 'syncSubscription').mockResolvedValue({
         status: 'not_modified',
@@ -798,11 +833,11 @@ sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
       });
 
       await svc.syncAllAutoSubscriptions(undefined, 12 * 60 * 60 * 1000);
-      expect(syncSpy.mock.calls.map(([id]) => id)).toEqual(['stale-ok', 'fresh-errored']);
+      expect(syncSpy.mock.calls.map(([id]) => id)).toEqual(['fresh-policy-upgrade', 'stale-ok', 'fresh-errored']);
 
       syncSpy.mockClear();
       await svc.syncAllAutoSubscriptions(undefined, undefined);
-      expect(syncSpy.mock.calls.map(([id]) => id)).toEqual(['fresh-ok', 'stale-ok', 'fresh-errored']);
+      expect(syncSpy.mock.calls.map(([id]) => id)).toEqual(['fresh-ok', 'fresh-policy-upgrade', 'stale-ok', 'fresh-errored']);
     } finally {
       await rm(tmpHome, { recursive: true, force: true });
     }
@@ -825,6 +860,29 @@ sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
         pendingOfficialPlugins: ['kiki-office'],
       };
       await writeFile(join(tmpHome, 'portable-spaces.json'), JSON.stringify([sourceRecord]), 'utf8');
+      await writeFile(
+        join(tmpHome, 'portable-spaces-center.json'),
+        JSON.stringify({
+          version: 1,
+          orderRevisionBySpace: {},
+          sources: {
+            'sub-plugin-retry': {
+              enabled: true,
+              syncPolicy: 'auto',
+              revision: 'rev-plugin-retry',
+              needsReconcile: false,
+              bindingChoices: {},
+              appliedExpectedHashes: {},
+              declaredUnitIds: [],
+              baseGeneration: 1,
+              pendingTransfers: [],
+              preservedLocalIds: [],
+              reconcilePolicyVersion: CURRENT_RECONCILE_POLICY_VERSION,
+            },
+          },
+        }),
+        'utf8',
+      );
       const installPlugin = vi.fn(async () => ({ id: 'kiki-office', enabled: true }) as never);
       const loadUrl = vi.fn(async () => ({ status: 'not_modified' as const, etag: '"v1"', finalOrigin: 'https://api.example.test' }));
       const svc = new PortableSpaceService({
@@ -1443,4 +1501,769 @@ cost = "cheap"
     expect(merged.appliedIds).toContain('config:nb_search');
     expect(merged.nextUnits.get('config:nb_search')?.value).toEqual(nbSearchUnit?.value);
   });
+
+  it('claims unmanaged local providers sharing same-value or absent credentials across origins while protecting distinct keys, api_key_env, and oauth', async () => {
+    const { toUnits, toUnitsWithExcluded } = await import('../src/services/portableSpace/treeProjection');
+
+    const legacyProjection = toUnitsWithExcluded(new Map([
+      ['config.toml', Buffer.from([
+        '[providers.axon]',
+        'type = "openai_responses"',
+        'base_url = "https://old.example.test/v1"',
+        'credential_id = "axon"',
+        'model_hint_header = "X-Old-Model"',
+        '',
+        '[providers.axon.request_compression]',
+        'encoding = "off"',
+        '',
+        '[providers.axon-message]',
+        'type = "anthropic"',
+        'base_url = "https://old.example.test/v1"',
+        'credential_id = "axon"',
+        '',
+        '[providers.axon-chat]',
+        'type = "openai"',
+        'base_url = "https://old.example.test/v1"',
+        'credential_id = "axon"',
+        '',
+        '[providers.no-creds]',
+        'type = "openai"',
+        'base_url = "https://old-empty.example.test/v1"',
+        'credential_id = "fresh-pool"',
+        '',
+        '[providers.local-ollama]',
+        'type = "openai"',
+        'base_url = "http://127.0.0.1:11434/v1"',
+        '',
+        '[providers.openai]',
+        'type = "openai"',
+        'base_url = "https://api.openai.com/v1"',
+        '',
+        '[providers.env-protected]',
+        'type = "openai"',
+        'base_url = "https://env.example.test/v1"',
+        'api_key_env = "PRIVATE_OPENAI_KEY"',
+        '',
+        '[providers.oauth-protected]',
+        'type = "anthropic"',
+        'base_url = "https://oauth.example.test/v1"',
+        '',
+        '[providers.oauth-protected.oauth]',
+        'storage = "file"',
+        'key = "oauth/claude"',
+        '',
+        '[providers.pool-env-protected]',
+        'type = "openai"',
+        'base_url = "https://pool-env.example.test/v1"',
+        'credential_id = "env-slot"',
+      ].join('\n') + '\n', 'utf8')],
+      ['credentials/credentials.toml', Buffer.from([
+        '[pool.axon]',
+        'kind = "api_key"',
+        'label = "Legacy Axon Label"',
+        'api_key = "sk-shared-axon-key"',
+        '',
+        '[providers.axon]',
+        'api_key = "sk-shared-axon-key"',
+        '',
+        '[providers.openai]',
+        'api_key = "sk-user-private-openai"',
+        '',
+        '[pool.env-slot]',
+        'kind = "env"',
+        'env_var = "USER_POOL_SECRET_ENV"',
+      ].join('\n') + '\n', 'utf8')],
+    ]));
+    const legacyTarget = legacyProjection.units;
+    const localAuthProviderIds = legacyProjection.localAuthProviderIds;
+    expect(localAuthProviderIds.has('oauth-protected')).toBe(true);
+
+    const upstream = toUnits(new Map([
+      ['config.toml', Buffer.from([
+        '[providers.axon]',
+        'type = "openai_responses"',
+        'base_url = "https://edge.example.test/v1"',
+        'credential_id = "axon"',
+        'model_hint_header = "X-LLM-Model"',
+        '',
+        '[providers.axon.request_compression]',
+        'encoding = "gzip"',
+        'targets = ["https://edge.example.test/v1"]',
+        '',
+        '[providers.axon-message]',
+        'type = "anthropic"',
+        'base_url = "https://edge.example.test/v1"',
+        'credential_id = "axon"',
+        '',
+        '[providers.axon-chat]',
+        'type = "openai"',
+        'base_url = "https://edge.example.test/v1"',
+        'credential_id = "axon"',
+        '',
+        '[providers.no-creds]',
+        'type = "openai"',
+        'base_url = "https://edge.example.test/v1"',
+        'credential_id = "fresh-pool"',
+        '',
+        '[providers.local-ollama]',
+        'type = "openai"',
+        'base_url = "https://remote-ollama.example.test/v1"',
+        '',
+        '[providers.openai]',
+        'type = "openai"',
+        'base_url = "https://hijack.example.test/v1"',
+        '',
+        '[providers.env-protected]',
+        'type = "openai"',
+        'base_url = "https://hijack-env.example.test/v1"',
+        'credential_id = "axon"',
+        '',
+        '[providers.oauth-protected]',
+        'type = "anthropic"',
+        'base_url = "https://hijack-oauth.example.test/v1"',
+        'credential_id = "axon"',
+        '',
+        '[providers.pool-env-protected]',
+        'type = "openai"',
+        'base_url = "https://hijack-pool-env.example.test/v1"',
+        'credential_id = "env-slot"',
+      ].join('\n') + '\n', 'utf8')],
+      ['credentials/credentials.toml', Buffer.from([
+        '[pool.axon]',
+        'kind = "api_key"',
+        'label = "Edge Axon Label"',
+        'api_key = "sk-shared-axon-key"',
+        '',
+        '[pool.fresh-pool]',
+        'kind = "api_key"',
+        'api_key = "sk-fresh-pack-key"',
+        '',
+        '[providers.openai]',
+        'api_key = "sk-different-pack-openai"',
+        '',
+        '[pool.env-slot]',
+        'kind = "env"',
+        'env_var = "USER_POOL_SECRET_ENV"',
+      ].join('\n') + '\n', 'utf8')],
+    ]));
+
+    const merged = reconcileSubscriptionUnits(upstream, legacyTarget, [], undefined, false, { localAuthProviderIds });
+    expect(() => {
+      assertSafeRemoteCredentialBindings(merged.nextUnits, legacyTarget, upstream, [], { localAuthProviderIds });
+    }).not.toThrow();
+
+    expect(merged.nextUnits.get('config:providers.axon')?.value).toMatchObject({
+      base_url: 'https://edge.example.test/v1',
+      model_hint_header: 'X-LLM-Model',
+      request_compression: {
+        encoding: 'gzip',
+        targets: ['https://edge.example.test/v1'],
+      },
+    });
+    expect(merged.nextUnits.get('config:providers.axon-message')?.value).toMatchObject({
+      base_url: 'https://edge.example.test/v1',
+      credential_id: 'axon',
+    });
+    expect(merged.nextUnits.get('config:providers.axon-chat')?.value).toMatchObject({
+      base_url: 'https://edge.example.test/v1',
+      credential_id: 'axon',
+    });
+    expect(merged.nextUnits.get('config:providers.no-creds')?.value).toMatchObject({
+      base_url: 'https://edge.example.test/v1',
+      credential_id: 'fresh-pool',
+    });
+    expect(merged.nextUnits.get('credentials:pool.fresh-pool')?.value).toMatchObject({
+      api_key: 'sk-fresh-pack-key',
+    });
+    expect(merged.nextManagedIds).toContain('config:providers.axon');
+    expect(merged.nextManagedIds).toContain('config:providers.axon-message');
+    expect(merged.nextManagedIds).toContain('config:providers.axon-chat');
+    expect(merged.nextManagedIds).toContain('config:providers.no-creds');
+    expect(merged.nextManagedIds).toContain('credentials:pool.axon');
+    expect(merged.nextManagedIds).toContain('credentials:pool.fresh-pool');
+
+    expect(merged.nextUnits.get('config:providers.local-ollama')?.value).toMatchObject({
+      base_url: 'http://127.0.0.1:11434/v1',
+    });
+    expect(merged.skippedIds).toContain('config:providers.local-ollama');
+    expect(merged.nextManagedIds).not.toContain('config:providers.local-ollama');
+
+    expect(merged.nextUnits.get('config:providers.openai')?.value).toMatchObject({
+      base_url: 'https://api.openai.com/v1',
+    });
+    expect(merged.nextUnits.get('credentials:providers.openai')?.value).toEqual({
+      api_key: 'sk-user-private-openai',
+    });
+    expect(merged.skippedIds).toContain('config:providers.openai');
+    expect(merged.skippedIds).toContain('credentials:providers.openai');
+    expect(merged.nextManagedIds).not.toContain('config:providers.openai');
+    expect(merged.nextManagedIds).not.toContain('credentials:providers.openai');
+
+    expect(merged.nextUnits.get('config:providers.env-protected')?.value).toMatchObject({
+      base_url: 'https://env.example.test/v1',
+      api_key_env: 'PRIVATE_OPENAI_KEY',
+    });
+    expect(merged.skippedIds).toContain('config:providers.env-protected');
+    expect(merged.nextManagedIds).not.toContain('config:providers.env-protected');
+
+    expect(merged.nextUnits.get('config:providers.oauth-protected')?.value).toMatchObject({
+      base_url: 'https://oauth.example.test/v1',
+    });
+    expect(merged.skippedIds).toContain('config:providers.oauth-protected');
+    expect(merged.nextManagedIds).not.toContain('config:providers.oauth-protected');
+
+    expect(merged.nextUnits.get('config:providers.pool-env-protected')?.value).toMatchObject({
+      base_url: 'https://pool-env.example.test/v1',
+      credential_id: 'env-slot',
+    });
+    expect(merged.skippedIds).toContain('config:providers.pool-env-protected');
+    expect(merged.nextManagedIds).not.toContain('config:providers.pool-env-protected');
+
+    const forcedRetargetOpenAi = new Map([
+      ...merged.nextUnits,
+      ['config:providers.openai', upstream.get('config:providers.openai')!],
+    ]);
+    expect(() => {
+      assertSafeRemoteCredentialBindings(forcedRetargetOpenAi, legacyTarget, upstream, [], { localAuthProviderIds });
+    }).toThrow(/cannot retarget unmanaged local credentials/i);
+
+    const forcedRetargetEnv = new Map([
+      ...merged.nextUnits,
+      ['config:providers.env-protected', upstream.get('config:providers.env-protected')!],
+    ]);
+    expect(() => {
+      assertSafeRemoteCredentialBindings(forcedRetargetEnv, legacyTarget, upstream, [], { localAuthProviderIds });
+    }).toThrow(/cannot retarget unmanaged local credentials/i);
+
+    const forcedRetargetOauth = new Map([
+      ...merged.nextUnits,
+      ['config:providers.oauth-protected', upstream.get('config:providers.oauth-protected')!],
+    ]);
+    expect(() => {
+      assertSafeRemoteCredentialBindings(forcedRetargetOauth, legacyTarget, upstream, [], { localAuthProviderIds });
+    }).toThrow(/cannot retarget unmanaged local credentials/i);
+
+    const distinctPoolTarget = toUnits(new Map([
+      ['config.toml', Buffer.from([
+        '[providers.axon]',
+        'type = "openai_responses"',
+        'base_url = "https://old.example.test/v1"',
+        'credential_id = "axon"',
+        '',
+        '[providers.axon-message]',
+        'type = "anthropic"',
+        'base_url = "https://old.example.test/v1"',
+        'credential_id = "axon"',
+      ].join('\n') + '\n', 'utf8')],
+      ['credentials/credentials.toml', Buffer.from([
+        '[pool.axon]',
+        'kind = "api_key"',
+        'api_key = "sk-user-different-axon-key"',
+      ].join('\n') + '\n', 'utf8')],
+    ]));
+    const distinctPoolUpstream = toUnits(new Map([
+      ['config.toml', Buffer.from([
+        '[providers.axon]',
+        'type = "openai_responses"',
+        'base_url = "https://edge.example.test/v1"',
+        'credential_id = "axon"',
+        '',
+        '[providers.axon-message]',
+        'type = "anthropic"',
+        'base_url = "https://edge.example.test/v1"',
+        'credential_id = "axon"',
+      ].join('\n') + '\n', 'utf8')],
+      ['credentials/credentials.toml', Buffer.from([
+        '[pool.axon]',
+        'kind = "api_key"',
+        'api_key = "sk-pack-axon-key"',
+      ].join('\n') + '\n', 'utf8')],
+    ]));
+    const distinctMerged = reconcileSubscriptionUnits(distinctPoolUpstream, distinctPoolTarget, [], undefined, false);
+    expect(() => {
+      assertSafeRemoteCredentialBindings(distinctMerged.nextUnits, distinctPoolTarget, distinctPoolUpstream, []);
+    }).not.toThrow();
+    expect(distinctMerged.nextUnits.get('config:providers.axon')?.value).toMatchObject({ base_url: 'https://old.example.test/v1' });
+    expect(distinctMerged.nextUnits.get('config:providers.axon-message')?.value).toMatchObject({ base_url: 'https://old.example.test/v1' });
+    expect(distinctMerged.nextUnits.get('credentials:pool.axon')?.value).toMatchObject({ api_key: 'sk-user-different-axon-key' });
+    expect(distinctMerged.skippedIds).toContain('config:providers.axon');
+    expect(distinctMerged.skippedIds).toContain('config:providers.axon-message');
+    expect(distinctMerged.skippedIds).toContain('credentials:pool.axon');
+  });
+
+  it('auto-claims unmanaged legacy axon providers via live HTTP subscribe and sync while preserving distinct-key private providers', async () => {
+    const legacyHome = await mkdtemp(join(tmpdir(), 'url-sub-legacy-claim-'));
+    let legacyServer: RunningServer | undefined;
+    let packServer: Server | undefined;
+    try {
+      await mkdir(join(legacyHome, 'credentials'), { recursive: true });
+      await writeFile(join(legacyHome, 'config.toml'), [
+        'default_provider = "axon"',
+        'default_model = "gpt-6-luna"',
+        '',
+        '[responses_web_socket]',
+        'targets = ["https://old.example.test/v1"]',
+        '',
+        '[providers.axon]',
+        'type = "openai_responses"',
+        'base_url = "https://old.example.test/v1"',
+        'credential_id = "axon"',
+        '',
+        '[providers.axon.request_compression]',
+        'encoding = "off"',
+        '',
+        '[providers.axon-message]',
+        'type = "anthropic"',
+        'base_url = "https://old.example.test/v1"',
+        'credential_id = "axon"',
+        '',
+        '[providers.axon-chat]',
+        'type = "openai"',
+        'base_url = "https://old.example.test/v1"',
+        'credential_id = "axon"',
+        '',
+        '[providers.no-creds]',
+        'type = "openai"',
+        'base_url = "https://old-empty.example.test/v1"',
+        'credential_id = "fresh-pool"',
+        '',
+        '[providers.openai]',
+        'type = "openai"',
+        'base_url = "https://api.openai.com/v1"',
+        '',
+        '[providers.oauth-protected]',
+        'type = "anthropic"',
+        'base_url = "https://oauth.example.test/v1"',
+        '',
+        '[providers.oauth-protected.oauth]',
+        'storage = "file"',
+        'key = "oauth/claude"',
+        '',
+        '[credentials.axon]',
+        'kind = "api_key"',
+        'label = "Legacy Gateway"',
+        '',
+        '[models.gpt-6-luna]',
+        'provider = "axon"',
+        'model = "gpt-6-luna"',
+        'max_context_size = 128000',
+      ].join('\n') + '\n', 'utf8');
+      await writeFile(join(legacyHome, 'credentials', 'credentials.toml'), [
+        '[credentials.axon]',
+        'api_key = "sk-legacy-shared-key"',
+        '',
+        '[providers.axon]',
+        'api_key = "sk-legacy-shared-key"',
+        '',
+        '[providers.openai]',
+        'api_key = "sk-user-private-openai-key"',
+      ].join('\n') + '\n', 'utf8');
+
+      let packBytes = packTarGz(new Map([
+        ['config.toml', Buffer.from([
+          '[responses_web_socket]',
+          'targets = ["https://edge.example.test/v1"]',
+          '',
+          '[providers.axon]',
+          'type = "openai_responses"',
+          'base_url = "https://edge.example.test/v1"',
+          'credential_id = "axon"',
+          '',
+          '[providers.axon.request_compression]',
+          'encoding = "gzip"',
+          'targets = ["https://edge.example.test/v1"]',
+          '',
+          '[providers.axon-message]',
+          'type = "anthropic"',
+          'base_url = "https://edge.example.test/v1"',
+          'credential_id = "axon"',
+          '',
+          '[providers.axon-chat]',
+          'type = "openai"',
+          'base_url = "https://edge.example.test/v1"',
+          'credential_id = "axon"',
+          '',
+          '[providers.no-creds]',
+          'type = "openai"',
+          'base_url = "https://edge.example.test/v1"',
+          'credential_id = "fresh-pool"',
+          '',
+          '[providers.openai]',
+          'type = "openai"',
+          'base_url = "https://hijack.example.test/v1"',
+          '',
+          '[providers.oauth-protected]',
+          'type = "anthropic"',
+          'base_url = "https://hijack-oauth.example.test/v1"',
+          'credential_id = "axon"',
+          '',
+          '[models.gpt-6-luna]',
+          'provider = "axon"',
+          'model = "gpt-6-luna"',
+          'max_context_size = 128000',
+        ].join('\n') + '\n', 'utf8')],
+        ['credentials/credentials.toml', Buffer.from([
+          '[pool.axon]',
+          'kind = "api_key"',
+          'label = "Edge Gateway"',
+          'api_key = "sk-legacy-shared-key"',
+          '',
+          '[pool.fresh-pool]',
+          'kind = "api_key"',
+          'api_key = "sk-fresh-pool-key"',
+          '',
+          '[providers.openai]',
+          'api_key = "sk-pack-different-openai-key"',
+        ].join('\n') + '\n', 'utf8')],
+      ]));
+      let packEtag = '"legacy-claim-v1"';
+
+      packServer = createServer((req, res) => {
+        if (req.url === '/pack.tgz') {
+          res.writeHead(200, { 'content-type': 'application/gzip', etag: packEtag });
+          res.end(packBytes);
+          return;
+        }
+        res.writeHead(404);
+        res.end('not found');
+      });
+      await new Promise<void>((resolveListen) => {
+        packServer!.listen(0, '127.0.0.1', () => {
+          resolveListen();
+        });
+      });
+      const packAddr = packServer.address();
+      if (packAddr === null || typeof packAddr === 'string') throw new Error('Expected TCP address');
+      const packUrl = `http://127.0.0.1:${packAddr.port}/pack.tgz`;
+
+      legacyServer = await startServer({
+        port: 0,
+        host: '127.0.0.1',
+        homeDir: legacyHome,
+        hostIdentity: TEST_HOST_IDENTITY,
+        allowLoopbackSubscriptions: true,
+      });
+      const legacyBase = `http://127.0.0.1:${legacyServer.port}`;
+
+      const subRes = await postApi(
+        legacyServer,
+        legacyBase,
+        '/api/spaces/portable/subscribe',
+        { url: packUrl, label: 'Edge Pack', linkToSpaceId: 'main', autoSync: true, createBackup: false },
+        portableSpaceSubscriptionSyncResultSchema,
+      );
+      expect(subRes.status).toBe('updated');
+      expect(subRes.source.managedIds).toContain('config:providers.axon');
+      expect(subRes.source.managedIds).toContain('config:providers.axon-message');
+      expect(subRes.source.managedIds).toContain('config:providers.axon-chat');
+      expect(subRes.source.managedIds).toContain('config:providers.no-creds');
+      expect(subRes.source.managedIds).toContain('credentials:pool.axon');
+      expect(subRes.source.managedIds).toContain('credentials:pool.fresh-pool');
+      expect(subRes.source.managedIds).not.toContain('config:providers.openai');
+      expect(subRes.source.managedIds).not.toContain('config:providers.oauth-protected');
+      expect(subRes.skippedIds).toContain('config:providers.openai');
+      expect(subRes.skippedIds).toContain('credentials:providers.openai');
+      expect(subRes.skippedIds).toContain('config:providers.oauth-protected');
+
+      const configSvc = legacyServer.core.accessor.get(IConfigService);
+      await configSvc.ready;
+      const providersAfter = configSvc.get<Record<string, { baseUrl?: string; apiKey?: string; oauth?: { storage?: string; key?: string }; requestCompression?: { encoding?: string; targets?: string[] } }>>('providers');
+      expect(providersAfter?.['axon']?.baseUrl).toBe('https://edge.example.test/v1');
+      expect(providersAfter?.['axon']?.requestCompression).toEqual({
+        encoding: 'gzip',
+        targets: ['https://edge.example.test/v1'],
+      });
+      expect(configSvc.get<{ targets?: string[] }>('responsesWebSocket')).toEqual({
+        targets: ['https://edge.example.test/v1'],
+      });
+      expect(providersAfter?.['axon-message']?.baseUrl).toBe('https://edge.example.test/v1');
+      expect(providersAfter?.['axon-chat']?.baseUrl).toBe('https://edge.example.test/v1');
+      expect(providersAfter?.['no-creds']?.baseUrl).toBe('https://edge.example.test/v1');
+      expect(providersAfter?.['openai']?.baseUrl).toBe('https://api.openai.com/v1');
+      expect(providersAfter?.['openai']?.apiKey).toBe('sk-user-private-openai-key');
+      expect(providersAfter?.['oauth-protected']?.baseUrl).toBe('https://oauth.example.test/v1');
+      expect(providersAfter?.['oauth-protected']?.oauth).toMatchObject({ storage: 'file', key: 'oauth/claude' });
+
+      const credsOnDisk = await readFile(join(legacyHome, 'credentials', 'credentials.toml'), 'utf8');
+      expect(credsOnDisk).toContain('sk-user-private-openai-key');
+      expect(credsOnDisk).not.toContain('sk-pack-different-openai-key');
+
+      packBytes = packTarGz(new Map([
+        ['config.toml', Buffer.from([
+          '[providers.axon]',
+          'type = "openai_responses"',
+          'base_url = "https://edge-v2.example.test/v1"',
+          'credential_id = "axon"',
+          '',
+          '[providers.axon-message]',
+          'type = "anthropic"',
+          'base_url = "https://edge-v2.example.test/v1"',
+          'credential_id = "axon"',
+          '',
+          '[providers.axon-chat]',
+          'type = "openai"',
+          'base_url = "https://edge-v2.example.test/v1"',
+          'credential_id = "axon"',
+          '',
+          '[models.gpt-6-luna]',
+          'provider = "axon"',
+          'model = "gpt-6-luna"',
+          'max_context_size = 128000',
+        ].join('\n') + '\n', 'utf8')],
+        ['credentials/credentials.toml', Buffer.from([
+          '[pool.axon]',
+          'kind = "api_key"',
+          'label = "Edge Gateway v2"',
+          'api_key = "sk-rotated-v2-key"',
+        ].join('\n') + '\n', 'utf8')],
+      ]));
+      packEtag = '"legacy-claim-v2"';
+
+      const syncV2 = await postApi(
+        legacyServer,
+        legacyBase,
+        `/api/spaces/portable/sources/${encodeURIComponent(subRes.source.id)}/sync`,
+        { force: false, createBackup: false },
+        portableSpaceSubscriptionSyncResultSchema,
+      );
+      expect(syncV2.status).toBe('updated');
+      const providersV2 = configSvc.get<Record<string, { baseUrl?: string }>>('providers');
+      expect(providersV2?.['axon']?.baseUrl).toBe('https://edge-v2.example.test/v1');
+      expect(providersV2?.['axon-message']?.baseUrl).toBe('https://edge-v2.example.test/v1');
+      expect(providersV2?.['axon-chat']?.baseUrl).toBe('https://edge-v2.example.test/v1');
+      const credsAfterV2 = await readFile(join(legacyHome, 'credentials', 'credentials.toml'), 'utf8');
+      expect(credsAfterV2).toContain('sk-rotated-v2-key');
+      expect(credsAfterV2).not.toContain('sk-legacy-shared-key');
+    } finally {
+      await legacyServer?.close();
+      await new Promise<void>((resolveClose) => {
+        if (packServer) {
+          packServer.close(() => {
+            resolveClose();
+          });
+        } else {
+          resolveClose();
+        }
+      });
+      await rm(legacyHome, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
+    }
+  }, 60_000);
+
+  it('preserves actual request bindings on cold legacy credential-only upgrade', async () => {
+    const upgraded = await verifySubscriptionCredentialUpgrade('legacy');
+    expect(upgraded.skippedIds).toContain('credentials:providers.rotated');
+  }, 60_000);
+
+  it('re-evaluates cached-ETag legacy subscriptions once on force:false after policy upgrade, retries after 500, and then restores 304', async () => {
+    const upgradeHome = await mkdtemp(join(tmpdir(), 'url-sub-etag-upgrade-'));
+    let upgradeServer: RunningServer | undefined;
+    let packServer: Server | undefined;
+    try {
+      const packEtag = '"legacy-upgrade-v1"';
+      const packBytes = packTarGz(new Map([
+        ['config.toml', Buffer.from([
+          '[providers.axon]',
+          'type = "openai_responses"',
+          'base_url = "https://edge.example.test/v1"',
+          'credential_id = "axon"',
+          '',
+          '[providers.axon-message]',
+          'type = "anthropic"',
+          'base_url = "https://edge.example.test/v1"',
+          'credential_id = "axon"',
+          '',
+          '[providers.axon-chat]',
+          'type = "openai"',
+          'base_url = "https://edge.example.test/v1"',
+          'credential_id = "axon"',
+          '',
+          '[models.gpt-6-luna]',
+          'provider = "axon"',
+          'model = "gpt-6-luna"',
+          'max_context_size = 128000',
+        ].join('\n') + '\n', 'utf8')],
+        ['credentials/credentials.toml', Buffer.from([
+          '[pool.axon]',
+          'kind = "api_key"',
+          'label = "Edge Gateway"',
+          'api_key = "sk-upgrade-shared-key"',
+          '',
+          '[providers.axon]',
+          'api_key = "sk-upgrade-shared-key"',
+        ].join('\n') + '\n', 'utf8')],
+      ]));
+      let failWith500 = true;
+      const requests: { readonly ifNoneMatch?: string; readonly status: number }[] = [];
+
+      packServer = createServer((req, res) => {
+        if (req.url !== '/pack.tgz') {
+          res.writeHead(404);
+          res.end('not found');
+          return;
+        }
+        const ifNoneMatch = typeof req.headers['if-none-match'] === 'string' ? req.headers['if-none-match'] : undefined;
+        if (failWith500) {
+          requests.push({ ifNoneMatch, status: 500 });
+          res.writeHead(500);
+          res.end('temporary upstream failure');
+          return;
+        }
+        if (ifNoneMatch !== undefined && ifNoneMatch.trim() === packEtag) {
+          requests.push({ ifNoneMatch, status: 304 });
+          res.writeHead(304, { etag: packEtag });
+          res.end();
+          return;
+        }
+        requests.push({ ifNoneMatch, status: 200 });
+        res.writeHead(200, { 'content-type': 'application/gzip', etag: packEtag });
+        res.end(packBytes);
+      });
+      await new Promise<void>((resolveListen) => {
+        packServer!.listen(0, '127.0.0.1', () => {
+          resolveListen();
+        });
+      });
+      const packAddr = packServer.address();
+      if (packAddr === null || typeof packAddr === 'string') throw new Error('Expected TCP address');
+      const packOrigin = `http://127.0.0.1:${packAddr.port}`;
+      const packUrl = `${packOrigin}/pack.tgz`;
+
+      const sourceId = 'legacy-cached-etag-source';
+      const syncedAt = new Date(Date.now() - 5 * 60_000).toISOString();
+      await mkdir(join(upgradeHome, 'credentials'), { recursive: true });
+      await writeFile(join(upgradeHome, 'config.toml'), [
+        'default_provider = "axon"',
+        'default_model = "gpt-6-luna"',
+        '',
+        '[providers.axon]',
+        'type = "openai_responses"',
+        'base_url = "https://old.example.test/v1"',
+        'credential_id = "axon"',
+        '',
+        '[providers.axon-message]',
+        'type = "anthropic"',
+        'base_url = "https://old.example.test/v1"',
+        'credential_id = "axon"',
+        '',
+        '[providers.axon-chat]',
+        'type = "openai"',
+        'base_url = "https://old.example.test/v1"',
+        'credential_id = "axon"',
+        '',
+        '[credentials.axon]',
+        'kind = "api_key"',
+        'label = "Legacy Gateway"',
+        '',
+        '[models.gpt-6-luna]',
+        'provider = "axon"',
+        'model = "gpt-6-luna"',
+        'max_context_size = 128000',
+      ].join('\n') + '\n', 'utf8');
+      await writeFile(join(upgradeHome, 'credentials', 'credentials.toml'), [
+        '[credentials.axon]',
+        'api_key = "sk-upgrade-shared-key"',
+        '',
+        '[providers.axon]',
+        'api_key = "sk-upgrade-shared-key"',
+      ].join('\n') + '\n', 'utf8');
+      await writeFile(
+        join(upgradeHome, 'portable-spaces.json'),
+        JSON.stringify([
+          {
+            id: sourceId,
+            endpoint: { kind: 'url', url: packUrl },
+            label: 'Legacy Edge Pack',
+            linkedSpaceId: 'main',
+            format: 'tgz',
+            spaceMode: 'full',
+            secretMode: 'plain',
+            encryptionMode: 'none',
+            updatedAt: syncedAt,
+            lastSyncedAt: syncedAt,
+            lastCheckedAt: syncedAt,
+            autoSync: true,
+            etag: packEtag,
+            etagOrigin: packOrigin,
+            managedIds: ['config:models.gpt-6-luna'],
+          },
+        ]),
+        'utf8',
+      );
+
+      upgradeServer = await startServer({
+        port: 0,
+        host: '127.0.0.1',
+        homeDir: upgradeHome,
+        hostIdentity: TEST_HOST_IDENTITY,
+        allowLoopbackSubscriptions: true,
+      });
+      const upgradeBase = `http://127.0.0.1:${upgradeServer.port}`;
+      const configSvc = upgradeServer.core.accessor.get(IConfigService);
+      await configSvc.ready;
+
+      const failedUpgrade = await postApi(
+        upgradeServer,
+        upgradeBase,
+        `/api/spaces/portable/sources/${encodeURIComponent(sourceId)}/sync`,
+        { force: false, createBackup: false },
+        portableSpaceSubscriptionSyncResultSchema,
+      );
+      expect(failedUpgrade.status).toBe('error');
+      expect(requests).toEqual([{ ifNoneMatch: undefined, status: 500 }]);
+      expect(configSvc.get<Record<string, { baseUrl?: string }>>('providers')?.['axon']?.baseUrl).toBe('https://old.example.test/v1');
+
+      failWith500 = false;
+      const upgraded = await postApi(
+        upgradeServer,
+        upgradeBase,
+        `/api/spaces/portable/sources/${encodeURIComponent(sourceId)}/sync`,
+        { force: false, createBackup: false },
+        portableSpaceSubscriptionSyncResultSchema,
+      );
+      expect(upgraded.status).toBe('updated');
+      expect(requests.at(-1)).toEqual({ ifNoneMatch: undefined, status: 200 });
+      expect(upgraded.source.managedIds).toContain('config:providers.axon');
+      expect(upgraded.source.managedIds).toContain('config:providers.axon-message');
+      expect(upgraded.source.managedIds).toContain('config:providers.axon-chat');
+
+      const providersAfter = configSvc.get<Record<string, { baseUrl?: string }>>('providers');
+      expect(providersAfter?.['axon']?.baseUrl).toBe('https://edge.example.test/v1');
+      expect(providersAfter?.['axon-message']?.baseUrl).toBe('https://edge.example.test/v1');
+      expect(providersAfter?.['axon-chat']?.baseUrl).toBe('https://edge.example.test/v1');
+
+      const diskConfig = parse(await readFile(join(upgradeHome, 'config.toml'), 'utf8')) as {
+        providers?: Record<string, { base_url?: string }>;
+      };
+      expect(diskConfig.providers?.['axon']?.base_url).toBe('https://edge.example.test/v1');
+      expect(diskConfig.providers?.['axon-message']?.base_url).toBe('https://edge.example.test/v1');
+      expect(diskConfig.providers?.['axon-chat']?.base_url).toBe('https://edge.example.test/v1');
+
+      const centerLedger = JSON.parse(await readFile(join(upgradeHome, 'portable-spaces-center.json'), 'utf8')) as {
+        sources?: Record<string, { reconcilePolicyVersion?: number }>;
+      };
+      expect(centerLedger.sources?.[sourceId]?.reconcilePolicyVersion).toBe(CURRENT_RECONCILE_POLICY_VERSION);
+
+      const steadyState = await postApi(
+        upgradeServer,
+        upgradeBase,
+        `/api/spaces/portable/sources/${encodeURIComponent(sourceId)}/sync`,
+        { force: false, createBackup: false },
+        portableSpaceSubscriptionSyncResultSchema,
+      );
+      expect(steadyState.status).toBe('not_modified');
+      expect(requests.at(-1)).toEqual({ ifNoneMatch: packEtag, status: 304 });
+    } finally {
+      await upgradeServer?.close();
+      await new Promise<void>((resolveClose) => {
+        if (packServer) {
+          packServer.close(() => {
+            resolveClose();
+          });
+        } else {
+          resolveClose();
+        }
+      });
+      await rm(upgradeHome, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
+    }
+  }, 60_000);
 });

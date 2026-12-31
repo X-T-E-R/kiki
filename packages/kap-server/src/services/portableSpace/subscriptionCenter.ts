@@ -79,7 +79,14 @@ import {
 } from './subscriptionPreviewStore';
 import { safePortablePath } from './tarArchive';
 import { commonUnits, object, platformUnits, type SpaceUnit, type Units } from './treeProjection';
-import { defaultLabelForSubscriptionUrl, sanitizeEtag } from './urlSubscription';
+import {
+  CURRENT_RECONCILE_POLICY_VERSION,
+  defaultLabelForSubscriptionUrl,
+  needsReconcilePolicyUpgrade,
+  readSubscriptionAuth,
+  sanitizeEtag,
+  type SubscriptionAuth,
+} from './urlSubscription';
 
 export interface CenterSourceLedgerEntry {
   enabled: boolean;
@@ -96,6 +103,7 @@ export interface CenterSourceLedgerEntry {
   preservedLocalIds: string[];
   installedPluginIds?: string[];
   pendingPluginReviewIds?: string[];
+  reconcilePolicyVersion?: number;
 }
 
 interface CenterLedgerDocument {
@@ -399,7 +407,7 @@ export class SubscriptionCenterCoordinator {
     return states;
   }
 
-  private async loadTargetUnitsReadOnly(spaceId: string): Promise<Units> {
+  private async loadTargetStateReadOnly(spaceId: string): Promise<{ readonly targetUnits: Units; readonly auth: SubscriptionAuth }> {
     const liveEndpoint: PortableSpaceEndpoint = { kind: 'live', spaceId };
     await this.host.endpoints.assertWritable(liveEndpoint);
     const liveTree = await this.host.endpoints.load(liveEndpoint, {
@@ -407,7 +415,15 @@ export class SubscriptionCenterCoordinator {
       includeCredentials: true,
       readOnly: true,
     });
-    return commonUnits(liveTree.units);
+    return {
+      targetUnits: commonUnits(liveTree.units),
+      auth: readSubscriptionAuth(this.host.endpoints.live.config, liveTree.localAuthProviderIds),
+    };
+  }
+
+  private async loadTargetUnitsReadOnly(spaceId: string): Promise<Units> {
+    const state = await this.loadTargetStateReadOnly(spaceId);
+    return state.targetUnits;
   }
 
   private buildPreviewManifest(input: {
@@ -683,7 +699,7 @@ export class SubscriptionCenterCoordinator {
       if (cached.sourceId !== record.id) {
         throw portablePreviewStale('Preview token does not belong to this source');
       }
-      const targetUnits = await this.loadTargetUnitsReadOnly(targetSpaceId);
+      const { targetUnits, auth } = await this.loadTargetStateReadOnly(targetSpaceId);
       const hashKey = (await this.readOptionalHashKey(true)) ?? '';
       const peerStates = await this.buildPlanStatesForSpace(targetSpaceId, records, ledger, true);
       const selfState = peerStates.find((s) => s.id === record.id)!;
@@ -705,6 +721,7 @@ export class SubscriptionCenterCoordinator {
         isFirstSubscribe: false,
         cleanupDeselected: true,
         strictBindings: true,
+        auth,
       });
       const impactDigest = computeImpactDigest({
         targetSpaceId,
@@ -950,6 +967,7 @@ export class SubscriptionCenterCoordinator {
           peers: peerStates,
           selection: input.selection,
           bindingChoices,
+          auth: readSubscriptionAuth(this.host.endpoints.live.config, liveTree.localAuthProviderIds),
         });
         let backupPath: string | undefined;
         const wroteLive = !equalUnitMaps(plan.nextUnits, targetUnits);
@@ -963,7 +981,9 @@ export class SubscriptionCenterCoordinator {
             backupPath,
             targetRevision: currentTargetRev,
           });
-          await writeLive(this.host.endpoints.live, plan.nextUnits, targetUnits, 'override');
+          await writeLive(this.host.endpoints.live, plan.nextUnits, targetUnits, 'override', undefined, {
+            authorizedProviderEndpointChanges: plan.authorizedProviderEndpointChanges,
+          });
           await this.commitJournal();
         }
         await this.persistUnboundHolds(plan.holdsToUpsert, plan.clearedHoldTargets);
@@ -1024,6 +1044,7 @@ export class SubscriptionCenterCoordinator {
         isFirstSubscribe,
         cleanupDeselected: false,
         strictBindings: true,
+        auth: readSubscriptionAuth(this.host.endpoints.live.config, liveTree.localAuthProviderIds),
       });
 
       const pluginErrors: OfficialPluginReconcileError[] = [];
@@ -1049,6 +1070,7 @@ export class SubscriptionCenterCoordinator {
           allowPluginInstall: true,
           ownedPluginIds,
           installedPluginIdsOut,
+          authorizedProviderEndpointChanges: plan.authorizedProviderEndpointChanges,
         });
       }
 
@@ -1113,6 +1135,7 @@ export class SubscriptionCenterCoordinator {
         preservedLocalIds: [...new Set([...selfState.preservedLocalIds, ...plan.newlyPreservedLocalIds])].toSorted(),
         installedPluginIds: [...installedPluginIdsOut].toSorted(),
         pendingPluginReviewIds: [],
+        reconcilePolicyVersion: CURRENT_RECONCILE_POLICY_VERSION,
       };
       this.applyPeerLedgerUpdates(ledger, plan.peerExpectedHashUpdates, plan.pendingTransfersToRecord);
       ledger.orderRevisionBySpace[targetSpaceId] = this.computeOrderRevision(nextRecords, targetSpaceId);
@@ -1193,6 +1216,7 @@ export class SubscriptionCenterCoordinator {
           isFirstSubscribe: false,
           cleanupDeselected: false,
           strictBindings: true,
+          auth: readSubscriptionAuth(this.host.endpoints.live.config, liveTree.localAuthProviderIds),
         });
 
         const pluginErrors: OfficialPluginReconcileError[] = [];
@@ -1217,6 +1241,7 @@ export class SubscriptionCenterCoordinator {
             allowPluginInstall: true,
             ownedPluginIds,
             installedPluginIdsOut,
+            authorizedProviderEndpointChanges: plan.authorizedProviderEndpointChanges,
           });
         }
 
@@ -1278,6 +1303,7 @@ export class SubscriptionCenterCoordinator {
           preservedLocalIds: [...new Set([...entry.preservedLocalIds, ...plan.newlyPreservedLocalIds])].toSorted(),
           installedPluginIds: [...installedPluginIdsOut].toSorted(),
           pendingPluginReviewIds: [],
+          reconcilePolicyVersion: CURRENT_RECONCILE_POLICY_VERSION,
         };
         this.applyPeerLedgerUpdates(ledger, plan.peerExpectedHashUpdates, plan.pendingTransfersToRecord);
         await this.host.saveSources(nextRecords);
@@ -1309,7 +1335,8 @@ export class SubscriptionCenterCoordinator {
     const priorityMap = this.priorityMapForSpace(records, targetSpaceId);
     const now = new Date().toISOString();
 
-    const forceUnconditional = input.force === true || entry.pendingTransfers.length > 0;
+    const policyUpgradePending = needsReconcilePolicyUpgrade(entry.reconcilePolicyVersion);
+    const forceUnconditional = input.force || entry.pendingTransfers.length > 0 || policyUpgradePending;
     const canRevalidate = !forceUnconditional && existing.lastSyncedAt !== undefined && existing.etag !== undefined;
 
     try {
@@ -1321,6 +1348,7 @@ export class SubscriptionCenterCoordinator {
       });
 
       if (loaded.status === 'not_modified') {
+        if (!canRevalidate) throw new Error('Unexpected 304 response without an applied baseline');
         const liveEndpoint: PortableSpaceEndpoint = { kind: 'live', spaceId: targetSpaceId };
         const liveTree = await this.host.endpoints.load(liveEndpoint, { includeMemories: false, includeCredentials: true });
         const targetUnits = commonUnits(liveTree.units);
@@ -1415,6 +1443,7 @@ export class SubscriptionCenterCoordinator {
         isFirstSubscribe: existing.lastSyncedAt === undefined && existing.managedIds === undefined,
         cleanupDeselected: false,
         strictBindings: true,
+        auth: readSubscriptionAuth(this.host.endpoints.live.config, liveTree.localAuthProviderIds),
       });
 
       const backgroundAutoSync = options?.backgroundAutoSync === true;
@@ -1458,6 +1487,7 @@ export class SubscriptionCenterCoordinator {
           ownedPluginIds,
           installedPluginIdsOut,
           heldPluginIdsOut,
+          authorizedProviderEndpointChanges: plan.authorizedProviderEndpointChanges,
         });
       }
 
@@ -1529,6 +1559,7 @@ export class SubscriptionCenterCoordinator {
         preservedLocalIds: [...new Set([...entry.preservedLocalIds, ...plan.newlyPreservedLocalIds])].toSorted(),
         installedPluginIds: [...installedPluginIdsOut].toSorted(),
         pendingPluginReviewIds: heldPluginIds,
+        reconcilePolicyVersion: CURRENT_RECONCILE_POLICY_VERSION,
       };
       this.applyPeerLedgerUpdates(ledger, plan.peerExpectedHashUpdates, plan.pendingTransfersToRecord);
       await this.host.saveSources(nextRecords);
@@ -1667,6 +1698,7 @@ export class SubscriptionCenterCoordinator {
         isFirstSubscribe: false,
         cleanupDeselected: input.cleanupDeselected,
         strictBindings: true,
+        auth: readSubscriptionAuth(this.host.endpoints.live.config, liveTree.localAuthProviderIds),
       });
 
       if (input.cleanupDeselected) {
@@ -1707,6 +1739,7 @@ export class SubscriptionCenterCoordinator {
           allowPluginInstall: true,
           ownedPluginIds,
           installedPluginIdsOut,
+          authorizedProviderEndpointChanges: plan.authorizedProviderEndpointChanges,
         });
       }
 
@@ -1767,6 +1800,7 @@ export class SubscriptionCenterCoordinator {
         preservedLocalIds: [...new Set([...entry.preservedLocalIds, ...plan.newlyPreservedLocalIds])].toSorted(),
         installedPluginIds: [...installedPluginIdsOut].toSorted(),
         pendingPluginReviewIds: [],
+        reconcilePolicyVersion: CURRENT_RECONCILE_POLICY_VERSION,
       };
       this.applyPeerLedgerUpdates(ledger, plan.peerExpectedHashUpdates, plan.pendingTransfersToRecord);
       await this.host.saveSources(nextRecords);
@@ -1838,7 +1872,7 @@ export class SubscriptionCenterCoordinator {
     const ledger = await this.readLedger();
     const entry = ledger.sources[id] ?? this.defaultLedgerEntry(record);
 
-    const targetUnits = await this.loadTargetUnitsReadOnly(targetSpaceId);
+    const { targetUnits, auth } = await this.loadTargetStateReadOnly(targetSpaceId);
     const hashKey = (await this.readOptionalHashKey(true)) ?? '';
     const catalog = buildLocalModelCatalog(targetUnits);
     const targetRevision = this.computeTargetRevision(targetUnits, hashKey || undefined);
@@ -1856,6 +1890,7 @@ export class SubscriptionCenterCoordinator {
         peers,
         hashKey,
         deleteUnmodified: true,
+        auth,
       });
       impact = relinq.impact;
     } else {
@@ -1958,6 +1993,7 @@ export class SubscriptionCenterCoordinator {
           peers,
           hashKey,
           deleteUnmodified: input.purgeManaged,
+          auth: readSubscriptionAuth(this.host.endpoints.live.config, liveTree.localAuthProviderIds),
         });
         impact = relinq.impact;
         peerManagedUpdates = relinq.remainingManagedBySource;
@@ -2029,13 +2065,6 @@ export class SubscriptionCenterCoordinator {
     return ledger.sources[id] ?? this.defaultLedgerEntry(record);
   }
 
-  /** Checks whether a URL source should run during automatic background polling. */
-  async isSourceAutoPollEligible(record: PortableSpaceSourceRecord): Promise<boolean> {
-    if (record.endpoint.kind !== 'url') return false;
-    const entry = await this.readSourceLedgerEntry(record.id, record);
-    return entry.enabled && entry.syncPolicy === 'auto';
-  }
-
   /** Syncs Center ledger entry after a legacy subscribe/sync mutation without losing existing selective config. */
   async syncLedgerAfterLegacyApply(input: {
     readonly record: PortableSpaceSourceRecord;
@@ -2075,6 +2104,7 @@ export class SubscriptionCenterCoordinator {
       baseGeneration: existing.baseGeneration + 1,
       installedPluginIds: nextInstalledPlugins,
       pendingPluginReviewIds: [...pendingReview],
+      reconcilePolicyVersion: CURRENT_RECONCILE_POLICY_VERSION,
     };
     ledger.orderRevisionBySpace[input.spaceId] = this.computeOrderRevision(input.records, input.spaceId);
     await this.saveLedger(ledger);

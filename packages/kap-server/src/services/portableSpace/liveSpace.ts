@@ -24,7 +24,7 @@ import type { IMemoryPersistence } from '@kiki/agent-core-v2/persistence/interfa
 import { McpServerConfigSchema } from '@kiki/agent-core-v2/mcpCore/config-schema';
 import type { PortableSpaceOperationMode, PortableSpaceSessionSelection } from '@kiki/protocol';
 import { checkedPath, git, gitRemote, missing, readBounded, scratch, writeFileAtomic } from './spaceFiles';
-import { configProjection, domainForFile, encodeToml, filesFromUnits, hasBundledPluginManifest, isPortablePluginId, mcpProjection, object, parseToml, sections, type Data, type Units } from './treeProjection';
+import { domainForFile, encodeToml, filesFromUnits, hasBundledPluginManifest, isPortablePluginId, mcpProjection, object, parseToml, sections, splitPortableConfigCredentials, type Data, type Units } from './treeProjection';
 import { hydrateRecipeInstallation, installBytes, readRecipeInstallations, RECIPE_INSTALLATIONS } from './recipeStore';
 import { GUI_CREDENTIALS, readGuiCredentials, readHomeFiles } from './homeFiles';
 import { writePrivateFile } from '../auth/privateFiles';
@@ -56,6 +56,7 @@ export interface WriteLivePluginOptions {
   readonly ownedPluginIds?: ReadonlySet<string>;
   readonly installedPluginIdsOut?: Set<string>;
   readonly heldPluginIdsOut?: Set<string>;
+  readonly authorizedProviderEndpointChanges?: ReadonlySet<string>;
 }
 
 export interface SessionLiveServices {
@@ -964,34 +965,45 @@ export async function writeLive(
   const credential = sections(next, 'credentials');
   const beforeCredential = sections(before, 'credentials');
   const raw = userConfig(live);
-  const alongside = configProjection(raw, live.registry).credentials;
   const publicConfig = sections(next, 'config');
   const publicBefore = sections(before, 'config');
   for (const [id, provider] of Object.entries(object(publicConfig['providers']))) {
     const old = object(object(publicBefore['providers'])[id]);
     const { type, base_url } = object(provider);
     const secret = object(credential['providers'])[id];
-    if (Object.keys(old).length > 0 && (old['type'] !== type || old['base_url'] !== base_url) && secret !== undefined && isDeepStrictEqual(secret, object(beforeCredential['providers'])[id])) {
+    const rawProvider = object(object(raw['providers'])[id]);
+    const hasLocalOauth = rawProvider['oauth'] !== undefined && rawProvider['oauth'] !== null;
+    if (
+      Object.keys(old).length > 0
+      && (old['type'] !== type || old['base_url'] !== base_url)
+      && (
+        hasLocalOauth
+        || (
+          secret !== undefined
+          && isDeepStrictEqual(secret, object(beforeCredential['providers'])[id])
+          && pluginOptions?.authorizedProviderEndpointChanges?.has(id) !== true
+        )
+      )
+    ) {
       throw new Error(`Provider ${id} changed its endpoint; replace or remove its existing inline credentials explicitly`);
     }
   }
   const configDomains = new Set(changes.flatMap((unit) => unit.domain === 'config' && unit.key[0] && !unit.key[0].startsWith('config.') ? [unit.key[0]] : unit.domain === 'credentials' && unit.key[0] && !['mcp', 'nb_search_gui'].includes(unit.key[0]) ? [unit.key[0] === 'pool' ? 'credentials' : unit.key[0]] : []));
+  if (configDomains.has('providers')) {
+    const split = splitPortableConfigCredentials({ providers: raw['providers'] });
+    const retained = object(split.config['providers']);
+    const target = object(publicConfig['providers']);
+    for (const id of Object.keys(object(split.credentials['providers']))) {
+      if (!Object.hasOwn(target, id)) delete retained[id];
+    }
+    raw['providers'] = retained;
+  }
   const finalConfig = mergeConfigCredentials(extractMachineLocalConfigLayer(raw, live.registry), publicConfig);
-  for (const group of ['providers', 'nb_search'] as const) {
-    if (!configDomains.has(group)) continue;
-    const secrets = object(credential[group]);
-    if (group === 'providers') {
-      for (const id of Object.keys(object(alongside[group]))) {
-        const old = object(finalConfig[group]);
-        const hidden = object(object(alongside[group])[id]);
-        const provider = object(old[id]);
-        for (const key of Object.keys(hidden)) delete provider[key];
-        if (Object.hasOwn(object(publicConfig[group]), id)) old[id] = provider;
-        else delete old[id];
-        finalConfig[group] = old;
-      }
-      finalConfig[group] = mergeConfigCredentials(object(finalConfig[group]), secrets);
-    } else finalConfig[group] = mergeConfigCredentials(object(publicConfig[group]), secrets);
+  if (configDomains.has('providers')) {
+    finalConfig['providers'] = mergeConfigCredentials(object(finalConfig['providers']), object(credential['providers']));
+  }
+  if (configDomains.has('nb_search')) {
+    finalConfig['nb_search'] = mergeConfigCredentials(object(publicConfig['nb_search']), object(credential['nb_search']));
   }
   if (!isDeepStrictEqual(credential['pool'], beforeCredential['pool'])) finalConfig['credentials'] = credential['pool'];
   const patch: Data = {};

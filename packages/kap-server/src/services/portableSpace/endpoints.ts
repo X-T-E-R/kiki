@@ -292,7 +292,7 @@ export class SpaceEndpoints {
       files.delete(SEALED);
     }
     const sanitized = untrusted ? sanitizeRemoteSubscriptionFiles(files, subscriptionOrigin) : { files, excluded: [] };
-    const { units, excluded: projectedExcluded } = toUnitsWithExcluded(sanitized.files, this.live.registry);
+    const { units, excluded: projectedExcluded, localAuthProviderIds } = toUnitsWithExcluded(sanitized.files, this.live.registry);
     const excluded = [...preExcluded, ...sanitized.excluded, ...projectedExcluded];
     for (const [id, item] of units) if (item.domain === 'memories' && options.includeMemories === false || item.domain === 'credentials' && options.includeCredentials === false) units.delete(id);
     const overlay = parseToml(sanitized.files.get('overlay.toml'));
@@ -302,6 +302,7 @@ export class SpaceEndpoints {
     return {
       units,
       excluded: excluded.length > 0 ? excluded : undefined,
+      localAuthProviderIds: localAuthProviderIds.size > 0 ? localAuthProviderIds : undefined,
       unset: new Set(unset as string[]),
       overlay: overlay['mode'] === 'overlay',
       recipients,

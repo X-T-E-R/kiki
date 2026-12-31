@@ -4,7 +4,7 @@ import { extractPortableConfigLayer, type IConfigRegistry } from '@kiki/agent-co
 
 type RegistryView = Pick<IConfigRegistry, 'getSection'>;
 import { splitConfigCredentials, mergeConfigCredentials } from '@kiki/agent-core-v2/app/config/credentials';
-import type { PortableSpaceDomain, PortableSpaceExcludedItem, PortableSpaceFormat, PortableSpaceSecretMode } from '@kiki/protocol';
+import { isSensitiveNativeToolKey, type PortableSpaceDomain, type PortableSpaceExcludedItem, type PortableSpaceFormat, type PortableSpaceSecretMode } from '@kiki/protocol';
 import { safePortablePath } from './tarArchive';
 import { parseRecipients } from './ageCodec';
 import { installBytes, readRecipeInstallations, RECIPE_INSTALLATIONS, RECIPE_STORE, type PortableRecipeInstallation } from './recipeStore';
@@ -17,6 +17,7 @@ export interface ForkBase { forkId: string; createdAt: string; unitHashes: Recor
 export interface PortableSpaceTree {
   units: Units;
   excluded?: PortableSpaceExcludedItem[];
+  readonly localAuthProviderIds?: ReadonlySet<string>;
   unset: Set<string>;
   overlay: boolean;
   recipients: ReturnType<typeof parseRecipients>;
@@ -70,7 +71,15 @@ export function encodeToml(data: Data): Buffer {
   return Buffer.from(stringify(data as Parameters<typeof stringify>[0]));
 }
 
-export function configProjection(raw: Data, registry?: RegistryView, options?: { unknownSectionScope?: 'portable' | 'machine' }): { config: Data; credentials: Data } {
+function isSecretProviderField(key: string, value: unknown): boolean {
+  return SECRET_KEY.test(key) || (typeof value === 'string' && /^(?:bearer|basic|token)\s+\S+|^sk-[\w-]{8,}/i.test(value));
+}
+
+export function isSecretProviderHeader(key: string, value: unknown): boolean {
+  return isSensitiveNativeToolKey(key, { inHeaders: true }) || isSecretProviderField(key, value);
+}
+
+export function splitPortableConfigCredentials(raw: Data): { config: Data; credentials: Data } {
   const pool = object(raw['credentials']);
   const { config, credentials } = splitConfigCredentials(raw);
   delete config['credentials'];
@@ -82,8 +91,9 @@ export function configProjection(raw: Data, registry?: RegistryView, options?: {
     for (const name of ['headers', 'custom_headers', 'customHeaders', 'env']) {
       const headers = object(provider[name]);
       const hidden = { ...object(secrets[name]) };
+      const isSecret = name === 'env' ? isSecretProviderField : isSecretProviderHeader;
       for (const [key, entry] of Object.entries(headers)) {
-        if (SECRET_KEY.test(key) || (typeof entry === 'string' && /^(?:bearer|basic|token)\s+\S+|^sk-[\w-]{8,}/i.test(entry))) {
+        if (isSecret(key, entry)) {
           hidden[key] = entry;
           delete headers[key];
         }
@@ -96,12 +106,16 @@ export function configProjection(raw: Data, registry?: RegistryView, options?: {
     providers[id] = provider;
   }
   if (Object.keys(providers).length > 0) config['providers'] = providers;
-  const projected = extractPortableConfigLayer(config, registry, options);
   const secret: Data = {};
   if (Object.keys(pool).length > 0) secret['pool'] = pool;
   if (Object.keys(providerSecrets).length > 0) secret['providers'] = providerSecrets;
   if (Object.keys(object(credentials['nb_search'])).length > 0) secret['nb_search'] = credentials['nb_search'];
-  return { config: projected, credentials: secret };
+  return { config, credentials: secret };
+}
+
+export function configProjection(raw: Data, registry?: RegistryView, options?: { unknownSectionScope?: 'portable' | 'machine' }): { config: Data; credentials: Data } {
+  const { config, credentials } = splitPortableConfigCredentials(raw);
+  return { config: extractPortableConfigLayer(config, registry, options), credentials };
 }
 
 function mcpExclusionReason(server: Data): string | undefined {
@@ -203,13 +217,21 @@ export function toUnitsWithExcluded(
   files: ReadonlyMap<string, Buffer>,
   registry?: RegistryView,
   options?: { unknownSectionScope?: 'portable' | 'machine' },
-): { units: Units; excluded: PortableSpaceExcludedItem[] } {
+): { units: Units; excluded: PortableSpaceExcludedItem[]; localAuthProviderIds: Set<string> } {
   const units: Units = new Map();
+  const localAuthProviderIds = new Set<string>();
   let excluded: PortableSpaceExcludedItem[] = [];
   let secrets: Data = parseToml(files.get(PLAIN));
   for (const filename of ['config.toml', ...platforms.map((platform) => `config.${platform}.toml`)]) {
     const platform = filename.split('.')[1];
-    const split = configProjection(parseToml(files.get(filename)), registry, options);
+    const parsedConfig = parseToml(files.get(filename));
+    if (platform === 'toml') {
+      for (const [id, entry] of Object.entries(object(parsedConfig['providers']))) {
+        const oauth = object(entry)['oauth'];
+        if (oauth !== undefined && oauth !== null) localAuthProviderIds.add(id);
+      }
+    }
+    const split = configProjection(parsedConfig, registry, options);
     if (platform === 'toml') secrets = mergeConfigCredentials(split.credentials, secrets);
     for (const [name, value] of Object.entries(split.config)) {
       const prefix = platform === 'toml' ? [] : [filename];
@@ -294,7 +316,7 @@ export function toUnitsWithExcluded(
       putUnit(units, 'plugins', ['plugins', pluginId], { id: pluginId, enabled: true });
     }
   }
-  return { units, excluded };
+  return { units, excluded, localAuthProviderIds };
 }
 
 export function toUnits(files: ReadonlyMap<string, Buffer>, registry?: RegistryView, options?: { unknownSectionScope?: 'portable' | 'machine' }): Units {

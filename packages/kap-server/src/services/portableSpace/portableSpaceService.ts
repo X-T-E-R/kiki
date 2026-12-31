@@ -52,7 +52,16 @@ import { portableNotFound, portablePreviewExpired, portableValidationError } fro
 import { PREVIEW_SWEEP_INTERVAL_MS, SubscriptionPreviewStore } from './subscriptionPreviewStore';
 import { packTarGz, safePortablePath, unpackTarGz } from './tarArchive';
 import { commonUnits, domainForFile, encodeToml, filesFromUnits, object, parseToml, platformUnits, PLAIN, putUnit, RECIPIENTS, SEALED, selectedUnits, toUnits, type ForkBase, type PortableSpaceTree, type Units } from './treeProjection';
-import { assertNoRemoteExecutableMcp, assertSafeRemoteCredentialBindings, reconcileSubscriptionUnits, sanitizeEtag } from './urlSubscription';
+import {
+  assertNoRemoteExecutableMcp,
+  assertSafeRemoteCredentialBindings,
+  collectAuthorizedProviderEndpointChanges,
+  needsReconcilePolicyUpgrade,
+  readSubscriptionAuth,
+  reconcileSubscriptionUnits,
+  sanitizeEtag,
+  verifiedManagedIds,
+} from './urlSubscription';
 
 /** Optional runtime collaborators for Subscription Center persistence and change notifications. */
 export interface PortableSpaceServiceOptions {
@@ -263,8 +272,10 @@ export class PortableSpaceService {
     for (const item of items) {
       if (this.stopped || signal?.aborted) break;
       if (item.endpoint.kind !== 'url' || item.autoSync === false) continue;
-      if (!(await this.center.isSourceAutoPollEligible(item))) continue;
-      if (skipIfFreshMs !== undefined && skipIfFreshMs > 0 && !item.lastSyncError && item.lastCheckedAt !== undefined) {
+      const ledgerEntry = await this.center.readSourceLedgerEntry(item.id, item);
+      if (!ledgerEntry.enabled || ledgerEntry.syncPolicy !== 'auto') continue;
+      const policyUpgradePending = item.lastSyncedAt !== undefined && needsReconcilePolicyUpgrade(ledgerEntry.reconcilePolicyVersion);
+      if (skipIfFreshMs !== undefined && skipIfFreshMs > 0 && !item.lastSyncError && !policyUpgradePending && item.lastCheckedAt !== undefined) {
         const checkedMs = Date.parse(item.lastCheckedAt);
         if (Number.isFinite(checkedMs) && now - checkedMs >= 0 && now - checkedMs < skipIfFreshMs) {
           continue;
@@ -534,7 +545,8 @@ export class PortableSpaceService {
       const backgroundAutoSync = options?.backgroundAutoSync === true;
       const now = new Date().toISOString();
       try {
-        const canRevalidate = input.force !== true && existing.lastSyncedAt !== undefined && existing.etag !== undefined;
+        const policyUpgradePending = needsReconcilePolicyUpgrade(ledgerEntry.reconcilePolicyVersion);
+        const canRevalidate = input.force !== true && !policyUpgradePending && existing.lastSyncedAt !== undefined && existing.etag !== undefined;
         const loaded = await this.endpoints.loadUrl(existing.endpoint, {
           ifNoneMatch: canRevalidate ? sanitizeEtag(existing.etag) : undefined,
           ifNoneMatchOrigin: canRevalidate ? existing.etagOrigin : undefined,
@@ -687,9 +699,19 @@ export class PortableSpaceService {
     if (signal?.aborted) throw new Error('Subscription sync cancelled');
     const targetUnits = commonUnits(liveTree.units);
     const priorBase = await this.loadBase(recordId);
-    const merged = reconcileSubscriptionUnits(upstreamUnits, targetUnits, previousManagedIds, priorBase, isFirstSubscribe);
+    const key = await this.hashKey();
+    const auth = readSubscriptionAuth(this.endpoints.live.config, liveTree.localAuthProviderIds);
+    const managed = verifiedManagedIds(targetUnits, previousManagedIds, priorBase?.hashes, key);
+    const merged = reconcileSubscriptionUnits(upstreamUnits, targetUnits, managed, priorBase, isFirstSubscribe, auth);
     assertNoRemoteExecutableMcp(merged.nextUnits, targetUnits, [...merged.appliedIds, ...merged.deletedIds]);
-    assertSafeRemoteCredentialBindings(merged.nextUnits, targetUnits, upstreamUnits, previousManagedIds);
+    assertSafeRemoteCredentialBindings(merged.nextUnits, targetUnits, upstreamUnits, managed, auth);
+    const authorizedProviderEndpointChanges = collectAuthorizedProviderEndpointChanges(
+      merged.nextUnits,
+      targetUnits,
+      upstreamUnits,
+      managed,
+      auth,
+    );
     const errors = modelDependencies(merged.nextUnits);
     if (errors.length > 0) throw new Error(errors.join('; '));
     if (signal?.aborted) throw new Error('Subscription sync cancelled');
@@ -725,6 +747,7 @@ export class PortableSpaceService {
         ownedPluginIds,
         installedPluginIdsOut,
         heldPluginIdsOut,
+        authorizedProviderEndpointChanges,
       });
     }
     const pendingUpstreamPlugins = new Map<string, boolean>();
@@ -743,7 +766,6 @@ export class PortableSpaceService {
       for (const heldId of result.heldIds) heldPluginIdsOut.add(heldId);
       if (result.errors.length > 0) pluginErrors.push(...result.errors);
     }
-    const key = await this.hashKey();
     await this.saveBase(recordId, effectiveNextBaseUnits, key);
     return {
       nextManagedIds: merged.nextManagedIds,
