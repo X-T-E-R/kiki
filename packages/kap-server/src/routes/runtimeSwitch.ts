@@ -1,10 +1,9 @@
-import { Error2, ErrorCodes, IWorkAdmissionService, type Scope } from '@kiki/agent-core-v2';
+import { Error2, ErrorCodes, type IWorkAdmissionService } from '@kiki/agent-core-v2';
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
 import { okEnvelope } from '../envelope';
 import { defineRoute } from '../middleware/defineRoute';
 import { mountRoute, type RouteHost } from '../middleware/routeHost';
-import { desktopPendingWork } from './desktopLifecycle';
 import { managedWriterSchema, type ManagedWriter } from '../runtime/runtimeStore';
 
 export interface RuntimeSwitchOwner {
@@ -48,10 +47,15 @@ export function createUnmanagedRuntimeSwitchOwner(identity: {
   };
 }
 
-export function registerRuntimeSwitchRoutes(app: RouteHost, core: Scope, owner: RuntimeSwitchOwner, shutdown: () => void, signal: AbortSignal): void {
-  const admission = core.accessor.get(IWorkAdmissionService);
+export function registerRuntimeSwitchRoutes(
+  app: RouteHost,
+  { admission, pendingWork }: { admission: IWorkAdmissionService; pendingWork: () => string[] },
+  owner: RuntimeSwitchOwner,
+  shutdown: () => void,
+  signal: AbortSignal,
+): void {
   let autoShutdown = true;
-  const snapshot = () => ({ writer: owner.state(), admission: admission.state(), workPending: desktopPendingWork(core) });
+  const snapshot = () => ({ writer: owner.state(), admission: admission.state(), workPending: pendingWork() });
   const response = z.object({ writer: managedWriterSchema, admission: z.object({ operationId: z.string().optional(),
     pending: z.array(z.object({ kind: z.string(), startedAt: z.number() })) }), workPending: z.array(z.string()) });
   const read = defineRoute({ method: 'GET', path: '/api/runtime-switch', success: { data: response } }, (req, reply) => {
@@ -61,7 +65,7 @@ export function registerRuntimeSwitchRoutes(app: RouteHost, core: Scope, owner: 
 
   async function drain(operationId: string): Promise<void> {
     while (!signal.aborted && owner.state().operationId === operationId && owner.state().phase === 'draining') {
-      if (admission.state().pending.length === 0 && desktopPendingWork(core).length === 0) {
+      if (admission.state().pending.length === 0 && pendingWork().length === 0) {
         if (!autoShutdown) return;
         owner.update({ phase: 'stopping' });
         shutdown();

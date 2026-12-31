@@ -63,9 +63,14 @@ void test('grepNative bounds multiline heap before buffering binary trees and di
     assert.deepEqual(first.files.map((f) => path.basename(f.path)), [path.basename(small)]);
     writeFile(root, 'utf16.txt', Buffer.from('\uFEFFneedle\nsecond\n', 'utf16le'));
     const large = writeFile(root, 'large.txt', 'x\n'.repeat(4_500_000) + 'needle\nsecond\nneedle\nsecond\n');
-    const retried = await searchNative.grepNative({ root, pattern: options.pattern, multiline: true, outputMode: 'count_matches' });
-    assert.equal(retried.stderr, undefined);
-    assert.deepEqual(Object.fromEntries(retried.counts.map((f) => [path.basename(f.path), f.count])), {
+    const query = { root, pattern: options.pattern, multiline: true, outputMode: 'count_matches' };
+    for (const maxHeapBytes of [undefined, 256 * 1024 * 1024]) {
+      const capped = await searchNative.grepNative({ ...query, maxHeapBytes });
+      assert.equal(capped.heapLimitExceeded, true);
+    }
+    const counts = await searchNative.grepNative({ ...query, maxHeapBytes: 0 });
+    assert.equal(counts.stderr, undefined);
+    assert.deepEqual(Object.fromEntries(counts.counts.map((f) => [path.basename(f.path), f.count])), {
       'small.txt': 1, 'utf16.txt': 1, 'large.txt': 2,
     });
     const limited = await searchNative.grepNative({ ...options, root: large });

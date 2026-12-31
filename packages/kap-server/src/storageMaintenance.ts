@@ -1,7 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
+import { join } from 'node:path';
 
 import Fastify, { type FastifyInstance } from 'fastify';
+import { WorkAdmissionService } from '@kiki/agent-core-v2/app/workAdmission/workAdmissionService';
 import type { MailboxMigrationService } from '@kiki/agent-core-v2/app/threadCommunication/mailboxMigration';
 import { HomeRuntimeError } from '@kiki/agent-core-v2/app/runtimeHost/errors';
 
@@ -15,7 +17,7 @@ import { RemoteConnectionManager } from './services/connections/manager';
 import { WebAccess, setWebPrincipal } from './services/webAccess';
 import type { ServerLogger } from './services/pinoLoggerService';
 import { ConnectionRegistry } from './transport/ws/connectionRegistry';
-import { createAuthHook } from './middleware/auth';
+import { authenticatedAuthorization, createAuthHook } from './middleware/auth';
 import { createHostCheck, isHostCheckDisabled, parseAllowedHosts } from './middleware/hostnames';
 import { createOriginHook, parseCorsOrigins } from './middleware/origin';
 import { createSecurityHeadersHook } from './middleware/securityHeaders';
@@ -23,6 +25,10 @@ import { installReplyResolution } from './middleware/replyResolution';
 import { registerWebAccessRoutes } from './routes/webAccess';
 import { registerWebAssetRoutes } from './routes/webAssets';
 import { StorageMigrationController, registerStorageMigrationRoutes } from './routes/storageMigration';
+import { registerDesktopLifecycleRoutes } from './routes/desktopLifecycle';
+import { registerRuntimeSwitchRoutes, type RuntimeSwitchOwner } from './routes/runtimeSwitch';
+import { registerShutdownRoutes } from './routes/shutdown';
+import { matchesLocalOwner } from './services/auth/localOwner';
 import { installErrorHandler } from './error-handler';
 import { okEnvelope, errEnvelope } from './envelope';
 import { resolveRequestId } from './request-id';
@@ -44,6 +50,8 @@ export interface StorageMaintenanceInput {
   readonly remoteConnections: RemoteConnectionManager;
   readonly logger: ServerLogger;
   readonly service: MailboxMigrationService;
+  readonly enableShutdown: boolean;
+  readonly managedOwner?: RuntimeSwitchOwner;
   readonly startNormal: (port: number, registration: InstanceRegistration, releaseListener: () => Promise<void>, signal: AbortSignal) => Promise<RunningServer>;
 }
 
@@ -57,6 +65,10 @@ export async function startStorageMaintenance(input: StorageMaintenanceInput): P
   let web: WebAccess;
   let boundPort = input.port;
   let closing = false;
+  let desktopDraining = () => false;
+  const workAdmission = new WorkAdmissionService();
+  const lifetime = new AbortController();
+  const fenced = () => closing || desktopDraining() || workAdmission.state().operationId !== undefined;
   let closeFlight: Promise<void> | undefined;
   let resolveClosed!: () => void;
   let resolveReceipt!: (receipt: ServerExitReceipt) => void;
@@ -71,12 +83,18 @@ export async function startStorageMaintenance(input: StorageMaintenanceInput): P
     };
     try {
       normal = await input.startNormal(boundPort, continuation, async () => {
-        signal.throwIfAborted();
+        const checkTransfer = () => {
+          signal.throwIfAborted();
+          if (fenced()) throw new Error('A runtime switch is pending. The SQLite upgrade is preserved.');
+        };
+        checkTransfer();
         await web.close();
         await app.close();
+        checkTransfer();
         await input.remoteConnections.close();
         input.admission.closeAll();
       }, signal);
+      lifetime.abort();
       for (const attach of pendingTurnSubscriptions) attach(normal);
       pendingTurnSubscriptions.clear();
       void normal.exitReceipt.then((receipt) => { if (!closing) finish(receipt); });
@@ -84,7 +102,10 @@ export async function startStorageMaintenance(input: StorageMaintenanceInput): P
       if (!closing && !app.server.listening) await listen();
       throw error;
     }
-  });
+    await workAdmission.dispose();
+  }, fenced);
+  const pendingWork = () => controller.busy ? ['storage-migration'] : [];
+  const onShutdown = () => { void close().catch((error: unknown) => logger.error({ err: error }, 'storage maintenance cleanup failed')); };
 
   async function listen(): Promise<void> {
     app = Fastify({ loggerInstance: logger, disableRequestLogging: true, genReqId: (request) => resolveRequestId(request.headers) }) as unknown as FastifyInstance;
@@ -137,16 +158,31 @@ export async function startStorageMaintenance(input: StorageMaintenanceInput): P
     app.get('/api/meta', async (request, reply) => reply.send(okEnvelope({
       server_version: input.serverVersion, build_id: options.buildId ?? process.env['KIKI_BUILD_ID'], build_channel: options.buildChannel ?? process.env['KIKI_BUILD_CHANNEL'],
       server_id: registration.serverId, server_home_id: input.serverHomeId, current_space_id: 'main', started_at: new Date(input.startedAt).toISOString(),
-      desktop_managed: process.env['KIKI_DESKTOP_BUNDLED'] === '1', dangerous_bypass_auth: false, backend: 'v2', web_title: options.webTitle,
+      desktop_managed: input.managedOwner !== undefined, dangerous_bypass_auth: false, backend: 'v2', web_title: options.webTitle,
       capabilities: { websocket: false, file_upload: false, fs_query: false, mcp: false, tasks: false, thread_communication: false },
       open_in_apps: [], external_delegation: { state: 'not_configured' }, experimental_flags: {}, features: [], storage_mode: 'maintenance', storage_status_path: '/api/storage',
     }, request.id)));
     app.get('/api/remote-connections/handshake', async (request, reply) => reply.send(okEnvelope({ identity: input.admission.identity, serverId: registration.serverId, inboundEnabled: input.admission.status().enabled }, request.id)));
-    app.get('/api/desktop-lifecycle', async (request, reply) => reply.send(okEnvelope({ server_id: registration.serverId, home_id: 'main', managed: process.env['KIKI_DESKTOP_BUNDLED'] === '1', draining: closing, work_pending: [], impact: 'all-windows-in-this-space' }, request.id)));
-    app.post('/api/desktop-lifecycle', async (request, reply) => {
-      const body = request.body as { server_id?: unknown } | undefined;
-      if (process.env['KIKI_DESKTOP_BUNDLED'] !== '1' || body?.server_id !== registration.serverId) return reply.send(errEnvelope(40001, 'Review the service ownership before stopping it', request.id));
-      reply.send(okEnvelope({ ok: true }, request.id)); setImmediate(() => { void close().catch((error: unknown) => logger.error({ err: error }, 'storage maintenance cleanup failed')); });
+    if (input.enableShutdown) app.register(async controls => {
+      controls.addHook('onRequest', async (request, reply) => {
+        if (webRequests.has(request.raw) || !matchesLocalOwner(authenticatedAuthorization(request)?.slice('Bearer '.length) ?? '', input.localOwnerToken)) {
+          return reply.code(403).send(errEnvelope(40101, 'local_owner_required', request.id));
+        }
+      });
+      desktopDraining = registerDesktopLifecycleRoutes(controls, { managed: input.managedOwner !== undefined, homeId: 'main', pendingWork }, {
+        serverId: registration.serverId, pathPrefix: '/api', explicitExitPath: options.explicitExitPath ?? join(homeDir, 'server', 'explicit-exit.json'),
+        pid: process.pid, startedAt: input.startedAt, onShutdown,
+      });
+      if (input.managedOwner !== undefined) {
+        registerRuntimeSwitchRoutes(controls, { admission: workAdmission, pendingWork }, input.managedOwner, onShutdown, lifetime.signal);
+      }
+      controls.register(async api => registerShutdownRoutes(api, {
+        beginShutdown: () => {
+          if (controller.busy) return false;
+          closing = true;
+          return true;
+        }, onShutdown,
+      }), { prefix: '/api' });
     });
     app.setNotFoundHandler(async (request, reply) => reply.code(503).send(errEnvelope(50301, 'Complete the mailbox storage upgrade before opening sessions. Read /api/storage for recovery actions.', request.id)));
     if (options.webAssetsDir !== undefined) await registerWebAssetRoutes(app, options.webAssetsDir);
@@ -160,13 +196,14 @@ export async function startStorageMaintenance(input: StorageMaintenanceInput): P
   function close(): Promise<void> {
     if (closeFlight !== undefined) return closeFlight;
     closing = true;
+    lifetime.abort();
     pendingTurnSubscriptions.clear();
     closeFlight = (async () => {
       try {
         const errors: unknown[] = [];
         try { await controller.close(); } catch (error) { errors.push(error); }
         const actions = normal === undefined
-          ? [() => web?.close(), () => app?.close(), () => input.remoteConnections.close(), () => registration.release()]
+          ? [() => web?.close(), () => app?.close(), () => workAdmission.dispose(), () => input.remoteConnections.close(), () => registration.release()]
           : [() => normal!.close()];
         for (const action of actions) { try { await action(); } catch (error) { errors.push(error); } }
         input.admission.closeAll();

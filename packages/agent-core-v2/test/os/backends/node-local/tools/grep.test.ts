@@ -2637,34 +2637,33 @@ describe('GrepTool native search engine integration', () => {
     }
   }, 15_000);
 
-  it('handles 134 MiB multiline file natively and surfaces stderr errors without returning No matches found or falling back to rg', async () => {
+  it('hands oversized multiline files to rg and reports unrelated native read errors without retrying', async () => {
     dir = await createTestTempDir();
     const largePath = join(dir, 'large.txt');
-    const chunk = 'x'.repeat(1024 * 1024);
-    const largeBuf = Buffer.concat([
-      Buffer.from('needle\nsecond\n'),
-      ...Array.from({ length: 128 }, () => Buffer.from(chunk)),
-    ]);
-    await writeFile(largePath, largeBuf);
+    await writeFile(largePath, 'x'.repeat(128 * 1024 * 1024) + '\nneedle\nsecond\n');
     await writeFile(join(dir, 'normal.txt'), 'needle\nsecond\n');
 
     const { tool, processService } = createNativeLocalTool(dir);
     const spawnSpy = vi.spyOn(processService, 'spawn');
 
+    vi.mocked(ensureRgPath).mockResolvedValueOnce({ path: 'rg', source: 'system-path' });
     const largeRes = await executeTool(
       tool,
       context({ path: 'large.txt', pattern: 'needle.*?second', multiline: true, output_mode: 'files_with_matches' }),
     );
     expect(largeRes.isError).not.toBe(true);
     expect(largeRes.output).toBe('large.txt');
+    expect(spawnSpy).toHaveBeenCalledTimes(1);
 
+    vi.mocked(ensureRgPath).mockResolvedValueOnce({ path: 'rg', source: 'system-path' });
     const mixedRes = await executeTool(
       tool,
       context({ pattern: 'needle.*?second', multiline: true, output_mode: 'files_with_matches' }),
     );
     expect(mixedRes.isError).not.toBe(true);
     expect(toolContentString(mixedRes).split('\n').toSorted()).toEqual(['large.txt', 'normal.txt']);
-    expect(spawnSpy).not.toHaveBeenCalled();
+    expect(spawnSpy).toHaveBeenCalledTimes(2);
+    spawnSpy.mockClear();
 
     setSearchNativeLoaderForTest(() => ({
       isNativeSearchAvailable: () => true,

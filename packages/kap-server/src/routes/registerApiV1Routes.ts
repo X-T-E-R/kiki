@@ -1,5 +1,5 @@
 import type { IncomingMessage } from 'node:http';
-import { IBootstrapService, IConfigService, ISessionActivityView, ISessionManager, type Scope } from '@kiki/agent-core-v2';
+import { IBootstrapService, IConfigService, ISessionActivityView, ISessionManager, IWorkAdmissionService, type Scope } from '@kiki/agent-core-v2';
 import { FiberState } from '@kiki/agent-core-v2/_base/di/fiber';
 import { IFeatureManager } from '@kiki/agent-core-v2/app/feature/featureManager';
 import { IFlagService } from '@kiki/agent-core-v2/app/flag/flag';
@@ -74,7 +74,7 @@ import { SessionCreateReceiptStore } from '../services/sessionCreateReceipt';
 import { registerSidebarRoutes } from './sidebar';
 import { registerShippedAgentProfilesRoute } from './shippedAgentProfiles';
 import { registerShutdownRoutes } from './shutdown';
-import { registerDesktopLifecycleRoutes } from './desktopLifecycle';
+import { desktopPendingWork, registerDesktopLifecycleRoutes } from './desktopLifecycle';
 import { registerDesktopSshRoutes } from './desktopSsh';
 import { registerDesktopSpacesRoutes } from './desktopSpaces';
 import { registerLocalHomesRoutes } from './localHomes';
@@ -158,8 +158,13 @@ export async function registerApiV1Routes(
 ): Promise<MintPluginPanelDocument> {
   const mintPanelDocument = registerPluginPanelDocuments(app);
   const desktopShutdown = new AbortController();
+  const desktopBootstrap = core.accessor.get(IBootstrapService);
   if (opts.enableShutdown !== false) {
-    registerDesktopLifecycleRoutes(app, core, {
+    registerDesktopLifecycleRoutes(app, {
+      managed: desktopBootstrap.getEnv('KIKI_DESKTOP_BUNDLED') === '1' || desktopBootstrap.getEnv('KIKI_RUNTIME_MANAGED') === '1',
+      homeId: desktopBootstrap.spaceId ?? 'main',
+      pendingWork: () => desktopPendingWork(core), admission: core.accessor.get(IWorkAdmissionService),
+    }, {
       serverId: opts.serverId, pathPrefix: '/api', explicitExitPath: opts.explicitExitPath, pid: opts.pid, startedAt: Date.parse(opts.startedAt),
       onShutdown: reason => {
         desktopShutdown.abort();
@@ -167,7 +172,6 @@ export async function registerApiV1Routes(
       },
     });
   }
-  const desktopBootstrap = core.accessor.get(IBootstrapService);
   const desktopMainHome = desktopBootstrap.baseHomeDir ?? desktopBootstrap.homeDir;
   const desktopTunnels = new DesktopSshTunnelManager();
   const desktopPluginFocus = new PluginFocusService();

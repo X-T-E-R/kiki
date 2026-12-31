@@ -70,9 +70,17 @@ export class RuntimeController {
   }
 
   async cancel(operationId: string): Promise<void> {
+    while (this.flight !== undefined) await this.flight;
+    if (this.closed) throw new Error('The runtime controller is closed.');
+    this.flight = this.cancelOnce(operationId).finally(() => { this.flight = undefined; });
+    return this.flight;
+  }
+
+  private async cancelOnce(operationId: string): Promise<void> {
     const state = this.status(), operation = state.operation;
     if (operation?.id !== operationId || operation.phase !== 'draining') throw new Error('This switch is no longer waiting.');
-    if (state.writer !== undefined && this.driver.alive(state.writer.pid)) {
+    if (state.writer !== undefined) {
+      if (!this.driver.alive(state.writer.pid)) throw new Error('The writer has already exited.');
       await this.driver.prepare(state.writer, operationId, 'cancel');
     }
     this.save({ ...operation, phase: 'cancelled', settledAt: Date.now() });

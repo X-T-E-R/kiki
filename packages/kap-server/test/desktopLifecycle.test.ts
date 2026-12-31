@@ -13,7 +13,7 @@ import { IHostProcessService, type IHostProcess } from '@kiki/agent-core-v2/os/i
 import { ISessionMcpHandle } from '@kiki/agent-core-v2/session/mcp/sessionMcpHandle';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { IAgentContextMemoryService, IAgentCollaborationMessageStore, IAgentExecutionService, IAgentLifecycleService, IAgentLoopService, IAgentProfileService, IAgentPromptService, IAgentTaskService, IAuthSummaryService, IModelCatalog, ISessionActivityView, ISessionExecutionControl, ISessionManager, ISessionSubagentService, IThreadMailboxStore, SubagentTask } from '@kiki/agent-core-v2';
+import { IAgentContextMemoryService, IAgentCollaborationMessageStore, IAgentExecutionService, IAgentLifecycleService, IAgentLoopService, IAgentProfileService, IAgentPromptService, IAgentTaskService, IAuthSummaryService, IModelCatalog, ISessionActivityView, ISessionExecutionControl, ISessionManager, ISessionSubagentService, IThreadMailboxStore, SubagentTask, resumeSessionById } from '@kiki/agent-core-v2';
 import { ITaskStopTool } from '@kiki/agent-core-v2/agent/tools/task/task-stop/task-stop';
 import type { Model } from '@kiki/agent-core-v2/kosong/model/catalog';
 import { HOT_SWITCH_CONTINUATION_PROMPT } from '@kiki/agent-core-v2/session/executionControl/resumeAgentTask';
@@ -277,7 +277,12 @@ describe('desktop-managed shared lifecycle', () => {
       expect((await call(server, '/api/desktop-lifecycle', { action: 'restart', server_id: state.server_id, consent: true, interrupt_work: false })).code).toBe(0);
       await server.closed;
       servers.push(await open());
-      const restored = (await call(servers[1]!, `/api/sessions/${sessionId}/goal`)).data as { goalId: string; status: string; objective: string; terminalReason?: string } | null;
+      const reopened = servers[1]!;
+      const goal = () => call(reopened, `/api/sessions/${sessionId}/goal`);
+      expect((await goal()).data).toMatchObject({ goalId: before.goalId, status: 'active' });
+      expect(reopened.core.accessor.get(ISessionManager).get(sessionId)).toBeUndefined();
+      await resumeSessionById(reopened.core.accessor, sessionId);
+      const restored = (await goal()).data;
       expect(restored).toMatchObject({ goalId: before.goalId, objective: 'keep the example goal', status: 'paused', terminalReason: 'Paused after agent resume' });
     } finally { for (const server of servers.toReversed()) await server.close(); await rm(root, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 }); }
   });
@@ -394,6 +399,7 @@ describe('desktop-managed shared lifecycle', () => {
       const session = server.core.accessor.get(ISessionManager).get((created.data as { id: string }).id)!;
       const agent = await session.accessor.get(IAgentLifecycleService).create({ agentId: 'main' });
       const tasks = agent.accessor.get(IAgentTaskService);
+      await tasks.resumeRestoration?.();
       const taskId = tasks.registerTask({
         idPrefix: 'lifecycle', kind: 'process', description: 'Finished task awaiting result delivery',
         start: sink => { void sink.settle({ status: 'completed' }); },

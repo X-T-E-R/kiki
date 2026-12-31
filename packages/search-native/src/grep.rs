@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Seek};
+use std::io::{self, BufRead, BufReader};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -18,9 +18,7 @@ use crate::{
     CancellableReader, CANCEL_ERR_MSG, DEFAULT_MAX_OUTPUT_BYTES,
 };
 
-const DEFAULT_HEAP_BYTES: usize = 256 * 1024 * 1024;
 const PARALLEL_BUFFER_BYTES: usize = 8 * 1024 * 1024;
-static LARGE_MULTILINE_BUFFER: Mutex<()> = Mutex::new(());
 const MAX_MULTILINE_LOOKAHEAD_BYTES: usize = 64 * 1024;
 
 #[napi(object)]
@@ -360,7 +358,7 @@ struct SharedCollector {
     mode: OutputMode,
     has_context: bool,
     max_output_bytes: Option<usize>,
-    heap_limit: Option<usize>,
+    parallel_limit: Option<usize>,
     heap_limit_exceeded: AtomicBool,
     written_bytes: AtomicUsize,
     files: Mutex<Vec<(String, u64)>>,
@@ -374,13 +372,13 @@ impl SharedCollector {
         mode: OutputMode,
         has_context: bool,
         max_output_bytes: Option<usize>,
-        heap_limit: Option<usize>,
+        parallel_limit: Option<usize>,
     ) -> Self {
         Self {
             mode,
             has_context,
             max_output_bytes,
-            heap_limit,
+            parallel_limit,
             heap_limit_exceeded: AtomicBool::new(false),
             written_bytes: AtomicUsize::new(0),
             files: Mutex::new(Vec::new()),
@@ -482,56 +480,36 @@ impl SharedCollector {
 fn run_search_sink<S: Sink<Error = io::Error>>(
     searcher: &mut Searcher,
     matcher: &RegexMatcher,
-    mut file: File,
+    file: File,
     collector: &SharedCollector,
     cancel: &CancelState,
     sink: &mut S,
 ) -> Result<(), io::Error> {
     let multiline = searcher.multi_line_with_matcher(matcher);
     let directory = searcher.binary_detection().quit_byte().is_some();
-    let reader = CancellableReader::new(&mut file, cancel);
-    let mut result = if multiline && directory {
-        // Same initial binary probe as grep-searcher, before it reads the entire
-        // file. Leave BOM transcoding and explicit file searches to the library.
+    let reader = CancellableReader::new(&file, cancel);
+    let result = if multiline {
         let mut buffered = BufReader::with_capacity(64 * 1024, reader);
         let prefix = buffered.fill_buf()?;
-        if !prefix.starts_with(b"\xff\xfe")
-            && !prefix.starts_with(b"\xfe\xff")
-            && !prefix.starts_with(b"\xef\xbb\xbf")
-            && prefix.contains(&0)
-        {
+        let bom = prefix.starts_with(b"\xff\xfe")
+            || prefix.starts_with(b"\xfe\xff")
+            || prefix.starts_with(b"\xef\xbb\xbf");
+        if directory && !bom && prefix.contains(&0) {
             return Ok(());
         }
-        searcher.search_reader(matcher, buffered, &mut *sink)
-    } else {
-        searcher.search_reader(matcher, reader, &mut *sink)
-    };
-    // MultiLine fills its entire input before calling the sink. Only this path
-    // can retry with a larger scratch buffer without duplicating sink output.
-    if multiline
-        && collector
-            .heap_limit
-            .is_some_and(|max| max > PARALLEL_BUFFER_BYTES)
-        && allocation_limit(&result)
-    {
-        let _lease = LARGE_MULTILINE_BUFFER
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if cancel.is_stopped_fast() || cancel.poll_deadline() {
-            return Err(io::Error::other(CANCEL_ERR_MSG));
+        if prefix.len() == buffered.capacity()
+            && collector
+                .parallel_limit
+                .is_some_and(|limit| file.metadata().is_ok_and(|meta| meta.len() >= limit as u64))
+        {
+            collector.heap_limit_exceeded.store(true, Ordering::Relaxed);
+            cancel.mark_truncated();
+            return Ok(());
         }
-        file.rewind()?;
-        let mut large = build_searcher(
-            collector.mode,
-            true,
-            searcher.line_number(),
-            searcher.before_context(),
-            searcher.after_context(),
-            !directory,
-            collector.heap_limit,
-        );
-        result = large.search_reader(matcher, CancellableReader::new(file, cancel), sink);
-    }
+        searcher.search_reader(matcher, buffered, sink)
+    } else {
+        searcher.search_reader(matcher, reader, sink)
+    };
     if allocation_limit(&result) {
         collector.heap_limit_exceeded.store(true, Ordering::Relaxed);
         cancel.mark_truncated();
@@ -750,17 +728,16 @@ pub(crate) fn execute_grep(
         Err(err) => return error_result(format!("{}: {err}", options.root)),
     };
 
-    let heap_limit = match options.max_heap_bytes {
-        None => Some(DEFAULT_HEAP_BYTES),
+    let parallel_limit = match options.max_heap_bytes {
+        None => Some(PARALLEL_BUFFER_BYTES),
         Some(0) => None,
-        Some(bytes) => Some(bytes as usize),
+        Some(bytes) => Some((bytes as usize).min(PARALLEL_BUFFER_BYTES)),
     };
-    let parallel_limit = heap_limit.map(|max| max.min(PARALLEL_BUFFER_BYTES));
     let collector = Arc::new(SharedCollector::new(
         mode,
         has_context,
         max_output_bytes,
-        heap_limit,
+        parallel_limit,
     ));
 
     if path_has_vcs_component(&walk_root, &vcs_dirs) {

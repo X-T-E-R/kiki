@@ -15,6 +15,7 @@ import {
   IAgentPermissionModeService,
   IAppendLogStore,
   IAtomicDocumentStore,
+  IBootstrapService,
   IConfigRegistry,
   IConfigService,
   IErrorTelemetryService,
@@ -42,6 +43,7 @@ import {
   IHomeRuntimeService,
   ISessionManager,
   ISessionMetadata,
+  IWorkAdmissionService,
   IWorktreeService,
   IThreadCommunicationService,
   IThreadMailboxStore,
@@ -137,7 +139,7 @@ import { RemoteConnectionsChanged } from './services/connections/events';
 import { WebAccess, webPrincipal, setWebPrincipal, type WebPrincipal } from './services/webAccess';
 import { startWebListener } from './webListener';
 import { registerWebAccessRoutes } from './routes/webAccess';
-import { IBootstrapService } from '@kiki/agent-core-v2';
+import { desktopPendingWork } from './routes/desktopLifecycle';
 import { IWorkspacePersistence } from '@kiki/agent-core-v2/app/workspace/workspacePersistence';
 import { registerSpaceThreadBridge, isSpaceThreadBridgeDataRequest, authorizeSpaceThreadBridgeRequest, isPeerRequestBridgeRequest, authorizePeerRequestBridgeRequest, type SpaceThreadBridge } from './services/threadBridge/bridge';
 import { OutboundPeerBridgeClient } from './services/threadBridge/outboundPeerBridgeClient';
@@ -669,7 +671,7 @@ async function bootServer(shutdownController: AbortController, opts: ServerStart
     authFailureLimiter?.dispose();
     if (continuation !== undefined) { await remoteConnections.close(); throw error; }
     return startStorageMaintenance({ options: opts, homeDir, serverHomeId, serverVersion, startedAt, host, port, registration,
-      authTokenService, validateCredential, localOwnerToken, admission, remoteConnections, logger,
+      authTokenService, validateCredential, localOwnerToken, admission, remoteConnections, logger, enableShutdown, managedOwner,
       service: createMailboxMigrationService(homeDir),
       startNormal: async (boundPort, sharedRegistration, releaseListener, signal) => {
         const attempt: StartupAttempt = {};
@@ -1501,7 +1503,9 @@ async function bootServer(shutdownController: AbortController, opts: ServerStart
     })
     : undefined;
   const switchOwner = managedOwner ?? unmanagedSwitchOwner;
-  if (switchOwner !== undefined) registerRuntimeSwitchRoutes(app, core, switchOwner,
+  if (switchOwner !== undefined) registerRuntimeSwitchRoutes(app, {
+    admission: core.accessor.get(IWorkAdmissionService), pendingWork: () => desktopPendingWork(core),
+  }, switchOwner,
     () => { void close().catch(() => logger.error({ event_type: 'server_close_failed' }, 'server close failed')); }, shutdownController.signal);
   const providerQuota = createProviderQuotaService(core);
   const mintPanelDocument = await registerApiV1Routes(app, core, {

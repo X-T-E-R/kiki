@@ -1,12 +1,13 @@
 import { z } from 'zod';
 
-import { okEnvelope } from '../envelope';
+import { errEnvelope, okEnvelope } from '../envelope';
 import { requestLog } from '../lib/requestLog';
 import { defineRoute } from '../middleware/defineRoute';
 import { mountRoute, type RouteHost } from '../middleware/routeHost';
 
 export interface ShutdownRouteOptions {
   readonly onShutdown: () => void;
+  readonly beginShutdown?: () => boolean;
 }
 
 export function registerShutdownRoutes(
@@ -22,6 +23,10 @@ export function registerShutdownRoutes(
       tags: ['meta'],
     },
     (req, reply) => {
+      if (opts.beginShutdown && !opts.beginShutdown()) {
+        reply.code(409).send(errEnvelope(40901, 'Wait for the active storage operation to finish before stopping this server.', req.id));
+        return;
+      }
       requestLog(req)?.info(
         { remoteAddress: req.ip },
         'shutdown requested',
