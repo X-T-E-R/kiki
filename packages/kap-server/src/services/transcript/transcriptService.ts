@@ -36,6 +36,7 @@ import {
   type IDisposable,
   type Scope,
   type SessionMeta,
+  type WireTranscriptReplayVerifier,
 } from '@kiki/agent-core-v2';
 import { IAgentScopeContext } from '@kiki/agent-core-v2/agent/scopeContext/scopeContext';
 import { IAppendLogStore } from '@kiki/agent-core-v2/persistence/interface/appendLogStore';
@@ -908,6 +909,10 @@ interface AgentHistoryState {
   initOnlyProven?: boolean;
   diagnostics?: SessionViewTimingDiagnostics;
 }
+
+type RewriteReplay =
+  | { readonly promptId: string; readonly verifier: WireTranscriptReplayVerifier }
+  | { readonly promptId?: never; readonly verifier?: never };
 
 interface ColdSnapshotStats {
   bytesRead: number;
@@ -3465,6 +3470,7 @@ export class TranscriptService {
     captureReplayState?: (state: TranscriptReplayState) => void,
     tailFirst = false,
     seedCompaction?: TranscriptFinishPreservation,
+    rewrite?: RewriteReplay,
   ): Promise<AgentTranscriptSnapshot | undefined> {
     signal?.throwIfAborted();
     await this.live.get(sessionId)?.pendingDisposals.get(agentId);
@@ -3474,7 +3480,7 @@ export class TranscriptService {
       seedCompaction,
       this.liveCompactionPreservation(sessionId, agentId),
     );
-    if (preserveOpenTurnIds !== undefined || initialCompaction !== undefined) {
+    if (preserveOpenTurnIds !== undefined || initialCompaction !== undefined || rewrite !== undefined) {
       const snapshot = await this.loadColdSnapshot(
         sessionId,
         agentId,
@@ -3485,6 +3491,7 @@ export class TranscriptService {
         captureReplayState,
         tailFirst,
         initialCompaction,
+        rewrite,
       );
       this.assertReadableAgent(sessionId, agentId);
       return snapshot;
@@ -7206,6 +7213,7 @@ export class TranscriptService {
     captureReplayState?: (state: TranscriptReplayState) => void,
     tailFirst = false,
     initialCompaction?: TranscriptFinishPreservation,
+    rewrite?: RewriteReplay,
   ): Promise<AgentTranscriptSnapshot | undefined> {
     const startCompaction = mergeCompactionPreservation(
       initialCompaction,
@@ -7213,7 +7221,7 @@ export class TranscriptService {
     );
     const location = await this.resolveSessionDiskLocation(sessionId, signal);
     if (location === undefined) return undefined;
-    if (!isPlainAgentId(agentId)) return unknownSnapshot();
+    if (!isPlainAgentId(agentId)) return rewrite === undefined ? unknownSnapshot() : undefined;
     const wirePath = join(
       location.sessionDir,
       AGENTS_DIR,
@@ -7226,6 +7234,7 @@ export class TranscriptService {
     });
     signal.throwIfAborted();
     const missingWire = info === undefined;
+    if (missingWire && rewrite !== undefined) return undefined;
     const bounded = limits !== undefined;
     const shouldVerify = !bounded && !tailFirst && info !== undefined;
     const sealed = shouldVerify && info !== undefined && await this.hasVerifiedWireReceipt(wirePath, info, signal);
@@ -7235,7 +7244,7 @@ export class TranscriptService {
     signal.throwIfAborted();
     const fingerprint = info === undefined ? undefined : fileIdentity(info);
     const cacheFingerprint = info === undefined ? undefined : `${fingerprint}:${fileFingerprint(info)}`;
-    if (verified && preserveOpenTurnIds === undefined && startCompaction === undefined) {
+    if (verified && rewrite === undefined && preserveOpenTurnIds === undefined && startCompaction === undefined) {
       const cached = this.coldSnapshotCache.get(wirePath);
       if (cached !== undefined && !cached.pageOnly) {
         if (cached.fingerprint === cacheFingerprint && cached.expiresAt > Date.now()) {
@@ -7256,7 +7265,7 @@ export class TranscriptService {
     });
     const checkpointKey = `${location.workspaceId}\0${sessionId}\0${agentId}`;
     const checkpointStore = this.deps.core.accessor.get(IQueryStore) as IQueryStore | undefined;
-    const checkpointEligible = !location.ephemeral && sealed && fingerprint !== undefined && preserveOpenTurnIds === undefined &&
+    const checkpointEligible = rewrite === undefined && !location.ephemeral && sealed && fingerprint !== undefined && preserveOpenTurnIds === undefined &&
       checkpointStore !== undefined && info !== undefined && info.size <= TRANSCRIPT_CHECKPOINT_MAX_WIRE_BYTES;
     const checkpoint = checkpointEligible
       ? await readTranscriptProjectionCheckpoint(
@@ -7288,7 +7297,12 @@ export class TranscriptService {
         projectionWallMs: performance.now() - projectionWallStartedAt,
       });
     };
-    const onColdRecord: NonNullable<WireRecordsStreamOptions['onRecord']> = (record, span) => {
+    const verifier = rewrite?.verifier;
+    const capture = rewrite === undefined && captureReplayState !== undefined && checkpoint === undefined
+      ? this.live.get(sessionId)?.agentWires.get(agentId)?.captureTranscriptReplayBase?.() : undefined;
+    const evidence = verifier ?? capture;
+    let sawReplacement = false;
+    const onColdRecord: WireRecordsStreamOptions['onRecord'] = (record, span, raw) => {
       const started = performance.now();
       try {
         if (record === null || typeof record !== 'object' || typeof record.type !== 'string') throw new Error('wire.jsonl: invalid record');
@@ -7298,6 +7312,12 @@ export class TranscriptService {
           } else {
             initState.onlyInit = false;
           }
+        }
+        if (raw !== undefined) evidence?.accept(raw);
+        if (verifier !== undefined && record.type === 'context.undo') {
+          const replacement = record['replacementPrompt'];
+          if (replacement !== null && typeof replacement === 'object' && 'promptId' in replacement &&
+              replacement.promptId === rewrite?.promptId) sawReplacement = true;
         }
         return reducer.apply(adapter.add(record));
       } finally {
@@ -7326,6 +7346,7 @@ export class TranscriptService {
           maxLineBytes: sliceOversized ? undefined : readLimits.maxLineBytes,
           signal,
           decodeRecord: transcriptWindowRecord,
+          includeRawRecord: evidence !== undefined,
           onRecord: onColdRecord,
         });
         bytesRead += read.bytesRead;
@@ -7356,6 +7377,9 @@ export class TranscriptService {
       this.coldReadDurationMs += Date.now() - startedAt;
       if (!read.complete && read.incompleteReason !== 'partial_tail') this.coldReadsFenced += 1;
       complete = read.complete;
+      if (complete && capture !== undefined) {
+        await capture.finish(read.nextByteOffset).catch(error => { this.logTranscriptFailure(sessionId, agentId, error); });
+      }
     } catch (error) {
       flushReplayDiagnostics();
       if (signal.aborted) {
@@ -7458,8 +7482,14 @@ export class TranscriptService {
         readResult.recordCount > 0 && readResult.nextByteOffset === info.size &&
         initState.onlyInit && initState.sawMetadata &&
         this.hasOnlyNonHistoryResidentFacts(snapshot);
-      const after = (stillVerified || initOnlyReplay) ? await stat(wirePath).catch(() => undefined) : undefined;
+      const after = (stillVerified || initOnlyReplay || rewrite !== undefined) ? await stat(wirePath).catch(() => undefined) : undefined;
       const unchanged = after !== undefined && `${fileIdentity(after)}:${fileFingerprint(after)}` === cacheFingerprint;
+      if (rewrite !== undefined) {
+        const matches = rewrite.promptId === undefined
+          ? stillVerified && !initOnlyReplay
+          : sawReplacement && rewrite.verifier.matches(readResult.nextByteOffset);
+        if (!complete || !unchanged || !matches) return undefined;
+      }
       const proven = complete && (stillVerified || initOnlyReplay) && unchanged;
       const result = proven
         ? { ...knownSnapshot(snapshot, countToolCallFrames(snapshot.items)), hasMoreOlder: false }
@@ -7489,19 +7519,28 @@ export class TranscriptService {
     await store.delete(TRANSCRIPT_CHECKPOINT_COLLECTION, key).catch(() => undefined);
   }
 
-  async reconcileAfterRewrite(sessionId: string, agentId: string = MAIN_AGENT_ID): Promise<boolean> {
+  /** True when reconciled, false for a retryable failure, null if this rewrite has no source proof. */
+  async reconcileAfterRewrite(sessionId: string, agentId: string = MAIN_AGENT_ID, promptId?: string): Promise<boolean | null> {
     await this.invalidateProjectionCheckpoint(sessionId, agentId);
     const entry = this.live.get(sessionId);
     if (entry === undefined) return true;
     const transcript = entry.store.ensureAgent(agentId);
-    entry.agentHistory.set(agentId, { status: 'pending' });
+    const wire = entry.agentWires.get(agentId);
+    entry.agentHistory.set(agentId, { status: 'unverified' });
     this.dispatchToolCallCount(sessionId, transcript, undefined, true);
+    let rewrite: RewriteReplay = {};
+    if (promptId !== undefined) {
+      const verifier = wire?.createTranscriptReplayVerifier?.();
+      if (verifier === undefined) return null;
+      rewrite = { promptId, verifier };
+    }
     const initialActiveTurnId = this.liveActiveTurnId(sessionId, agentId);
     const initialCompaction = this.liveCompactionPreservation(sessionId, agentId);
     let snapshot: AgentTranscriptSnapshot | undefined;
     let replayState: TranscriptReplayState | undefined;
     entry.binding.beginReplay(agentId);
     try {
+      if (promptId !== undefined) await wire?.flush();
       snapshot = await this.readColdSnapshot(
         sessionId,
         agentId,
@@ -7510,17 +7549,16 @@ export class TranscriptService {
         (state) => { replayState = state; },
         false,
         initialCompaction,
+        rewrite,
       );
     } catch (error) {
       this.logTranscriptFailure(sessionId, agentId, error);
     }
-    if (
-      snapshot === undefined ||
-      (!this.completeColdReplays.has(snapshot) && !snapshotToolCallCountKnown(snapshot)) ||
-      this.live.get(sessionId) !== entry
-    ) {
-      const failureSignature = await this.historyFailureSignature(sessionId, agentId);
-      entry.agentHistory.set(agentId, { status: 'failed', failureSignature });
+    if (snapshot === undefined || this.live.get(sessionId) !== entry || entry.agentWires.get(agentId) !== wire) {
+      if (promptId === undefined) {
+        const failureSignature = await this.historyFailureSignature(sessionId, agentId);
+        entry.agentHistory.set(agentId, { status: 'failed', failureSignature });
+      }
       this.dispatchToolCallCount(sessionId, transcript, undefined, true);
       entry.binding.finishReplay(agentId);
       return false;
