@@ -437,6 +437,8 @@ export const composerEn = {
   'ia.approve': 'Approve',
   'ia.approving': 'Approving…',
   'ia.detail.command': 'Command',
+  'ia.command.unavailable': 'The full command could not be loaded. You can still reject this request.',
+  'ia.command.reviewAgain': 'An approval changed or is still loading. Review the requests and try again.',
   'ia.detail.details': 'Details',
   'ia.detail.file': 'File',
   'ia.detail.search': 'Search',

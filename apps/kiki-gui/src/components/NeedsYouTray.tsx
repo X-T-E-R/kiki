@@ -18,8 +18,9 @@ import type { ApprovalBlock, QuestionBlock } from '@kiki/session-core/session';
 import { plainInline } from '@kiki/session-core/util';
 
 import { useI18n } from '../i18n';
-import { matchesShortcutAction } from '../lib/shortcuts';
-import { pushToast } from '../lib/toasts';
+import { approvalCommandReady } from '../lib/approvalCommand';
+import { approvalShortcutInTray, clickApprovalShortcut } from '../lib/approvalShortcuts';
+import { isImeKeyEvent, matchesShortcutAction } from '../lib/shortcuts';
 import { anyOverlayOpen } from '../lib/uiBusy';
 import { Icon } from './icons';
 import { ApprovalCard, ApprovalSubject, QuestionCard, type PlanReviewResponse } from './Interactions';
@@ -143,42 +144,29 @@ export const NeedsYouTray = forwardRef<NeedsYouTrayHandle, {
   // they have not read. The same pause keeps a double-pressed `y` from also
   // approving the approval that slides in behind the first.
   const armedRef = useRef<{ readonly id: string; readonly armsAt: number } | null>(null);
-  const inFlightApprovalRef = useRef<string | null>(null);
   useEffect(() => {
     if (currentApprovalId === undefined) return;
     if (armedRef.current?.id !== currentApprovalId) {
       armedRef.current = { id: currentApprovalId, armsAt: Date.now() + APPROVAL_ARMING_MS };
     }
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.repeat) return;
+      if (event.defaultPrevented || event.repeat || isImeKeyEvent(event)) return;
       const decision = matchesShortcutAction(event, 'approve') ? 'approved'
         : matchesShortcutAction(event, 'reject') ? 'rejected'
           : null;
       if (decision === null) return;
-      const target = event.target as HTMLElement | null;
-      if (target !== null && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA'
-        || target.tagName === 'SELECT' || target.isContentEditable || target.closest('.xterm') !== null)) return;
-      if (anyOverlayOpen()) return;
+      const target = event.target instanceof Element ? event.target : null;
+      if (target !== null && (target.closest('input, textarea, select, .xterm') !== null
+        || (target instanceof HTMLElement && target.isContentEditable))) return;
+      const tray = rootRef.current;
+      if (tray === null || !approvalShortcutInTray(tray, target) || anyOverlayOpen()) return;
       if (Date.now() < (armedRef.current?.armsAt ?? 0)) return;
-      if (inFlightApprovalRef.current === currentApprovalId) return;
       event.preventDefault();
-      inFlightApprovalRef.current = currentApprovalId;
-      void Promise.resolve(onResolveApproval(currentApprovalId, decision))
-        .catch((error: unknown) => {
-          pushToast({
-            tone: 'error',
-            text: t('sv.approvalShortcutFailed', { detail: error instanceof Error ? error.message : String(error) }),
-          });
-        })
-        .finally(() => {
-          if (inFlightApprovalRef.current === currentApprovalId) {
-            inFlightApprovalRef.current = null;
-          }
-        });
+      clickApprovalShortcut(tray, currentApprovalId, decision);
     };
     window.addEventListener('keydown', onKeyDown);
     return () => { window.removeEventListener('keydown', onKeyDown); };
-  }, [currentApprovalId, onResolveApproval, t]);
+  }, [currentApprovalId]);
 
   const current = ordered[0];
   if (current === undefined) return null;
@@ -187,14 +175,14 @@ export const NeedsYouTray = forwardRef<NeedsYouTrayHandle, {
     item.originAgentId !== undefined && item.originAgentId !== 'main' && item.originUnknown !== true
       ? (agentNames?.get(item.originAgentId) ?? item.originAgentId)
       : undefined;
-  const approvalIds = items
-    .filter((item): item is ApprovalBlock => item.kind === 'approval')
-    .map((item) => item.request.approval_id);
+  const pendingApprovals = items.filter((item): item is ApprovalBlock => item.kind === 'approval');
+  const approvalIds = pendingApprovals.map((item) => item.request.approval_id);
+  const canApproveAll = pendingApprovals.every((item) => approvalCommandReady(item.request, item.requestContentPending));
   const approvals = approvalIds.length;
   const questions = items.length - approvals;
   const currentId = itemId(current);
   const headAction =
-    'inline-flex min-h-6 shrink-0 items-center rounded-md px-1.5 py-0.5 text-[12px] pointer-coarse:min-h-11 font-normal text-ink-soft transition-colors duration-[var(--kiki-motion-quick)] hover:bg-ink/[0.05] hover:text-ink focus-visible:ring-2 focus-visible:ring-selected-ink/40 focus-visible:outline-none';
+    'inline-flex min-h-6 shrink-0 items-center rounded-md px-1.5 py-0.5 text-[12px] pointer-coarse:min-h-11 font-normal text-ink-soft transition-colors duration-[var(--kiki-motion-quick)] hover:bg-ink/[0.05] hover:text-ink focus-visible:ring-2 focus-visible:ring-selected-ink/40 focus-visible:outline-none disabled:opacity-55';
   const askEveryStep = onChangePermissionMode === undefined ? undefined : () => { onChangePermissionMode('manual'); };
   const currentCard = current.kind === 'approval' ? (
     <ApprovalCard
@@ -220,7 +208,7 @@ export const NeedsYouTray = forwardRef<NeedsYouTrayHandle, {
   );
   const batch = approvals >= 2 && onRequestBatchResolve !== undefined ? (
     <span data-approval-batch className="flex shrink-0 items-center gap-0.5">
-      <button type="button" data-approval-approve-all onClick={() => { onRequestBatchResolve('approved', approvalIds); }} className={headAction}>
+      <button type="button" data-approval-approve-all disabled={!canApproveAll} onClick={() => { onRequestBatchResolve('approved', approvalIds); }} className={headAction}>
         {t('sv.approveAll')}
       </button>
       <button type="button" data-approval-reject-all onClick={() => { onRequestBatchResolve('rejected', approvalIds); }}
@@ -305,6 +293,7 @@ export const NeedsYouTray = forwardRef<NeedsYouTrayHandle, {
               <button
                 type="button"
                 data-approval-approve-all
+                disabled={!canApproveAll}
                 onClick={() => { onRequestBatchResolve('approved', approvalIds); }}
                 className={headAction}
               >

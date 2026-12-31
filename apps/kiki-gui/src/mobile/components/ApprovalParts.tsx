@@ -5,7 +5,11 @@ import { useI18n } from '../../i18n';
 import type { ApprovalSummary } from '../approvalSummary';
 
 /** Verb title (or the raw action) over the command/path/URL in a monospace box. */
-export function ApprovalHeadline({ summary, className }: { readonly summary: ApprovalSummary; readonly className?: string }) {
+export function ApprovalHeadline({ summary, className, scrollSnippet }: {
+  readonly summary: ApprovalSummary;
+  readonly className?: string;
+  readonly scrollSnippet?: boolean;
+}) {
   const { t } = useI18n();
   const title = summary.verb !== undefined ? t(`mobile.approval.verb.${summary.verb}`) : summary.headline;
   return (
@@ -14,7 +18,8 @@ export function ApprovalHeadline({ summary, className }: { readonly summary: App
       {summary.snippet !== undefined ? (
         <pre
           data-mobile-approval-snippet
-          className="mt-2 max-h-[4.6rem] overflow-hidden whitespace-pre-wrap break-all rounded-xl bg-canvas px-3 py-2 font-mono text-[12.5px] leading-[1.45] text-ink-soft"
+          tabIndex={scrollSnippet ? 0 : undefined}
+          className={`mt-2 max-h-[4.6rem] ${scrollSnippet ? 'overflow-auto' : 'overflow-hidden'} whitespace-pre-wrap break-all rounded-xl bg-canvas px-3 py-2 font-mono text-[12.5px] leading-[1.45] text-ink-soft`}
         >
           {summary.snippet}
         </pre>

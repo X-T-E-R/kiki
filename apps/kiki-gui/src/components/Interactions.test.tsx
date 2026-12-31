@@ -388,6 +388,35 @@ describe('ApprovalCard always allow', () => {
     expect(container.querySelector('[data-approval-always-allow]')?.hasAttribute('disabled')).toBe(false);
   });
 
+  it('does not approve a command while its exact text still has a continuation', async () => {
+    const prefix = 'printf first\n';
+    const command = `${prefix}printf last`;
+    const cut: ContentRef = {
+      source: { kind: 'interaction', id: COMMAND_BLOCK.request.approval_id },
+      revision: 'r1', path: ['request', 'display', 'command'], kind: 'text',
+      offset: prefix.length, total: command.length,
+    };
+    const onResolve = vi.fn(async () => {});
+    const partial = await renderCard({ ...COMMAND_BLOCK, request: {
+      ...COMMAND_BLOCK.request, tool_input_display: { kind: 'command', command: prefix },
+    } }, onResolve, { controller: detailController([cut]) });
+    const button = (container: HTMLDivElement, label: string) =>
+      [...container.querySelectorAll('button')].find((element) => element.textContent?.trim() === label)!;
+    expect(button(partial, 'Approve').disabled).toBe(true);
+    expect(partial.querySelector('[data-approval-always-allow]')).toBeNull();
+    await act(async () => { button(partial, 'Approve').click(); });
+    expect(onResolve).not.toHaveBeenCalled();
+    await act(async () => { button(partial, 'Reject').click(); });
+    expect(onResolve).toHaveBeenCalledWith('rejected', undefined, undefined);
+
+    const whole = await renderCard({ ...COMMAND_BLOCK, request: {
+      ...COMMAND_BLOCK.request, tool_input_display: { kind: 'command', command },
+    } }, onResolve, { controller: detailController() });
+    expect(whole.querySelector('pre')?.textContent).toContain(command);
+    await act(async () => { button(whole, 'Approve').click(); });
+    expect(onResolve).toHaveBeenLastCalledWith('approved', undefined, undefined);
+  });
+
   it('hides the action when the request carries no rule', async () => {
     const { approval_rule: _rule, ...request } = COMMAND_BLOCK.request;
     void _rule;

@@ -179,7 +179,7 @@ describe('NeedsYouTray approval chords', () => {
 
     vi.advanceTimersByTime(700);
     press('y');
-    expect(onResolveApproval).toHaveBeenCalledExactlyOnceWith('a1', 'approved');
+    expect(onResolveApproval).toHaveBeenCalledExactlyOnceWith('a1', 'approved', undefined, undefined, undefined);
 
     // The next approval to come to the front is disarmed again: a double `y`
     // does not also approve it.
@@ -188,7 +188,46 @@ describe('NeedsYouTray approval chords', () => {
     expect(onResolveApproval).toHaveBeenCalledTimes(1);
     vi.advanceTimersByTime(700);
     press('n');
-    expect(onResolveApproval).toHaveBeenLastCalledWith('a2', 'rejected');
+    expect(onResolveApproval).toHaveBeenLastCalledWith('a2', 'rejected', undefined, undefined, undefined);
+  });
+
+  it('does not decide the main or hidden approval when a preview tab owns the shortcut', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    resetShortcutRuntime('windows');
+    const main = vi.fn(async () => {});
+    const child = vi.fn(async () => {});
+    const hidden = vi.fn(async () => {});
+    await renderTray([approval('main', 'printf main')], main);
+
+    const preview = document.createElement('aside');
+    preview.setAttribute('data-preview-workspace', '');
+    preview.innerHTML = `<button data-preview-tab="child" aria-selected="true">Child</button>
+      <button data-preview-tab="other" aria-selected="false">Other</button>
+      <section data-preview-tabpanel="child"></section>
+      <section data-preview-tabpanel="other" hidden></section>`;
+    document.body.append(preview);
+    const childRoot = createRoot(preview.querySelector('[data-preview-tabpanel="child"]')!);
+    const hiddenRoot = createRoot(preview.querySelector('[data-preview-tabpanel="other"]')!);
+    roots.push(childRoot, hiddenRoot);
+    const childApproval = approval('child', 'printf child');
+    await renderTray([{ ...childApproval, requestContentPending: true }], child, childRoot);
+    await renderTray([approval('hidden', 'printf hidden')], hidden, hiddenRoot);
+    vi.advanceTimersByTime(700);
+    const pressInTab = (id: string) => {
+      const tab = preview.querySelector(`[data-preview-tab="${id}"]`)!;
+      act(() => { tab.dispatchEvent(new KeyboardEvent('keydown', { key: 'y', bubbles: true, cancelable: true })); });
+    };
+    pressInTab('other');
+    expect(main).not.toHaveBeenCalled();
+    expect(child).not.toHaveBeenCalled();
+    expect(hidden).not.toHaveBeenCalled();
+    pressInTab('child');
+    expect(child).not.toHaveBeenCalled();
+    await renderTray([childApproval], child, childRoot);
+    pressInTab('child');
+    expect(child).toHaveBeenCalledExactlyOnceWith('child', 'approved', undefined, undefined, undefined);
+    expect(main).not.toHaveBeenCalled();
+    expect(hidden).not.toHaveBeenCalled();
   });
 
   it('answers the remapped chords instead of a hardcoded y/n', async () => {
@@ -206,7 +245,7 @@ describe('NeedsYouTray approval chords', () => {
     press('n');
     expect(onResolveApproval).not.toHaveBeenCalled();
     press('a');
-    expect(onResolveApproval).toHaveBeenCalledExactlyOnceWith('a1', 'approved');
+    expect(onResolveApproval).toHaveBeenCalledExactlyOnceWith('a1', 'approved', undefined, undefined, undefined);
   });
 
   it('prevents keyboard double-submission while an approval decision is in flight and allows retry on failure', async () => {

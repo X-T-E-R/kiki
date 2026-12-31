@@ -47,6 +47,7 @@ import {
   type ExternalPermissionParse,
   type PlanReviewDisplay,
 } from './approvalDisplay';
+import { approvalCommandReady, isNativeBashApproval } from '../lib/approvalCommand';
 import { reviewerLabel, reviewerTooltip } from './approvalReviewer';
 import { ContentContinuation } from './ContentContinuation';
 import { DisclosureChevron, Icon } from './icons';
@@ -291,6 +292,17 @@ export function ApprovalCard({
   const { pending: cutRefs } = useContentContinuation(changeSource, REQUEST_ROOTS, ownerAgentId);
   const detailController = useTranscriptController();
   const changeWhole = detailController !== undefined && cutRefs.length === 0;
+  const needsWholeCommand = pendingDecision && (isNativeBashApproval(block.request)
+    || block.requestContentPending === true && block.request.tool_name === 'tool');
+  const commandSource = useMemo<ContentBodySource | undefined>(
+    () => needsWholeCommand ? { kind: 'interaction', id: approvalId } : undefined,
+    [needsWholeCommand, approvalId],
+  );
+  const transcriptTarget = useTranscriptTarget();
+  const commandOwner = ownerAgentId ?? transcriptTarget?.agentId;
+  const { pending: commandRefs, canRequest: canReadCommand } = useContentContinuation(commandSource, REQUEST_ROOTS, commandOwner);
+  const oversizedCommand = commandOwner !== undefined && commandRefs.some((ref) => detailController?.isContentRange(commandOwner, ref));
+  const commandReady = approvalCommandReady(block.request, block.requestContentPending === true || commandRefs.length > 0);
   useEffect(
     () => () => {
       epochRef.current += 1; // unmount: late completions become no-ops
@@ -349,7 +361,7 @@ export function ApprovalCard({
     typeof block.request.tool_input_display === 'object' &&
     block.request.tool_input_display !== null &&
     (block.request.tool_input_display as { kind?: unknown }).kind === 'plan_enter';
-  const detail = external === undefined ? approvalDetail(block, t) : undefined;
+  const detail = external === undefined && commandReady ? approvalDetail(block, t) : undefined;
   const file = external === undefined ? approvalFile(display) : undefined;
   const filePath = file === undefined ? undefined : splitPath(file.path);
   // Auto mode is explained on the approval in front of the user, once per
@@ -362,7 +374,7 @@ export function ApprovalCard({
 
   const submit = (decision: ApprovalDecision, selectedOptionId?: string, feedback?: string) => {
     // In-flight guard: drop double-clicks and clicks during submission.
-    if (respondingRef.current || answered !== null) return;
+    if (respondingRef.current || answered !== null || decision === 'approved' && !commandReady) return;
     if (explainAuto) acknowledgeAuto();
     const scope = forSession ? ('session' as const) : undefined;
     const intent = intentFor(decision, scope);
@@ -395,7 +407,7 @@ export function ApprovalCard({
   // "Always allow": save the exact-call rule the engine offered as a
   // persistent allow rule first, then approve this one call. A failed write
   // approves nothing, so the user never gets a rule they did not see saved.
-  const approvalRule = external === undefined && !planEnter && connection !== null
+  const approvalRule = external === undefined && !planEnter && commandReady && connection !== null
     ? block.request.approval_rule
     : undefined;
   const allowAlways = () => {
@@ -543,6 +555,12 @@ export function ApprovalCard({
           {t('ia.planEnter.body')}
         </p>
       ) : null}
+      {!commandReady ? (
+        commandRefs.length > 0 && canReadCommand && !oversizedCommand ? (
+          <ContentContinuation source={commandSource} roots={REQUEST_ROOTS} label={t('ia.detail.command')}
+            callerAgentId={commandOwner} className="mt-2" excludeRanges />
+        ) : <p role="alert" className="mt-2 text-[12px] text-danger">{t('ia.command.unavailable')}</p>
+      ) : null}
       {detail !== undefined ? (
         <pre
           aria-label={detail.label}
@@ -575,7 +593,8 @@ export function ApprovalCard({
             <div className={`${stickyDecisions ? '' : 'mt-2 '}flex flex-wrap items-center gap-x-2 ${noteOpen ? 'gap-y-1.5' : 'gap-y-2'}`} aria-busy={submitting !== null}>
               <button
                 type="button"
-                disabled={submitting !== null}
+                data-approval-approve
+                disabled={submitting !== null || !commandReady}
                 onClick={() => { submit('approved'); }}
                 className={PRIMARY_BUTTON}
               >
@@ -604,6 +623,7 @@ export function ApprovalCard({
               ) : null}
               <button
                 type="button"
+                data-approval-reject
                 disabled={submitting !== null}
                 onClick={() => { submit('rejected'); }}
                 className={SECONDARY_BUTTON}
@@ -628,7 +648,7 @@ export function ApprovalCard({
                 <input
                   type="checkbox"
                   checked={forSession}
-                  disabled={submitting !== null}
+                  disabled={submitting !== null || !commandReady}
                   onChange={(event) => { setForSession(event.target.checked); }}
                   className="h-3.5 w-3.5 pointer-coarse:h-4 pointer-coarse:w-4 accent-[var(--color-selected-ink)]"
                 />
@@ -828,7 +848,7 @@ function PlanReviewCard({
             onChange={(event) => { setNote(event.target.value); }} placeholder={t('ia.plan.notePlaceholder')}
             className="mt-1 w-full resize-y rounded-md border border-hairline bg-paper px-3 py-1.5 text-[13px] leading-snug text-ink outline-none placeholder:text-ink-faint focus:border-selected-ink disabled:opacity-60" />
           <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-2" aria-busy={sending !== null}>
-            <button type="button" data-plan-approve disabled={sending !== null} onClick={() => { send('approve'); }} className={PRIMARY_BUTTON}>
+            <button type="button" data-plan-approve data-approval-approve disabled={sending !== null} onClick={() => { send('approve'); }} className={PRIMARY_BUTTON}>
               {sending === 'approve' ? t('ia.approving') : options !== undefined && choice !== undefined ? t('ia.plan.approveChoice', { option: choice }) : t('ia.plan.approve')}
               {showShortcutHints ? <kbd className="ml-1.5 rounded-[4px] bg-primary-foreground/20 px-1 font-mono text-[11px] font-normal pointer-coarse:hidden">y</kbd> : null}
             </button>
@@ -836,7 +856,7 @@ function PlanReviewCard({
               onClick={() => { send('revise'); }} className={SECONDARY_BUTTON}>
               {sending === 'revise' ? t('ia.sending') : t('ia.plan.revise')}
             </button>
-            <button type="button" data-plan-exit disabled={sending !== null} onClick={() => { send('exit'); }}
+            <button type="button" data-plan-exit data-approval-reject disabled={sending !== null} onClick={() => { send('exit'); }}
               className={`${SECONDARY_BUTTON} hover:text-danger`}>
               {sending === 'exit' ? t('ia.rejecting') : t('ia.plan.rejectExit')}
             </button>

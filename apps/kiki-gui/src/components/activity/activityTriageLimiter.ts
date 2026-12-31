@@ -1,5 +1,7 @@
 import type { ApprovalRequest } from '@kiki/protocol';
 
+import { approvalCommand, isNativeBashApproval } from '../../lib/approvalCommand';
+
 import {
   externalPermissionFromDisplay,
   planReviewFromDisplay,
@@ -166,6 +168,10 @@ export function extractApprovalDetail(request: ApprovalRequest): ApprovalTriageS
       path: plan.path,
       hasOptions: Boolean(plan.options && plan.options.length > 0),
     };
+  }
+
+  if (isNativeBashApproval(request)) {
+    return { kind: 'standard', snippet: approvalCommand(request.tool_input_display), canAllowSession: true };
   }
 
   const snippet = extractRecordSnippet(request.tool_input_display) ?? request.approval_rule;

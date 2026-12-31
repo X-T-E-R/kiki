@@ -144,8 +144,12 @@ export class AgentToolApprovalService extends Service implements IAgentToolAppro
       action,
       display,
     };
+    const dangerousCommand = result.reason?.['dangerous_command'];
     const approvalRequest = {
       ...requestFields,
+      action: typeof dangerousCommand === 'string'
+        ? `Potentially destructive command (${dangerousCommand}): ${action}`
+        : action,
       approvalRule: origin === 'fallback-ask' && result.resolveApproval === undefined
         && context.permissionAuthority !== 'owner' && display.kind !== 'external_permission' ? context.execution.approvalRule : undefined,
     };

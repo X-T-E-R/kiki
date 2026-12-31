@@ -1876,6 +1876,15 @@ describe('approval shortcut workspace scope', () => {
       .toEqual(['child-1']);
   });
 
+  it('does not target the active preview when focus sits on an inactive tab label', () => {
+    const root = document.createElement('div');
+    root.innerHTML = `<aside data-preview-workspace>
+      <button data-preview-tab="other" aria-selected="false">Other</button>
+      <section data-preview-tabpanel="child"><div data-agent-workspace-target="child"></div></section>
+      </aside>`;
+    expect(approvalShortcutRoot(root, root.querySelector('button'))).toBeNull();
+  });
+
   it('scopes routed child and ignores hidden preview tabs', () => {
     const root = document.createElement('div');
     root.innerHTML = '<div data-agent-workspace-target="child"><button data-approval-id="route"></button></div>' +

@@ -267,13 +267,14 @@ describe('ActivityPage', () => {
   });
 
   it('auto-expands only the longest-waiting blocked session and resolves inline approvals and questions without N+1 fetches', async () => {
+    const command = `${'printf test\\n\n'.repeat(32)}pnpm --filter @kiki/gui test`;
     const approval: ApprovalRequest = {
       approval_id: 'app-1',
       session_id: 'stuck-oldest',
       tool_call_id: 'call-1',
       tool_name: 'Bash',
       action: 'Run test suite',
-      tool_input_display: { command: 'pnpm --filter @kiki/gui test' },
+      tool_input_display: { kind: 'command', command },
       approval_rule: 'Bash(pnpm *)',
       created_at: '2026-01-01T00:01:00.000Z',
       expires_at: '2026-01-01T01:00:00.000Z',
@@ -324,7 +325,7 @@ describe('ActivityPage', () => {
     expect(client.listPendingQuestions).not.toHaveBeenCalled();
 
     expect(page.querySelector('[data-activity-persona="p-ops"]')?.textContent).toBe('Ops Steward');
-    expect(page.querySelector('[data-activity-approval-snippet]')?.textContent).toContain('pnpm --filter @kiki/gui test');
+    expect(page.querySelector('[data-activity-approval-snippet]')?.textContent).toBe(command);
 
     await act(async () => {
       page.querySelector<HTMLButtonElement>('[data-activity-approve="app-1"]')!.click();
