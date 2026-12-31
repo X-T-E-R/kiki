@@ -58,3 +58,14 @@ export function frames(protocol: ModelProtocol, second: boolean): string {
         usageMetadata: { promptTokenCount: 17, cachedContentTokenCount: 3, candidatesTokenCount: 5, thoughtsTokenCount: 2, totalTokenCount: 24 } });
   }
 }
+
+export function failureFrame(protocol: ModelProtocol, key: string): string {
+  const message = `Rejected ${key} or ${Buffer.from(key).toString('base64')}`;
+  const error = { message, type: 'permission_error', code: 'denied' };
+  switch (protocol) {
+    case 'openai': return `data: ${JSON.stringify({ error })}\n\n`;
+    case 'openai_responses': return `event: response.failed\ndata: ${JSON.stringify({ type: 'response.failed', response: { id: 'resp_a', status: 'failed', error } })}\n\n`;
+    case 'anthropic': return `event: error\ndata: ${JSON.stringify({ type: 'error', error })}\n\n`;
+    case 'google-genai': return `data: ${JSON.stringify({ error: { message, code: 403, status: 'PERMISSION_DENIED' } })}\n\n`;
+  }
+}

@@ -1,5 +1,6 @@
+import { sanitizeProviderError } from '@kiki/oauth';
 import { CoreErrors, registerErrorDomain, type ErrorDomain } from '#/_base/errors/codes';
-import { Error2, isError2 } from '#/_base/errors/errors';
+import { Error2, isError2, readAttachedErrorDetails } from '#/_base/errors/errors';
 import {
   CONTEXT_OVERFLOW_ERROR_CODE,
   PROVIDER_API_ERROR_CODE,
@@ -67,6 +68,29 @@ export const ProtocolErrors = {
 } as const satisfies ErrorDomain;
 
 registerErrorDomain(ProtocolErrors);
+
+export function sanitizeGatewayError(error: unknown, apiKey: string): unknown {
+  const visited = new WeakSet<object>();
+  const sanitize = (value: unknown): unknown => {
+    if (typeof value === 'string') return value ? sanitizeProviderError(value, { apiKey }) : value;
+    if (value === null || typeof value !== 'object' || visited.has(value)) return value;
+    visited.add(value);
+    if (value instanceof Error) {
+      const message = sanitizeProviderError(value, { apiKey });
+      if (message !== value.message) Object.defineProperty(value, 'message', { value: message, configurable: true, writable: true });
+      if (value.stack) value.stack = value.stack.split('\n').map((line) => sanitize(line)).join('\n');
+      if (value.cause !== undefined) value.cause = sanitize(value.cause);
+      sanitize(readAttachedErrorDetails(value));
+    }
+    for (const [name, field] of Object.entries(value)) {
+      if (value instanceof Error2 && (name === 'code' || name === 'name')) continue;
+      const clean = sanitize(field);
+      if (clean !== field) Reflect.set(value, name, clean);
+    }
+    return value;
+  };
+  return sanitize(error);
+}
 
 export function translateProviderError(error: unknown): Error2 {
   throwIfAbortError(error);

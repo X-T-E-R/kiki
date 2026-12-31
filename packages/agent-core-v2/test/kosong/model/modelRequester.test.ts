@@ -14,7 +14,7 @@ import { OpenAIResponsesChatProvider } from '#/kosong/provider/bases/openai/open
 import { OpenAILegacyChatProvider } from '#/kosong/provider/bases/openai/openai-legacy';
 import { ProtocolAdapterRegistry } from '#/kosong/provider/protocolAdapterRegistry';
 
-import { isError2 } from '#/_base/errors/errors';
+import { attachErrorDetails, isError2 } from '#/_base/errors/errors';
 import { toErrorPayload } from '#/_base/errors/serialize';
 import type { LLMStreamTapObserver } from '#/kosong/contract/extensionHooks';
 import { APIStatusError, createAbortError } from '#/kosong/contract/errors';
@@ -181,6 +181,28 @@ describe('ModelRequesterImpl request execution', () => {
     await expect(iterator.next()).rejects.toMatchObject({ name: 'AbortError' });
     await iterator.return!();
     expect(provider.calls).toHaveLength(1);
+  });
+
+  it('redacts gateway error details and causes without changing retry metadata or model output', async () => {
+    const apiKey = 'synthetic-gateway-secret';
+    const provider = new FakeChatProvider();
+    const error = new APIStatusError(429, `Rejected ${apiKey}`, apiKey, 2500);
+    error.cause = new Error(`Upstream: ${apiKey}`);
+    attachErrorDetails(error, { upstream_retryable: false, diagnostics: [{ text: apiKey }] });
+    provider.handler = async (index) => {
+      if (index === 0) throw error;
+      return streamOf([{ type: 'text', text: apiKey }]);
+    };
+    const requester = new ModelRequesterImpl(modelWith({
+      canRefresh: false,
+      getAuth: async () => ({ apiKey, gateway: { auth: 'key', baseUrl: 'https://example.test', revision: 'rev', protocol: 'openai' } }),
+    }), registryReturning(provider));
+    await expect(collect(requester.request(INPUT))).rejects.toBe(error);
+    const payload = toErrorPayload(error);
+    expect(payload).toMatchObject({ code: 'provider.rate_limit', details: { statusCode: 429, retryAfterMs: 2500, upstream_retryable: false }, cause: { message: expect.stringContaining('Upstream') } });
+    expect(JSON.stringify([payload, error, error.stack])).not.toContain(apiKey);
+    const events = await collect(requester.request(INPUT));
+    expect(events).toContainEqual(expect.objectContaining({ type: 'part', part: { type: 'text', text: apiKey } }));
   });
 
   it('does not refresh or replay an unauthorized request when retry is never', async () => {

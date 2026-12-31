@@ -7,6 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 import { mergeChildEnv } from '@kiki/kaos/exec-env';
+import { sanitizeProviderError } from '@kiki/oauth';
 import { abortable, abortError } from '#/_base/utils/abort';
 import { kikiChildDefaults } from '#/app/bootstrap/childEnvironment';
 import { killWindowsChildTrees, killWindowsProcessTree } from '#/os/backends/node-local/windowsProcessTree';
@@ -74,6 +75,29 @@ function sanitizePluginStderr(text: string): string {
     .replaceAll(/((?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|authorization|password|secret)\s*[:=]\s*["']?)(?!Bearer\b)[^\s"',;}{]{6,}/gi, '$1[redacted]')
     .replaceAll(/(https?:\/\/|socks5h?:\/\/)([^/\s:@]+):([^/\s@]+)@/gi, '$1[redacted]:[redacted]@')
     .trim();
+}
+
+function publicText(text: string, keys: string[]): string;
+function publicText(text: string | undefined, keys: string[]): string | undefined;
+function publicText(text: string | undefined, keys: string[]): string | undefined {
+  if (!text || !keys.some((key) => text.includes(key))) return text;
+  return sanitizeProviderError(text, { secrets: keys });
+}
+
+function assertPublicId(id: string, keys: string[]): void {
+  if (publicText(id, keys) !== id) {
+    throw new Error('Gateway credential in public identifier');
+  }
+}
+
+function publicPanelResult(value: unknown, keys: string[]): unknown {
+  if (typeof value === 'string') {
+    if (keys.includes(value)) throw new Error('Gateway credential in panel result');
+    return publicText(value, keys);
+  }
+  if (Array.isArray(value)) return value.map((item) => publicPanelResult(item, keys));
+  if (value === null || typeof value !== 'object') return value;
+  return Object.fromEntries(Object.entries(value).map(([name, item]) => [publicText(name, keys), publicPanelResult(item, keys)]));
 }
 
 function validToolResult(result: unknown, references: ReadonlySet<string>): result is ExecutableToolResult {
@@ -196,22 +220,14 @@ export class PluginHost {
   private shutdown?: Promise<void>;
   private interruption?: Promise<void>;
 
-  private assertPublicResult(settings: Record<string, unknown>, value: unknown, writes?: Set<string>): void {
-    const credentials = new Set(writes);
+  private gatewayKeys(settings: Record<string, unknown>, writes?: Set<string>): string[] {
+    const keys = new Set(writes);
     for (const definition of this.llmProviders) {
       if (definition.schemaVersion !== 2 || settings[definition.bindingSetting] === undefined) continue;
       const binding = decodeLlmBinding(settings[definition.bindingSetting]);
-      if (binding.auth !== 'anonymous') credentials.add(binding.key);
+      if (binding.auth === 'key') keys.add(binding.key);
     }
-    if (credentials.size === 0) return;
-    JSON.stringify(value, (_name, item: unknown) => {
-      if (typeof item === 'string') {
-        for (const key of credentials) {
-          if (item.includes(key)) throw new Error('Gateway credential in plugin response');
-        }
-      }
-      return item;
-    });
+    return [...keys];
   }
 
   async describeLlmProvider(
@@ -239,7 +255,16 @@ export class PluginHost {
         native.data.target.revision !== binding.revision || native.data.models.some((model) => !model.id.startsWith(`${providerId}/`))) {
         throw new Error(`Invalid native description or mismatched gateway binding for ${providerId}`);
       }
-      this.assertPublicResult(settings, native.data);
+      const keys = this.gatewayKeys(settings);
+      native.data.statusText = publicText(native.data.statusText, keys);
+      native.data.accountSummary = publicText(native.data.accountSummary, keys);
+      for (const model of native.data.models) {
+        assertPublicId(model.id.slice(providerId.length + 1), keys);
+        assertPublicId(model.wireModel, keys);
+        model.displayName = publicText(model.displayName, keys);
+        for (const effort of model.supportEfforts ?? []) assertPublicId(effort, keys);
+        if (model.defaultEffort) assertPublicId(model.defaultEffort, keys);
+      }
       return { description: native.data, supportsForceRefreshAuth: false };
     }
     const parsed = pluginLlmProviderDescriptionSchema.safeParse(raw);
@@ -289,13 +314,19 @@ export class PluginHost {
         }
       },
     );
-    this.assertPublicResult(settings, raw);
+    const keys = this.gatewayKeys(settings);
     if (!Array.isArray(raw)) throw new Error(`Plugin ${this.id} returned invalid quota target list`);
     const result: PluginProviderQuotaTargetDescriptor[] = [];
     for (const entry of raw) {
       const parsed = pluginProviderQuotaTargetDescriptorSchema.safeParse(entry);
       if (!parsed.success) throw new Error(`Plugin ${this.id} returned invalid quota target descriptor`);
-      result.push(parsed.data);
+      const target = parsed.data;
+      assertPublicId(target.id, keys);
+      assertPublicId(target.revision, keys);
+      target.label = publicText(target.label, keys);
+      target.accountLabel = publicText(target.accountLabel, keys);
+      target.sourceLabel = publicText(target.sourceLabel, keys);
+      result.push(target);
     }
     return result;
   }
@@ -318,12 +349,27 @@ export class PluginHost {
         }
       },
     );
-    this.assertPublicResult(settings, raw);
     const parsed = pluginProviderQuotaReadResultSchema.safeParse(raw);
     if (!parsed.success) {
       throw new Error(`Plugin ${this.id} returned invalid quota read result for ${sourceId}`);
     }
-    return parsed.data;
+    const result = parsed.data;
+    if (!result.ok && (result.reason === 'auth_required' || result.reason === 'unsupported')) {
+      return { ok: false, reason: result.reason };
+    }
+    const keys = this.gatewayKeys(settings);
+    if (!result.ok) result.message = publicText(result.message, keys);
+    for (const meter of (result.ok ? result.meters : result.partialMeters) ?? []) {
+      assertPublicId(meter.id, keys);
+      meter.label = publicText(meter.label, keys);
+      meter.message = publicText(meter.message, keys);
+      meter.unit_label = publicText(meter.unit_label, keys);
+      if (meter.window) {
+        meter.window.label = publicText(meter.window.label, keys);
+        meter.window.reset_timezone = publicText(meter.window.reset_timezone, keys);
+      }
+    }
+    return result;
   }
 
   async *streamLlmProvider(
@@ -1061,9 +1107,10 @@ export class PluginHost {
         invocation,
         bindingWrites,
         resolve: (result) => {
-          try { this.assertPublicResult(settings, result, bindingWrites); }
-          catch (error) { finish(error as Error); return; }
-          finish(undefined, result);
+          try {
+            const keys = this.gatewayKeys(settings, bindingWrites);
+            finish(undefined, keys.length > 0 ? publicPanelResult(result, keys) : result);
+          } catch (error) { finish(error as Error); }
         },
         reject: (error) => finish(error),
         signal: controller.signal,
@@ -1531,7 +1578,7 @@ export class PluginHost {
       if (value.value !== null && typeof value.value !== 'string') throw new Error('Invalid credential value');
       if (value.value !== null && this.llmProviders.some((def) => def.schemaVersion === 2 && def.bindingSetting === value.setting)) {
         const binding = decodeLlmBinding(value.value);
-        if (binding.auth !== 'anonymous') call.bindingWrites?.add(binding.key);
+        if (binding.auth === 'key') call.bindingWrites?.add(binding.key);
       }
       return this.modelServices.credentials.set(value.setting, value.value);
     }

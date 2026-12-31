@@ -337,14 +337,6 @@ async function fetchWithRequestIdentity(
     if (gateway.sessionHeader && gateway.session) headers.set(gateway.sessionHeader, gateway.session);
   }
   const response = await llmFetch(finalRequest, init);
-  if (gateway && !response.ok && auth.apiKey) {
-    const headers = new Headers(response.headers);
-    headers.delete('content-length');
-    headers.delete('content-encoding');
-    headers.forEach((value, name) => { if (value.includes(auth.apiKey!)) headers.delete(name); });
-    const body = (await response.text()).replaceAll(auth.apiKey, '[redacted]');
-    return new Response(body, { status: response.status, headers });
-  }
   return guardSseLineLengthResponse(response);
 }
 

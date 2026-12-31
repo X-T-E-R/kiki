@@ -789,7 +789,7 @@ async function bootServer(shutdownController: AbortController, opts: ServerStart
   };
 
   const app = Fastify({
-    routerOptions: { maxParamLength: 256 },
+    routerOptions: { maxParamLength: 2048 },
     loggerInstance: logger,
     disableRequestLogging: true,
     genReqId: (req) => resolveRequestId(req.headers),

@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { RequestAdmissionPort, RequestAttribution } from './requestAdmission';
 import { AsyncEventQueue } from '#/_base/asyncEventQueue';
 import { Error2 } from '#/_base/errors/errors';
@@ -21,7 +21,7 @@ import type {
   StreamDecodeStats,
   VideoUploadInput,
 } from '#/kosong/contract/provider';
-import { translateProviderError } from '#/kosong/protocol/errors';
+import { sanitizeGatewayError, translateProviderError } from '#/kosong/protocol/errors';
 import type { IPluginLlmDirectoryService, PluginLlmProviderEntry } from './pluginLlmDirectory';
 import type { IProtocolAdapterRegistry } from '#/kosong/protocol/protocol';
 
@@ -293,12 +293,15 @@ export class ModelRequesterImpl implements ModelRequester {
           const hasBudget =
             Number.isFinite(limit) ||
             (canClampToWindow && (params?.maxContextTokens !== undefined || (usedContextTokens ?? 0) > 0));
+          const cacheKey = params.cacheKey ?? session;
           const baseOptions: GenerateOptions = {
             toolCallIngress: params.toolCallIngress,
             signal,
             streamIdleTimeoutMs: params?.streamIdleTimeoutMs,
             streamTaps: params.streamTaps,
-            cacheKey: params?.cacheKey ?? (auth?.gateway ? session : undefined),
+            cacheKey: auth?.gateway && cacheKey !== undefined
+              ? createHash('sha256').update(JSON.stringify([initialAuthScope, cacheKey])).digest('hex')
+              : params.cacheKey,
             threadScopeKey:
               params.attribution.sessionId !== undefined && params.attribution.agentId !== undefined
                 ? `${params.attribution.sessionId}\0${params.attribution.agentId}`
@@ -552,6 +555,7 @@ export class ModelRequesterImpl implements ModelRequester {
     } catch (error) {
       if (isModelRequestPreDispatchYieldError(error)) throw error;
       signal?.throwIfAborted();
+      if (auth?.gateway && auth.apiKey) throw sanitizeGatewayError(error, auth.apiKey);
       if (retry === 'never' || !this.shouldForceRefresh(error)) throw error;
     }
 

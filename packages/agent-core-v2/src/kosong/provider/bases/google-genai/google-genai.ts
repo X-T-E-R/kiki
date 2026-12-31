@@ -1479,7 +1479,7 @@ export class GoogleGenAIStreamedMessage implements StreamedMessage {
             arguments: fc['args'] ? JSON.stringify(fc['args']) : '{}',
           };
           if (typeof thoughtSigB64 === 'string' && thoughtSigB64.length > 0) {
-            toolCall.extras = { thought_signature_b64: thoughtSigB64 };
+            toolCall.extras = { thought_signature_b64: thoughtSigB64, thought_signature_origin: this._nativeBaseOrigin };
           }
           parts.push(toolCall);
         }
@@ -2139,6 +2139,7 @@ export class GoogleGenAIChatProvider implements ChatProvider {
   }
 
   private _requestModel(auth: ProviderRequestAuth | undefined): string {
+    if (auth?.gateway) return `models/${this._model}`;
     const coordinates = this._vertexCoordinates();
     if (coordinates.kind !== 'complete') return this._model;
     if (this._model.startsWith('publishers/')) {

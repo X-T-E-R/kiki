@@ -43,8 +43,9 @@ import type { PluginExecutionTier } from '#/app/cordisRuntime/cordisRuntime';
 import type { ExtensionSlotId } from '#/app/plugin/extensionSlots';
 
 import type { PluginDiagnostic } from './types';
+import { KIKI_PLUGIN_ENGINE_VERSION } from './pluginEngine';
 
-export const KIKI_PLUGIN_ENGINE_VERSION = '0.4.4';
+export { KIKI_PLUGIN_ENGINE_VERSION };
 export const PLUGIN_EXTENSION_VERSION = 1;
 
 function checkAborted(signal?: AbortSignal): void {

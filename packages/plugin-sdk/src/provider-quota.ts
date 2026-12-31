@@ -44,16 +44,18 @@ export const pluginProviderQuotaMeterSchema = /* @__PURE__ */ z.object({
 }).strict();
 export type PluginProviderQuotaMeter = Readonly<z.infer<typeof pluginProviderQuotaMeterSchema>>;
 
+const quotaMetersSchema = /* @__PURE__ */ z.array(pluginProviderQuotaMeterSchema).max(2_000);
+
 export const pluginProviderQuotaReadResultSchema = /* @__PURE__ */ z.discriminatedUnion('ok', [
   z.object({
     ok: z.literal(true),
-    meters: z.array(pluginProviderQuotaMeterSchema).max(200),
+    meters: quotaMetersSchema,
   }).strict(),
   z.object({
     ok: z.literal(false),
     reason: z.enum(['auth_required', 'rate_limited', 'request_failed', 'unsupported']),
     message: z.string().max(1024).optional(),
-    partialMeters: z.array(pluginProviderQuotaMeterSchema).max(200).optional(),
+    partialMeters: quotaMetersSchema.optional(),
   }).strict(),
 ]);
 export type PluginProviderQuotaReadResult = Readonly<z.infer<typeof pluginProviderQuotaReadResultSchema>>;

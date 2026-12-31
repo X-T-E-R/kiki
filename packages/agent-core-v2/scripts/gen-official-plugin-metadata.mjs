@@ -1,10 +1,11 @@
 import { readFile, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+// oxlint-disable-next-line import/extensions -- Node ESM requires a file extension.
+import { KIKI_PLUGIN_ENGINE_VERSION } from '../src/app/plugin/pluginEngine.ts';
 
 const DEFAULT_PLUGINS_ROOT = resolve(import.meta.dirname, '../../../plugins');
 const DEFAULT_OUTPUT = resolve(import.meta.dirname, '../src/app/plugin/officialPlugins.metadata.json');
-const ENGINE_VERSION = '0.4.3';
 
 /** Project the checked-in catalog into release metadata, without network or payload reads. */
 export async function generateOfficialPluginMetadata(pluginsRoot) {
@@ -56,7 +57,7 @@ export async function generateOfficialPluginMetadata(pluginsRoot) {
     (entry.tier === 'official' ? official : curated).push(projected);
   }
   official.sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
-  return { version: 1, engineVersion: ENGINE_VERSION, official, curated };
+  return { version: 1, engineVersion: KIKI_PLUGIN_ENGINE_VERSION, official, curated };
 }
 
 function isRecord(value) {

@@ -1,18 +1,23 @@
 import { once } from 'node:events';
-import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { setTimeout as delay } from 'node:timers/promises';
 import { createServer, type IncomingHttpHeaders } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
-import { expect, it, vi } from 'vitest';
-import { IAuthSummaryService, ILogService, IModelCatalog, IPluginLlmDirectoryService, IPluginService, IConfigService } from '@kiki/agent-core-v2';
+import { expect, it, onTestFinished, vi } from 'vitest';
+import {
+  ensureMainAgent, getLiveSessionById, IAgentLoopService, IAgentPromptService, IAuthSummaryService,
+  IConfigService, ILogService, IModelCatalog, IPluginLlmDirectoryService, IPluginService,
+} from '@kiki/agent-core-v2';
+import { toErrorPayload } from '@kiki/agent-core-v2/_base/errors/serialize';
 import { createToolMessage, createUserMessage, type Message } from '@kiki/agent-core-v2/kosong/contract/message';
 import type { ModelRequester } from '@kiki/agent-core-v2/kosong/model/modelRequester';
 import { encodeLlmBinding, modelEntitySchema, nativeModelProtocolSchema, providerQuotaSnapshotSchema } from '@kiki/protocol';
 import { startServer, type RunningServer } from '../src/start';
 import { TEST_HOST_IDENTITY } from './helpers/hostIdentity';
 import { authedFetch } from './helpers/auth';
-import { frames, models, routes } from './fixtures/nativeFrames';
+import { failureFrame, frames, models, routes } from './fixtures/nativeFrames';
 
 const plugin = 'relay-fixture';
 const secret = 'fixture-only-gateway-key';
@@ -28,7 +33,7 @@ async function install(server: RunningServer, home: string) {
   await writeFile(join(source, 'settings.html'), '<!doctype html><title>Relay</title>');
   const script = `const fs = require('node:fs');const child = require('node:child_process').spawn(process.execPath,['-e','setInterval(()=>{},10000)']);fs.appendFileSync(${JSON.stringify(join(home, 'started'))},child.pid+'\\n');setInterval(()=>{},10000)`;
   await writeFile(join(source, 'kimi.plugin.json'), JSON.stringify({ name: plugin, version: '1.0.0', 'x-kiki': {
-    engines: { kiki: '^0.4.0' }, entry: './entry.mjs', permissions: { secrets: true, uiPanel: true, exec: [process.execPath] },
+    engines: { kiki: '^0.4.5' }, entry: './entry.mjs', permissions: { secrets: true, uiPanel: true, exec: [process.execPath] },
     panels: [{ schemaVersion: 1, id: 'settings', slot: 'settings', label: 'Settings', path: './settings.html' }],
     settings: { schemaVersion: 1, schema: { type: 'object', properties: { connection: { type: 'string', secret: true } } } },
     managedProcesses: [{ id: 'serve', command: process.execPath, args: ['-e', script] }],
@@ -50,6 +55,13 @@ async function collect(requester: ModelRequester, messages: Message[], agentId =
   return events;
 }
 
+async function rejectedRequest(requester: ModelRequester) {
+  const failure = await collect(requester, [user]).then(() => { throw new Error('Expected gateway failure'); }, (error: Error) => error);
+  const payload = toErrorPayload(failure);
+  expectRedacted(`${failure.message}\n${failure.stack}\n${JSON.stringify(failure)}\n${JSON.stringify(payload)}`);
+  return payload;
+}
+
 async function request(requester: ModelRequester, messages: Message[], agentId = 'main') {
   const events = await collect(requester, messages, agentId);
   expect(events.filter((event) => event.type === 'usage')).toMatchObject([{ usage: { output: 7, inputCacheRead: 3 } }]);
@@ -63,38 +75,45 @@ function alive(pid: number) {
   catch (error) { if ((error as NodeJS.ErrnoException).code === 'ESRCH') return false; throw error; }
 }
 
-it('binds a native mixed gateway through the panel, restores the default and revokes pinned model, quota and process handles', async () => {
+const selected = 'relay/primary/openai_responses';
+const user = createUserMessage('Get x');
+
+async function fixture() {
   const home = await mkdtemp(join(tmpdir(), 'native-relay-'));
   const posts: { path: string; headers: IncomingHttpHeaders; body: unknown }[] = [];
   const discovery: IncomingHttpHeaders[] = [];
   const receivedAtB: IncomingHttpHeaders[] = [];
-  let failure = 0;
-  let coldGate: Promise<void> | undefined;
-  let catalogOverride: Record<string, unknown> = {};
-  let quota: unknown = { ok: true, meters: [meter] };
-  let quotaReads = 0;
-  let closeStream: (() => void) | undefined;
+  const state: {
+    failure: number | 'sse'; coldGate?: Promise<void>; closeStream?: () => void;
+    catalogOverride?: Record<string, unknown>; quota: unknown; quotaReads: number;
+  } = { failure: 0, quota: { ok: true, meters: [meter] }, quotaReads: 0 };
   const gateway = createServer((req, res) => {
     if (req.url === '/proxy/catalog') {
       discovery.push(req.headers);
-      void Promise.resolve(coldGate).then(() => res.end(JSON.stringify({ models, sessionHeader: 'X-Relay-Session', ...catalogOverride })));
+      void Promise.resolve(state.coldGate).then(() => res.end(JSON.stringify({ models, sessionHeader: 'X-Relay-Session', ...state.catalogOverride })));
       return;
     }
-    if (req.url === '/proxy/quota') { quotaReads++; res.end(JSON.stringify(quota)); return; }
+    if (req.url === '/proxy/quota') { state.quotaReads++; res.end(JSON.stringify(state.quota)); return; }
     let raw = '';
     req.setEncoding('utf8');
     req.on('data', (text: string) => { raw += text; });
     req.on('end', () => {
       const path = req.url!;
       posts.push({ path, headers: req.headers, body: JSON.parse(raw) });
-      const protocol = nativeModelProtocolSchema.options.find((key) => routes[key] === path);
-      if (!protocol || failure >= 400) {
-        res.writeHead(failure || 404, { 'content-type': 'application/json' }).end(JSON.stringify({ error: { message: `Rejected ${secret}`, code: failure || 404 } }));
+      const protocol = path.startsWith('/proxy/v1beta/') ? 'google-genai' : nativeModelProtocolSchema.options.find((key) => routes[key] === path);
+      const { failure } = state;
+      if (!protocol) { res.writeHead(404).end(); return; }
+      if (failure === 'sse') {
+        res.writeHead(200, { 'content-type': 'text/event-stream' }).end(failureFrame(protocol, secret));
+        return;
+      }
+      if (failure >= 400) {
+        res.writeHead(failure, { 'content-type': 'application/json', 'retry-after': '1', 'x-request-id': secret }).end(JSON.stringify({ error: { message: `Rejected ${secret}`, code: failure } }));
         return;
       }
       res.writeHead(200, { 'content-type': 'text/event-stream' });
       if (failure === 1) { res.end('data: {"id":"stream"}\n\n'); return; }
-      if (failure === 2) { res.once('close', () => closeStream?.()); res.write(': open\n\n'); return; }
+      if (failure === 2) { res.once('close', () => state.closeStream?.()); res.write(': open\n\n'); return; }
       res.end(frames(protocol, raw.includes('value-42')));
     });
   });
@@ -108,9 +127,16 @@ it('binds a native mixed gateway through the panel, restores the default and rev
   };
   const baseUrl = await listen(gateway);
   const secondUrl = await listen(other);
-  const external = spawn(process.execPath, ['-e', 'setInterval(()=>{},10000)'], { windowsHide: true });
-  await once(external, 'spawn');
   let server: RunningServer | undefined;
+  const close = async () => { await server?.close(); server = undefined; };
+  onTestFinished(async () => {
+    await close();
+    for (const listener of [gateway, other]) {
+      listener.closeAllConnections();
+      await new Promise<void>((resolve) => listener.close(() => resolve()));
+    }
+    await rm(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
+  });
   const boot = async () => {
     server = await startServer({ homeDir: home, host: '127.0.0.1', port: 0, hostIdentity: TEST_HOST_IDENTITY, logLevel: 'silent' });
     return server;
@@ -129,10 +155,23 @@ it('binds a native mixed gateway through the panel, restores the default and rev
     return result.data;
   };
   const panel = (action: string, args: unknown = {}) => api(panelPath, { method: 'plugin.call', action, args });
-  const processAction = (operation: string) => panel('process', { id: 'serve', operation });
   const bind = (value: string | null) => panel('bind', { value });
-  const user = createUserMessage('Get x');
+  const connect = (key = secret, revision = 'one') => api(panelPath, { method: 'plugin.settings.patch', values: {
+    connection: encodeLlmBinding({ baseUrl, auth: 'key', key, revision }),
+  } });
   const getSource = async (refresh = false) => providerQuotaSnapshotSchema.parse(await api(refresh ? `${quotaPath}/refresh` : quotaPath, refresh ? { source_id } : undefined)).sources.find((item) => item.id === source_id);
+  const first = await boot();
+  await install(first, home);
+  return { state, first, home, posts, discovery, receivedAtB, baseUrl, secondUrl, rpc, api, panel, bind, connect, getSource, boot, close };
+}
+
+it('binds a native mixed gateway through the panel, restores the default and revokes pinned model, quota and process handles', async () => {
+  for (const name of ['OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'GOOGLE_API_KEY', 'GEMINI_API_KEY']) vi.stubEnv(name, 'forbidden-env');
+  onTestFinished(() => { vi.unstubAllEnvs(); });
+  const { state, home, posts, discovery, receivedAtB, baseUrl, secondUrl, rpc, api, panel, bind, getSource, boot, close } = await fixture();
+  const external = spawn(process.execPath, ['-e', 'setInterval(()=>{},10000)'], { windowsHide: true });
+  await once(external, 'spawn');
+  const processAction = (operation: string) => panel('process', { id: 'serve', operation });
   const childPids = async () => (await readFile(join(home, 'started'), 'utf8')).trim().split('\n').map(Number);
   const start = async (count: number) => {
     const [one, two] = await Promise.all([processAction('start'), processAction('start')]);
@@ -146,9 +185,6 @@ it('binds a native mixed gateway through the panel, restores the default and rev
     return () => expect([alive(root), alive(child), alive(external.pid!)]).toEqual([false, false, true]);
   };
   try {
-    for (const name of ['OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'GOOGLE_API_KEY', 'GEMINI_API_KEY']) vi.stubEnv(name, 'forbidden-env');
-    const first = await boot();
-    await install(first, home);
     expect(await api('/api/models')).not.toMatchObject({ items: expect.arrayContaining([expect.objectContaining({ provider_id: 'relay' })]) });
     expect(await getSource()).toBeUndefined();
     expect(discovery).toHaveLength(0);
@@ -164,14 +200,13 @@ it('binds a native mixed gateway through the panel, restores the default and rev
       expect(listing).toMatchObject({ items: expect.arrayContaining([expect.objectContaining(expected)]) });
       expect(modelEntitySchema.parse(await api(`/api/models/${encodeURIComponent(id)}`))).toMatchObject({ ...expected, revision: 'plugin-readonly' });
     }
-    const selected = 'relay/primary/openai_responses';
     expect((await rpc(`/api/models/${encodeURIComponent(selected)}`, { display_name: 'Attempt' }, 'PATCH')).code).not.toBe(0);
     expect(await api(`/api/models/${encodeURIComponent(selected)}:set_default`, {})).toMatchObject({ default_model: selected, model: { effective_protocol: 'openai_responses' } });
     expect(await readFile(join(home, 'config.toml'), 'utf8')).not.toContain(secret);
     expect(discovery).toHaveLength(1);
-    await first.close();
+    await close();
     let release!: () => void;
-    coldGate = new Promise<void>((resolve) => { release = resolve; });
+    state.coldGate = new Promise<void>((resolve) => { release = resolve; });
     const cold = await boot();
     const logger = cold.core.accessor.get(ILogService);
     const logs = [vi.spyOn(logger, 'info'), vi.spyOn(logger, 'warn'), vi.spyOn(logger, 'error')];
@@ -219,7 +254,7 @@ it('binds a native mixed gateway through the panel, restores the default and rev
         expect(a).toMatchObject({ thinking: expect.any(Object), system: [expect.objectContaining({ cache_control: { type: 'ephemeral' } })] });
         expect(b).toMatchObject({ messages: [expect.anything(), { content: [expect.objectContaining({ signature: 'sig-a' }), expect.anything()] }, { content: [expect.objectContaining({ type: 'tool_result', tool_use_id: 'call_a' })] }] });
       } else if (protocol === 'openai_responses') {
-        expect(a).toMatchObject({ reasoning: { effort: 'high' }, include: ['reasoning.encrypted_content'], prompt_cache_key: 's-one' });
+        expect(a).toMatchObject({ reasoning: { effort: 'high' }, include: ['reasoning.encrypted_content'], prompt_cache_key: expect.any(String) });
         expect(b).toMatchObject({ input: expect.arrayContaining([expect.objectContaining({ type: 'function_call_output', call_id: 'call_a' })]) });
       } else if (protocol === 'google-genai') {
         expect(a).toMatchObject({ generationConfig: { thinkingConfig: { thinkingBudget: 32000 } } });
@@ -231,30 +266,31 @@ it('binds a native mixed gateway through the panel, restores the default and rev
     }
     await request(pinned, [user], 'child');
     expect(posts.at(-1)?.headers['x-relay-session']).toBe('s-one:child');
-    for (failure of [400, 404, 429]) {
+    for (state.failure of [400, 404, 429]) {
       for (const protocol of nativeModelProtocolSchema.options) {
         const n = posts.length;
-        await expect(collect(catalog.getRequester(`relay/primary/${protocol}`), [user])).rejects.toSatisfy((error: Error) => !error.message.includes(secret) && !JSON.stringify(error).includes(secret));
+        const payload = await rejectedRequest(catalog.getRequester(`relay/primary/${protocol}`));
+        expect(payload.details).toMatchObject({ statusCode: state.failure });
         expect(posts.slice(n).map((post) => post.path)).toEqual([routes[protocol]]);
       }
     }
-    failure = 1;
+    state.failure = 1;
     const n = posts.length;
     await expect(collect(pinned, [user])).rejects.toThrow();
     expect(posts).toHaveLength(n + 1);
-    failure = 0;
+    state.failure = 0;
     expect((await getSource(true))?.meters).toMatchObject([{ remaining: 42 }]);
-    expect(quotaReads).toBe(1);
+    expect(state.quotaReads).toBe(1);
     const failed = encodeLlmBinding({ baseUrl: secondUrl, auth: 'key', key: 'new-fixture-key', revision: 'two' });
     await expect(bind(failed)).rejects.toThrow();
     expect(receivedAtB.map((headers) => headers.authorization)).toEqual(['Bearer new-fixture-key']);
     await request(pinned, [user]);
     expect(posts.at(-1)?.headers.authorization).toBe(`Bearer ${secret}`);
-    catalogOverride = { targetUrl: secondUrl };
+    state.catalogOverride = { targetUrl: secondUrl };
     await expect(bind(binding)).rejects.toThrow();
-    catalogOverride = { sessionHeader: 'Authorization' };
+    state.catalogOverride = { sessionHeader: 'Authorization' };
     await expect(bind(binding)).rejects.toThrow();
-    catalogOverride = {};
+    state.catalogOverride = {};
     expect(receivedAtB).toHaveLength(1);
     await bind(encodeLlmBinding({ auth: 'anonymous', revision: 'three', baseUrl }));
     await expect(collect(pinned, [user])).rejects.toThrow();
@@ -263,7 +299,7 @@ it('binds a native mixed gateway through the panel, restores the default and rev
       const headers = posts.at(-1)!.headers;
       expect([headers.authorization, headers['x-api-key'], headers['x-goog-api-key']]).toEqual([undefined, undefined, undefined]);
     }
-    quota = { ok: false, reason: 'unsupported', partialMeters: [meter] };
+    state.quota = { ok: false, reason: 'unsupported', partialMeters: [meter] };
     expect(await getSource(true)).toMatchObject({ status: 'unsupported', supported: false, reason: 'unsupported', meters: [] });
     await bind(encodeLlmBinding({ auth: 'attribution', key: 'relay-client', revision: 'four', baseUrl }));
     await request(catalog.getRequester(selected), [user]);
@@ -280,16 +316,16 @@ it('binds a native mixed gateway through the panel, restores the default and rev
     await bind(binding);
     const disabled = await start(3);
     const beforeRefresh = catalog.getRequester(selected);
-    catalogOverride = { models: models.filter((model) => model.id !== selected) };
+    state.catalogOverride = { models: models.filter((model) => model.id !== selected) };
     await panel('refresh');
     await vi.waitFor(() => expect(() => catalog.getRequester(selected)).toThrow());
     await expect(collect(beforeRefresh, [user])).rejects.toThrow(/rebind/);
-    catalogOverride = {};
+    state.catalogOverride = {};
     await panel('refresh');
     await vi.waitFor(() => expect(catalog.getRequester(selected).model.name).toBe('team/gpt-5'));
     const latest = catalog.getRequester(selected);
-    failure = 2;
-    const closed = new Promise<void>((resolve) => { closeStream = resolve; });
+    state.failure = 2;
+    const closed = new Promise<void>((resolve) => { state.closeStream = resolve; });
     const inFlight = expect(collect(latest, [user])).rejects.toThrow();
     const pendingCount = posts.length;
     await vi.waitFor(() => expect(posts.length).toBe(pendingCount + 1));
@@ -310,15 +346,157 @@ it('binds a native mixed gateway through the panel, restores the default and rev
       expect(JSON.stringify(log.mock.calls)).not.toContain(secret);
       log.mockRestore();
     }
-    await cold.close();
-    server = undefined;
+    await close();
     shutdown();
   } finally {
-    vi.unstubAllEnvs();
-    gateway.closeAllConnections(); other.closeAllConnections();
-    gateway.close(); other.close();
     if (external.exitCode === null) { external.kill(); await once(external, 'exit'); }
-    await server?.close();
-    await rm(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
+  }
+}, 90_000);
+
+function expectRedacted(text: string) {
+  expect(text).toContain('Rejected');
+  expect(text).not.toContain(secret);
+  expect(text).not.toContain(Buffer.from(secret).toString('base64'));
+}
+
+it('preserves provider error classes while sanitizing stream errors before retry, logs, wire and session events', async () => {
+  const { state, first, posts, api, connect, close, home } = await fixture();
+  await connect();
+  state.failure = 'sse';
+  for (const protocol of nativeModelProtocolSchema.options) {
+    const requester = first.core.accessor.get(IModelCatalog).getRequester(`relay/primary/${protocol}`);
+    const before = posts.length;
+    const payload = await rejectedRequest(requester);
+    expect(posts.slice(before).map((post) => post.path)).toEqual([routes[protocol]]);
+    expect(payload.code).toBe(protocol.startsWith('openai') ? 'provider.api_error' : 'provider.auth_error');
+  }
+  await api(`/api/models/${encodeURIComponent(selected)}:set_default`, {});
+  const { id } = await api('/api/sessions', {}) as { id: string };
+  const main = await ensureMainAgent(getLiveSessionById(first.core.accessor, id)!);
+  const start = posts.length;
+  const { prompt_id } = await api(`/api/sessions/${id}/prompts`, { content: [{ type: 'text', text: 'check' }] }) as { prompt_id: string };
+  await main.accessor.get(IAgentLoopService).settled();
+  const prompts = main.accessor.get(IAgentPromptService);
+  await vi.waitFor(() => expect(prompts.lookup(prompt_id)?.phase).toBe('terminal'), { timeout: 10_000 });
+  const terminal = prompts.lookup(prompt_id)?.terminal;
+  expect(terminal?.state).toBe('failed');
+  expectRedacted(JSON.stringify(terminal));
+  expect(posts.length - start).toBeGreaterThan(1);
+  for (const post of posts.slice(start)) {
+    expect(post.path).toBe(routes.openai_responses);
+    expect(post.headers['x-relay-session']).toBe(id);
+  }
+  await close();
+  const files = await readdir(home, { recursive: true });
+  for (const file of ['kimi-code.log', 'wire.jsonl', `${id}.jsonl`]) {
+    const paths = files.filter((path) => path.endsWith(file));
+    expect(paths.length).toBeGreaterThan(0);
+    const text = (await Promise.all(paths.map((path) => readFile(join(home, path), 'utf8')))).join('\n');
+    expectRedacted(text);
+    if (file === 'wire.jsonl') expect(text).toContain('turn.step.retrying');
+  }
+}, 90_000);
+
+it('partitions Gemini signatures and Responses prompt keys by binding identity, not just session', async () => {
+  const { first, posts, connect } = await fixture();
+  const catalog = first.core.accessor.get(IModelCatalog);
+  const gemini = 'relay/primary/google-genai';
+  await connect();
+  const result = await request(catalog.getRequester(gemini), [user]);
+  const history = [user, result, createToolMessage(result.toolCalls[0]!.id, 'value-42')];
+  const promptKey = async () => {
+    await request(catalog.getRequester(selected), [user]);
+    const body = posts.at(-1)!.body as { prompt_cache_key: string };
+    expect(body.prompt_cache_key).toBeTruthy();
+    return body.prompt_cache_key;
+  };
+  const original = await promptKey();
+  expect(await promptKey()).toBe(original);
+  const keys = [original];
+  for (const [key, revision] of [['replacement-key', 'one'], [secret, 'two'], ['replacement-key', 'two'], [secret, 'one']] as const) {
+    await connect(key, revision);
+    await request(catalog.getRequester(gemini), history);
+    const { body, headers } = posts.at(-1)!;
+    expect(headers['x-goog-api-key']).toBe(key);
+    expect(body).toMatchObject({ contents: [expect.anything(), { parts: expect.arrayContaining([
+      expect.objectContaining({ functionCall: { name: 'lookup', args: { id: 'x' } } }),
+    ]) }, { parts: [{ functionResponse: { name: 'lookup', response: { output: 'value-42' } } }] }] });
+    const same = key === secret && revision === 'one';
+    expect(JSON.stringify(body).includes('thoughtSignature')).toBe(same);
+    if (same) expect(await promptKey()).toBe(original);
+    else keys.push(await promptKey());
+  }
+  expect(new Set(keys).size).toBe(keys.length);
+});
+
+it('routes opaque Gemini model names through the complete gateway resource path', async () => {
+  const { state, first, posts, connect } = await fixture();
+  const wireModels = ['models/route', 'tunedModels/group', 'group/same', 'team/gemini-2.5-pro'];
+  const catalog = wireModels.map((wireModel) => ({ ...models[3], id: `relay/opaque/${wireModel}`, wireModel }));
+  state.catalogOverride = { models: catalog };
+  await connect();
+  for (const { id, wireModel } of catalog) {
+    await request(first.core.accessor.get(IModelCatalog).getRequester(id), [user]);
+    expect(posts.at(-1)?.path).toBe(`/proxy/v1beta/models/${wireModel}:streamGenerateContent?alt=sse`);
+  }
+});
+
+it('accepts local attribution tags that occur in public addresses or model IDs', async () => {
+  const { first, posts, baseUrl, bind, getSource } = await fixture();
+  for (const key of ['1', 'relay']) {
+    await bind(encodeLlmBinding({ auth: 'attribution', key, revision: 'test', baseUrl }));
+    await request(first.core.accessor.get(IModelCatalog).getRequester(selected), [user]);
+    expect(posts.at(-1)?.headers.authorization).toBe(`Bearer ${key}`);
+    expect(await getSource(true)).toMatchObject({ status: 'ready', meters: [{ remaining: 42 }] });
+  }
+});
+
+it('publishes complete multi-account quota tables across the former 200-meter limit', async () => {
+  const { state, connect, getSource } = await fixture();
+  for (const size of [200, 201, 2_000]) {
+    const meters = Array.from({ length: size }, (_, index) => ({ ...meter, id: `window-${index}`, remaining: index }));
+    state.quota = { ok: true, meters };
+    await connect(secret, `accounts-${size}`);
+    for (const snapshot of [await getSource(true), await getSource()]) {
+      expect(snapshot?.status).toBe('ready');
+      expect(snapshot?.meters.map(({ id, remaining }) => [id, remaining])).toEqual(meters.map(({ id, remaining }) => [id, remaining]));
+    }
+  }
+  expect(state.quotaReads).toBe(3);
+});
+
+it.each(['auth_required', 'unsupported'])('discards previous balances after a real refresh cooldown and an echoed %s error', async (reason) => {
+  const { connect, state, getSource } = await fixture();
+  await connect();
+  const ready = await getSource(true);
+  expect(ready).toMatchObject({ status: 'ready', data_as_of: expect.any(String), meters: [{ remaining: 42 }] });
+  state.quota = { ok: false, reason, message: `Rejected ${secret}`, partialMeters: [{ ...meter, message: secret }] };
+  expect(await getSource(true)).toMatchObject({ status: 'ready' });
+  expect(state.quotaReads).toBe(1);
+  await delay(Date.parse(ready!.refresh_after!) - Date.now() + 10);
+  for (const snapshot of [await getSource(true), await getSource()]) {
+    expect(snapshot).toMatchObject({ status: reason, reason, supported: reason !== 'unsupported', meters: [] });
+    expect(snapshot?.data_as_of).toBeUndefined();
+    expect(snapshot?.stale_at).toBeUndefined();
+  }
+  expect(state.quotaReads).toBe(2);
+}, 90_000);
+
+it('reads, selects and cold-restores IDs on either side of the former router limits', async () => {
+  const { state, api, connect, close, boot } = await fixture();
+  const catalog = [243, 244, 245, 255, 256, 257].map((length) => ({
+    ...models[0], id: 'relay/site/'.padEnd(length, 'x'), wireModel: `group/${length}`,
+  }));
+  state.catalogOverride = { models: catalog };
+  await connect();
+  for (const { id, wireModel } of catalog) {
+    const path = `/api/models/${encodeURIComponent(id)}`;
+    expect(await api(path)).toMatchObject({ id, remote_id: wireModel });
+    expect(await api(`${path}:set_default`, {})).toMatchObject({ default_model: id });
+    await close();
+    const cold = await boot();
+    await cold.core.accessor.get(IAuthSummaryService).ensureReady();
+    expect(cold.core.accessor.get(IConfigService).get('defaultModel')).toBe(id);
+    expect(cold.core.accessor.get(IModelCatalog).getRequester(id).model.name).toBe(wireModel);
   }
 }, 90_000);

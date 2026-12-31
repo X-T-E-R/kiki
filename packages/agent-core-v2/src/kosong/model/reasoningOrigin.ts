@@ -212,7 +212,7 @@ export function projectMessagesForModelTarget(
   for (const message of messages) {
     if (
       message.role !== 'assistant' ||
-      (message.content.length === 0 &&
+      (message.content.length === 0 && message.toolCalls.length === 0 &&
         message.responsesNativeOutput === undefined &&
         (message.native === undefined || (message.native.facts.length === 0 && message.native.replay === undefined)))
     ) {
@@ -250,6 +250,18 @@ export function projectMessagesForModelTarget(
       }
     }
 
+    let toolCalls = message.toolCalls;
+    for (const [index, call] of message.toolCalls.entries()) {
+      if (call.extras?.['thought_signature_b64'] === undefined) continue;
+      const { thought_signature_origin: origin, thought_signature_b64: _signature, ...extras } = call.extras;
+      if (typeof origin === 'string'
+        ? isNativeReplayOriginCompatible(origin, targetOrigin, targetTuple, allowAuthScopedPrefix)
+        : unmarkedPolicy === 'retain') continue;
+      if (toolCalls === message.toolCalls) toolCalls = message.toolCalls.slice();
+      toolCalls[index] = { ...call, extras: Object.keys(extras).length > 0 ? extras : undefined };
+      messageChanged = true;
+    }
+
     const dropNativeOutput =
       message.responsesNativeOutput !== undefined &&
       (messageChanged || (targetProtocol !== undefined && targetProtocol !== 'openai_responses'));
@@ -277,6 +289,7 @@ export function projectMessagesForModelTarget(
     projected.push({
       ...message,
       content: messageChanged ? nextContent : message.content,
+      toolCalls,
       responsesNativeOutput: dropNativeOutput ? undefined : message.responsesNativeOutput,
       native: dropNativeReplay ? withoutNativeReplay(message.native) : message.native,
     });

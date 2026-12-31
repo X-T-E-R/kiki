@@ -1,0 +1,1 @@
+export const KIKI_PLUGIN_ENGINE_VERSION = '0.4.5';
