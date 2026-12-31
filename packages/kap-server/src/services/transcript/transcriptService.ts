@@ -36,6 +36,7 @@ import {
   type IDisposable,
   type Scope,
   type SessionMeta,
+  type WireTranscriptReplayVerifier,
 } from '@kiki/agent-core-v2';
 import { IAgentScopeContext } from '@kiki/agent-core-v2/agent/scopeContext/scopeContext';
 import { IAppendLogStore } from '@kiki/agent-core-v2/persistence/interface/appendLogStore';
@@ -909,10 +910,9 @@ interface AgentHistoryState {
   diagnostics?: SessionViewTimingDiagnostics;
 }
 
-interface RewriteReplay {
-  readonly promptId?: string;
-  readonly wire?: IWireService;
-}
+type RewriteReplay =
+  | { readonly promptId: string; readonly verifier: WireTranscriptReplayVerifier }
+  | { readonly promptId?: never; readonly verifier?: never };
 
 interface ColdSnapshotStats {
   bytesRead: number;
@@ -7297,7 +7297,7 @@ export class TranscriptService {
         projectionWallMs: performance.now() - projectionWallStartedAt,
       });
     };
-    const verifier = rewrite?.wire?.createTranscriptReplayVerifier?.();
+    const verifier = rewrite?.verifier;
     const capture = rewrite === undefined && captureReplayState !== undefined && checkpoint === undefined
       ? this.live.get(sessionId)?.agentWires.get(agentId)?.captureTranscriptReplayBase?.() : undefined;
     const evidence = verifier ?? capture;
@@ -7487,7 +7487,7 @@ export class TranscriptService {
       if (rewrite !== undefined) {
         const matches = rewrite.promptId === undefined
           ? stillVerified && !initOnlyReplay
-          : sawReplacement && verifier?.matches(readResult.nextByteOffset);
+          : sawReplacement && rewrite.verifier.matches(readResult.nextByteOffset);
         if (!complete || !unchanged || !matches) return undefined;
       }
       const proven = complete && (stillVerified || initOnlyReplay) && unchanged;
@@ -7519,7 +7519,8 @@ export class TranscriptService {
     await store.delete(TRANSCRIPT_CHECKPOINT_COLLECTION, key).catch(() => undefined);
   }
 
-  async reconcileAfterRewrite(sessionId: string, agentId: string = MAIN_AGENT_ID, promptId?: string): Promise<boolean> {
+  /** True when reconciled, false for a retryable failure, null if this rewrite has no source proof. */
+  async reconcileAfterRewrite(sessionId: string, agentId: string = MAIN_AGENT_ID, promptId?: string): Promise<boolean | null> {
     await this.invalidateProjectionCheckpoint(sessionId, agentId);
     const entry = this.live.get(sessionId);
     if (entry === undefined) return true;
@@ -7527,6 +7528,12 @@ export class TranscriptService {
     const wire = entry.agentWires.get(agentId);
     entry.agentHistory.set(agentId, { status: 'unverified' });
     this.dispatchToolCallCount(sessionId, transcript, undefined, true);
+    let rewrite: RewriteReplay = {};
+    if (promptId !== undefined) {
+      const verifier = wire?.createTranscriptReplayVerifier?.();
+      if (verifier === undefined) return null;
+      rewrite = { promptId, verifier };
+    }
     const initialActiveTurnId = this.liveActiveTurnId(sessionId, agentId);
     const initialCompaction = this.liveCompactionPreservation(sessionId, agentId);
     let snapshot: AgentTranscriptSnapshot | undefined;
@@ -7542,7 +7549,7 @@ export class TranscriptService {
         (state) => { replayState = state; },
         false,
         initialCompaction,
-        { promptId, wire },
+        rewrite,
       );
     } catch (error) {
       this.logTranscriptFailure(sessionId, agentId, error);

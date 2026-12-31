@@ -2266,7 +2266,7 @@ describe('server-v2 /api/sessions/{sid}/messages', () => {
     return damaged;
   }
 
-  it.each<{ name: string; faults: ReplayFault[]; turns?: number; editFirst?: boolean; reopenAfter?: number }>([
+  it.each<{ name: string; faults: ReplayFault[]; turns?: number; editFirst?: boolean; reopenAfter?: number; tailOnly?: boolean }>([
     { name: 'missing undo at full EOF', faults: ['missing undo'], editFirst: true },
     { name: 'missing retained answer', faults: ['missing retained answer'] },
     { name: 'legitimate repeated text', faults: ['shortened answer'] },
@@ -2275,6 +2275,9 @@ describe('server-v2 /api/sessions/{sid}/messages', () => {
     { name: 'same-size corruption before the current epoch', faults: ['changed answer'], reopenAfter: 1 },
     { name: 'before edit inside the opening boundary', faults: ['before edit'], reopenAfter: 1 },
     { name: 'before edit outside the opening boundary', faults: ['before edit'], turns: 4, reopenAfter: 3 },
+    { name: 'tail-only intact history', faults: [], turns: 5, reopenAfter: 4, tailOnly: true },
+    { name: 'tail-only changed boundary', faults: ['before edit'], turns: 3, reopenAfter: 2, tailOnly: true },
+    { name: 'tail-only changed prefix', faults: ['before edit'], turns: 5, reopenAfter: 4, tailOnly: true },
     { name: 'initialization prefixes', faults: ['metadata', 'metadata and binding'] },
     { name: 'three-line prefix', faults: ['three-line prefix'] },
     { name: 'empty file', faults: ['empty wire'] },
@@ -2282,14 +2285,22 @@ describe('server-v2 /api/sessions/{sid}/messages', () => {
     { name: 'partial tail after undo', faults: ['partial tail'] },
     { name: 'evicted history', turns: 21, faults: ['missing undo'] },
     { name: 'intact rewrite', faults: [] },
-  ])('proves rewrite replay across $name', async ({ faults, turns = 2, editFirst, reopenAfter }) => {
-    modelAnswer = '1010';
-    const { id, main: first, submitted, requestCount } = await createTerminalPrompt('keep');
+  ])('proves rewrite replay across $name', async ({ faults, turns = 2, editFirst, reopenAfter, tailOnly }) => {
+    modelAnswer = tailOnly ? 'fixture answer' : '1010';
+    const { id, main: first, submitted, requestCount } = await createTerminalPrompt(tailOnly ? 'seed' : 'keep');
+    if (tailOnly) {
+      const request = (await readMainWireRecords(first)).find(record => record.type === 'llm.request');
+      expect(request).toBeDefined();
+      const wire = first.accessor.get(IWireService);
+      for (let i = 0; i < 5; i++) {
+        wire.appendRecord({ ...request!, id: randomUUID(), systemPrompt: 'x'.repeat(2 << 20) });
+        await wire.flush();
+      }
+    }
     let main = first;
     const file = join(home!, first.accessor.get(IAgentScopeContext).scope(), AGENT_WIRE_RECORD_KEY);
     let opening: Buffer | undefined;
     let offset = -1;
-    modelAnswer = 'fixture answer';
     let last = submitted.data;
     for (let i = 1; i < turns; i++) {
       if (i === reopenAfter) {
@@ -2297,7 +2308,10 @@ describe('server-v2 /api/sessions/{sid}/messages', () => {
         opening = await readFile(file);
         main = await ensureMainAgent((await resumeSessionById(server!.core.accessor, id))!);
       }
-      const next = await postJson<PromptWire>(`/api/sessions/${id}/prompts`, { content: [{ type: 'text', text: i < (reopenAfter ?? 1) ? `mid${i - 1}` : `prior-${i}` }] });
+      const keep = tailOnly && i === 1;
+      modelAnswer = keep ? '1010' : 'fixture answer';
+      const text = keep ? 'keep' : i < (reopenAfter ?? 1) ? `mid${i - 1}` : `prior-${i}`;
+      const next = await postJson<PromptWire>(`/api/sessions/${id}/prompts`, { content: [{ type: 'text', text }] });
       expect(next.code).toBe(0);
       await waitForTerminal(main);
       last = next.data;
@@ -2324,8 +2338,10 @@ describe('server-v2 /api/sessions/{sid}/messages', () => {
     }, { timeout: 5_000 });
     const operation_id = 'edit-with-replay-proof';
     const path = `/api/sessions/${id}/messages/${target.user_message_id}:edit`;
-    const attempts: { accepted: boolean; changedEpoch: boolean; complete: boolean }[] = [];
+    const attempts: { accepted: boolean | null; changedEpoch: boolean; complete?: boolean }[] = [];
     const restored: boolean[] = [];
+    const unprovable = tailOnly && faults.length > 0;
+    const stream = vi.spyOn(wireRecords, 'streamWireRecords');
     const original = TranscriptService.prototype.reconcileAfterRewrite;
     const reconcile = vi.spyOn(TranscriptService.prototype, 'reconcileAfterRewrite').mockImplementation(async function (this: TranscriptService, ...args) {
       const fault = faults[attempts.length];
@@ -2338,7 +2354,7 @@ describe('server-v2 /api/sessions/{sid}/messages', () => {
       await main.accessor.get(IWireService).flush();
       const source = await readFile(wirePath);
       const before = this.getTranscriptCursor(id, 'main');
-      const stream = vi.spyOn(wireRecords, 'streamWireRecords');
+      const start = stream.mock.calls.length;
       try {
         if (fault === 'before edit') {
           expect(source[offset]).toBe(0x32);
@@ -2350,12 +2366,11 @@ describe('server-v2 /api/sessions/{sid}/messages', () => {
           expect((await readFile(wirePath)).equals(damaged)).toBe(true);
         }
         const accepted = await original.apply(this, args);
-        const call = stream.mock.calls.findIndex(([file]) => file === wirePath);
-        const { complete } = await stream.mock.results[call]!.value;
-        attempts.push({ accepted, complete, changedEpoch: before.epoch !== this.getTranscriptCursor(id, 'main').epoch });
+        const call = stream.mock.calls.findIndex(([path], index) => index >= start && path === wirePath);
+        const read = call < 0 ? undefined : await stream.mock.results[call]!.value;
+        attempts.push({ accepted, complete: read?.complete, changedEpoch: before.epoch !== this.getTranscriptCursor(id, 'main').epoch });
         return accepted;
       } finally {
-        stream.mockRestore();
         if (fault) {
           await writeFile(wirePath, source);
           restored.push((await readFile(wirePath)).equals(source));
@@ -2370,7 +2385,11 @@ describe('server-v2 /api/sessions/{sid}/messages', () => {
       }, { timeout: 5_000 });
       const initial = await read();
       if (turns === 21) expect(initial).toHaveLength(20);
-      else expect(initial[0]).toMatchObject({ prompt: 'keep', answers: ['1010'], state: 'completed' });
+      else expect(initial.find(turn => turn.prompt === 'keep')).toMatchObject({ answers: ['1010'], state: 'completed' });
+      if (tailOnly) {
+        expect(opening!.length).toBeGreaterThan(10 << 20);
+        expect(main.accessor.get(IWireService).createTranscriptReplayVerifier!()).toBeUndefined();
+      }
       const body = { operation_id, content: [{ type: 'text', text: 'fresh' }], expected_cursor: await stableCursor(id) };
       if (faults[0] === 'before edit') {
         await assertView(initial.flatMap(turn => [turn.prompt!, ...turn.answers]));
@@ -2380,7 +2399,7 @@ describe('server-v2 /api/sessions/{sid}/messages', () => {
         })!;
         offset = opening!.indexOf(line) + Buffer.from(line).indexOf('"text":"1010"') + Buffer.byteLength('"text":"');
         expect(opening!.subarray(offset, offset + 4).toString()).toBe('1010');
-        expect(opening!.length - offset > 4096).toBe(reopenAfter === 3);
+        expect(opening!.length - offset > 4096).toBe(reopenAfter! > 2);
         await main.accessor.get(IWireService).flush();
         const bytes = await readFile(file);
         expect(bytes.subarray(0, opening!.length).equals(opening!)).toBe(true);
@@ -2394,7 +2413,9 @@ describe('server-v2 /api/sessions/{sid}/messages', () => {
         { prompt: 'fresh', id: target.user_message_id, state: 'completed', answers: ['fixture answer'] },
       ];
       const texts = expected.flatMap(turn => [turn.prompt!, ...turn.answers]);
-      for (let index = 0; index < faults.length + 2; index++) {
+      const attemptCount = unprovable ? 1 : faults.length + 1;
+      for (let index = 0; index < Math.max(3, faults.length + 2); index++) {
+        stream.mockClear();
         const result = await postJson<PromptWire>(path, body);
         expect(result.code, JSON.stringify(result)).toBe(0);
         receipt ??= result.data;
@@ -2402,15 +2423,22 @@ describe('server-v2 /api/sessions/{sid}/messages', () => {
         await waitForTerminal(main);
         const fault = faults[index];
         if (fault) expect(restored[index]).toBe(true);
-        expect(attempts).toHaveLength(Math.min(index + 1, faults.length + 1));
-        if (index <= faults.length) expect(attempts[index]).toEqual({
-          accepted: !fault, changedEpoch: !fault, complete: fault !== 'partial tail' && fault !== 'truncated new answer',
+        expect(attempts).toHaveLength(Math.min(index + 1, attemptCount));
+        if (tailOnly) {
+          const scans = stream.mock.calls.flatMap(([path], i) => path === file ? [stream.mock.results[i]!.value] : []);
+          const bytes = (await Promise.all(scans)).reduce((sum, read) => sum + read.bytesRead, 0);
+          if (unprovable || index > 0) expect(bytes).toBe(0);
+          else expect(bytes).toBeGreaterThan(10 << 20);
+        }
+        if (index < attemptCount) expect(attempts[index]).toEqual({
+          accepted: unprovable ? null : !fault, changedEpoch: !fault,
+          complete: unprovable ? undefined : fault !== 'partial tail' && fault !== 'truncated new answer',
         });
         expect(requestCount()).toBe(turns + 1);
         expect(await read()).toEqual(expected);
         await assertView(texts);
       }
-      expect(reconcile).toHaveBeenCalledTimes(faults.length + 1);
+      expect(reconcile).toHaveBeenCalledTimes(attemptCount);
       controller.close();
       await closeSessionById(server!.core.accessor, id);
       const cold = await read();
@@ -2419,6 +2447,7 @@ describe('server-v2 /api/sessions/{sid}/messages', () => {
       await controller.open();
       await assertView(texts);
     } finally {
+      stream.mockRestore();
       reconcile.mockRestore();
       controller.close();
       await client.close();

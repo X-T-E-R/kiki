@@ -88,9 +88,8 @@ interface PendingRewriteReconcile {
   readonly agentId: string;
   readonly action: 'edit_resend' | 'regenerate';
   readonly targetMessageId: string;
-  readonly promptId: string;
+  replayPromptId?: string;
   lastPrompt?: ContextMessage;
-  transcriptReconciled: boolean;
   transcriptRefreshed: boolean;
   historyCursor?: { seq: number; epoch: string };
   resyncBroadcast: boolean;
@@ -135,7 +134,7 @@ function ensureRewriteLifecycleCleanup(core: Scope): void {
 }
 
 function reconcileComplete(pending: PendingRewriteReconcile): boolean {
-  return pending.lastPrompt === undefined && pending.transcriptReconciled && pending.transcriptRefreshed &&
+  return pending.lastPrompt === undefined && pending.replayPromptId === undefined && pending.transcriptRefreshed &&
     pending.historyCursor !== undefined && pending.resyncBroadcast;
 }
 
@@ -148,7 +147,7 @@ function getPendingReconcileMap(session: ISessionScopeHandle): Map<string, Pendi
     if (agentId === MAIN_AGENT_ID) return;
     for (const [key, pending] of map) {
       if (pending.agentId !== agentId) continue;
-      pending.transcriptReconciled = true;
+      pending.replayPromptId = undefined;
       if (reconcileComplete(pending)) map.delete(key);
     }
   });
@@ -195,15 +194,11 @@ async function completePostCommitReconcile(
     await updateLastPrompt(deps.core, session, pending.lastPrompt);
     pending.lastPrompt = undefined;
   }
-  let justReconciled = false;
-  if (!pending.transcriptReconciled) {
-    const reconciled = await deps.transcriptService.reconcileAfterRewrite(pending.sessionId, pending.agentId, pending.promptId);
-    if (reconciled) {
-      pending.transcriptReconciled = true;
-      justReconciled = true;
-    }
-  }
-  if (!pending.transcriptRefreshed || justReconciled) {
+  const reconciled = pending.replayPromptId === undefined ? null : await deps.transcriptService.reconcileAfterRewrite(
+    pending.sessionId, pending.agentId, pending.replayPromptId,
+  );
+  if (reconciled !== false) pending.replayPromptId = undefined;
+  if (!pending.transcriptRefreshed || reconciled === true) {
     deps.broadcaster.refreshTranscriptAfterHistoryRewrite(pending.sessionId, pending.agentId);
     pending.transcriptRefreshed = true;
   }
@@ -381,9 +376,8 @@ async function rewriteMessage(
               agentId: agent.id,
               action,
               targetMessageId,
-              promptId: record.promptId,
+              replayPromptId: record.promptId,
               lastPrompt: branch ? undefined : replacement,
-              transcriptReconciled: false,
               transcriptRefreshed: false,
               resyncBroadcast: false,
             };
