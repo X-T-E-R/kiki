@@ -787,16 +787,16 @@ async function openLlmProviderStream(message) {
 
 const routeScope = new AsyncLocalStorage();
 const routeWorkers = new Set();
-const independentChildren = new Set();
-let reportShutdownScope;
 let shutdownFailed = false;
 if (process.platform === 'win32') {
-  channel('child_process').subscribe(({ process: child }) => {
-    const children = routeScope.getStore() ? routeWorkers : independentChildren;
-    child.once('spawn', () => {
-      children.add(child);
-      child.once('exit', () => children.delete(child));
-      reportShutdownScope?.();
+  channel('tracing:child_process.spawn:end').subscribe(({ process: child }) => {
+    const pid = child.pid ?? child._handle.pid;
+    const route = routeScope.getStore() === true;
+    if (route) routeWorkers.add(child);
+    send({ method: 'child-started', params: { pid, route } });
+    child.once('exit', () => {
+      routeWorkers.delete(child);
+      send({ method: 'child-exited', params: { pid } });
     });
   });
   process.once('exit', () => {
@@ -805,10 +805,6 @@ if (process.platform === 'win32') {
 }
 
 async function shutdownRequest(id) {
-  reportShutdownScope = () => {
-    if (routeWorkers.size > 0) send({ method: 'shutdown-scope', params: { id, isolated: independentChildren.size === 0 } });
-  };
-  reportShutdownScope();
   const controller = new AbortController();
   try {
     const drain = shutdown();

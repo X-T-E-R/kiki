@@ -1,8 +1,9 @@
-import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
+import { execFile, spawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { constants as osConstants, setPriority } from 'node:os';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { connect, type Socket } from 'node:net';
 import { resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
@@ -60,6 +61,20 @@ export async function killWindowsProcessTree(pid: number, shutdownConfirmed?: ()
       }, CONTROL_TIMEOUT_MS);
     });
   } finally { clearTimeout(timeout); }
+}
+
+export async function killWindowsChildTrees(parentPid: number, workers: ReadonlySet<number>): Promise<void> {
+  const { stdout } = await promisify(execFile)('powershell.exe', [
+    '-NoProfile', '-NonInteractive', '-Command',
+    `(Get-CimInstance Win32_Process -Filter "ParentProcessId=${parentPid}" -Property ProcessId -ErrorAction Stop).ProcessId`,
+  ], { windowsHide: true, timeout: CONTROL_TIMEOUT_MS }).catch((error: unknown) => {
+    throw new HostProcessError(HostProcessErrorCode.KillFailed, `Failed to verify children of process ${parentPid}.`, {
+      details: { cleanupComplete: false, phase: 'verify', pid: parentPid }, cause: error,
+    });
+  });
+  const children = stdout.trim().split(/\s+/).map(Number).filter(pid => workers.has(pid));
+  const results = await Promise.allSettled(children.map(pid => killWindowsProcessTree(pid)));
+  for (const result of results) if (result.status === 'rejected') throw result.reason;
 }
 
 export async function connectWindowsHelperPipe(

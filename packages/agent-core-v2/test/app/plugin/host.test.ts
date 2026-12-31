@@ -1251,7 +1251,7 @@ describe('PluginHostService extension port bridge', () => {
   const shutdownFailure = { code: 'os.process.kill_failed', details: { phase: 'shutdown', cleanupComplete: false } };
   const shutdownFailures = { message: expect.stringContaining('Plugin process cleanup failed'), errors: [shutdownFailure] };
 
-  it.runIf(process.platform === 'win32').each(['throw', 'late throw', 'unconfirmed', 'exit without receipt', 'slot timeout'] as const)('rejects %s during stopAndWait and reaps a live export', async scenario => {
+  it.runIf(process.platform === 'win32').each(['throw', 'late throw', 'unconfirmed', 'exit without receipt', 'slot timeout', 'blocked runner'] as const)('rejects %s during stopAndWait and reaps a live export', async scenario => {
     const root = await mkdtemp(join(tmpdir(), 'plugin-export-'));
     const entry = join(root, 'entry.mjs');
     const output = join(root, 'export.txt');
@@ -1269,6 +1269,10 @@ describe('PluginHostService extension port bridge', () => {
         import { once } from 'node:events';
         export const slots = { 'E12:server-gui-slots': async () => {
           const child = spawn(process.execPath, ['-e', ${JSON.stringify(worker)}], { stdio: 'ignore', detached: true, windowsHide: true });
+          if (${scenario === 'blocked runner'}) {
+            writeFileSync(${JSON.stringify(marker)}, String(process.pid));
+            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5000);
+          }
           await once(child, 'exit');
         } };
         export async function deactivate() {
@@ -1290,11 +1294,9 @@ describe('PluginHostService extension port bridge', () => {
       await expect(host.stopAndWait()).rejects.toMatchObject(scenario === 'late throw'
         ? { code: 'os.process.kill_failed', details: { cleanupComplete: false } } : shutdownFailure);
       const runner = Number(await readFile(marker, 'utf8'));
-      for (const id of [runner, pid]) expect(() => process.kill(id, 0)).toThrowError(expect.objectContaining({ code: 'ESRCH' }));
-      const atReturn = await readFile(output, 'utf8');
+      expect(() => process.kill(runner, 0)).toThrowError(expect.objectContaining({ code: 'ESRCH' }));
+      await verifyExportStopped(output, pid);
       expect(await result).toMatchObject([{ status: 'rejected' }]);
-      await new Promise(resolve => setTimeout(resolve, 150));
-      expect(await readFile(output, 'utf8')).toBe(atReturn);
     } finally {
       host.stop();
       await rm(root, { recursive: true, force: true, maxRetries: 4, retryDelay: 25 });
@@ -1392,7 +1394,19 @@ describe('PluginHostService extension port bridge', () => {
     }
   }, 15_000);
 
-  const mixed = process.platform === 'win32' ? ['export throw', 'export timeout'] as const : [];
+  async function verifyExportStopped(output: string, pid: number) {
+    const atReturn = await readFile(output, 'utf8');
+    let alive = false;
+    try { alive = process.kill(pid, 0); }
+    catch (error) { if (!(error instanceof Error && 'code' in error && error.code === 'ESRCH')) throw error; }
+    expect.soft(alive).toBe(false);
+    await new Promise(resolve => setTimeout(resolve, 350));
+    const later = await readFile(output, 'utf8');
+    if (alive && later !== atReturn) process.kill(pid, 'SIGKILL');
+    expect(later).toBe(atReturn);
+  }
+
+  const mixed = process.platform === 'win32' ? ['export throw', 'export timeout', 'blocked runner'] as const : [];
   it.each(['disable', 'nonresident', 'hung', 'disconnect', 'abort-stopAll', ...mixed] as const)('reaps the runner without killing a separately leased daemon on %s shutdown', async (scenario) => {
     const harness = await createExtensionBridgeHarness();
     const pluginId = 'leased-daemon';
@@ -1401,7 +1415,7 @@ describe('PluginHostService extension port bridge', () => {
     const marker = join(harness.root, 'deactivated');
     const entered = join(harness.root, 'in-flight');
     const interrupt = scenario === 'disconnect' || scenario === 'abort-stopAll';
-    const exporting = scenario === 'export throw' || scenario === 'export timeout';
+    const exporting = scenario === 'export throw' || scenario === 'export timeout' || scenario === 'blocked runner';
     const output = join(harness.root, 'export.txt');
     const worker = `
       const timer = setInterval(() => require('node:fs').appendFileSync(${JSON.stringify(output)}, process.pid + '\\n'), 50);
@@ -1444,6 +1458,7 @@ describe('PluginHostService extension port bridge', () => {
           if (payload.kind !== 'http-route') return {};
           appendFileSync(${JSON.stringify(entered)}, String(process.pid));
           if (${exporting}) spawn(process.execPath, ['-e', ${JSON.stringify(worker)}], { stdio: 'ignore', detached: true, windowsHide: true });
+          if (${scenario === 'blocked runner'}) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5000);
           await new Promise(() => {});
         } };
         export async function deactivate() {
@@ -1483,11 +1498,9 @@ describe('PluginHostService extension port bridge', () => {
         const pid = Number((await readFile(output, 'utf8')).split('\n')[0]);
         expect(process.kill(pid, 0)).toBe(true);
         await expect(harness.hosts.stopAll()).rejects.toMatchObject(shutdownFailures);
-        expect(() => process.kill(pid, 0)).toThrowError(expect.objectContaining({ code: 'ESRCH' }));
-        const atReturn = await readFile(output, 'utf8');
+        expect(process.kill(pids.daemon, 0)).toBe(true);
+        await verifyExportStopped(output, pid);
         await expect(task).resolves.toMatchObject({ status: 500 });
-        await new Promise(resolve => setTimeout(resolve, 150));
-        expect(await readFile(output, 'utf8')).toBe(atReturn);
       } else if (interrupt) {
         const client = new AbortController();
         const task = harness.registry.invokeHttpRoute({ pluginId, method: 'GET', subpath: '/state', query: {}, headers: {},
@@ -1506,7 +1519,8 @@ describe('PluginHostService extension port bridge', () => {
       expect(performance.now() - started).toBeLessThan(6_000);
       expect(() => process.kill(pids.runner, 0)).toThrowError(expect.objectContaining({ code: 'ESRCH' }));
       expect(process.kill(pids.daemon, 0)).toBe(true);
-      expect(await readFile(marker, 'utf8')).toBe(scenario === 'hung' ? String(pids.runner) : `${pids.runner}:exit`);
+      if (scenario === 'blocked runner') await expect(readFile(marker)).rejects.toMatchObject({ code: 'ENOENT' });
+      else expect(await readFile(marker, 'utf8')).toBe(scenario === 'hung' ? String(pids.runner) : `${pids.runner}:exit`);
       await vi.waitFor(() => { expect(received).toBe('attached:eof'); });
       lease!.end();
       await vi.waitFor(() => {

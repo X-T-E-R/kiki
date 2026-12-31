@@ -9,7 +9,7 @@ import { z } from 'zod';
 import { mergeChildEnv } from '@kiki/kaos/exec-env';
 import { abortable, abortError } from '#/_base/utils/abort';
 import { kikiChildDefaults } from '#/app/bootstrap/childEnvironment';
-import { killWindowsProcessTree } from '#/os/backends/node-local/windowsProcessTree';
+import { killWindowsChildTrees, killWindowsProcessTree } from '#/os/backends/node-local/windowsProcessTree';
 import { HostProcessError, HostProcessErrorCode } from '#/os/interface/hostProcess';
 
 import {
@@ -102,7 +102,6 @@ interface Call {
   readonly resolve: (value: unknown) => void;
   readonly reject: (reason: Error) => void;
   readonly onProgress?: (update: ToolUpdate) => void;
-  readonly onShutdownScope?: (isolated: boolean) => void;
   readonly media?: PluginMediaApi;
   readonly messages?: PluginMessagesApi;
   readonly output?: PluginToolOutput;
@@ -116,8 +115,13 @@ export interface PluginHostModelServices {
   readonly credentials: import('@kiki/protocol').PluginCredentialsApi;
 }
 
+const childPid = z.number().int().positive();
+const childStarted = z.object({ pid: childPid, route: z.boolean() });
+
 export class PluginHost {
   private child: ChildProcessWithoutNullStreams | undefined;
+  private readonly routeWorkers = new Set<number>();
+  private readonly independentChildren = new Set<number>();
   private lineReader?: ReturnType<typeof createInterface>;
   private handshakeFailures = 0;
   private handshakeCooldownUntil = 0;
@@ -1088,23 +1092,26 @@ export class PluginHost {
     const id = ++this.nextId;
     let confirmed = false;
     let failure: Error | undefined;
-    let scope: 'tree' | 'workers' | undefined;
     this.clearIdle();
     this.pending.set(id, {
       resolve: value => { confirmed = value === true; },
       reject: error => { failure = error; },
-      onShutdownScope: isolated => { scope = isolated ? 'tree' : 'workers'; },
     });
     this.send({ id, method: 'shutdown', params: {} });
     await this.waitForExit(graceMs);
     const pid = child.pid;
     const shutdownConfirmed = () => confirmed && child.exitCode === 0;
-    if (process.platform === 'win32' && this.child === child && pid !== undefined &&
+    if (process.platform === 'win32' && this.child === child && pid !== undefined && this.routeWorkers.size > 0 &&
         child.exitCode === null && child.signalCode === null && !child.killed) {
-      if (scope === 'tree') await killWindowsProcessTree(pid, shutdownConfirmed);
-      else if (scope === 'workers') {
+      if (this.independentChildren.size === 0) await killWindowsProcessTree(pid, shutdownConfirmed);
+      else {
         this.send({ method: 'cancel', params: { id } });
         await this.waitForExit(SHUTDOWN_EXIT_GRACE_MS);
+        if (this.routeWorkers.size > 0) {
+          const workers = new Set(this.routeWorkers);
+          child.kill('SIGKILL');
+          await killWindowsChildTrees(pid, workers);
+        }
       }
     }
     if (!shutdownConfirmed()) {
@@ -1365,8 +1372,13 @@ export class PluginHost {
             this.scheduleIdle();
           } else if (message.method === 'register-error') {
             throw new Error(message.params?.message ?? 'Plugin registration failed');
-          } else if (message.method === 'shutdown-scope') {
-            this.pending.get(message.params?.id)?.onShutdownScope?.(message.params.isolated === true);
+          } else if (message.method === 'child-started') {
+            const { pid, route } = childStarted.parse(message.params);
+            (route ? this.routeWorkers : this.independentChildren).add(pid);
+          } else if (message.method === 'child-exited') {
+            const pid = childPid.parse(message.params?.pid);
+            this.routeWorkers.delete(pid);
+            this.independentChildren.delete(pid);
           } else if (message.method === 'progress') {
             this.pending.get(message.params?.id)?.onProgress?.(message.params.update);
           } else if (message.method === 'settings-update') {
@@ -1576,6 +1588,8 @@ export class PluginHost {
     lineReader?.close();
     const child = this.child;
     this.child = undefined;
+    this.routeWorkers.clear();
+    this.independentChildren.clear();
     this.activitySubscription?.dispose();
     this.activitySubscription = undefined;
     for (const controller of this.imCalls.values()) controller.abort();
