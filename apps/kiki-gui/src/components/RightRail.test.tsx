@@ -134,6 +134,7 @@ async function renderRail({
   onOpenSubagent,
   sessionPending,
   onResolveApproval,
+  onReviewPending,
   stateOverrides,
   onSearchSubagents,
   sessionBlocks,
@@ -144,6 +145,7 @@ async function renderRail({
   onOpenFile?: (path: string) => void;
   sessionPending?: readonly ApprovalBlock[];
   onResolveApproval?: (approvalId: string, decision: 'approved' | 'rejected') => Promise<void>;
+  onReviewPending?: (kind: 'approval' | 'question', id: string) => void;
   subagent?: SubagentRailContext;
   empty?: boolean;
   agentForest?: ReturnType<typeof buildAgentForest>;
@@ -183,6 +185,7 @@ async function renderRail({
               onInspectSurface={onInspectSurface}
               sessionPending={sessionPending}
               onResolveApproval={onResolveApproval}
+              onReviewPending={onReviewPending}
             />
           </I18nProvider>
         </MemoryRouter>
@@ -1018,7 +1021,7 @@ describe('RightRail shared chapters', () => {
     expect(rail.querySelector('[data-agent-id="child"]')).toBeNull();
   });
 
-  it('bubbles nested approvals to the top with their trail and decides them in place', async () => {
+  it('routes Bash approvals from the inspector to the full request and still permits rejection', async () => {
     const deep = buildAgentForest([], [
       { agentId: 'main', name: 'Main' },
       { agentId: 'lead', parentAgentId: 'main', name: 'Lead', status: 'running' },
@@ -1035,10 +1038,12 @@ describe('RightRail shared chapters', () => {
       originAgentId: 'worker',
     };
     const decided: string[] = [];
+    const onReviewPending = vi.fn();
     const rail = await renderRail({
       agentForest: deep,
       sessionPending: [approval],
       onResolveApproval: async (id, decision) => { decided.push(`${id}:${decision}`); },
+      onReviewPending,
     });
     const block = rail.querySelector('[data-inspector-needs-you]')!;
     // The row names who asked; the full trail rides its title.
@@ -1046,8 +1051,12 @@ describe('RightRail shared chapters', () => {
     // NeedsYou sits first in the scrolling rail page, above InspectorNow and the team.
     expect(block.compareDocumentPosition(rail.querySelector('[data-inspector-now]')!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(block.compareDocumentPosition(rail.querySelector('[data-inspector-agents]')!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    await act(async () => { rail.querySelector<HTMLButtonElement>('[data-needs-you-approve="a1"]')!.click(); });
-    expect(decided).toEqual(['a1:approved']);
+    expect(rail.querySelector('[data-needs-you-approve="a1"]')).toBeNull();
+    await act(async () => { rail.querySelector<HTMLButtonElement>('[data-inspector-review="a1"]')!.click(); });
+    expect(onReviewPending).toHaveBeenCalledWith('approval', 'a1');
+    expect(decided).toEqual([]);
+    await act(async () => { rail.querySelector<HTMLButtonElement>('[data-needs-you-reject="a1"]')!.click(); });
+    expect(decided).toEqual(['a1:rejected']);
     // The lead's folded row says a descendant waits.
     expect(rail.querySelector('[data-agent-id="lead"]')?.textContent).toContain('1 needs you below');
   });

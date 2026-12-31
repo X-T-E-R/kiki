@@ -1,4 +1,5 @@
 import type { ApprovalRequest } from '@kiki/protocol';
+import { approvalCommand, isNativeBashApproval } from '../lib/approvalCommand';
 
 const SNIPPET_KEYS = ['command', 'cmd', 'path', 'file_path', 'url', 'pattern', 'query'] as const;
 const REVIEW_KINDS: ReadonlySet<unknown> = new Set(['plan_enter', 'plan_exit', 'plan_review', 'external_permission']);
@@ -51,8 +52,9 @@ function displaySnippet(display: unknown): string | undefined {
 /** Verb title plus the command/path/URL for a pending approval card. */
 export function summarizeApproval(request: ApprovalRequest): ApprovalSummary {
   const action = request.action.trim();
-  const display = displaySnippet(request.tool_input_display)?.trim();
   const headline = action !== '' ? action : request.tool_name;
+  if (isNativeBashApproval(request)) return { headline, snippet: approvalCommand(request.tool_input_display) };
+  const display = displaySnippet(request.tool_input_display)?.trim();
   let verb: ApprovalVerb | undefined;
   let subject = '';
   for (const [pattern, candidate] of ACTION_PREFIXES) {

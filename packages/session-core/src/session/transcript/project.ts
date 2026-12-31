@@ -635,6 +635,10 @@ export function interactionToBlock(interaction: AgentTranscriptInteraction, agen
     const display = request['display'] ?? request['toolInputDisplay'] ?? request['tool_input_display'];
     const summary = typeof display === 'string' ? display : typeof display === 'object' && display !== null
       ? recordString(display as Record<string, unknown>, 'summary', 'command') : undefined;
+    const contentRefs = (interaction as { readonly contentRefs?: readonly ContentRef[] }).contentRefs;
+    const requestContentPending = contentRefs?.some(({ path }) =>
+      path[0] === 'request' && (path.length === 1 || ['display', 'toolInputDisplay', 'tool_input_display'].includes(String(path[1]))),
+    );
     return {
       kind: 'approval',
       id: `approval-${interaction.interactionId}`,
@@ -681,6 +685,7 @@ export function interactionToBlock(interaction: AgentTranscriptInteraction, agen
                 ...(selectedLabel !== undefined && selectedLabel.trim() !== '' ? { selectedLabel: selectedLabel.trim() } : {}),
               };
             })(),
+      requestContentPending: requestContentPending || undefined,
       originAgentId,
       originUnknown: originAgentId === undefined && agentId === MAIN_AGENT_ID,
     } satisfies ApprovalBlock;

@@ -639,6 +639,19 @@ describe('AgentToolApprovalService', () => {
       });
     });
 
+    it('includes the shell risk identified by the policy in the approval action', async () => {
+      const broker = useBroker(async () => ({ decision: 'rejected' }));
+      const command = 'rm -rf fixture-output';
+      const display: ToolInputDisplay = { kind: 'command', command };
+      const context = makeContext('Bash', { command }, { description: 'clean build output', display });
+      await make().requestToolApproval(context, ask({ reason: { dangerous_command: 'rm -rf' } }), 'dangerous-bash');
+      expect(broker.mock.calls[0]![0]).toMatchObject({
+        action: 'Potentially destructive command (rm -rf): clean build output',
+        display,
+        approvalRule: undefined,
+      });
+    });
+
     it('offers the exact-call rule on a plain fallback ask only', async () => {
       const broker = useBroker(async () => ({ decision: 'approved' }));
       const events = subscribeApprovalEvents();

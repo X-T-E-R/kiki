@@ -207,7 +207,9 @@ import { reportAttention } from '../lib/awayNotify';
 import { useViewedSession } from '../lib/useAwayNotifications';
 import { pushToast, pushUndoToast } from '../lib/toasts';
 import { useThreadTitle } from '../lib/threadTitles';
-import { actionChordText, matchesShortcutAction, useShortcutState } from '../lib/shortcuts';
+import { approvalCommandReady } from '../lib/approvalCommand';
+import { approvalShortcutInTray, approvalShortcutPreviewPanel, clickApprovalShortcut } from '../lib/approvalShortcuts';
+import { actionChordText, isImeKeyEvent, matchesShortcutAction, useShortcutState } from '../lib/shortcuts';
 import { anyOverlayOpen, floatingSurfaceZIndex, registerOverlay } from '../lib/uiBusy';
 import { POPOVER_SURFACE_CLASS } from './SearchableSelect';
 import { useLayerHistory } from '../lib/layerHistory';
@@ -2068,7 +2070,7 @@ export function collectApprovalShortcutCards(
 ): ApprovalShortcutCard[] {
   return Array.from(root.querySelectorAll<HTMLElement>('[data-approval-id]')).flatMap((card) => {
     const id = card.dataset['approvalId'];
-    if (id === undefined) return [];
+    if (id === undefined || card.closest('[hidden], [inert]') !== null) return [];
     const rect = card.getBoundingClientRect();
     return [{
       id,
@@ -2087,17 +2089,20 @@ export function approvalShortcutRoot(
   target: EventTarget | null,
   routedAgentId?: string,
   previewCoversMain = false,
-): ParentNode | null {
+): HTMLElement | null {
   const element = target instanceof Element ? target : null;
-  const focusedPreview = element?.closest<HTMLElement>('[data-preview-workspace]');
+  const focusedPreview = element?.closest('[data-preview-workspace]');
   const preview = focusedPreview ?? (previewCoversMain
-    ? root.querySelector<HTMLElement>('[data-preview-workspace]:not([hidden])') : null);
-  if (preview !== null && preview !== undefined && !preview.hidden) {
-    return preview.querySelector('[data-preview-tabpanel]:not([hidden]) [data-agent-workspace-target]');
+    ? root.querySelector('[data-preview-workspace]:not([hidden])') : null);
+  if (preview !== null) {
+    return approvalShortcutPreviewPanel(preview, element)?.querySelector('[data-agent-workspace-target]') ?? null;
   }
-  return Array.from(root.querySelectorAll<HTMLElement>('[data-agent-workspace-target]')).find(
-    (workspace) => workspace.dataset['agentWorkspaceTarget'] === (routedAgentId ?? MAIN_AGENT_ID),
-  ) ?? null;
+  const routeWorkspace = Array.from(root.querySelectorAll<HTMLElement>('[data-agent-workspace-target]')).find(
+    (workspace) => workspace.dataset['agentWorkspaceTarget'] === (routedAgentId ?? MAIN_AGENT_ID)
+      && workspace.closest('[data-preview-workspace], [hidden], [inert]') === null,
+  );
+  const focusedWorkspace = element?.closest('[data-agent-workspace-target]') ?? null;
+  return focusedWorkspace !== null && focusedWorkspace !== routeWorkspace ? null : routeWorkspace ?? null;
 }
 
 /** True when Escape should go to the PTY instead of closing chrome or aborting. */
@@ -2661,7 +2666,7 @@ const SessionWorkspace = memo(function SessionWorkspace({
     restoredComposer.execution,
   );
   const [batchConfirm, setBatchConfirm] = useState<
-    { decision: 'approved' | 'rejected'; ids: readonly string[] } | undefined
+    { decision: 'approved' | 'rejected'; ids: readonly string[]; owner: SessionController; agentId?: string } | undefined
   >(undefined);
   const queueEditor = useQueueEditState(sessionDraftKey);
   const { queueEdit, queueEditRef } = queueEditor;
@@ -3956,8 +3961,16 @@ const SessionWorkspace = memo(function SessionWorkspace({
       ) {
         return;
       }
+      if (event.defaultPrevented || event.repeat || isImeKeyEvent(event)) return;
       const shortcutRoot = approvalShortcutRoot(document, event.target, selectedAgentId, previewCoversMain);
       if (shortcutRoot === null) return;
+      const decision = approvalShortcutDecision(event);
+      if (decision === null) return;
+      const previewPanel = shortcutRoot.closest('[data-preview-tabpanel]');
+      const trays = document.querySelectorAll('[data-needs-you-tray]');
+      if ([...trays].some((tray) => previewPanel === null
+        ? approvalShortcutInTray(tray, target)
+        : previewPanel.contains(tray) && tray.closest('[hidden], [inert]') === null)) return;
       const cards = collectApprovalShortcutCards(shortcutRoot);
       const approvalId = resolveApprovalShortcutTarget(cards);
       if (approvalId === undefined) {
@@ -3971,16 +3984,7 @@ const SessionWorkspace = memo(function SessionWorkspace({
         return;
       }
       event.preventDefault();
-      void controller
-        .resolveApproval(approvalId, approvalShortcutDecision(event) ?? 'rejected')
-        .catch((error: unknown) => {
-          pushToast({
-            tone: 'error',
-            text: t('sv.approvalShortcutFailed', {
-              detail: error instanceof Error ? error.message : String(error),
-            }),
-          });
-        });
+      clickApprovalShortcut(shortcutRoot, approvalId, decision);
     };
     window.addEventListener('keydown', onKeyDown);
     return () => { window.removeEventListener('keydown', onKeyDown); };
@@ -4861,14 +4865,23 @@ boundExecution,
 
   const handleBatchResolve = useCallback(
     (decision: 'approved' | 'rejected', ids: readonly string[]) => {
-      setBatchConfirm({ decision, ids });
+      if (controller !== null) setBatchConfirm({ decision, ids, owner: controller, agentId: selectedAgentId });
     },
-    [],
+    [controller, selectedAgentId],
   );
   const confirmBatchRun = useCallback(() => {
     if (controller === null || batchConfirm === undefined) return;
-    const { decision, ids } = batchConfirm;
+    const { decision, ids, owner } = batchConfirm;
     setBatchConfirm(undefined);
+    if (owner !== controller || batchConfirm.agentId !== selectedAgentId) return;
+    if (decision === 'approved') {
+      const pending = controller.getState().blocks;
+      if (!ids.every((id) => pending.some((block) => block.kind === 'approval' && block.resolution === undefined
+        && block.request.approval_id === id && approvalCommandReady(block.request, block.requestContentPending)))) {
+        pushToast({ tone: 'error', text: t('ia.command.reviewAgain') });
+        return;
+      }
+    }
     void resolveAllApprovals(controller, ids, decision).then(({ total, failed }) => {
       if (failed === 0) {
         pushToast({ tone: 'success', text: tp('sv.batchResolved', total) });
@@ -4876,7 +4889,7 @@ boundExecution,
         pushToast({ tone: 'error', text: t('sv.batchFailed', { failed, total }) });
       }
     });
-  }, [batchConfirm, controller, t, tp]);
+  }, [batchConfirm, controller, selectedAgentId, t, tp]);
 
   // ---- message-closure row actions (edit-resend / regenerate / fork) ----
 
@@ -6174,7 +6187,7 @@ boundExecution,
       />
 
       <ConfirmDialog
-        open={batchConfirm !== undefined}
+        open={batchConfirm !== undefined && batchConfirm.owner === controller && batchConfirm.agentId === selectedAgentId}
         overlayId="confirm-batch-approvals"
         title={
           batchConfirm?.decision === 'rejected'

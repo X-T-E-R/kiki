@@ -749,6 +749,7 @@ export interface ApprovalBlock {
   readonly id: string;
   readonly request: ApprovalRequest;
   readonly resolution: ApprovalResolution | undefined;
+  readonly requestContentPending?: boolean;
   readonly originAgentId?: string;
   readonly originUnknown?: boolean;
 }

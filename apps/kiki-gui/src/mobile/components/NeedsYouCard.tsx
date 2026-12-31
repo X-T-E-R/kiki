@@ -8,6 +8,7 @@ import type { ActivityThreadTarget } from '../../components/activity/ActivityInl
 import { Icon } from '../../components/icons';
 import { RelativeTime } from '../../components/RelativeTime';
 import { useI18n } from '../../i18n';
+import { approvalCommandReady, isNativeBashApproval } from '../../lib/approvalCommand';
 import type { KikiClient } from '../../lib/client';
 import { pushToast } from '../../lib/toasts';
 import { isInlineDecidable, summarizeApproval } from '../approvalSummary';
@@ -45,11 +46,13 @@ export function NeedsYouCard({ item, client, onOpenThread, onResolved }: NeedsYo
 
   const firstApproval = detailQuery.data?.kind === 'approval' ? detailQuery.data.approvals[0] : undefined;
   const canDecideInline = firstApproval !== undefined && isInlineDecidable(firstApproval);
+  const canApprove = firstApproval !== undefined && approvalCommandReady(firstApproval);
+  const nativeCommand = firstApproval !== undefined && isNativeBashApproval(firstApproval);
   const firstQuestion = detailQuery.data?.kind === 'question' ? detailQuery.data.questions[0] : undefined;
   const approvalSummary = firstApproval !== undefined ? summarizeApproval(firstApproval) : undefined;
 
   const submitApproval = async (decision: ApprovalDecision, reason?: string) => {
-    if (submitting || firstApproval === undefined) return;
+    if (submitting || firstApproval === undefined || decision === 'approved' && !canApprove) return;
     setSubmitting(true);
     try {
       await client.resolveApproval(item.sessionId, firstApproval.approval_id, {
@@ -92,18 +95,19 @@ export function NeedsYouCard({ item, client, onOpenThread, onResolved }: NeedsYo
         </div>
 
         {approvalSummary !== undefined ? (
-          <ApprovalHeadline summary={approvalSummary} />
+          <ApprovalHeadline summary={approvalSummary} scrollSnippet={nativeCommand} />
         ) : (
           <h3 className="line-clamp-2 text-[15px] font-bold leading-[1.4] text-ink">{headline}</h3>
         )}
 
+        {nativeCommand && !canApprove ? <p role="alert" className="mt-2 text-[12px] text-danger">{t('ia.command.unavailable')}</p> : null}
         <div className="mt-3 flex items-center gap-2">
           {firstApproval !== undefined && canDecideInline ? (
             <>
               <button
                 type="button"
                 data-mobile-approve-btn={firstApproval.approval_id}
-                disabled={submitting}
+                disabled={submitting || !canApprove}
                 onClick={() => { void submitApproval('approved'); }}
                 className="inline-flex h-11 shrink-0 items-center gap-1.5 rounded-full bg-accent px-4 text-[13.5px] font-normal text-primary-foreground transition-colors hover:bg-accent-deep disabled:opacity-55"
               >

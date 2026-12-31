@@ -437,6 +437,8 @@ export const composerZh = {
   'ia.approve': '批准',
   'ia.approving': '正在批准…',
   'ia.detail.command': '命令',
+  'ia.command.unavailable': '未能加载完整命令。你仍可以拒绝这项请求。',
+  'ia.command.reviewAgain': '审批请求有变化或尚未加载完成。请重新查看后再批准。',
   'ia.detail.details': '详情',
   'ia.detail.file': '文件',
   'ia.detail.search': '搜索',

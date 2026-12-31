@@ -12,6 +12,7 @@ import type {
 import type { SessionListData } from '@kiki/session-core/sessions';
 
 import { useI18n } from '../../i18n';
+import { approvalCommandReady } from '../../lib/approvalCommand';
 import { isImeKeyEvent } from '../../lib/shortcuts';
 import { pushToast } from '../../lib/toasts';
 import { useOptionalConnection } from '../../state/connection';
@@ -67,12 +68,13 @@ function ApprovalDecisionRow({
   const connection = useOptionalConnection();
   const [busy, setBusy] = useState(false);
   const detail = extractApprovalDetail(request);
+  const canApprove = approvalCommandReady(request);
 
   const submit = async (
     decision: ApprovalDecision,
     extra: { scope?: 'session'; selected_option_id?: string } = {},
   ) => {
-    if (busy || typeof connection?.client.resolveApproval !== 'function') return;
+    if (busy || typeof connection?.client.resolveApproval !== 'function' || decision === 'approved' && !canApprove) return;
     setBusy(true);
     try {
       await connection.client.resolveApproval(sessionId, request.approval_id, {
@@ -106,9 +108,11 @@ function ApprovalDecisionRow({
         ) : null}
       </div>
 
+      {!canApprove ? <p role="alert" className="text-[12px] text-danger">{t('ia.command.unavailable')}</p> : null}
       {detail.kind === 'standard' && detail.snippet !== undefined ? (
         <pre
           data-activity-approval-snippet
+          tabIndex={0}
           className="max-h-24 overflow-auto rounded-md bg-ink/[0.04] px-2.5 py-1.5 font-mono text-[11.5px] leading-[17px] whitespace-pre-wrap break-all text-ink"
         >
           {detail.snippet}
@@ -135,7 +139,7 @@ function ApprovalDecisionRow({
             <button
               type="button"
               data-activity-approve={request.approval_id}
-              disabled={busy}
+              disabled={busy || !canApprove}
               onClick={() => { void submit('approved'); }}
               className={PRIMARY_BTN}
             >
@@ -145,7 +149,7 @@ function ApprovalDecisionRow({
               <button
                 type="button"
                 data-activity-allow-session={request.approval_id}
-                disabled={busy}
+                disabled={busy || !canApprove}
                 onClick={() => { void submit('approved', { scope: 'session' }); }}
                 className={SECONDARY_BTN}
               >
@@ -189,7 +193,7 @@ function ApprovalDecisionRow({
             <button
               type="button"
               data-activity-approve={request.approval_id}
-              disabled={busy}
+              disabled={busy || !canApprove}
               onClick={() => { void submit('approved'); }}
               className={PRIMARY_BTN}
             >
