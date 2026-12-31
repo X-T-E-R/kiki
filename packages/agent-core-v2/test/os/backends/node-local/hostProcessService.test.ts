@@ -582,6 +582,30 @@ describe.skipIf(process.platform !== 'win32')('Windows owned process tree', () =
     } finally { process.off('unhandledRejection', onUnhandled); }
   });
 
+  it.each([
+    ['missing-working-directory', 'ENOENT', 'working directory does not exist'],
+    ['tree.cjs', 'ENOTDIR', 'working directory is not a directory'],
+  ])('reports an invalid owned working directory (%s) as a spawn failure', async (entry, errno, reason) => {
+    const cwd = join(directory, entry);
+    await expect(spawnOwned(process.execPath, ['-v'], { cwd })).rejects.toMatchObject({
+      code: HostProcessErrorCode.SpawnFailed,
+      message: expect.stringContaining(`${reason}: ${cwd}`),
+      details: { command: process.execPath, cwd, errno, phase: 'cwd' },
+    });
+    const next = await spawnOwned(process.execPath, ['-v'], { cwd: directory });
+    expect(await next.wait()).toBe(0);
+  });
+
+  it('preserves the native error when the owned process helper cannot spawn', async () => {
+    const missingHelper = join(directory, 'missing-process-helper.exe');
+    vi.stubEnv('KIKI_WINDOWS_PROCESS_HELPER', missingHelper);
+    await expect(spawnOwned(process.execPath, ['-v'])).rejects.toMatchObject({
+      code: HostProcessErrorCode.SpawnFailed,
+      details: { command: process.execPath, helper: missingHelper, phase: 'launch' },
+      cause: { code: 'ENOENT' },
+    });
+  });
+
   it('cancels descendants of a PATH-resolved cmd shim through Job ownership', async () => {
     const file = join(directory, 'shim-tree-pids.txt');
     const shim = join(directory, 'resident.cmd');

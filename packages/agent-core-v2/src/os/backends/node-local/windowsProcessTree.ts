@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
+import { stat } from 'node:fs/promises';
 import { constants as osConstants, setPriority } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { connect, type Socket } from 'node:net';
@@ -537,8 +538,9 @@ async function launchWindowsProcessTreeOnce(
   const sockets: Socket[] = [];
   const spawnError = deferred<never>();
   const onError = (error: Error): void => { spawnError.reject(error); };
-  child.once('error', onError);
+  child.on('error', onError);
   try {
+    if (child.pid === undefined) await spawnError.promise;
     const control = await Promise.race([
       connectWindowsHelperPipe(name, child, HELPER_CONNECT_TIMEOUT_MS, undefined, signal),
       spawnError.promise,
@@ -556,13 +558,22 @@ async function launchWindowsProcessTreeOnce(
     await processTree.initialize(signal, HELPER_INIT_TIMEOUT_MS);
     return processTree;
   } catch (error) {
-    child.kill();
+    if (child.pid !== undefined) child.kill();
     for (const socket of sockets) socket.destroy();
     if (processTree !== undefined) {
       try { await processTree.dispose(); } catch { }
     }
     throw error;
   } finally { child.off('error', onError); }
+}
+
+async function workingDirectoryErrno(cwd: string): Promise<'ENOENT' | 'ENOTDIR' | undefined> {
+  try {
+    return (await stat(cwd)).isDirectory() ? undefined : 'ENOTDIR';
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code === 'ENOENT' || code === 'ENOTDIR' ? code : undefined;
+  }
 }
 
 export async function spawnWindowsProcessTree(command: string, args: readonly string[], options: SpawnOptions, mergeStderr: boolean, ownerLifetime = false): Promise<WindowsProcessTree> {
@@ -577,11 +588,20 @@ export async function spawnWindowsProcessTree(command: string, args: readonly st
     });
   }
   const commandLine = [quoteWindowsArgument(command), ...args.map((arg) => options.windowsVerbatimArguments ? arg : quoteWindowsArgument(arg))].join(' ');
-  const encoded = [command, commandLine, resolve(options.cwd?.toString() ?? process.cwd())]
-    .map((value) => Buffer.from(value).toString('base64'));
+  const cwd = resolve(options.cwd?.toString() ?? process.cwd());
+  const encoded = [command, commandLine, cwd].map((value) => Buffer.from(value).toString('base64'));
   try {
     return await launchWindowsProcessTreeOnce(helper, encoded, options, mergeStderr, ownerLifetime);
   } catch (error) {
+    if (error instanceof Error && 'code' in error && (error.code === 'ENOENT' || error.code === 'ENOTDIR')) {
+      const errno = await workingDirectoryErrno(cwd);
+      if (errno !== undefined) {
+        const reason = errno === 'ENOENT' ? 'working directory does not exist' : 'working directory is not a directory';
+        throw new HostProcessError(HostProcessErrorCode.SpawnFailed, `Failed to spawn "${command}": ${reason}: ${cwd}`, {
+          details: { command, cwd, errno, phase: 'cwd' }, cause: error,
+        });
+      }
+    }
     throw new HostProcessError(HostProcessErrorCode.SpawnFailed, `Failed to start Windows Bash process helper: ${error instanceof Error ? error.message : String(error)}`, {
       details: { command, helper, phase: 'launch' }, cause: error,
     });

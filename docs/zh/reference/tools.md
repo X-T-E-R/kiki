@@ -68,6 +68,8 @@
 
 `TaskStop`，或把前台超时设为终止而不是转入后台，仍会立刻结束这棵进程树。远端 SSH 上的命令不跟随本机后端一起结束；关掉或停止本机 Kiki，不会用这套清理去处理那条远端命令。如果 `Bash` 报告 Windows Bash process helper（随 Kiki 安装的 Windows 进程组件）缺失，或报告 Windows process helper 不支持 "owner lifetime"（命令结束后仍由 Kiki 后端托管这些进程），请用同一 Release 重装 Kiki，让该组件和应用来自同一次安装。
 
+如果 Windows 上的本地 `Bash` 命令提示工作目录不存在，或指定的路径不是目录，请将 `cwd` 改为一个现有目录后重试。
+
 ## 动态工具
 
 MCP 和插件工具会以名称和简短说明公告。需要调用时，先用 `SelectTools` 选择公告中的名称；模型会在下一步收到该工具的 schema。在加载前直接或经 `CallTool` 调用已公告的工具不会执行：返回的错误附带该工具的参数 schema，同时完成加载，并说明下一次怎样调用。已列在工具列表中的普通工具可直接调用。Kimi provider 在消息内携带所选工具的 schema；OpenAI chat、OpenAI Responses 和 Anthropic provider 在 system 文本中携带 schema，只要还有延迟工具可用，就在顶层工具列表提供稳定的 `CallTool` 桥接工具。模型也可以直接用真实名称调用已加载工具。审批、访问检查和界面工具卡片都使用真实工具名。模型具备工具调用能力时，这些 provider 默认启用 `tool-select`；不要求声明 `dynamically_loaded_tools`。关闭该 flag 会恢复内联工具提供方式。
