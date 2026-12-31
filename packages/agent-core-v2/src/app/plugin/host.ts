@@ -1106,12 +1106,7 @@ export class PluginHost {
       if (this.independentChildren.size === 0) await killWindowsProcessTree(pid, shutdownConfirmed);
       else {
         this.send({ method: 'cancel', params: { id } });
-        await this.waitForExit(SHUTDOWN_EXIT_GRACE_MS);
-        if (this.routeWorkers.size > 0) {
-          const workers = new Set(this.routeWorkers);
-          child.kill('SIGKILL');
-          await killWindowsChildTrees(pid, workers);
-        }
+        await killWindowsChildTrees(pid, this.routeWorkers);
       }
     }
     if (!shutdownConfirmed()) {
@@ -1133,7 +1128,6 @@ export class PluginHost {
   private waitForExit(timeoutMs: number): Promise<void> {
     return new Promise((resolve) => {
       const timer = setTimeout(resolve, timeoutMs);
-      timer.unref();
       void this.exited.finally(() => {
         clearTimeout(timer);
         resolve();
