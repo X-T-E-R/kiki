@@ -72,19 +72,20 @@ export interface PluginHostUnexpectedExit {
   readonly stderrTail?: string;
 }
 
-async function pinGatewayListener(baseUrl: string, signal?: AbortSignal): Promise<GatewayListener> {
+async function pinGatewayListener(baseUrl: string, signal?: AbortSignal) {
   const url = new URL(baseUrl);
   const host = url.hostname === '[::1]' ? '::1' : url.hostname;
   const port = Number(url.port || 80);
   const owner = await tcpOwner(host, port, 0, signal);
   if (!owner) throw new Error('Local gateway listener unavailable or ambiguous');
-  return {
+  const listener: GatewayListener = {
     address: owner.address,
     async matches(signal, peerPort) {
       const current = await tcpOwner(host, port, peerPort, signal);
       return current?.identity === owner.identity && current.address === owner.address;
     },
   };
+  return { listener, identity: `${owner.address}:${port}/${owner.identity}` };
 }
 
 function sanitizePluginStderr(text: string): string {
@@ -256,10 +257,10 @@ export class PluginHost {
   ): Promise<{ readonly description: PluginLlmProviderDescription | NativePluginLlmProviderDescription; readonly supportsForceRefreshAuth: boolean }> {
     const definition = this.llmProviders.find((item) => item.id === providerId);
     const binding = definition?.schemaVersion === 2 ? decodeLlmBinding(settings[definition.bindingSetting]) : undefined;
-    const listener = binding?.baseUrl.startsWith('http:') ? await pinGatewayListener(binding.baseUrl, signal) : undefined;
+    const pin = binding?.baseUrl.startsWith('http:') ? await pinGatewayListener(binding.baseUrl, signal) : undefined;
     const raw = await this.requestCancellable(
       'llm-provider-describe',
-      { providerId, settings, dataDir, kikiHome: this.kikiHome },
+      { providerId, settings, dataDir, kikiHome: this.kikiHome, listenerIdentity: pin?.identity },
       signal,
       LLM_DESCRIBE_TIMEOUT_MS,
       () => {
@@ -269,6 +270,7 @@ export class PluginHost {
       },
     );
     if (binding) {
+      const listener = pin?.listener;
       if (listener && !await listener.matches(signal)) throw new Error('Local gateway changed during description');
       const native = nativePluginLlmProviderDescriptionSchema.safeParse(raw);
       if (!native.success || native.data.target.baseUrl !== binding.baseUrl || native.data.target.auth !== binding.auth ||
@@ -1098,6 +1100,20 @@ export class PluginHost {
     signal?.throwIfAborted();
     await (signal === undefined ? this.start() : abortable(this.start(), signal));
     signal?.throwIfAborted();
+    const listenerIdentities: Record<string, string> = {};
+    for (const definition of this.llmProviders) {
+      if (definition.schemaVersion !== 2 || settings[definition.bindingSetting] === undefined) continue;
+      try {
+        const { baseUrl } = decodeLlmBinding(settings[definition.bindingSetting]);
+        if (!baseUrl.startsWith('http:')) continue;
+        listenerIdentities[definition.id] = (await pinGatewayListener(baseUrl, signal)).identity;
+      } catch {
+        signal?.throwIfAborted();
+        listenerIdentities[definition.id] = '';
+      }
+    }
+    signal?.throwIfAborted();
+    if (this.stopped) throw new Error(`Plugin ${this.id} has been unloaded`);
     this.clearIdle();
     const requestId = ++this.nextId;
     const controller = new AbortController();
@@ -1136,7 +1152,7 @@ export class PluginHost {
         signal: controller.signal,
       });
       const dataDir = this.kikiHome === undefined ? undefined : path.join(this.kikiHome, 'plugins', 'data', this.id);
-      this.send({ id: requestId, method: 'panel-request', params: { invocation, action, args, settings, kikiHome: this.kikiHome, dataDir } });
+      this.send({ id: requestId, method: 'panel-request', params: { invocation, action, args, settings, kikiHome: this.kikiHome, dataDir, listenerIdentities } });
     });
   }
 

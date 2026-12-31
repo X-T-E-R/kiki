@@ -22,6 +22,7 @@ export interface PluginLlmProviderRuntime {
   describe(signal?: AbortSignal): Promise<{ readonly description: PluginLlmProviderDescription | NativePluginLlmProviderDescription; readonly supportsForceRefreshAuth: boolean }>;
   readonly credential?: () => string | undefined;
   readonly lifetime?: AbortSignal;
+  readonly localGateway?: boolean;
   stream(request: PluginLlmStreamRequest, signal?: AbortSignal): AsyncIterable<PluginLlmStreamEvent>;
   forceRefreshAuth(signal?: AbortSignal): Promise<boolean>;
 }

@@ -703,6 +703,7 @@ export class PluginHostService extends Service implements IPluginHostService {
         definition,
         runtime: {
           lifetime: definition.schemaVersion === 2 ? lifetime.signal : undefined,
+          localGateway: bindings.get(definition.id)?.baseUrl.startsWith('http:'),
           credential: () => {
             const binding = bindings.get(definition.id);
             return binding?.auth === 'anonymous' ? undefined : binding?.key;

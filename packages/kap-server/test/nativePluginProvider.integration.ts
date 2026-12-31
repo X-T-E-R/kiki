@@ -87,7 +87,7 @@ async function fixture(debugEndpoints = false) {
   const discovery: IncomingHttpHeaders[] = [];
   const receivedAtB: IncomingHttpHeaders[] = [];
   const state: {
-    failure: number | 'sse'; coldGate?: Promise<void>; closeStream?: () => void;
+    failure: number | 'sse'; coldGate?: Promise<void>; closeStream?: () => void; finish?: boolean;
     catalogOverride?: Record<string, unknown>; quota: unknown; quotaReads: number;
   } = { failure: 0, quota: { ok: true, meters: [meter] }, quotaReads: 0 };
   const gateway = createServer((req, res) => {
@@ -123,7 +123,7 @@ async function fixture(debugEndpoints = false) {
       res.writeHead(200, { 'content-type': 'text/event-stream' });
       if (failure === 1) { res.end('data: {"id":"stream"}\n\n'); return; }
       if (failure === 2) { res.once('close', () => state.closeStream?.()); res.write(': open\n\n'); return; }
-      res.end(frames(protocol, raw.includes('value-42')));
+      res.end(frames(protocol, state.finish || raw.includes('value-42')));
     });
   });
   const other = createServer((req, res) => {
@@ -366,20 +366,84 @@ it('binds a native mixed gateway through the panel, restores the default and rev
   }
 }, 90_000);
 
+async function startRelay(baseUrl: string, port = 0) {
+  const child = spawn(process.execPath, [join(import.meta.dirname, 'fixtures/native-relay.mjs'), baseUrl, String(port)], {
+    stdio: ['ignore', 'ignore', 'inherit', 'ipc'], windowsHide: true,
+  });
+  const stop = async () => {
+    if (child.exitCode === null && child.signalCode === null) { child.kill(); await once(child, 'exit'); }
+  };
+  onTestFinished(stop);
+  const [bound] = await once(child, 'message');
+  return { port: Number(bound), pid: child.pid, stop };
+}
+
+it('consumes a panel handoff once, never for another OS listener', async () => {
+  const { first, state, baseUrl, bind, discovery, panel } = await fixture();
+  const relay = await startRelay(baseUrl);
+  await bind(encodeLlmBinding({ baseUrl: `http://127.0.0.1:${relay.port}/proxy`, auth: 'key', key: secret, revision: 'one' }));
+  const directory = first.core.accessor.get(IPluginLlmDirectoryService);
+  const before = directory.getProvider('relay');
+  await panel('prepare');
+  await vi.waitFor(() => expect(directory.getProvider('relay')).not.toBe(before));
+  expect(discovery).toHaveLength(2);
+  const ready = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const gate = createServer((_req, res) => { ready.resolve(); void release.promise.then(() => res.end()); });
+  gate.listen(0, '127.0.0.1');
+  await once(gate, 'listening');
+  const address = gate.address();
+  if (!address || typeof address === 'string') throw new Error('No gate port');
+  const refresh = panel('prepare', { gate: `http://127.0.0.1:${address.port}` });
+  try {
+    await ready.promise;
+    await relay.stop();
+    state.catalogOverride = { models: [{ ...models[0], wireModel: 'replacement' }] };
+    await startRelay(baseUrl, relay.port);
+  } finally {
+    release.resolve();
+    await refresh;
+    gate.close();
+  }
+  await vi.waitFor(() => expect(directory.getProvider('relay')?.models).toMatchObject([{ wireModel: 'replacement' }]), { timeout: 5000 });
+  expect(discovery).toHaveLength(4);
+}, 30_000);
+
+it('recovers an offline local binding on the first cold session prompt without reviving an unbound provider', async () => {
+  const { first, state, baseUrl, bind, discovery, posts, api, rpc, close, boot } = await fixture();
+  state.finish = true;
+  const relay = await startRelay(baseUrl);
+  await bind(encodeLlmBinding({ baseUrl: `http://127.0.0.1:${relay.port}/proxy`, auth: 'key', key: secret, revision: 'one' }));
+  const { id } = await openTurn(first, api, selected);
+  const route = `/api/sessions/${id}/prompts`;
+  const send = async (server: RunningServer, text: string) => {
+    const { prompt_id } = await api(route, { content: [{ type: 'text', text }] }) as { prompt_id: string };
+    const main = await ensureMainAgent(getLiveSessionById(server.core.accessor, id)!);
+    await main.accessor.get(IAgentLoopService).settled();
+    await vi.waitFor(() => expect(main.accessor.get(IAgentPromptService).lookup(prompt_id)?.terminal?.state).toBe('completed'));
+  };
+  await send(first, 'initial');
+  await close();
+  await relay.stop();
+  const cold = await boot();
+  const directory = cold.core.accessor.get(IPluginLlmDirectoryService);
+  await vi.waitFor(() => expect(directory.getProvider('relay')).toMatchObject({ readiness: 'degraded', models: [] }));
+  await startRelay(baseUrl, relay.port);
+  expect(await api('/api/models')).toMatchObject({ items: [] });
+  expect(discovery).toHaveLength(1);
+  await send(cold, 'recovered');
+  expect(posts).toHaveLength(2);
+  expect(JSON.stringify(posts[1]?.body)).toContain('recovered');
+  await bind(null);
+  expect((await rpc(route, { content: [{ type: 'text', text: 'withdrawn' }] })).code).not.toBe(0);
+  expect(directory.getProvider('relay')).toBeUndefined();
+  expect(discovery).toHaveLength(2);
+  expect(posts).toHaveLength(2);
+}, 45_000);
+
 it('refuses a recycled HTTP port and revalidates only the restarted native provider on the next request', async () => {
   const { first, state, baseUrl, bind, discovery, posts, api } = await fixture();
-  const start = async (port: number) => {
-    const child = spawn(process.execPath, [join(import.meta.dirname, 'fixtures/native-relay.mjs'), baseUrl, String(port)], {
-      stdio: ['ignore', 'ignore', 'inherit', 'ipc'], windowsHide: true,
-    });
-    const stop = async () => {
-      if (child.exitCode === null && child.signalCode === null) { child.kill(); await once(child, 'exit'); }
-    };
-    onTestFinished(stop);
-    const [bound] = await once(child, 'message');
-    return { port: Number(bound), pid: child.pid, stop };
-  };
-  const original = await start(0);
+  const original = await startRelay(baseUrl);
   const url = `http://127.0.0.1:${original.port}/proxy`;
   await bind(encodeLlmBinding({ baseUrl: url, auth: 'key', key: secret, revision: 'one' }));
   const catalog = first.core.accessor.get(IModelCatalog);
@@ -416,7 +480,7 @@ it('refuses a recycled HTTP port and revalidates only the restarted native provi
     trap.closeAllConnections();
     await new Promise<void>((resolve) => trap.close(() => resolve()));
   }
-  const restarted = await start(original.port);
+  const restarted = await startRelay(baseUrl, original.port);
   expect(restarted.pid).not.toBe(original.pid);
   const gate = Promise.withResolvers<void>();
   state.coldGate = gate.promise;

@@ -288,7 +288,8 @@ export class PluginLlmDirectoryService extends Disposable implements IPluginLlmD
     await this.waitForManifestIndex(signal);
     const current = this.providersById.get(providerId);
     if (current === undefined) return undefined;
-    if (!refresh && current.readiness !== 'initializing') return current;
+    const recovering = current.runtime.localGateway && current.readiness === 'degraded';
+    if (!refresh && !recovering && current.readiness !== 'initializing') return current;
     const existingFlight = this.describeFlights.get(providerId);
     let flightPromise: Promise<PluginLlmProviderEntry | undefined>;
     if (!refresh && existingFlight !== undefined && existingFlight.generation === current.generation) {

@@ -16,6 +16,7 @@ const asrProviders = new Map();
 const harnessAccountSources = new Map();
 const harnessQuotaSources = new Map();
 const llmProviders = new Map();
+const panelListeners = new AsyncLocalStorage();
 const providerQuotaSources = new Map();
 const llmStreamCalls = new Map();
 const MAX_LLM_REQUEST_BYTES = 128 * 1024 * 1024;
@@ -925,12 +926,17 @@ for await (const line of input) {
               : typeof adapter.stream !== 'function')) {
             throw new Error('Invalid or duplicate LLM provider');
           }
-          llmProviders.set(definition.id, { definition, adapter });
+          const registered = { definition, adapter };
+          llmProviders.set(definition.id, registered);
           send({
             method: 'register-llm-provider',
             params: { version: 1, definition, supportsForceRefreshAuth: typeof adapter.forceRefreshAuth === 'function' },
           });
-          return { invalidate() { scheduleInvalidation('llm_provider', definition.id); } };
+          return { invalidate() {
+            const listeners = panelListeners.getStore();
+            if (listeners) registered.handoffOrigin = listeners[definition.id] ?? '';
+            scheduleInvalidation('llm_provider', definition.id);
+          } };
         },
         registerProviderQuotaSource(definition, adapter) {
           if (typeof definition?.id !== 'string' || providerQuotaSources.has(definition.id) ||
@@ -1030,7 +1036,16 @@ for await (const line of input) {
     void Promise.resolve().then(async () => {
       if (registered === undefined) throw new Error('Unsupported LLM provider');
       controller.signal.throwIfAborted();
-      return registered.adapter.describe({ signal: controller.signal, settings: settings ?? {}, dataDir: dataDir ?? '', kikiHome });
+      const describe = () => registered.adapter.describe({ signal: controller.signal, settings: settings ?? {}, dataDir: dataDir ?? '', kikiHome });
+      const origin = registered.handoffOrigin;
+      registered.handoffOrigin = undefined;
+      const current = message.params.listenerIdentity;
+      if (current && origin !== undefined && origin !== current) {
+        await describe();
+        controller.signal.throwIfAborted();
+        if (registered.handoffOrigin !== undefined) throw new Error('Gateway changed during revalidation');
+      }
+      return describe();
     }).then(
       (result) => send({ id: message.id, result }),
       (error) => send({ id: message.id, error: { code: -32000, message: error instanceof Error ? error.message : String(error) } }),
@@ -1302,7 +1317,11 @@ for await (const line of input) {
     pending.set(message.id, controller);
     Promise.resolve().then(() => {
       if (typeof handlePanelRequest !== 'function') throw new Error('Plugin has no panel backend');
-      return handlePanelRequest(message.params.action, message.params.args, { managedProcess: input => modelRpc(message.id, 'managed-process', input), settings: message.params.settings ?? {}, kikiHome: message.params.kikiHome, dataDir: message.params.dataDir, ...invocationContext(message, controller.signal), ...modelContext(message.id, controller.signal, false), signal: controller.signal });
+      return panelListeners.run(message.params.listenerIdentities, () => handlePanelRequest(message.params.action, message.params.args, {
+        managedProcess: input => modelRpc(message.id, 'managed-process', input), settings: message.params.settings ?? {},
+        kikiHome: message.params.kikiHome, dataDir: message.params.dataDir, ...invocationContext(message, controller.signal),
+        ...modelContext(message.id, controller.signal, false), signal: controller.signal,
+      }));
     }).then(
       (result) => send({ id: message.id, result }),
       (error) => send({ id: message.id, error: { code: -32000, message: String(error) } }),

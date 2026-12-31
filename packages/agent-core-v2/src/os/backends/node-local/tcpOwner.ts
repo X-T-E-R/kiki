@@ -60,7 +60,8 @@ function goneOrInaccessible(error: NodeJS.ErrnoException): undefined {
 }
 
 async function linuxOwner(host: string, port: number, peerPort: number, signal?: AbortSignal): Promise<Owner | undefined> {
-  let listener = '', peer = '', address = '';
+  const listeners = new Set<string>();
+  let peer = '', address = '';
   for (const ip of addresses(host)) {
     const target = procAddress(ip);
     const path = ip === '::1' ? '/proc/net/tcp6' : '/proc/net/tcp';
@@ -73,8 +74,7 @@ async function linuxOwner(host: string, port: number, peerPort: number, signal?:
       const [local, localPort] = fields[1]!.split(':');
       if (Number.parseInt(localPort!, 16) !== port) continue;
       if (fields[3] === '0A' && (local === target || /^0+$/.test(local!))) {
-        if (listener) return undefined;
-        listener = `socket:[${fields[9]}]`;
+        listeners.add(`socket:[${fields[9]}]`);
         address = ip;
       } else if (peerPort && fields[3] === '01' && local === target && Number.parseInt(fields[2]!.split(':')[1]!, 16) === peerPort) {
         if (peer) return undefined;
@@ -82,7 +82,7 @@ async function linuxOwner(host: string, port: number, peerPort: number, signal?:
       }
     }
   }
-  if (!listener || (peerPort && !peer)) return undefined;
+  if (listeners.size === 0 || (peerPort && !peer)) return undefined;
   let identity: string | undefined;
   for (const pid of await readdir('/proc')) {
     if (!/^\d+$/.test(pid)) continue;
@@ -91,8 +91,8 @@ async function linuxOwner(host: string, port: number, peerPort: number, signal?:
     const fds = await readdir(`${dir}/fd`).catch(goneOrInaccessible);
     if (!fds) continue;
     const sockets = await Promise.all(fds.map((fd) => readlink(`${dir}/fd/${fd}`).catch(goneOrInaccessible)));
-    if (!sockets.includes(listener)) continue;
-    if (identity || (peerPort && !sockets.includes(peer))) return undefined;
+    if (!sockets.some((socket) => socket && listeners.has(socket))) continue;
+    if (identity || ![...listeners].every((inode) => sockets.includes(inode)) || (peerPort && !sockets.includes(peer))) return undefined;
     const stat = await readFile(`${dir}/stat`, { encoding: 'utf8', signal });
     const started = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19];
     if (!started) return undefined;
