@@ -328,21 +328,85 @@ describe('HostFileEditorController', () => {
     controller.dispose();
   });
 
-  it('conflict reload discards the buffer and bumps the generation', async () => {
-    const { controller, disk } = makeController();
-    await controller.load();
-    controller.beginEdit();
-    const generation = controller.getState().generation;
-    controller.setDraft('mine');
-    disk.content = 'someone else';
-    await controller.saveNow();
-    await controller.resolveConflict('reload');
-    const snap = controller.getState();
-    expect(snap.draft).toBe('someone else');
-    expect(snap.savedText).toBe('someone else');
-    expect(snap.dirty).toBe(false);
-    expect(snap.generation).toBe(generation + 1);
-    controller.dispose();
+  it.each([false, true])('conflict reload replaces the buffer (retry needed: %s)', async (retry) => {
+    const readFile = vi.fn(async () => 'original');
+    const { controller } = makeController({ readFile });
+    try {
+      await controller.load();
+      controller.beginEdit();
+      const { generation } = controller.getState();
+      controller.setDraft('mine');
+      readFile.mockResolvedValue('someone else');
+      await controller.saveNow();
+      if (retry) readFile.mockRejectedValueOnce(new Error('temporarily unavailable'));
+      await controller.resolveConflict('reload');
+      if (retry) {
+        expect(controller.getState()).toMatchObject({ status: 'error', draft: 'mine', dirty: true });
+        await controller.reload();
+      }
+      expect(controller.getState()).toMatchObject({
+        status: 'ready',
+        draft: 'someone else',
+        savedText: 'someone else',
+        dirty: false,
+        generation: generation + 1,
+      });
+    } finally {
+      controller.dispose();
+    }
+  });
+
+  it.each([false, true])('reload preserves a dirty draft (disk changed: %s)', async (changed) => {
+    const { controller, disk, writes } = makeController({ path: '/work/notes.md', disk: '# Original' });
+    try {
+      await controller.load();
+      const { generation } = controller.getState();
+      const draft = '# Unsaved edits';
+      controller.beginEdit();
+      controller.setDraft(draft);
+      if (changed) disk.content = '# External edits';
+
+      await controller.reload();
+      expect(controller.getState()).toMatchObject({
+        savedText: '# Original',
+        draft,
+        dirty: true,
+        conflict: changed,
+        generation,
+      });
+      expect(writes).toEqual([]);
+
+      if (changed) {
+        await controller.resolveConflict('reload');
+        expect(controller.getState()).toMatchObject({ draft: disk.content, dirty: false, conflict: false });
+      } else {
+        await vi.advanceTimersByTimeAsync(5000);
+        expect(writes).toEqual([draft]);
+      }
+    } finally {
+      controller.dispose();
+    }
+  });
+
+  it('reload does not interrupt a pending save or discard its draft', async () => {
+    const pendingRead = Promise.withResolvers<string>();
+    const readFile = vi.fn(async () => 'original');
+    const { controller, writes } = makeController({ readFile });
+    try {
+      await controller.load();
+      controller.beginEdit();
+      controller.setDraft('draft to save');
+      readFile.mockImplementationOnce(() => pendingRead.promise);
+      const save = controller.saveNow();
+      await controller.reload();
+      pendingRead.resolve('original');
+      await save;
+
+      expect(writes).toEqual(['draft to save']);
+      expect(controller.getState()).toMatchObject({ draft: 'draft to save', dirty: false, saving: false });
+    } finally {
+      controller.dispose();
+    }
   });
 
   it('reload() re-reads from disk and updates etag and generation', async () => {

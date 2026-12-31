@@ -233,6 +233,37 @@ describe('server-v2 /api workspaceFs surfaces', () => {
   });
 
   describe('fs:content & media previews', () => {
+    it('reads changed host text without using the HTTP cache and still honors explicit ETags', async () => {
+      const file = join(await nextDir('text-refresh'), 'notes.md');
+      const cacheModes: string[] = [];
+      const refreshClient = createKlient({
+        endpoint: base,
+        token: server.localOwnerToken,
+        fetch: (input, init) => {
+          const request = new Request(input, init);
+          cacheModes.push(request.cache);
+          return fetch(request);
+        },
+      });
+      try {
+        const filesystem = refreshClient.rest!.filesystem;
+        await writeFile(file, '# Original');
+        const initial = await filesystem.previewHostFile(file, 512);
+        expect(initial).toMatchObject({ text: '# Original', etag: expect.any(String) });
+
+        await writeFile(file, '# Updated externally');
+        const latest = await filesystem.previewHostFile(file, 512);
+        expect(latest.text).toBe('# Updated externally');
+        expect(latest.etag).not.toBe(initial.etag);
+        expect(await filesystem.readHostFile(file)).toBe('# Updated externally');
+        expect(await filesystem.previewHostFile(file, 512, { ifNoneMatch: latest.etag }))
+          .toMatchObject({ etag: latest.etag, notModified: true });
+        expect(cacheModes).toEqual(['no-store', 'no-store', 'no-store', 'no-store']);
+      } finally {
+        await refreshClient.close();
+      }
+    });
+
     it('serves text, UTF-8 logs, binary octet-stream, range 206, and media mimes accurately', async () => {
       const dir = await nextDir('content');
       const md = join(dir, 'hello.md');
