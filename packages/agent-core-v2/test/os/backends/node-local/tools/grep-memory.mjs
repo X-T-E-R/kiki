@@ -23,7 +23,8 @@ try {
   const result = await execution.execute({ signal: new AbortController().signal, toolCallId: 'memory-test' });
   assert.deepEqual(result.output.split('\n').toSorted(), expected.toSorted());
   const searches = children.filter(child => /^rg(?:\.exe)?$/i.test(basename(child.spawnfile)) && child.spawnargs.includes('needle.*?second'));
-  assert.equal(searches.length, engine === 'native' ? 0 : 1);
+  if (engine === 'auto') assert.ok(searches.length <= 1);
+  else assert.equal(searches.length, engine === 'native' ? 0 : 1);
   for (const child of searches) {
     assert.deepEqual(child.spawnargs.slice(1, 3), ['-j', '1']);
     assert.equal(child.exitCode, 0);

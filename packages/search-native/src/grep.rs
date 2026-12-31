@@ -1,9 +1,10 @@
 use std::fs::File;
-use std::io::{self, BufRead, BufReader};
+use std::io::{self, Read};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use encoding_rs_io::DecodeReaderBytesBuilder;
 use grep_matcher::Matcher;
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink, SinkContext, SinkMatch};
@@ -19,6 +20,7 @@ use crate::{
 };
 
 const PARALLEL_BUFFER_BYTES: usize = 8 * 1024 * 1024;
+const BINARY_PROBE_BYTES: usize = 64 * 1024;
 const MAX_MULTILINE_LOOKAHEAD_BYTES: usize = 64 * 1024;
 
 #[napi(object)]
@@ -477,6 +479,33 @@ impl SharedCollector {
     }
 }
 
+static MULTILINE_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+struct MultilineLease(usize);
+
+impl MultilineLease {
+    fn acquire(bytes: usize) -> io::Result<Self> {
+        MULTILINE_BYTES
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                (used + bytes <= PARALLEL_BUFFER_BYTES).then_some(used + bytes)
+            })
+            .map(|_| Self(bytes))
+            .map_err(|_| io::ErrorKind::OutOfMemory.into())
+    }
+}
+
+impl Drop for MultilineLease {
+    fn drop(&mut self) {
+        MULTILINE_BYTES.fetch_sub(self.0, Ordering::Relaxed);
+    }
+}
+
+fn has_bom(prefix: &[u8]) -> bool {
+    prefix.starts_with(b"\xff\xfe")
+        || prefix.starts_with(b"\xfe\xff")
+        || prefix.starts_with(b"\xef\xbb\xbf")
+}
+
 fn run_search_sink<S: Sink<Error = io::Error>>(
     searcher: &mut Searcher,
     matcher: &RegexMatcher,
@@ -485,43 +514,95 @@ fn run_search_sink<S: Sink<Error = io::Error>>(
     cancel: &CancelState,
     sink: &mut S,
 ) -> Result<(), io::Error> {
-    let multiline = searcher.multi_line_with_matcher(matcher);
-    let directory = searcher.binary_detection().quit_byte().is_some();
-    let reader = CancellableReader::new(&file, cancel);
-    let result = if multiline {
-        let mut buffered = BufReader::with_capacity(64 * 1024, reader);
-        let prefix = buffered.fill_buf()?;
-        let bom = prefix.starts_with(b"\xff\xfe")
-            || prefix.starts_with(b"\xfe\xff")
-            || prefix.starts_with(b"\xef\xbb\xbf");
-        if directory && !bom && prefix.contains(&0) {
-            return Ok(());
-        }
-        if prefix.len() == buffered.capacity()
-            && collector
-                .parallel_limit
-                .is_some_and(|limit| file.metadata().is_ok_and(|meta| meta.len() >= limit as u64))
-        {
-            collector.heap_limit_exceeded.store(true, Ordering::Relaxed);
-            cancel.mark_truncated();
-            return Ok(());
-        }
-        searcher.search_reader(matcher, buffered, sink)
+    let result = if searcher.multi_line_with_matcher(matcher) {
+        search_multiline(
+            searcher,
+            matcher,
+            &file,
+            collector.parallel_limit,
+            cancel,
+            sink,
+        )
     } else {
-        searcher.search_reader(matcher, reader, sink)
+        searcher.search_reader(matcher, CancellableReader::new(file, cancel), sink)
     };
-    if allocation_limit(&result) {
+    if result.as_ref().is_err_and(|err| {
+        err.kind() == io::ErrorKind::OutOfMemory
+            || (err.kind() == io::ErrorKind::Other
+                && err.to_string().starts_with("configured allocation limit ("))
+    }) {
         collector.heap_limit_exceeded.store(true, Ordering::Relaxed);
         cancel.mark_truncated();
+        return Ok(());
     }
     result
 }
 
-fn allocation_limit(result: &io::Result<()>) -> bool {
-    result.as_ref().is_err_and(|err| {
-        err.kind() == io::ErrorKind::Other
-            && err.to_string().starts_with("configured allocation limit (")
-    })
+fn search_multiline<S: Sink<Error = io::Error>>(
+    searcher: &mut Searcher,
+    matcher: &RegexMatcher,
+    file: &File,
+    limit: Option<usize>,
+    cancel: &CancelState,
+    sink: &mut S,
+) -> io::Result<()> {
+    use io::ErrorKind::OutOfMemory;
+
+    let mut reader = CancellableReader::new(file, cancel);
+    let _probe = limit
+        .map(|_| MultilineLease::acquire(BINARY_PROBE_BYTES))
+        .transpose()?;
+    let mut prefix = Vec::new();
+    prefix
+        .try_reserve_exact(BINARY_PROBE_BYTES)
+        .map_err(|_| OutOfMemory)?;
+    reader
+        .by_ref()
+        .take(BINARY_PROBE_BYTES as u64)
+        .read_to_end(&mut prefix)?;
+    let bom = has_bom(&prefix);
+    if searcher.binary_detection().quit_byte().is_some() && !bom && prefix.contains(&0) {
+        return Ok(());
+    }
+    let Some(limit) = limit else {
+        return searcher.search_reader(matcher, prefix.as_slice().chain(reader), sink);
+    };
+    if prefix.len() >= limit {
+        return Err(OutOfMemory.into());
+    }
+    if prefix.len() < BINARY_PROBE_BYTES && !bom {
+        return searcher.search_slice(matcher, &prefix, sink);
+    }
+    let length = file.metadata()?.len();
+    if length >= limit as u64 {
+        return Err(OutOfMemory.into());
+    }
+    let length = length as usize;
+    let capacity = limit.min(if bom { length * 2 + 1 } else { length + 1 });
+    let extra = capacity
+        .checked_sub(if bom { 0 } else { prefix.len() })
+        .ok_or(OutOfMemory)?;
+    let _lease = MultilineLease::acquire(extra)?;
+    let mut bytes = if bom {
+        Vec::new()
+    } else {
+        std::mem::take(&mut prefix)
+    };
+    bytes.try_reserve_exact(extra).map_err(|_| OutOfMemory)?;
+    if bom {
+        DecodeReaderBytesBuilder::new()
+            .utf8_passthru(true)
+            .strip_bom(true)
+            .build(prefix.as_slice().chain(reader))
+            .take(extra as u64)
+            .read_to_end(&mut bytes)?;
+    } else {
+        reader.take(extra as u64).read_to_end(&mut bytes)?;
+    }
+    if bytes.len() == capacity || has_bom(&bytes) {
+        return Err(OutOfMemory.into());
+    }
+    searcher.search_slice(matcher, &bytes, sink)
 }
 
 fn search_one_file(

@@ -177,6 +177,7 @@ dependencies = [
 name = "kiki-search-native"
 version = "0.1.0"
 dependencies = [
+ "encoding_rs_io",
  "grep-matcher",
  "grep-regex",
  "grep-searcher",

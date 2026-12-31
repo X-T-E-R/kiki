@@ -61,7 +61,20 @@ void test('grepNative bounds multiline heap before buffering binary trees and di
     const first = await searchNative.grepNative(options);
     assert.equal(first.stderr, undefined);
     assert.deepEqual(first.files.map((f) => path.basename(f.path)), [path.basename(small)]);
-    writeFile(root, 'utf16.txt', Buffer.from('\uFEFFneedle\nsecond\n', 'utf16le'));
+    const utf16 = writeFile(root, 'utf16.txt', Buffer.from('\uFEFFneedle\nsecond\n', 'utf16le'));
+    const encoded = await searchNative.grepNative({ ...options, root: utf16, outputMode: 'content' });
+    assert.deepEqual(encoded.matches.map((m) => m.text), ['needle', 'second']);
+    const edge = path.join(root, 'edge.txt');
+    for (const maxHeapBytes of [65536, undefined]) {
+      const limit = maxHeapBytes ?? 8 * 1024 * 1024;
+      for (const delta of [-1, 0, 1, -1]) {
+        fs.writeFileSync(edge, 'x'.repeat(limit + delta - 15) + '\nneedle\nsecond\n');
+        const result = await searchNative.grepNative({ ...options, root: edge, maxHeapBytes });
+        assert.equal(result.heapLimitExceeded, delta < 0 ? undefined : true);
+        assert.equal(result.files.length, delta < 0 ? 1 : 0);
+      }
+    }
+    fs.unlinkSync(edge);
     const large = writeFile(root, 'large.txt', 'x\n'.repeat(4_500_000) + 'needle\nsecond\nneedle\nsecond\n');
     const query = { root, pattern: options.pattern, multiline: true, outputMode: 'count_matches' };
     for (const maxHeapBytes of [undefined, 256 * 1024 * 1024]) {

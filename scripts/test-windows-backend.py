@@ -94,29 +94,43 @@ class BackendTest(unittest.TestCase):
         self.env['NODE_PATH'] = str(CORE / 'node_modules')
         block = (b'z' * 127 + b'\n') * (MIB // 128)
         tail = b'needle\nsecond\n'
-        def write_sample(path, size, binary=False):
+
+        def write_sample(path, length, binary=False):
+            blocks, remainder = divmod(length - (1 if binary else len(tail)), MIB)
             with path.open('wb') as f:
                 if binary:
                     f.write(b'\0')
-                for _ in range(size):
+                for _ in range(blocks):
                     f.write(block)
+                if remainder:
+                    f.write(block[:remainder - 1] + b'\n')
                 if not binary:
                     f.write(tail)
+            self.assertEqual(path.stat().st_size, length)
 
-        for size, count, binary in [(129, 1, False), (257, 1, False), (20, 12, False), (20, 12, True)]:
-            with self.subTest(size=size, count=count, binary=binary), tempfile.TemporaryDirectory(dir=self.root) as folder:
+        limit = 8 * MIB
+        cases = [
+            (limit - 1, 1, False), (limit - 1, 12, False),
+            (7 * MIB, 12, False), (7 * MIB + len(tail), 12, False),
+            (limit, 12, False), (limit + 1, 12, False),
+            (129 * MIB + len(tail), 1, False), (257 * MIB + len(tail), 1, False),
+            (20 * MIB + len(tail), 12, False), (20 * MIB + 1, 12, True),
+        ]
+        for length, count, binary in cases:
+            with self.subTest(length=length, count=count, binary=binary), tempfile.TemporaryDirectory(dir=self.root) as folder:
                 path = Path(folder) / 'one.txt'
-                write_sample(path, size, binary)
+                write_sample(path, length, binary)
                 for i in range(count - 1):
                     os.link(path, path.with_name(f'{i}.txt'))
+                print('bytes', length, 'files', count, 'binary', binary, flush=True)
                 expected = [x.name for x in Path(folder).iterdir()]
                 if binary:
                     path.with_name('small.txt').write_bytes(tail)
                     expected = ['small.txt']
                     self.run_grep(out, folder, 'native', expected)
-                    write_sample(path.with_name('large.txt'), 129)
+                    write_sample(path.with_name('large.txt'), 129 * MIB + len(tail))
                     expected.append('large.txt')
-                self.run_grep(out, folder, 'rg', expected)
+                self.run_grep(out, folder, 'auto' if length < limit else 'rg', expected)
 
     def run_grep(self, out, folder, engine, expected):
         p = self.spawn(Path(out) / 'main.mjs', folder, engine, *expected, stdin=subprocess.PIPE)
