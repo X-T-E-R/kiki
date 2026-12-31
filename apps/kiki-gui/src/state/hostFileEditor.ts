@@ -174,7 +174,7 @@ export class HostFileEditorController {
   async load(): Promise<void> {
     const token = ++this.loadToken;
     this.clearAutosave();
-    this.patch({ status: 'loading', error: undefined, failureReason: undefined });
+    this.patch({ status: 'loading', error: undefined, failureReason: undefined, conflict: false, changedOnDisk: false });
     try {
       const loaded = await this.options.readFile(this.options.path);
       if (this.disposed || token !== this.loadToken) return;
@@ -216,11 +216,15 @@ export class HostFileEditorController {
     }
   }
 
-  /** Re-read the file from disk, clearing any conflict or error notice. */
+  /** Re-read the file from disk without discarding unsaved edits. */
   async reload(): Promise<void> {
-    this.clearAutosave();
-    this.patch({ conflict: false, changedOnDisk: false });
-    await this.load();
+    if (this.disposed || this.snapshot.saving) return;
+    if (this.snapshot.dirty && this.snapshot.status === 'ready') {
+      this.dismissError();
+      await this.probeDiskChange();
+    } else {
+      await this.load();
+    }
   }
 
   /**
@@ -230,26 +234,37 @@ export class HostFileEditorController {
    * text until the user presses Reload); with local edits sets `conflict`.
    */
   async checkDiskChange(): Promise<void> {
+    const { etag } = this.snapshot;
+    if (etag !== undefined) await this.probeDiskChange(etag);
+  }
+
+  private async probeDiskChange(ifNoneMatch?: string): Promise<void> {
     const snap = this.snapshot;
-    if (this.disposed || snap.status !== 'ready' || snap.saving || snap.etag === undefined) return;
-    const baselineEtag = snap.etag;
-    const baselineText = snap.savedText;
+    if (this.disposed || snap.status !== 'ready' || snap.saving) return;
+    const token = this.loadToken;
+    const isCurrent = () =>
+      !this.disposed && this.loadToken === token && !this.snapshot.saving &&
+      this.snapshot.savedText === snap.savedText && this.snapshot.etag === snap.etag;
+
     try {
-      const probed = await this.options.readFile(this.options.path, { ifNoneMatch: baselineEtag });
-      if (this.disposed || this.snapshot.status !== 'ready' || this.snapshot.etag !== baselineEtag) return;
+      const probed = await this.options.readFile(this.options.path, ifNoneMatch === undefined ? undefined : { ifNoneMatch });
+      if (!isCurrent()) return;
       if (typeof probed === 'string') {
-        if (probed === baselineText) return;
+        if (probed === snap.savedText) return;
       } else {
-        if (probed.notModified === true || probed.etag === baselineEtag) return;
-        if (probed.etag === undefined && probed.text === baselineText && !probed.truncated) return;
+        if (probed.notModified === true || (ifNoneMatch !== undefined && probed.etag === ifNoneMatch)) return;
+        if ((ifNoneMatch === undefined || probed.etag === undefined) &&
+            probed.text === snap.savedText && !probed.truncated && probed.lossless !== false) return;
       }
       if (this.snapshot.dirty) {
         this.patch({ conflict: true, changedOnDisk: false });
       } else {
         this.patch({ changedOnDisk: true });
       }
-    } catch {
-      // Transient probe failures leave the open buffer untouched; explicit Reload surfaces read errors.
+    } catch (error) {
+      if (ifNoneMatch === undefined && isCurrent()) {
+        this.patch({ error: error instanceof Error ? error.message : String(error) });
+      }
     }
   }
 
@@ -342,7 +357,7 @@ export class HostFileEditorController {
       return;
     }
     if (action === 'reload') {
-      await this.reload();
+      await this.load();
       return;
     }
     if (!this.snapshot.editing || !this.editable) return;
