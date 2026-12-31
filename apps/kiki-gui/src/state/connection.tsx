@@ -135,6 +135,8 @@ export function handleGlobalConnectionFrame(
     return true;
   }
   if (frame.type !== 'event.model_catalog.changed') return false;
+  void queryClient.invalidateQueries({ queryKey: ['config'] });
+  void queryClient.invalidateQueries({ queryKey: ['auth'] });
   void queryClient.invalidateQueries({ queryKey: ['models'] });
   void queryClient.invalidateQueries({ queryKey: ['providers'] });
   void queryClient.invalidateQueries({ queryKey: ['model-entity'] });

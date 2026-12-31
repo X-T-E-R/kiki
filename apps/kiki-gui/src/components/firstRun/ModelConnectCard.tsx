@@ -4,18 +4,6 @@
  * empty model list, both probes answered). It is the server's state, not a
  * one-time step: whenever that is true again, the card is back.
  *
- * One card, three ways in, each finished right here: sign in with an account,
- * enter an API key, or reuse a sign-in already on the computer running Kiki.
- * Opening one folds the other two into a single "use another way" row. The
- * only way out to Settings is the line for a service the key form does not
- * list. A connection that lands refreshes the model queries; the page then
- * puts the composer back in this place and says what is connected.
- *
- * Nothing happens because the card appeared. It reads the server's list of
- * sign-in methods (a catalog, not anyone's credentials) to name them. Checking
- * this computer's sign-ins, signing in, saving a key and installing the skill
- * into another agent all wait for a press.
- *
  * Language is offered here because this is the first text a person reads;
  * appearance is not asked (it follows the system and lives in Settings).
  */
@@ -26,15 +14,12 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 
 import { errorText, type Locale } from '@kiki/session-core/i18n';
 
-import { useHost } from '../../host';
-import { isDesktopHost } from '../../host/host';
 import { useI18n } from '../../i18n';
-import type { HostSkillTarget, OAuthMethodStatus } from '../../lib/client';
+import type { HostSkillTarget } from '../../lib/client';
 import { useConnection } from '../../state/connection';
-import { AccountSignIn, OAUTH_METHODS_QUERY_KEY } from '../AccountSignIn';
+import { OAUTH_METHODS_QUERY_KEY } from '../AccountSignIn';
 import { FeedbackLine, type Feedback } from '../controls';
 import { Icon } from '../icons';
-import { isOriginalSourceMethod, ORIGINAL_APP } from '../OriginalSourcePanel';
 import { SearchableSelect } from '../SearchableSelect';
 import { CATALOG_PROVIDERS_QUERY_KEY } from '../settings/CatalogImportCard';
 import { HOST_SKILL_HOSTS, HostSkillInstallDialog } from '../settings/HostSkillInstallCard';
@@ -42,12 +27,7 @@ import { KEEP_SECRET, SecretField, type SecretDraft } from '../settings/SecretFi
 import { FORM_SELECT_TRIGGER, SettingsSegmented } from '../settings/SettingsPrimitives';
 import { CopyButton } from '../timeline/ContentCopyButton';
 import { PRIMARY_BUTTON, SECONDARY_BUTTON } from '../ui';
-import type { OriginalProvider } from '../useOriginalOAuthSource';
-import { LocalSignInLane, ORIGINAL_PROVIDERS, useLocalSignInCheck } from './LocalSignInLane';
-
-export type ConnectLane = 'account' | 'key' | 'local';
-
-type Lane = ConnectLane;
+import { MagpieLane } from './MagpieLane';
 
 /** Settings' add-connection form, for a service or address the key lane does not list. */
 const CONNECT_ELSEWHERE_HREF = '/settings/ai?tab=providers#st-card-providers-add';
@@ -55,21 +35,14 @@ const CONNECT_ELSEWHERE_HREF = '/settings/ai?tab=providers#st-card-providers-add
 const LANE_ROW =
   'flex w-full min-h-12 items-center gap-3 px-4 py-2.5 text-left transition-colors duration-[var(--kiki-motion-quick)] hover:bg-ink/[0.03] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-selected-ink/40 pointer-coarse:min-h-14';
 
-function listNames(names: readonly string[], locale: Locale): string {
-  if (locale === 'zh') return names.join('、');
-  return new Intl.ListFormat('en', { style: 'long', type: 'disjunction' }).format(names);
-}
-
 export function ModelConnectCard({
   onConnected,
   onHold = () => {},
   surface = 'firstRun',
-  initialLane = null,
-  configuredProviderIds,
   onOpenCustomForm,
 }: {
   /** A way in connected something, named when the lane knows its name. Called before the model queries refresh. */
-  readonly onConnected: (name: string | undefined) => void;
+  readonly onConnected: (name: string | undefined) => void | Promise<void>;
   /**
    * A way in saved something that is not checked yet: keep the card here even
    * if the saved models would otherwise bring the composer back. Released by
@@ -78,36 +51,16 @@ export function ModelConnectCard({
   readonly onHold?: () => void;
   /** `settings` omits the first-run title, locale switch and outer composer seat. */
   readonly surface?: 'firstRun' | 'settings';
-  readonly initialLane?: ConnectLane | null;
-  readonly configuredProviderIds?: ReadonlySet<string>;
   /** Inside Settings, opens the full custom-provider form in place instead of navigating to Settings. */
   readonly onOpenCustomForm?: () => void;
 }) {
-  const { client, scopeId } = useConnection();
-  const host = useHost();
+  const { scopeId, meta } = useConnection();
   const { t, locale, setLocale } = useI18n();
   const queryClient = useQueryClient();
-  const [lane, setLane] = useState<Lane | null>(initialLane);
-  // "This computer" only in the desktop app on its own server; a phone or a
-  // browser may be looking at another computer's Kiki.
-  const remote = !(isDesktopHost(host) && scopeId === 'local');
-
-  const methodsQuery = useQuery({
-    queryKey: OAUTH_METHODS_QUERY_KEY,
-    queryFn: () => client.listOAuthMethods(),
-    staleTime: 10_000,
-  });
-  const listed = methodsQuery.data;
-  const methods = listed ?? [];
-  const offeredOriginal = useMemo<readonly OriginalProvider[] | undefined>(
-    () => (listed === undefined
-      ? undefined
-      : ORIGINAL_PROVIDERS.filter((provider) => listed.some((method) => isOriginalSourceMethod(method) && method.id === provider))),
-    [listed],
-  );
+  const [keyOpen, setKeyOpen] = useState(false);
 
   const connected = useCallback(async (name: string | undefined) => {
-    onConnected(name);
+    void onConnected(name);
     await Promise.all([
       queryClient.invalidateQueries({ queryKey: ['providers'] }),
       queryClient.invalidateQueries({ queryKey: ['models'] }),
@@ -116,36 +69,12 @@ export function ModelConnectCard({
       queryClient.invalidateQueries({ queryKey: OAUTH_METHODS_QUERY_KEY }),
     ]);
   }, [onConnected, queryClient]);
-  const localCheck = useLocalSignInCheck(offeredOriginal, connected);
-
-  const accountLine = methods.length > 0
-    ? t('firstRun.lane.account.line', { names: listNames(methods.map((method) => method.label), locale) })
-    : undefined;
-  const localLine = t('firstRun.lane.local.line', {
-    names: listNames((offeredOriginal ?? ORIGINAL_PROVIDERS).map((provider) => ORIGINAL_APP[provider].name), locale),
-  });
-  // A server that offers no reusable sign-in has nothing for that lane to check.
-  const offersLocal = offeredOriginal === undefined || offeredOriginal.length > 0;
-  const lanes: readonly { id: Lane; title: string; line: string | undefined }[] = [
-    { id: 'account', title: t('firstRun.lane.account'), line: accountLine },
-    { id: 'key', title: t('firstRun.lane.key'), line: t('firstRun.lane.key.line') },
-    ...(offersLocal
-      ? [{ id: 'local' as const, title: t(remote ? 'firstRun.lane.localRemote' : 'firstRun.lane.local'), line: localLine }]
-      : []),
-  ];
-
-  // The third lane's row is the check itself: the press that opens it is the
-  // press that asks, and nothing was read before it.
-  const openLane = (next: Lane) => {
-    setLane(next);
-    if (next === 'local') localCheck.check();
-  };
-  const current = lanes.find((candidate) => candidate.id === lane);
+  const keyTitle = locale === 'zh' ? '使用 API Key' : 'Use an API key';
 
   const inSettings = surface === 'settings';
   const card = (
     <section
-      data-first-run-card={lane ?? 'lanes'}
+      data-first-run-card={keyOpen ? 'key' : 'lanes'}
       aria-labelledby={inSettings ? undefined : 'first-run-card-title'}
       aria-label={inSettings ? t('st.connections.addTitle') : undefined}
       className={inSettings
@@ -168,41 +97,25 @@ export function ModelConnectCard({
       )}
 
       <div className={`divide-y divide-hairline ${inSettings ? '' : 'border-t border-hairline'}`}>
-        {current === undefined ? (
-          lanes.map((candidate) => (
-            <button key={candidate.id} type="button" data-first-run-lane={candidate.id} className={LANE_ROW} onClick={() => { openLane(candidate.id); }}>
-              <LaneLabel title={candidate.title} line={candidate.line} />
+        {!keyOpen ? (
+          <>
+            <MagpieLane key={`${scopeId}:${meta?.server_id}`} onHold={onHold} onConnected={() => { void connected('Magpie'); }} />
+            <button type="button" data-first-run-lane="key" className={LANE_ROW} onClick={() => { setKeyOpen(true); }}>
+              <LaneLabel title={keyTitle} line={t('firstRun.lane.key.line')} />
               <Icon name="chevron" size={14} className="shrink-0 text-ink-faint" />
             </button>
-          ))
+          </>
         ) : (
           <>
-            <div data-first-run-open-lane={current.id}>
-              {current.id === 'local' ? (
-                // Pressing the open lane's own row asks again.
-                <button type="button" data-first-run-lane="local" className={LANE_ROW} onClick={localCheck.check}>
-                  <LaneLabel title={current.title} line={current.line} />
-                  <Icon name="refresh" size={14} className="shrink-0 text-ink-faint" />
-                </button>
-              ) : (
-                <div className="px-4 pt-3 pb-1">
-                  <LaneLabel title={current.title} line={current.line} />
-                </div>
-              )}
-              <div className="px-4 pt-1 pb-4">
-                {current.id === 'account' ? <AccountLane methods={listed} configuredProviderIds={configuredProviderIds} onConnected={connected} /> : null}
-                {current.id === 'key' ? <KeyLane onConnected={connected} onHold={onHold} onOpenCustomForm={onOpenCustomForm} /> : null}
-                {current.id === 'local' ? <LocalSignInLane check={localCheck} remote={remote} /> : null}
-              </div>
+            <div data-first-run-open-lane="key" className="space-y-3 px-4 pt-3 pb-4">
+              <LaneLabel title={keyTitle} line={t('firstRun.lane.key.line')} />
+              <KeyLane onConnected={connected} onHold={onHold} onOpenCustomForm={onOpenCustomForm} />
             </div>
             <button
               type="button"
               data-first-run-switch
               className={LANE_ROW}
-              onClick={() => {
-                if (lane === 'local') localCheck.cancel();
-                setLane(null);
-              }}
+              onClick={() => { setKeyOpen(false); }}
             >
               <span className="min-w-0 flex-1 text-[13px] text-ink-soft">{t('firstRun.lane.switch')}</span>
               <Icon name="chevron" size={14} className="shrink-0 text-ink-faint" />
@@ -231,32 +144,6 @@ function LaneLabel({ title, line }: { readonly title: string; readonly line: str
       {line === undefined ? null : <span className="mt-0.5 block text-[12.5px] leading-snug text-ink-soft">{line}</span>}
     </span>
   );
-}
-
-/**
- * The server's account sign-ins: Settings' own list, without its per-account
- * "use this machine's sign-in" panels, which are this card's third way in.
- * The list reports a finished sign-in without saying which one, so the line
- * after connecting names the method that turned signed-in since the lane
- * opened.
- */
-function AccountLane({ methods, configuredProviderIds, onConnected }: {
-  readonly methods: readonly OAuthMethodStatus[] | undefined;
-  readonly configuredProviderIds?: ReadonlySet<string>;
-  readonly onConnected: (name: string | undefined) => Promise<void>;
-}) {
-  const queryClient = useQueryClient();
-  const signedInBefore = useRef<ReadonlySet<string> | null>(null);
-  if (signedInBefore.current === null && methods !== undefined) {
-    signedInBefore.current = new Set(methods.filter((method) => method.signed_in).map((method) => method.id));
-  }
-  // The sign-in flow re-reads the method list before calling this.
-  const signedIn = useCallback(async () => {
-    const latest = queryClient.getQueryData<readonly OAuthMethodStatus[]>(OAUTH_METHODS_QUERY_KEY) ?? [];
-    const fresh = latest.find((method) => method.signed_in && signedInBefore.current?.has(method.id) !== true);
-    await onConnected(fresh?.label);
-  }, [onConnected, queryClient]);
-  return <AccountSignIn compact originalSource={false} configuredProviderIds={configuredProviderIds} onChanged={signedIn} />;
 }
 
 /**

@@ -5,6 +5,7 @@ import { Plug } from 'lucide-react';
 
 import type { ModelCatalogItem, ProviderCatalogItem, ProviderPluginInfo } from '@kiki/protocol';
 import { errorText } from '@kiki/session-core/i18n';
+import { MAGPIE_ID } from '@kiki/klient/magpie';
 import { formatGrouped, formatTokens } from '@kiki/session-core/util';
 
 import { useI18n } from '../../i18n';
@@ -24,6 +25,16 @@ export function pluginProviderPanelHref(plugin: ProviderPluginInfo): string {
     return `${base}&panel=${encodeURIComponent(plugin.panel_id)}`;
   }
   return base;
+}
+
+export function pluginLabels(plugin: ProviderPluginInfo, { t, locale }: ReturnType<typeof useI18n>) {
+  const needsKey = plugin.plugin_id === MAGPIE_ID && plugin.readiness === 'auth_required';
+  return {
+    statusLine: needsKey ? (locale === 'zh' ? '需要网关密钥' : 'Gateway key required') : t(READINESS_KEY[plugin.readiness]),
+    actionLabel: needsKey ? (locale === 'zh' ? '填写网关密钥' : 'Enter gateway key')
+      : t(plugin.readiness === 'auth_required' ? 'st.connections.plugin.signIn' : 'st.connections.plugin.manage'),
+    needsKey,
+  };
 }
 
 const READINESS_KEY = {
@@ -203,7 +214,8 @@ export function PluginProviderRow({
   readonly defaultOpen?: boolean;
   readonly density?: ListDensity;
 }) {
-  const { t } = useI18n();
+  const i18n = useI18n();
+  const { t } = i18n;
   const phone = usePhoneMode();
   const [open, setOpen] = useState(defaultOpen);
   useEffect(() => {
@@ -212,10 +224,7 @@ export function PluginProviderRow({
 
   const displayName = provider.label ?? provider.id;
   const effectiveModelCount = models.length > 0 ? models.length : plugin.model_count;
-  const statusLine = t(READINESS_KEY[plugin.readiness]);
-  const actionLabel = plugin.readiness === 'auth_required'
-    ? t('st.connections.plugin.signIn')
-    : t('st.connections.plugin.manage');
+  const { statusLine, actionLabel, needsKey } = pluginLabels(plugin, i18n);
   const hasPanel = plugin.panel_id !== undefined && plugin.panel_id.length > 0;
   const showDot = plugin.readiness === 'auth_required' || plugin.readiness === 'degraded';
 
@@ -312,7 +321,7 @@ export function PluginProviderRow({
           <PluginModelList providerId={provider.id} models={models} density={density} />
         ) : (
           <p className="text-[12px] text-ink-faint">
-            {plugin.readiness === 'auth_required'
+            {needsKey ? plugin.status_text ?? statusLine : plugin.readiness === 'auth_required'
               ? t('st.connections.plugin.emptyAuthRequired')
               : t('st.connections.plugin.emptyReady')}
           </p>

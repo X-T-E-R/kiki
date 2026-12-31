@@ -40,6 +40,7 @@ import { createKimiCodeHostIdentity, createKimiCodeUserAgent } from '#/cli/versi
 import { CLI_COMMAND_NAME } from '#/constant/app';
 import { fetchCatalogOrBuiltIn } from '#/utils/catalog-fetch';
 import { errorMessage } from '#/utils/errors';
+import { registerMagpieCommand } from './magpie';
 
 interface WritableLike {
   write(chunk: string): boolean;
@@ -459,6 +460,8 @@ export function registerProviderCommand(parent: Command, deps?: Partial<Provider
   const provider = parent
     .command('provider')
     .description('Manage LLM providers non-interactively.');
+
+  registerMagpieCommand(provider);
 
   // Last-resort boundary: handlers report expected failures themselves, but
   // anything that escapes (e.g. a config write rejected because config.toml

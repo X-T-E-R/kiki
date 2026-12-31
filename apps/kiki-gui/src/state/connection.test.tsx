@@ -534,7 +534,8 @@ describe('ConnectionProvider Klient ownership', () => {
         expect(active.getQueryState(key)?.isInvalidated).toBe(true);
         expect(other.getQueryState(key)?.isInvalidated).toBe(false);
       }
-      expect(active.getQueryState(['config'])?.isInvalidated).toBe(false);
+      expect(active.getQueryState(['config'])?.isInvalidated).toBe(true);
+      expect(other.getQueryState(['config'])?.isInvalidated).toBe(false);
 
       active.setQueryData(['remote-connections', 'list'], []);
       active.setQueryData(['thread-bridges', 'list'], []);

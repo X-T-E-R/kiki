@@ -1135,7 +1135,7 @@ describe('Connections list', () => {
     expect(advanced.textContent).toContain('Provider request identity');
   });
 
-  it('offers one add entry — three first-run lanes — directly inline over an empty list without a dashed empty box', async () => {
+  it('offers one add entry — two first-run lanes — directly inline over an empty list without a dashed empty box', async () => {
     listProviders.mockResolvedValue({ items: [] });
     listOAuthMethods.mockResolvedValue([
       { id: 'kimi-code', label: 'Kimi Code', provider: 'managed:kimi-code', protocol: 'openai', signed_in: true,
@@ -1150,7 +1150,7 @@ describe('Connections list', () => {
     const card = container.querySelector<HTMLElement>('[data-first-run-card="lanes"]')!;
     expect(card).not.toBeNull();
     expect([...card.querySelectorAll<HTMLElement>('[data-first-run-lane]')].map((lane) => lane.dataset['firstRunLane']))
-      .toEqual(['account', 'key', 'local']);
+      .toEqual(['magpie', 'key']);
 
     // Opening the key lane shows the directory picker, and "Another service or a custom address" opens the full form in place.
     await act(async () => { card.querySelector<HTMLButtonElement>('[data-first-run-lane="key"]')!.click(); });
@@ -1158,19 +1158,14 @@ describe('Connections list', () => {
     expect(container.querySelector('[data-first-run-key]')).not.toBeNull();
     await act(async () => { container.querySelector<HTMLButtonElement>('[data-first-run-switch]')!.click(); });
 
-    // Signing in is the account lane, offering every unconfigured method.
-    await act(async () => { container.querySelector<HTMLButtonElement>('[data-first-run-lane="account"]')!.click(); });
-    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
-    const methods = [...container.querySelectorAll<HTMLElement>('[data-oauth-method]')];
-    expect(methods.map((row) => row.getAttribute('data-oauth-method'))).toEqual(['kimi-code', 'openai-codex']);
-    expect(methods[1]!.querySelector('[data-account-sign-in-button]')).not.toBeNull();
-
-    // Switching to key lane and pressing "Add it in Settings" opens the full NewProviderWizard inside the same add flow.
-    await act(async () => { container.querySelector<HTMLButtonElement>('[data-first-run-switch]')!.click(); });
+    expect(container.querySelector('[data-oauth-method]')).toBeNull();
     await act(async () => { container.querySelector<HTMLButtonElement>('[data-first-run-lane="key"]')!.click(); });
     await act(async () => { container.querySelector<HTMLButtonElement>('[data-first-run-key-elsewhere]')!.click(); });
     const picker = container.querySelector<HTMLElement>('[data-connection-method-picker]')!;
     expect(picker).not.toBeNull();
+    expect(picker.querySelector('[data-connection-choice="account"]')).toBeNull();
+    expect(picker.querySelector('[data-connection-source-choice="manual"]')).not.toBeNull();
+    expect(picker.querySelector('[data-connection-source-choice="directory"]')).not.toBeNull();
   });
 
   it('offers no sign-in for an account the list already has, and leaves that row to recover it', async () => {
@@ -1195,13 +1190,7 @@ describe('Connections list', () => {
     await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
     const panel = document.querySelector<HTMLElement>('[data-add-connection-panel]');
     expect(panel, 'the add flow opened').not.toBeNull();
-    await act(async () => { panel!.querySelector<HTMLButtonElement>('[data-first-run-lane="account"]')!.click(); });
-    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
-
-    // The filter is the configured provider id, not the credential: a spent
-    // Grok token still has a connection, and that row is where it is recovered.
-    const offered = [...panel!.querySelectorAll('[data-oauth-method]')].map((row) => row.getAttribute('data-oauth-method'));
-    expect(offered).toEqual(['openai-codex']);
+    expect(panel!.querySelector('[data-first-run-lane="account"], [data-oauth-method]')).toBeNull();
     // And both connections are still on the list, Grok among them.
     expect([...container.querySelectorAll('[data-connection-row]')].map((row) => row.getAttribute('data-connection-row')))
       .toEqual(expect.arrayContaining(['managed:kimi-code', 'managed:grok-build']));
@@ -1269,7 +1258,7 @@ describe('Connections list', () => {
     const dialog = document.body.querySelector<HTMLElement>('[role="dialog"], [role="alertdialog"]')!;
     expect(dialog).not.toBeNull();
     expect(dialog.textContent).toContain('Local Kiki credentials for Kimi Code will be signed out and cleared.');
-    expect(dialog.textContent).toContain('You can connect this account again later from Add connection.');
+    expect(dialog.textContent).toContain('After removal, new connections use Magpie or an API key.');
     await act(async () => { buttonByText(dialog, 'Remove provider').click(); });
     expect(deleteProviderEntity).toHaveBeenCalledWith('managed:kimi-code');
   });
@@ -1296,7 +1285,7 @@ describe('Connections list', () => {
     await act(async () => { removeBtn.click(); });
     const dialog = document.body.querySelector<HTMLElement>('[role="dialog"], [role="alertdialog"]')!;
     expect(dialog).not.toBeNull();
-    expect(dialog.textContent).toContain('You can connect this account again later from Add connection.');
+    expect(dialog.textContent).toContain('After removal, new connections use Magpie or an API key.');
     await act(async () => { buttonByText(dialog, 'Remove provider').click(); });
     expect(deleteProviderEntity).toHaveBeenCalledWith('managed:kimi-code');
   });
@@ -1319,13 +1308,12 @@ describe('Connections list', () => {
     let issued = false;
     startOAuthLogin.mockImplementation(async () => { issued = true; return flow('pending'); });
     getOAuthStatus.mockImplementation(async () => (issued ? flow('cancelled') : null));
-    const { container } = await renderSurface(<ConnectionsTab />);
-    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
-
-    await act(async () => { container.querySelector<HTMLButtonElement>('[data-first-run-lane="account"]')!.click(); });
-    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
-    const row = () => container.querySelector<HTMLElement>('[data-oauth-method="openai-codex"]')!;
-    await act(async () => { row().querySelector<HTMLButtonElement>('[data-account-sign-in-button]')!.click(); });
+    const { container } = await renderSurface(<AccountConnectionPanel method={{
+      id: 'openai-codex', label: 'ChatGPT', provider: 'managed:openai-codex', protocol: 'openai_responses',
+      signed_in: false, account: { state: 'unknown' }, quota: { state: 'unknown' },
+    }} onChanged={vi.fn()} />);
+    const row = () => container.querySelector<HTMLElement>('[data-connection-account-panel="openai-codex"]')!;
+    await act(async () => { row().querySelector<HTMLButtonElement>('[data-connection-sign-in]')!.click(); });
     await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
     await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
 
@@ -1348,15 +1336,11 @@ describe('Connections list', () => {
     await act(async () => { terminal.querySelector<HTMLButtonElement>('[data-oauth-dismiss]')!.click(); });
     await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
     expect(row().querySelector('[data-oauth-terminal]')).toBeNull();
-    expect(row().querySelector<HTMLElement>('[data-account-state]')!.dataset['accountState']).toBe('signIn');
+    expect(row().querySelector('[data-connection-sign-in]')).not.toBeNull();
     expect(row().textContent).not.toContain('You cancelled the sign-in');
   });
 
-  it('opens the sign-in lane for a #st-card-auth deep link, in both list states', async () => {
-    // `/new` and settings search both still point at this id. There is no
-    // sign-in card any more, so the link has to land on the one add flow and
-    // say it is on screen — the page only scrolls to a card that announces
-    // itself, so a flow that renders without announcing would be a dead link.
+  it('opens only existing OAuth management for #st-card-auth, otherwise the new picker', async () => {
     const announce = vi.fn();
     listOAuthMethods.mockResolvedValue([
       { id: 'openai-codex', label: 'ChatGPT', provider: 'managed:openai-codex', protocol: 'openai_responses',
@@ -1391,11 +1375,11 @@ describe('Connections list', () => {
 
     // With connections on the page the flow opens beside the list, and the id
     // it carries is the one the link asked for.
-    listProviders.mockResolvedValue({ items: [MANAGED_PROVIDER] });
+    listProviders.mockResolvedValue({ items: [{ ...MANAGED_PROVIDER, id: 'managed:openai-codex' }] });
     const unmount = await renderLinked();
     expect(announce).toHaveBeenCalledWith('st-card-auth');
-    const flow = document.querySelector<HTMLElement>('[data-first-run-open-lane="account"]');
-    expect(flow).not.toBeNull();
+    expect(document.querySelector('#st-card-auth [data-connection-account-panel="openai-codex"] [data-connection-sign-in]')).not.toBeNull();
+    expect(document.querySelector('#st-card-auth [data-first-run-card]')).toBeNull();
     // Exactly one element owns the id, so the page's scroll lands on one place.
     expect(document.querySelectorAll('#st-card-auth')).toHaveLength(1);
     await unmount();
@@ -1405,7 +1389,8 @@ describe('Connections list', () => {
     listProviders.mockResolvedValue({ items: [] });
     const unmountEmpty = await renderLinked();
     expect(announce).toHaveBeenCalledWith('st-card-auth');
-    expect(document.querySelector('[data-first-run-open-lane="account"]')).not.toBeNull();
+    expect(document.querySelector('#st-card-auth [data-first-run-lane="magpie"]')).not.toBeNull();
+    expect(document.querySelector('[data-first-run-lane="account"], [data-oauth-method]')).toBeNull();
     expect(document.querySelectorAll('#st-card-auth')).toHaveLength(1);
     await unmountEmpty();
   });

@@ -1925,7 +1925,7 @@ export function ProviderEditor({
                 : accountFacts?.connected
                   ? t('st.providers.removeOAuthSignedInC1', { id: accountLabel ?? provider.id })
                   : t('st.confirm.removeC1', { id: provider.id }),
-              t('st.providers.removeOAuthReaddC2'),
+              locale === 'zh' ? '移除后，新增连接仅支持 Magpie 或 API Key。' : 'After removal, new connections use Magpie or an API key.',
             ]
           : [t('st.confirm.removeC1', { id: provider.id }), t('st.confirm.removeC2')]}
         confirmLabel={t('st.confirm.removeAction')}
@@ -2116,18 +2116,13 @@ export function SavedGenerationParametersEditor({
 
 export function NewProviderWizard({
   onSaved,
-  onAccountChanged,
   onImported,
-  initialMethod = 'api',
   initialDecisionPreset,
   configuredIds,
 }: {
   onSaved: () => Promise<void>;
-  /** An account sign-in completed inside the picker. */
-  onAccountChanged?: () => Promise<void> | void;
   /** A directory import wrote a connection. Refresh the list; leave this form open. */
   onImported?: () => Promise<void> | void;
-  initialMethod?: 'api' | 'account';
   /** When set, open directly on the standalone decision service form. */
   initialDecisionPreset?: DecisionConnectionPreset['id'];
   /** Ids already on the list, so a directory pick can say it updates one. */
@@ -2212,10 +2207,9 @@ export function NewProviderWizard({
   if (step === 'template') {
     return (
       <div className="space-y-3">
-        <ConnectionMethodPicker initialMethod={initialMethod}
+        <ConnectionMethodPicker
           onPickApi={chooseTemplate}
           onPickDecision={chooseDecision}
-          onAccountChanged={onAccountChanged ?? onSaved}
           onImported={onImported}
           configuredIds={configuredIds ?? new Set<string>()} />
         <FeedbackLine feedback={feedback} />

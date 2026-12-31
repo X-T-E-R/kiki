@@ -23,6 +23,8 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 
 import { withPluginPanelPresentation } from '@kiki/protocol';
+import { finishMagpie, MAGPIE_ID, MAGPIE_PANEL } from '@kiki/klient/magpie';
+import { useMagpieResult } from '../MagpieResult';
 import { errorText } from '@kiki/session-core/i18n';
 
 import { useI18n } from '../../../i18n';
@@ -103,6 +105,7 @@ interface PluginSettingsPanelProps {
   readonly pluginId: string;
   readonly panelId: string;
   readonly label: string;
+  readonly onConnected?: () => void;
 }
 
 export function PluginSettingsPanel(props: PluginSettingsPanelProps) {
@@ -110,7 +113,8 @@ export function PluginSettingsPanel(props: PluginSettingsPanelProps) {
   return <PluginSettingsDocument key={`${scopeId}:${meta?.server_id ?? ''}:${props.pluginId}:${props.panelId}`} {...props} />;
 }
 
-function PluginSettingsDocument({ pluginId, panelId, label }: PluginSettingsPanelProps) {
+function PluginSettingsDocument({ pluginId, panelId, label, onConnected }: PluginSettingsPanelProps) {
+  const { feedback, commit } = useMagpieResult(onConnected);
   const { client, scopeId, meta } = useConnection();
   const { t, locale } = useI18n();
   const queryClient = useQueryClient();
@@ -330,15 +334,23 @@ function PluginSettingsDocument({ pluginId, panelId, label }: PluginSettingsPane
         return;
       }
       void client.callPluginPanelBridge(pluginId, panelId, body)
-        .then((response) => { if (stillHere()) respond(true, { result: response.result }); })
+        .then((response) => {
+          if (!stillHere()) return;
+          respond(true, { result: response.result });
+          if (pluginId === MAGPIE_ID && panelId === MAGPIE_PANEL && body.method === 'plugin.call'
+            && ['connect', 'start', 'refresh', 'override', 'disconnect'].includes(body.action)) {
+            void commit(finishMagpie(client.klient, body.action, response.result));
+          }
+        })
         .catch((error: unknown) => { if (stillHere()) respond(false, { error: errorText(locale, error) }); });
     };
     window.addEventListener('message', onMessage);
     return () => { window.removeEventListener('message', onMessage); };
-  }, [client, locale, panelId, pluginId, queryClient, scopeId, serverId]);
+  }, [client, commit, locale, panelId, pluginId, queryClient, scopeId, serverId]);
 
   return (
     <>
+      {feedback}
       {documentQuery.isError ? (
         <div className="space-y-2" data-plugin-panel-error>
           <InlineError error={documentQuery.error} />

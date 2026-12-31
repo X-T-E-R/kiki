@@ -319,21 +319,13 @@ describe('Models status card, attention, and tabs', () => {
     expect(legacy.querySelector('#st-card-decision-judges')).not.toBeNull();
   });
 
-  it('shows SettingsLoadFailure with Retry when listOAuthMethods fails in the account lane', async () => {
+  it('keeps the two new connection routes available when the OAuth backend is offline', async () => {
     listProviders.mockResolvedValue({ items: [] });
     listOAuthMethods.mockRejectedValue(new Error('oauth backend offline'));
     const container = await render(<ProvidersSection />);
-
-    await act(async () => { container.querySelector<HTMLButtonElement>('[data-first-run-lane="account"]')!.click(); });
-    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
-
-    expect(container.textContent).toContain("Couldn't load the available sign-in methods: oauth backend offline");
-    listOAuthMethods.mockResolvedValue([FRESH_ACCOUNT]);
-    const retry = [...container.querySelectorAll<HTMLButtonElement>('button')].find((btn) => btn.textContent === 'Retry')!;
-    expect(retry).toBeDefined();
-    await act(async () => { retry.click(); });
-    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
-    expect(container.querySelector('[data-oauth-method="grok-build"]')).not.toBeNull();
+    expect(container.querySelector('[data-first-run-lane="magpie"]')).not.toBeNull();
+    expect(container.querySelector('[data-first-run-lane="key"]')).not.toBeNull();
+    expect(container.querySelector('[data-oauth-method]')).toBeNull();
   });
 });
 
@@ -437,7 +429,7 @@ describe('ProvidersSection unified connections list and folds', () => {
     expect(container.querySelector('[data-list-empty="no-match"]')).not.toBeNull();
   });
 
-  it('deletes an unauthenticated managed:kimi-code provider and offers Kimi Code again in Add connection', async () => {
+  it('deletes an unauthenticated managed:kimi-code provider without restoring the old OAuth entry', async () => {
     let providers = [
       API_PROVIDER,
       { id: 'managed:kimi-code', type: 'kimi', status: 'unconfigured', managed: true, has_api_key: false, models: ['kimi-code/kimi-k2'] },
@@ -498,9 +490,22 @@ describe('ProvidersSection unified connections list and folds', () => {
     await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
     const addPanel = document.body.querySelector<HTMLElement>('[data-add-connection-panel]')!;
     expect(addPanel).not.toBeNull();
-    await act(async () => { addPanel.querySelector<HTMLButtonElement>('[data-first-run-lane="account"]')!.click(); });
-    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
-    expect(addPanel.querySelector('[data-oauth-method="kimi-code"]')).not.toBeNull();
+    expect(addPanel.querySelector('[data-first-run-lane="magpie"]')).not.toBeNull();
+    expect(addPanel.querySelector('[data-first-run-lane="account"], [data-oauth-method]')).toBeNull();
+  });
+
+  it('takes both Magpie recovery actions to the gateway key panel, not an account login', async () => {
+    listProviders.mockResolvedValue({ items: [{
+      id: 'magpie-bridge', type: 'plugin', label: 'Magpie', status: 'unconfigured', has_api_key: false, models: [],
+      plugin: { plugin_id: 'magpie-bridge', panel_id: 'connection', readiness: 'auth_required', model_count: 0 },
+    }] });
+    const container = await render();
+    for (const selector of ['[data-plugin-provider-action]', '[data-attention-fix]']) {
+      const link = container.querySelector(selector);
+      expect(link?.textContent).toBe('Enter gateway key');
+      expect(link?.getAttribute('href')).toBe('/settings/plugins?plugin=magpie-bridge&panel=connection');
+    }
+    expect(container.querySelector('[data-plugin-provider-row]')?.textContent).not.toMatch(/sign in/i);
   });
 
   it('renders plugin-owned providers with readiness states, plugin filter chip, read-only model rows, panel links, and zero API-key inputs', async () => {

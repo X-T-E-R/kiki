@@ -1,4 +1,4 @@
-import { useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import { Link, useLocation } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 
@@ -8,7 +8,8 @@ import { DECISION_CONNECTION_PARAM, decisionProtocolOf, isDecisionConnection } f
 
 import { useI18n } from '../../i18n';
 import { useConnection } from '../../state/connection';
-import { AccountSignIn, OAUTH_METHODS_QUERY_KEY } from '../AccountSignIn';
+import { OAUTH_METHODS_QUERY_KEY } from '../AccountSignIn';
+import { AccountConnectionPanel } from '../AccountConnectionPanel';
 import { accountState, accountStateKey } from '../accountSignInState';
 import { FeedbackLine, type Feedback } from '../controls';
 import { ModelConnectCard } from '../firstRun/ModelConnectCard';
@@ -23,42 +24,12 @@ import { connectionNeedsAttention } from './DefaultModelBar';
 import { ExternalEnginesList, ExternalEnginesVisibilitySwitch } from './ExternalEnginesSection';
 import { ListBody, ListEmpty, ListToolbar, useListView, type ListFilterSpec, type ListSortSpec } from './list';
 import { MODEL_QUERY_PARAM, ModelDetailSplit, ModelMaintenance, ProviderModelList } from './ModelsSection';
-import { PluginProviderRow, pluginProviderPanelHref } from './PluginProviderRow';
+import { PluginProviderRow, pluginLabels, pluginProviderPanelHref } from './PluginProviderRow';
 import { SectionCard, SettingsCardMountContext } from './SectionCard';
 import { SettingsLoadFailure, SettingsLoading, TEXT_BUTTON } from './SettingsPrimitives';
 
 const KIND_ORDER: readonly ConnectionKind[] = ['api', 'account', 'plugin', 'local', 'decision'];
 const EMPTY_MODELS: readonly ModelCatalogItem[] = [];
-
-export function OAuthAccountCard({
-  configuredProviderIds,
-  onAccountChanged,
-  showHint = true,
-  children,
-}: {
-  configuredProviderIds: ReadonlySet<string>;
-  onAccountChanged: () => Promise<void> | void;
-  showHint?: boolean;
-  children?: ReactNode;
-}) {
-  const { t } = useI18n();
-  return (
-    <SectionCard id="st-card-auth" title={t('st.providers.zone1.title')}>
-      <div className="space-y-3">
-        {showHint ? (
-          <p className="max-w-[62ch] text-[13px] leading-5 text-ink-soft">
-            {t('st.providers.zone1.hint')}
-          </p>
-        ) : null}
-        {children}
-        <AccountSignIn
-          configuredProviderIds={configuredProviderIds}
-          onChanged={onAccountChanged}
-        />
-      </div>
-    </SectionCard>
-  );
-}
 
 /**
  * Connections tab: Needs attention (only when something needs it), one unified
@@ -67,7 +38,8 @@ export function OAuthAccountCard({
  */
 export function ProvidersSection() {
   const { client } = useConnection();
-  const { t, locale } = useI18n();
+  const i18n = useI18n();
+  const { t, locale } = i18n;
   const { hash, search } = useLocation();
   const params = new URLSearchParams(search);
   const requestedModel = params.get(MODEL_QUERY_PARAM);
@@ -126,7 +98,8 @@ export function ProvidersSection() {
     return map;
   }, [modelsQuery.data]);
   const modelCount = (providerId: string) => modelsByProvider.get(providerId)?.length ?? 0;
-  const empty = providersQuery.isSuccess && providerItems.length === 0;
+  const [holdInline, setHoldInline] = useState(false);
+  const empty = holdInline || (providersQuery.isSuccess && providerItems.length === 0);
 
   const attentionItems = useMemo(
     () => providerItems.filter((provider) => connectionNeedsAttention(provider, methodFor(provider.id))),
@@ -216,11 +189,15 @@ export function ProvidersSection() {
   const [customFormOpen, setCustomFormOpen] = useState(false);
   const [linkClosed, setLinkClosed] = useState<string | null>(null);
   const decisionAddHash = hash === '#decision-connection-add';
-  const wanted = hash === '#st-card-auth' || hash === '#st-card-providers-add' || decisionAddHash;
+  const authLink = hash === '#st-card-auth' && linkClosed !== hash;
+  const existingAccounts = authLink ? methods.filter(method => method.signed_in || chatProviderIds.has(method.provider)) : [];
+  const managing = existingAccounts.length > 0;
+  const wanted = (authLink && !managing && !methodsQuery.isPending && !providersQuery.isPending) || hash === '#st-card-providers-add' || decisionAddHash;
   const linked = wanted && linkClosed !== hash;
   const addOpen = adding || empty || linked;
   const closeAdd = () => {
     setAdding(false);
+    setHoldInline(false);
     setCustomFormOpen(false);
     setLinkClosed(hash);
   };
@@ -236,29 +213,25 @@ export function ProvidersSection() {
 
   const onCardMount = useContext(SettingsCardMountContext);
   useEffect(() => {
-    if (addOpen && hash === '#st-card-auth') onCardMount?.('st-card-auth');
+    if ((addOpen || managing) && authLink) onCardMount?.('st-card-auth');
     if (addOpen && (hash === '#st-card-providers-add' || decisionAddHash)) onCardMount?.('st-card-providers-add');
-  }, [addOpen, hash, decisionAddHash, onCardMount]);
+  }, [addOpen, managing, authLink, hash, decisionAddHash, onCardMount]);
 
   const addContent = customFormOpen || (decisionAddHash && linkClosed !== hash) ? (
     <NewProviderWizard
       key={decisionAddHash && linkClosed !== hash ? 'decision-add' : 'custom'}
-      initialMethod="api"
       initialDecisionPreset={decisionAddHash && linkClosed !== hash ? 'openai_decisions' : undefined}
       configuredIds={allProviderIds}
       onSaved={async () => { await refreshProviderData(); closeAdd(); }}
       onImported={refreshProviderData}
-      onAccountChanged={refreshProviderData}
     />
   ) : (
     <ModelConnectCard
-      key={hash === '#st-card-auth' ? 'account' : 'lanes'}
       surface="settings"
-      initialLane={hash === '#st-card-auth' ? 'account' : null}
-      configuredProviderIds={chatProviderIds}
+      onHold={() => { if (empty) setHoldInline(true); }}
       onConnected={async () => {
         await refreshProviderData();
-        if (!empty) closeAdd();
+        closeAdd();
       }}
       onOpenCustomForm={() => { setCustomFormOpen(true); }}
     />
@@ -328,7 +301,7 @@ export function ProvidersSection() {
               const accountFacts = method === undefined ? null : accountState(method, undefined);
               const statusWord = pluginInfo !== undefined
                 ? (pluginInfo.readiness === 'auth_required'
-                    ? t('st.connections.plugin.authRequired')
+                    ? pluginLabels(pluginInfo, i18n).statusLine
                     : (pluginInfo.status_text ?? t('st.connections.statusError')))
                 : accountFacts !== null
                   ? t(accountStateKey(accountFacts))
@@ -365,9 +338,7 @@ export function ProvidersSection() {
                       data-attention-fix={provider.id}
                       className={`inline-flex min-h-7 shrink-0 items-center px-1 pointer-coarse:min-h-10 ${TEXT_BUTTON}`}
                     >
-                      {pluginInfo.readiness === 'auth_required'
-                        ? t('st.connections.plugin.signIn')
-                        : t('st.connections.plugin.manage')}
+                      {pluginLabels(pluginInfo, i18n).actionLabel}
                     </Link>
                   ) : needsKey ? (
                     <button
@@ -410,7 +381,7 @@ export function ProvidersSection() {
 
       {empty ? (
         <div id="st-card-providers" data-providers-zone="connections">
-          <div id={hash === '#st-card-auth' ? 'st-card-auth' : 'st-card-providers-add'}>
+          <div id={authLink && !managing ? 'st-card-auth' : 'st-card-providers-add'}>
             {addContent}
           </div>
         </div>
@@ -506,7 +477,18 @@ export function ProvidersSection() {
       <ModelDetailSplit list={page} models={modelsQuery.data?.items ?? []} providers={allProviders}
         ready={modelsQuery.isSuccess} onChanged={refreshProviderData}
         providerLabel={(id) => methodFor(id)?.label ?? id} />
-      {addOpen && !empty ? (
+      {managing ? (
+        <SidePanel title={t('st.providers.zone1.title')} overlayId="settings-account-connections" onClose={closeAdd} width="lg">
+          <div id="st-card-auth" className="space-y-4">
+            {existingAccounts.map(method => (
+              <section key={method.id} className="space-y-2">
+                <h3 className="text-sm font-medium text-ink">{method.label}</h3>
+                <AccountConnectionPanel method={method} onChanged={refreshProviderData} />
+              </section>
+            ))}
+          </div>
+        </SidePanel>
+      ) : addOpen && !empty ? (
         <SidePanel
           title={t('st.connections.addTitle')}
           overlayId="settings-add-connection"
@@ -514,7 +496,7 @@ export function ProvidersSection() {
           width="lg"
           data={{ 'data-add-connection-panel': '' }}
         >
-          <div id={hash === '#st-card-auth' ? 'st-card-auth' : 'st-card-providers-add'}>
+          <div id={authLink && !managing ? 'st-card-auth' : 'st-card-providers-add'}>
             {addContent}
           </div>
         </SidePanel>

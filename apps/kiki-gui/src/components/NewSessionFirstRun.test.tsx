@@ -52,6 +52,17 @@ const firstRun = vi.hoisted(() => ({
   effectiveWorkspace: undefined as any,
   execution: { executor: 'native', profile: 'agent', overrides: undefined } as any,
   client: {
+    baseUrl: 'https://example.test',
+    listPlugins: vi.fn(async () => ({ plugins: [{ id: 'magpie-bridge', enabled: true, state: 'ok' }] })),
+    klient: {
+      rest: {
+        connections: { handshake: vi.fn(async () => ({ targetLabel: 'remote-workstation' })) },
+        plugins: { panelBridge: vi.fn() },
+        config: { get: vi.fn(async () => ({})) },
+        providerQuotas: { snapshot: vi.fn(), refresh: vi.fn() },
+      },
+      global: { kosong: { listModels: vi.fn(), listProviders: vi.fn(), setDefaultModel: vi.fn() } },
+    },
     startOAuthLogin: vi.fn(),
     cancelOAuthLogin: vi.fn(),
     createProvider: vi.fn(),
@@ -536,10 +547,10 @@ describe('the /new page', () => {
     expect(document.querySelector('#first-run-hero-footer [data-hero-starter]')).not.toBeNull();
   });
 
-  it('uses the connect card only when native setup is needed and no external engine is available', async () => {
+  it.each(['unavailable', 'unknown'] as const)('shows the connect card when external discovery reports %s', async (status) => {
     firstRun.needsProviderSetup = true;
     firstRun.client.listExecutors.mockResolvedValue({ items: [{
-      id: 'claude-acp', label: 'Claude Code', protocol: 'acp-v1', status: 'unavailable',
+      id: 'claude-acp', label: 'Claude Code', protocol: 'acp-v1', status,
       model_binding: 'mapped', thinking_binding: 'mapped',
       connection: { command: 'claude', login_status: 'logged_out', default_args: [] },
     }] });
@@ -775,7 +786,7 @@ describe('first run without a model', () => {
     const seat = await renderSeat();
     expect(seat.querySelector('[data-first-run-card="lanes"]')).not.toBeNull();
     expect([...seat.querySelectorAll<HTMLElement>('[data-first-run-lane]')].map((lane) => lane.dataset['firstRunLane']))
-      .toEqual(['account', 'key', 'local']);
+      .toEqual(['magpie', 'key']);
     expect(document.querySelector('[role="dialog"], [aria-modal="true"]')).toBeNull();
     // The wordmark alone above the card: no claim, no target row, no starters.
     expect(page.querySelector('[data-hero-masthead]')).not.toBeNull();
@@ -875,74 +886,55 @@ async function mountCard(onConnected = vi.fn(), onHold = vi.fn()) {
   return container;
 }
 
-describe('the connect card checks this computer only when asked', () => {
-  const method = (id: string, provider: string, label: string) => ({
-    id, provider, label, protocol: 'oauth', signed_in: false, account: { state: 'unknown' }, quota: { state: 'unknown' },
-  });
-  const probe = (provider: string, found: boolean) => ({
-    provider,
-    home_dir: `/home/example/.${provider}`,
-    storage_backend: found ? 'file' : null,
-    state: found ? 'ready' : 'signed_out',
-    account: found ? { state: 'known', id: 'you@example.com' } : { state: 'unknown' },
-    can_connect: found,
-  });
-
+describe('Magpie on the Kiki server', () => {
+  const { rest, global: { kosong } } = firstRun.client.klient;
+  const id = 'magpie-bridge/test/example';
+  const source = { id: 'plugin-quota:magpie-bridge/quotas/gateway', enabled: true, provider_id: 'magpie-bridge',
+    auth: { action: 'open_plugin_panel', plugin_id: 'magpie-bridge', panel_id: 'connection' }, meters: [] };
+  const press = async (card: HTMLElement) => {
+    await act(async () => { card.querySelector<HTMLButtonElement>('[data-first-run-lane="magpie"]')!.click(); });
+    await settle();
+  };
   beforeEach(() => {
-    firstRun.client.listOAuthMethods.mockResolvedValue([
-      method('openai-codex', 'managed:openai-codex', 'ChatGPT (Codex)'),
-      method('kimi-code', 'managed:kimi-code', 'Kimi Code'),
-      method('github-copilot', 'managed:github-copilot', 'GitHub Copilot'),
-    ]);
+    rest.plugins.panelBridge.mockResolvedValue({ result: {
+      ok: true, connection: { configured: true, baseUrl: 'http://127.0.0.1:1234', auth: 'attribution' },
+      details: { statusText: 'One model', source: 'test', items: [{ id: 'example', reason: '', protocol: 'openai' }] },
+    } });
+    kosong.listProviders.mockResolvedValue([{ id: 'magpie-bridge', plugin: { plugin_id: 'magpie-bridge', readiness: 'ready' } }]);
+    kosong.listModels.mockResolvedValue([{ id, remote_id: 'example', provider_id: 'magpie-bridge', protocol_source: 'plugin', effective_protocol: 'openai' }]);
+    kosong.setDefaultModel.mockResolvedValue({ default_model: id });
+    rest.providerQuotas.snapshot.mockResolvedValue({ sources: [source] });
+    rest.providerQuotas.refresh.mockResolvedValue({ sources: [{ ...source, status: 'ready' }] });
   });
 
-  it('reads nothing on load, states what the press found, and connects only on a second press with that account', async () => {
-    firstRun.client.probeOriginalOAuth.mockImplementation(async ({ provider }: { provider: string }) => probe(provider, provider === 'openai-codex'));
-    firstRun.client.connectOriginalOAuth.mockImplementation(async ({ provider }: { provider: string }) => probe(provider, true));
-    const onConnected = vi.fn();
-    const card = await mountCard(onConnected);
-    expect(card.querySelector('[data-first-run-card="lanes"]')).not.toBeNull();
+  it('names the host before acting and offers an explicit start only when needed', async () => {
+    const connected = vi.fn();
+    const card = await mountCard(connected);
+    expect(card.textContent).toContain('remote-workstation');
+    expect(rest.plugins.panelBridge).not.toHaveBeenCalled();
     expect(firstRun.client.probeOriginalOAuth).not.toHaveBeenCalled();
-    expect(firstRun.client.connectOriginalOAuth).not.toHaveBeenCalled();
-    expect(firstRun.client.startOAuthLogin).not.toHaveBeenCalled();
-
-    await act(async () => { card.querySelector<HTMLButtonElement>('[data-first-run-lane="local"]')!.click(); });
-    await settle();
-    // Only the sign-ins this server can reuse are asked about.
-    expect(firstRun.client.probeOriginalOAuth.mock.calls.map(([body]) => body)).toEqual([
-      { provider: 'openai-codex' },
-      { provider: 'kimi-code' },
-    ]);
-    expect(card.querySelector('[data-first-run-local-found="openai-codex"]')?.textContent).toContain('Found a Codex sign-in: you@example.com');
-    // Nothing on disk for Kimi Code is not a problem to report.
-    expect(card.querySelector('[data-first-run-local-found="kimi-code"], [data-first-run-local-blocked]')).toBeNull();
-    expect(firstRun.client.connectOriginalOAuth).not.toHaveBeenCalled();
-
-    await act(async () => { card.querySelector<HTMLButtonElement>('[data-first-run-local-use="openai-codex"]')!.click(); });
-    await settle();
-    expect(firstRun.client.connectOriginalOAuth).toHaveBeenCalledTimes(1);
-    expect(firstRun.client.connectOriginalOAuth).toHaveBeenCalledWith({ provider: 'openai-codex', expected_account_id: 'you@example.com' });
-    expect(onConnected).toHaveBeenCalledWith('Codex');
+    expect(firstRun.client.listOAuthMethods).not.toHaveBeenCalled();
+    rest.plugins.panelBridge.mockResolvedValueOnce({ result: { ok: false, canStart: true, message: 'Stopped' } });
+    await press(card);
+    expect(rest.plugins.panelBridge).toHaveBeenCalledWith('magpie-bridge', 'connection', { method: 'plugin.call', action: 'connect', args: { mode: 'local' } });
+    expect(card.textContent).toContain('Start Magpie and connect');
+    expect(connected).not.toHaveBeenCalled();
+    await press(card);
+    expect(rest.plugins.panelBridge).toHaveBeenLastCalledWith('magpie-bridge', 'connection', { method: 'plugin.call', action: 'start', args: { mode: 'local' } });
+    expect(rest.providerQuotas.refresh).toHaveBeenCalledExactlyOnceWith(source.id);
+    expect(kosong.setDefaultModel).toHaveBeenCalledExactlyOnceWith(id);
+    expect(connected).toHaveBeenCalledExactlyOnceWith('Magpie');
   });
 
-  it('says so when the computer has no sign-in to reuse', async () => {
-    firstRun.client.probeOriginalOAuth.mockImplementation(async ({ provider }: { provider: string }) => probe(provider, false));
-    const card = await mountCard();
-    await act(async () => { card.querySelector<HTMLButtonElement>('[data-first-run-lane="local"]')!.click(); });
-    await settle();
-    expect(card.querySelector('[data-first-run-local-none]')?.textContent).toBe('No usable sign-in was found on the computer running Kiki.');
-    expect(firstRun.client.connectOriginalOAuth).not.toHaveBeenCalled();
-  });
-
-  it('lists account sign-ins without the per-row "already on this computer" panel, which is a lane of its own', async () => {
-    const card = await mountCard();
-    await act(async () => { card.querySelector<HTMLButtonElement>('[data-first-run-lane="account"]')!.click(); });
-    await settle();
-    expect([...card.querySelectorAll<HTMLElement>('[data-account-sign-in] [data-oauth-method]')].map((row) => row.dataset['oauthMethod']))
-      .toEqual(['openai-codex', 'kimi-code', 'github-copilot']);
-    expect(card.querySelector('[data-original-source]')).toBeNull();
-    expect(firstRun.client.probeOriginalOAuth).not.toHaveBeenCalled();
-    expect(firstRun.client.startOAuthLogin).not.toHaveBeenCalled();
+  it('connects on the first press without refreshing a disabled source or replacing the default', async () => {
+    rest.providerQuotas.snapshot.mockResolvedValueOnce({ sources: [{ ...source, enabled: false }] });
+    rest.config.get.mockResolvedValueOnce({ default_model: 'other/default' });
+    const connected = vi.fn();
+    await press(await mountCard(connected));
+    expect(rest.plugins.panelBridge).toHaveBeenCalledOnce();
+    expect(connected).toHaveBeenCalledExactlyOnceWith('Magpie');
+    expect(kosong.setDefaultModel).not.toHaveBeenCalled();
+    expect(rest.providerQuotas.refresh).not.toHaveBeenCalled();
   });
 });
 

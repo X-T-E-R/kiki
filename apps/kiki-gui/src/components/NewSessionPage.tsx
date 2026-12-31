@@ -463,7 +463,7 @@ function NewSessionPageContent({
   // cannot prove that no alternative exists.
   const executorCatalogQuery = useExecutorCatalogQuery();
   const hasExternalAlternative = executorCatalogQuery.isLoading || executorCatalogQuery.isError
-    || (executorCatalogQuery.data?.items ?? []).some((item) => !isNativeExecutor(item.id) && item.status !== 'unavailable');
+    || (executorCatalogQuery.data?.items ?? []).some((item) => !isNativeExecutor(item.id) && item.status === 'ready');
   const [cardHeld, setCardHeld] = useState(false);
   const connectFirst = isNativeExecutor(state.execution.executor)
     && !hasExternalAlternative
