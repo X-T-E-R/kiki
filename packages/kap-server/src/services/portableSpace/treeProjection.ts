@@ -79,7 +79,7 @@ export function isSecretProviderHeader(key: string, value: unknown): boolean {
   return isSensitiveNativeToolKey(key, { inHeaders: true }) || isSecretProviderField(key, value);
 }
 
-export function configProjection(raw: Data, registry?: RegistryView, options?: { unknownSectionScope?: 'portable' | 'machine' }): { config: Data; credentials: Data } {
+export function splitPortableConfigCredentials(raw: Data): { config: Data; credentials: Data } {
   const pool = object(raw['credentials']);
   const { config, credentials } = splitConfigCredentials(raw);
   delete config['credentials'];
@@ -106,12 +106,16 @@ export function configProjection(raw: Data, registry?: RegistryView, options?: {
     providers[id] = provider;
   }
   if (Object.keys(providers).length > 0) config['providers'] = providers;
-  const projected = extractPortableConfigLayer(config, registry, options);
   const secret: Data = {};
   if (Object.keys(pool).length > 0) secret['pool'] = pool;
   if (Object.keys(providerSecrets).length > 0) secret['providers'] = providerSecrets;
   if (Object.keys(object(credentials['nb_search'])).length > 0) secret['nb_search'] = credentials['nb_search'];
-  return { config: projected, credentials: secret };
+  return { config, credentials: secret };
+}
+
+export function configProjection(raw: Data, registry?: RegistryView, options?: { unknownSectionScope?: 'portable' | 'machine' }): { config: Data; credentials: Data } {
+  const { config, credentials } = splitPortableConfigCredentials(raw);
+  return { config: extractPortableConfigLayer(config, registry, options), credentials };
 }
 
 function mcpExclusionReason(server: Data): string | undefined {

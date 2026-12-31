@@ -91,13 +91,21 @@ export async function verifySubscriptionCredentialUpgrade(view: 'legacy' | 'cent
     const protectedBindings = [...managed, ...unmanaged];
     const gatewayKey = { api_key: 'gateway-key' };
     const authorizedHeaders = { 'X-API-Key': 'shared-header', 'Ocp-Apim-Subscription-Key': 'shared-apim' };
+    const mixedNames = ['match', 'sibling', 'retire'];
+    const mixedProvider = (origin: string, name: string) => ({
+      type: 'openai', base_url: `${origin}/${name}/v1`,
+      custom_headers: {
+        'Routing-Key': `route-${name}`, 'X-Client-Name': `client-${name}`,
+        ...(name === 'retire' && origin === b ? {} : { 'Ocp-Apim-Subscription-Key': `apim-${name}` }),
+      },
+    });
     const connection = (origin: string, name: string, slot: string) => ({ type: 'openai', base_url: `${origin}/${name}/v1`, credential_id: slot });
     const pack = (same: string, rotationHost?: string) => {
       const poolProviders = Object.fromEntries(Object.entries(poolBindings).map(([name, slot]) => [name, connection(rotationHost ?? a, name, slot)]));
       const slots = Object.values(poolBindings).map((slot) => [slot, { api_key: `${rotationHost === b ? 'new' : 'old'}-${slot}` }]);
       const inline = Object.fromEntries(ids.filter((id) => !(id in pool)).map((id) => [id, { api_key: id === 'same' ? same : `pack-${id}` }]));
       if (rotationHost) {
-        inline['managedgateway'] = gatewayKey;
+        for (const name of ['managedgateway', 'match', 'retire']) inline[name] = gatewayKey;
         if (rotationHost === b) {
           inline['gateway'] = gatewayKey;
           for (const name of ['inferred', 'managedinferred']) inline[name] = { api_key: 'pack-inferred' };
@@ -107,7 +115,10 @@ export async function verifySubscriptionCredentialUpgrade(view: 'legacy' | 'cent
         ['config.toml', encodeToml({
           providers: {
             ...next, explicit: { ...next['explicit'], credential_id: 'explicit' },
-            ...(rotationHost ? { ...poolProviders, ...providers(rotationHost, rotationHost === a ? managed : protectedBindings) } : {}),
+            ...(rotationHost ? {
+              ...poolProviders, ...providers(rotationHost, rotationHost === a ? managed : protectedBindings),
+              match: mixedProvider(rotationHost, 'match'), retire: mixedProvider(rotationHost, 'retire'),
+            } : {}),
           },
         })],
         [PLAIN, encodeToml({
@@ -232,6 +243,8 @@ export async function verifySubscriptionCredentialUpgrade(view: 'legacy' | 'cent
     for (const name of unmanaged) expect(seeded.source.managedIds).not.toContain(`config:providers.${name}`);
     expect(seeded.source.managedIds).toContain('credentials:providers.managedgateway');
     expect(seeded.source.managedIds).not.toContain('credentials:providers.gateway');
+    expect(seeded.source.managedIds).toContain('config:providers.match');
+    expect(seeded.source.managedIds).not.toContain('config:providers.sibling');
     received.length = 0;
     await probe('same');
     await probe('rotated');
@@ -244,10 +257,11 @@ export async function verifySubscriptionCredentialUpgrade(view: 'legacy' | 'cent
       providers: {
         ...object(saved['providers']), alias: connection(a, 'alias', 'slot'), ...providers(a, ['gateway']),
         inferred: { base_url: `${a}/inferred/v1` }, managedinferred: { base_url: `${a}/managedinferred/v1` },
+        ...Object.fromEntries(mixedNames.map((name) => [name, mixedProvider(a, name)])),
       },
       models: {
         ...object(saved['models']),
-        ...Object.fromEntries([...Object.keys(poolBindings), 'alias', ...protectedBindings].map((name) => [name, {
+        ...Object.fromEntries([...Object.keys(poolBindings), 'alias', ...protectedBindings, ...mixedNames].map((name) => [name, {
           provider: name, protocol: 'openai', model: 'probe', max_context_size: 32000,
         }])),
       },
@@ -263,7 +277,7 @@ export async function verifySubscriptionCredentialUpgrade(view: 'legacy' | 'cent
     expect(credentials).toMatchObject({ credentials: { clash: { api_key: 'old-clash' } } });
     await writeFile(join(homeDir, PLAIN), encodeToml({
       ...credentials, credentials: { ...object(credentials['credentials']), clash: { api_key: 'user-clash' } },
-      providers: { ...object(credentials['providers']), gateway: gatewayKey },
+      providers: { ...object(credentials['providers']), gateway: gatewayKey, sibling: gatewayKey },
     }));
     server = await boot();
     const restarted = client(server);
@@ -282,7 +296,18 @@ export async function verifySubscriptionCredentialUpgrade(view: 'legacy' | 'cent
         'old POST /inferred/v1/chat/completions Bearer protocol-key',
       ]);
     };
+    const checkMixedHeaders = async (after: boolean) => {
+      received.length = 0;
+      for (const name of mixedNames) await probe(name);
+      const destination = after ? 'new' : 'old';
+      expect.soft(received).toEqual([
+        `${destination} POST /match/v1/chat/completions Bearer gateway-key x-client-name=client-match ocp-apim-subscription-key=apim-match routing-key=route-match`,
+        'old POST /sibling/v1/chat/completions Bearer gateway-key x-client-name=client-sibling ocp-apim-subscription-key=apim-sibling routing-key=route-sibling',
+        `${destination} POST /retire/v1/chat/completions Bearer gateway-key x-client-name=client-retire${after ? '' : ' ocp-apim-subscription-key=apim-retire'} routing-key=route-retire`,
+      ]);
+    };
     await checkBindings(false);
+    await checkMixedHeaders(false);
     archive = pack('rotated-upstream', b);
     etag = '"pool-rotation"';
     const rotated = view === 'legacy'
@@ -291,7 +316,15 @@ export async function verifySubscriptionCredentialUpgrade(view: 'legacy' | 'cent
     expect(rotated.status).toBe('updated');
     if (!('source' in rotated)) throw new Error('Expected a subscription');
     await checkBindings(true);
+    await checkMixedHeaders(true);
     const finalConfig = parseToml(await readFile(join(homeDir, 'config.toml')));
+    const savedProviders = object(finalConfig['providers']);
+    for (const name of mixedNames) {
+      const expected = mixedProvider(name === 'sibling' ? a : b, name);
+      expect.soft(object(savedProviders[name])['custom_headers']).toEqual(expected.custom_headers);
+      expect.soft(object(savedProviders[name])['base_url']).toBe(expected.base_url);
+    }
+    expect.soft(rotated.source.managedIds).not.toContain('config:providers.sibling');
     for (const name of protectedBindings) {
       expect.soft(finalConfig).toMatchObject({ providers: { [name]: { base_url: `${a}/${name}/v1` } } });
       expect.soft(rotated.source.managedIds).not.toContain(`config:providers.${name}`);
@@ -302,7 +335,11 @@ export async function verifySubscriptionCredentialUpgrade(view: 'legacy' | 'cent
     expect.soft(rotated.source.managedIds).not.toContain('credentials:pool.clash');
     const finalSecrets = await readFile(join(homeDir, PLAIN), 'utf8');
     expect.soft(finalSecrets).toContain('new-slot');
-    expect.soft(finalSecrets).not.toMatch(/pack-inferred|protocol-key|private-apim/);
+    expect.soft(finalSecrets).not.toMatch(/pack-inferred|protocol-key|private-apim|apim-retire/);
+    await server.close();
+    server = undefined;
+    server = await boot();
+    await checkMixedHeaders(true);
     return upgraded;
   } finally {
     vi.unstubAllEnvs();
