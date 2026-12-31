@@ -21,6 +21,7 @@ export interface NativeGrepOptions {
   readonly candidates?: readonly string[];
   readonly timeoutMs?: number;
   readonly maxOutputBytes?: number;
+  readonly maxHeapBytes?: number;
   readonly threads?: number;
 }
 
@@ -45,6 +46,7 @@ export interface NativeGrepResult {
   readonly aborted: boolean;
   readonly timedOut: boolean;
   readonly bufferTruncated: boolean;
+  readonly heapLimitExceeded?: boolean;
   readonly error?: string;
   readonly stderr?: string;
   readonly files?: readonly NativeGrepFileMatch[];

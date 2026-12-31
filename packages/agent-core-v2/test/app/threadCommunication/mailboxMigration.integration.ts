@@ -12,7 +12,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { createTestTempDir } from '../../helpers/temp';
 import { createMailboxMigrationService } from '#/persistence/backends/sqliteMailbox/migration';
-import { prepareRuntimeMailbox } from '#/persistence/backends/sqliteMailbox/runtimeIntegrity';
+import { prepareRuntimeMailbox, quickCheckTimeoutMs } from '#/persistence/backends/sqliteMailbox/runtimeIntegrity';
 import { CanonicalMailboxDatabase } from '#/persistence/backends/sqliteMailbox/database';
 import { assertMailboxStartupReady, assertMailboxStartupReadySync, authorityPath, mailboxDirectory, migrationPath, openRuntimeMailbox, readMailboxAuthority } from '#/persistence/backends/sqliteMailbox/authority';
 
@@ -735,6 +735,37 @@ describe('canonical mailbox SQLite migration', () => {
     await expect(migration.rollback()).rejects.toThrow('accepted new canonical writes');
     expect((await migration.status()).canRollback).toBe(false);
     expect(await readMailboxAuthority(home)).toMatchObject({ migrationId: second.migrationId });
+  });
+
+  it('budgets the logical SQLite scan independently of the ordinary request watchdog', () => {
+    try {
+      for (const raw of [undefined, '', '-1', '1.5', '2147483648', 'NaN']) {
+        vi.stubEnv('KIKI_MAILBOX_QUICK_CHECK_TIMEOUT_MS', raw);
+        expect(quickCheckTimeoutMs(1024 ** 3)).toBe(158_000);
+        expect(quickCheckTimeoutMs(32 * 1024 ** 4)).toBe(2_147_483_647);
+      }
+      for (const ms of [0, 1, 2_147_483_647]) {
+        vi.stubEnv('KIKI_MAILBOX_QUICK_CHECK_TIMEOUT_MS', String(ms));
+        expect(quickCheckTimeoutMs(1024 ** 3)).toBe(ms);
+      }
+    } finally { vi.unstubAllEnvs(); }
+  });
+
+  it('retries a timed out background integrity scan on first write without treating the mailbox as corrupt', async () => {
+    const first = await openRuntimeMailbox(home, { hostId: 'initial', epoch: 1 });
+    await first.close();
+    const writer = new DatabaseSync(first.database);
+    const running = new AbortController();
+    try {
+      writer.exec('PRAGMA wal_autocheckpoint=0; CREATE TABLE padding (bytes BLOB); INSERT INTO padding VALUES (zeroblob(17825792))');
+      vi.stubEnv('KIKI_MAILBOX_QUICK_CHECK_TIMEOUT_MS', '1');
+      await expect(prepareRuntimeMailbox(home, Promise.resolve(), running.signal)).rejects.toMatchObject({ code: 'runtime.timeout' });
+      expect(writer.prepare("SELECT json FROM metadata WHERE key='owner'").get()?.['json']).toBe(JSON.stringify({ hostId: 'initial', epoch: 1 }));
+      vi.stubEnv('KIKI_MAILBOX_QUICK_CHECK_TIMEOUT_MS', '0');
+      const next = await openRuntimeMailbox(home, { hostId: 'next', epoch: 2 });
+      handles.push(next);
+      expect(writer.prepare("SELECT json FROM metadata WHERE key='owner'").get()?.['json']).toBe(JSON.stringify({ hostId: 'next', epoch: 2 }));
+    } finally { running.abort(); writer.close(); vi.unstubAllEnvs(); }
   });
 
   it('shares deferred verification, refuses a corrupt page and invalidates proof on WAL replacement before claiming the writer', async () => {

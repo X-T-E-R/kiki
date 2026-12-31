@@ -38,14 +38,14 @@ afterEach(async () => {
   } finally { vi.restoreAllMocks(); vi.unstubAllEnvs(); }
 });
 
-async function boot(): Promise<{ old: LegacyClusterFixture; base: string }> {
+async function boot(runtimeManaged = false): Promise<{ old: LegacyClusterFixture; base: string }> {
   for (const key of Object.keys(process.env)) if (key.startsWith('KIKI_EXTERNAL_')) vi.stubEnv(key, undefined);
   vi.stubEnv('KIKI_SEARCH_DISABLED', '1');
   home = await mkdtemp(join(tmpdir(), 'kiki-storage-maintenance-'));
   const old = await LegacyClusterFixture.open(join(home, 'store/thread-mailbox-v3'), 2);
   owned.push(old);
   await old.partitionBatch('w/example', [{ op: 'set', key: 'w/example/override', value: { kind: 'workspace_override', workspaceId: 'example', enabled: true, updatedAt: 1 } }]);
-  server = await startServer({ hostIdentity: TEST_HOST_IDENTITY, host: '127.0.0.1', port: 0, homeDir: home, logLevel: 'silent', externalDelegation: undefined });
+  server = await startServer({ hostIdentity: TEST_HOST_IDENTITY, host: '127.0.0.1', port: 0, homeDir: home, logLevel: 'silent', externalDelegation: undefined, runtimeManaged });
   return { old, base: `http://127.0.0.1:${server.port}` };
 }
 
@@ -69,10 +69,10 @@ async function until<T>(read: () => Promise<T>, accept: (value: T) => boolean, t
 }
 
 describe('pre-core storage maintenance', () => {
-  it('keeps status and writer waiting ahead of engine bootstrap, then starts normally with the same home, identity and listener', async () => {
+  it.each([false, true])('keeps status and writer waiting ahead of engine bootstrap, then starts normally with the same home, identity and listener (managed=%s)', async (managed) => {
     const originalBootstrap = engine.bootstrap;
     const bootstrap = vi.spyOn(engine, 'bootstrap');
-    const { old, base } = await boot();
+    const { old, base } = await boot(managed);
     const summaries = vi.fn();
     const unsubscribe = server!.subscribeTurnSummary(summaries);
     const retired = vi.fn();

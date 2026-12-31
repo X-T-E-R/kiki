@@ -12,6 +12,14 @@ describe('ByteLruCache', () => {
     expect(cache.get('a')?.equals(Buffer.from('hello'))).toBe(true);
   });
 
+  it('does not pin an oversized backing store through a cacheable view', () => {
+    const cache = new ByteLruCache(16);
+    const source = Buffer.alloc(1024 * 1024, 42);
+    cache.set('slice', source.subarray(42, 58));
+    expect(cache.get('slice')).toEqual(Buffer.alloc(16, 42));
+    expect(cache.get('slice')?.buffer.byteLength).toBe(16);
+  });
+
   it('returns undefined for a missing key', () => {
     const cache = new ByteLruCache(16);
 

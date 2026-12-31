@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ContentPart } from '#/kosong/contract/message';
 import { LifecycleScope } from '#/app/scopes';
+import { parseNonNegativeIntEnv } from '#/_base/utils/env';
 import { ref, type LiveRef } from '#/_base/di/instantiation';
 import { ScopeActivation, registerScopedService } from '#/_base/di/scope';
 import {
@@ -43,8 +44,12 @@ export class AgentBlobCacheService implements IAgentBlobCache {
 
   private readonly cache: ByteLruCache;
 
-  constructor(maxBytes: number = defaultAgentBlobCacheMaxBytes()) {
+  constructor(maxBytes: number = parseNonNegativeIntEnv(process.env['KIKI_BLOB_CACHE_BYTES']) ?? defaultAgentBlobCacheMaxBytes()) {
     this.cache = new ByteLruCache(maxBytes);
+  }
+
+  get generation(): number {
+    return this.cache.generation;
   }
 
   get sizeBytes(): number {
@@ -92,6 +97,7 @@ export class AgentBlobServiceImpl implements IAgentBlobService {
   private readonly agentId: string;
   private readonly cacheKeyPrefix: string;
   private fallbackCache: ByteLruCache | undefined;
+  private disposed = false;
   private readonly offloadedPartRefs = new WeakMap<ContentPart, RememberedOffload>();
 
   constructor(
@@ -109,12 +115,13 @@ export class AgentBlobServiceImpl implements IAgentBlobService {
   }
 
   dispose(): void {
+    this.disposed = true;
     this.sharedCacheRef?.current?.deleteByPrefix(this.cacheKeyPrefix);
     this.fallbackCache?.clear();
     this.fallbackCache = undefined;
   }
 
-  private blobCache(): Pick<IAgentBlobCache, 'get' | 'set' | 'delete'> {
+  private blobCache(): Pick<IAgentBlobCache, 'get' | 'set' | 'delete' | 'generation'> {
     const shared = this.sharedCacheRef?.current;
     if (shared !== undefined) return shared;
     this.fallbackCache ??= new ByteLruCache(defaultAgentBlobCacheMaxBytes());
@@ -139,22 +146,20 @@ export class AgentBlobServiceImpl implements IAgentBlobService {
     options?: AgentBlobOffloadOptions,
   ): Promise<string> {
     options?.signal?.throwIfAborted();
+    const cache = this.blobCache();
+    const generation = cache.generation;
     const cas = this.sharedCasIfAllowed();
+    let hash: string;
     if (cas !== undefined) {
-      const stored = await cas.putBytes(data, { signal: options?.signal });
-      await cas.linkAlias(stored.sha256, this.storageScope, stored.sha256, { signal: options?.signal });
-      if (data.byteLength <= MAX_SINGLE_CACHEABLE_BLOB_BYTES) {
-        this.blobCache().set(this.cacheKey(stored.sha256), Buffer.from(data.buffer, data.byteOffset, data.byteLength));
-      }
-      return formatBlobRef(mimeType, stored.sha256);
+      hash = (await cas.putBytes(data, { signal: options?.signal })).sha256;
+      await cas.linkAlias(hash, this.storageScope, hash, { signal: options?.signal });
+    } else {
+      hash = createHash('sha256').update(data).digest('hex');
+      const exists = await this.blobs.has(this.storageScope, hash).catch(() => false);
+      if (!exists) await this.blobs.put(this.storageScope, hash, data);
     }
-    const hash = createHash('sha256').update(data).digest('hex');
-    const exists = await this.blobs.has(this.storageScope, hash).catch(() => false);
-    if (!exists) {
-      await this.blobs.put(this.storageScope, hash, data);
-    }
-    if (data.byteLength <= MAX_SINGLE_CACHEABLE_BLOB_BYTES) {
-      this.blobCache().set(this.cacheKey(hash), Buffer.from(data.buffer, data.byteOffset, data.byteLength));
+    if (data.byteLength <= MAX_SINGLE_CACHEABLE_BLOB_BYTES && !this.disposed && cache.generation === generation) {
+      cache.set(this.cacheKey(hash), Buffer.from(data.buffer, data.byteOffset, data.byteLength));
     }
     return formatBlobRef(mimeType, hash);
   }
@@ -373,6 +378,7 @@ export class AgentBlobServiceImpl implements IAgentBlobService {
   private async readBlob(hash: string): Promise<Buffer | undefined> {
     const key = this.cacheKey(hash);
     const cache = this.blobCache();
+    const generation = cache.generation;
     const cached = cache.get(key);
     if (cached !== undefined) {
       let exists: boolean;
@@ -402,7 +408,7 @@ export class AgentBlobServiceImpl implements IAgentBlobService {
     if (payload === undefined) return undefined;
 
     const buffer = Buffer.from(payload);
-    if (buffer.byteLength <= MAX_SINGLE_CACHEABLE_BLOB_BYTES) {
+    if (buffer.byteLength <= MAX_SINGLE_CACHEABLE_BLOB_BYTES && !this.disposed && cache.generation === generation) {
       cache.set(key, buffer);
     }
     return buffer;

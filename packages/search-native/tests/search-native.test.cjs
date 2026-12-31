@@ -52,6 +52,29 @@ void test('grepNative files_with_matches sorts by mtime DESC with deterministic 
   }
 });
 
+void test('grepNative bounds multiline heap before buffering binary trees and distinguishes a scan limit from a miss', async () => {
+  const root = makeTempDir('kiki-search-native-memory-');
+  try {
+    const small = writeFile(root, 'small.txt', 'needle\nsecond\n');
+    writeFile(root, 'binary.bin', Buffer.alloc(1024 * 1024));
+    const options = { root, pattern: 'needle.*?second', multiline: true, maxHeapBytes: 65536 };
+    const first = await searchNative.grepNative(options);
+    assert.equal(first.stderr, undefined);
+    assert.deepEqual(first.files.map((f) => path.basename(f.path)), [path.basename(small)]);
+    writeFile(root, 'utf16.txt', Buffer.from('\uFEFFneedle\nsecond\n', 'utf16le'));
+    const large = writeFile(root, 'large.txt', 'x\n'.repeat(4_500_000) + 'needle\nsecond\nneedle\nsecond\n');
+    const retried = await searchNative.grepNative({ root, pattern: options.pattern, multiline: true, outputMode: 'count_matches' });
+    assert.equal(retried.stderr, undefined);
+    assert.deepEqual(Object.fromEntries(retried.counts.map((f) => [path.basename(f.path), f.count])), {
+      'small.txt': 1, 'utf16.txt': 1, 'large.txt': 2,
+    });
+    const limited = await searchNative.grepNative({ ...options, root: large });
+    assert.equal(limited.heapLimitExceeded, true);
+    const uncapped = await searchNative.grepNative({ ...options, root: large, maxHeapBytes: 0 });
+    assert.equal(uncapped.files.length, 1);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
 void test('grepNative content mode preserves null path terminator, context, -n=false, multiline, literal', async () => {
   const root = makeTempDir('kiki-search-native-content-');
   try {

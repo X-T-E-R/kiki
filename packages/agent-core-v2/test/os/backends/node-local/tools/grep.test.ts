@@ -2342,7 +2342,7 @@ describe('GrepTool', () => {
     expect(spawn).toHaveBeenCalledWith(
       '/mock/rg',
       expect.arrayContaining(['--glob', 'src/**', '--', 'hit', '.']),
-      { cwd: '/workspace/pkg' },
+      { cwd: '/workspace/pkg', signal: expect.any(AbortSignal) },
     );
     expect(result.output).toBe('pkg/src/a.ts');
   });
@@ -2534,6 +2534,24 @@ describe('GrepTool native search engine integration', () => {
     expect(invalidRegex.isError).toBe(true);
     expect(toolContentString(invalidRegex)).toContain('Failed to grep:');
     expect(spawnSpy).not.toHaveBeenCalled();
+  });
+
+  it('falls back to real rg on native scan exhaustion without losing the tail match', async () => {
+    dir = await createTestTempDir();
+    await writeFile(join(dir, 'sample.ts'), 'x'.repeat(128 * 1024) + '\nfirst\nsecond\n');
+    const { tool, processService } = createNativeLocalTool(dir);
+    const spawnSpy = vi.spyOn(processService, 'spawn');
+    vi.mocked(ensureRgPath).mockResolvedValueOnce({ path: 'rg', source: 'system-path' });
+    const args = { pattern: 'first.*second', multiline: true, output_mode: 'files_with_matches' } as const;
+    try {
+      vi.stubEnv('KIKI_GREP_HEAP_BYTES', '65536');
+      const result = await executeTool(tool, context(args));
+      expect(result.output).toBe('sample.ts');
+      expect(spawnSpy.mock.calls[0]?.[1]).toContain('-j');
+      vi.stubEnv('KIKI_GREP_HEAP_BYTES', '0');
+      expect((await executeTool(tool, context(args))).output).toBe('sample.ts');
+      expect(spawnSpy).toHaveBeenCalledTimes(1);
+    } finally { vi.unstubAllEnvs(); }
   });
 
   it('falls back transparently to rg when the native binding is unavailable', async () => {

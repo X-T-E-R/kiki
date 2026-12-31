@@ -80,6 +80,8 @@ import { installErrorHandler } from './error-handler';
 import { createInstanceRegistry, loadOrCreateServerHomeId, type InstanceRegistration } from './instanceRegistry';
 import { transformOpenApiDocument } from './openapi/transforms';
 import { registerRequestLogging } from './requestLogging';
+import { IAgentBlobCache } from '@kiki/agent-core-v2/agent/blob/agentBlobService';
+import { IBlobStore } from '@kiki/agent-core-v2/persistence/interface/blobStore';
 import { registerEventLoopDiagnostics } from './services/eventLoopDiagnostics';
 import { resolveRequestId } from './request-id';
 import { registerApiV1Routes } from './routes/registerApiV1Routes';
@@ -504,8 +506,11 @@ export async function startServer(opts: ServerStartOptions): Promise<RunningServ
     owner.update({ serverId: running.serverId, port: running.port, phase: 'ready' });
     const receipt = running.exitReceipt.then(value => { owner.finish(value); return value; });
     void receipt.catch(() => undefined);
-    return { ...running, exitReceipt: receipt,
-      close: async () => { try { await running.close(); } finally { await receipt; } } };
+    const close = running.close.bind(running);
+    return Object.assign(running, {
+      exitReceipt: receipt,
+      close: async () => { try { await close(); } finally { await receipt; } },
+    });
   } catch (error) {
     const completed = new Set<number>();
     const cleanup = async (): Promise<void> => {
@@ -815,7 +820,10 @@ async function bootServer(shutdownController: AbortController, opts: ServerStart
   }
   app.server.requestTimeout = 0;
   registerRequestLogging(app);
-  registerEventLoopDiagnostics(app, core.accessor.get(ILogService));
+  registerEventLoopDiagnostics(app, core.accessor.get(ILogService), {
+    blobs: core.accessor.get(IBlobStore),
+    blobCache: core.accessor.get(IAgentBlobCache),
+  });
   app.setValidatorCompiler(() => () => true);
   app.setSerializerCompiler(() => (data) => JSON.stringify(data));
   installErrorHandler(app);
@@ -1231,6 +1239,7 @@ async function bootServer(shutdownController: AbortController, opts: ServerStart
     logger,
     transcriptService,
   });
+  app.addHook('onClose', () => broadcaster.close());
   const roomChangeSubscription = core.accessor.get(IRoomService).onDidChange((change) => {
     broadcaster.publishRoomChanged(change);
   });
@@ -2296,7 +2305,6 @@ async function bootServer(shutdownController: AbortController, opts: ServerStart
     } finally {
       clearTimeout(forceTerminateTimer);
     }
-    await broadcaster.close();
   });
 
   app.get('/asyncapi.json', async (_req, reply) => {

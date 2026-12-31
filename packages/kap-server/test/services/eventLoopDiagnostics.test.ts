@@ -1,4 +1,8 @@
 import Fastify from 'fastify';
+import { AgentBlobCacheService } from '@kiki/agent-core-v2/agent/blob/agentBlobServiceImpl';
+import { MediaMemo } from '@kiki/agent-core-v2/agent/media/mediaMemo';
+import { BlobStoreService } from '@kiki/agent-core-v2/persistence/backends/node-fs/blobStoreService';
+import { InMemoryStorageService } from '@kiki/agent-core-v2/persistence/backends/memory/inMemoryStorageService';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { registerEventLoopDiagnostics } from '../../src/services/eventLoopDiagnostics';
 
@@ -22,6 +26,37 @@ vi.mock('node:perf_hooks', async (importOriginal) => ({
 afterEach(() => { vi.useRealTimers(); vi.clearAllMocks(); });
 
 describe('event loop diagnostics', () => {
+  it('trims only derived caches on an otherwise quiet sample and stops at close', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    vi.stubEnv('KIKI_CACHE_RSS_BYTES', '0');
+    vi.stubEnv('KIKI_CACHE_MIN_FREE_BYTES', '0');
+    const app = Fastify();
+    try {
+      const blobCache = new AgentBlobCacheService(128);
+      const blobs = new BlobStoreService(new InMemoryStorageService());
+      const media = new MediaMemo(blobs);
+      const forget = vi.fn();
+      const generation = media.generation;
+      media.retain('memo', 8, [], generation, forget);
+      await blobs.put('session', 'item', Buffer.from('source'));
+      blobCache.set('item', Buffer.from('source'));
+      registerEventLoopDiagnostics(app, { warn: vi.fn() }, { blobCache, blobs });
+      await app.ready();
+      vi.advanceTimersByTime(30_000);
+      expect(blobCache.sizeBytes).toBe(6);
+      expect(forget).not.toHaveBeenCalled();
+      vi.stubEnv('KIKI_CACHE_RSS_BYTES', '1');
+      vi.advanceTimersByTime(30_000);
+      expect(blobCache.sizeBytes).toBe(0);
+      expect(forget).toHaveBeenCalledOnce();
+      expect(await blobs.get('session', 'item')).toEqual(Buffer.from('source'));
+      await app.close();
+      blobCache.set('item', Buffer.from('source'));
+      vi.advanceTimersByTime(30_000);
+      expect(blobCache.sizeBytes).toBe(6);
+    } finally { vi.unstubAllEnvs(); await app.close(); }
+  });
+
   it('stays quiet below the thresholds, resets every window and releases the monitor on close', async () => {
     vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
     histogram.count = 100;

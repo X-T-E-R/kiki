@@ -1,4 +1,5 @@
 import { normalize, resolve } from 'pathe';
+import { parseNonNegativeIntEnv } from '#/_base/utils/env';
 import type { WorkspacePathIndex } from '#/os/backends/node-local/workspacePathIndex';
 
 import { ToolOutputAccumulator } from '#/tool/output-accumulator';
@@ -218,6 +219,7 @@ export class GrepTool implements IGrepTool {
     if (candidates?.length === 0) return { output: 'No matches found' };
 
     const mode = args.output_mode ?? 'files_with_matches';
+    let nativeHeapExceeded = false;
     if (nativeMod !== undefined) {
       try {
         const nativeRes = await this.withGrepPhase(toolCallId, 'rg_execute', () =>
@@ -246,6 +248,7 @@ export class GrepTool implements IGrepTool {
               candidates: candidates === undefined ? undefined : [...candidates],
               timeoutMs: DEFAULT_TIMEOUT_MS,
               maxOutputBytes: MAX_OUTPUT_BYTES,
+              maxHeapBytes: parseNonNegativeIntEnv(process.env['KIKI_GREP_HEAP_BYTES'], 0xffff_ffff),
             },
             signal,
           ),
@@ -259,36 +262,29 @@ export class GrepTool implements IGrepTool {
             output: formatRipgrepError(2, nativeRes.error, false),
           };
         }
-        const nativeRawLines = nativeResultToParsedLines(nativeRes, mode);
-        const nativeStderr = nativeRes.stderr?.trim() ?? '';
-        if (nativeRes.timedOut && nativeRawLines.length === 0) {
-          return {
-            isError: true,
-            output: `Grep timed out after ${String(DEFAULT_TIMEOUT_MS / 1000)}s. Try a more specific path or pattern.`,
-          };
+        nativeHeapExceeded = nativeRes.heapLimitExceeded === true;
+        if (!nativeHeapExceeded) {
+          const nativeRawLines = nativeResultToParsedLines(nativeRes, mode);
+          const nativeStderr = nativeRes.stderr?.trim() ?? '';
+          if (nativeRes.timedOut && nativeRawLines.length === 0) {
+            return {
+              isError: true,
+              output: `Grep timed out after ${String(DEFAULT_TIMEOUT_MS / 1000)}s. Try a more specific path or pattern.`,
+            };
+          }
+          if (!nativeRes.timedOut && nativeRawLines.length === 0 && nativeStderr !== '') {
+            return { isError: true, output: formatRipgrepError(2, nativeStderr, false) };
+          }
+          return await this.postprocessGrepLines({
+            toolCallId, fs, processService, workspace, pathClass, args, mode,
+            rawLines: nativeRawLines,
+            bufferTruncated: nativeRes.bufferTruncated,
+            timedOut: nativeRes.timedOut,
+            searchWarning: nativeStderr !== '' ? nativeStderr : undefined,
+            alreadySorted: mode === 'files_with_matches',
+            signal, pathIndex,
+          });
         }
-        if (!nativeRes.timedOut && nativeRawLines.length === 0 && nativeStderr !== '') {
-          return {
-            isError: true,
-            output: formatRipgrepError(2, nativeStderr, false),
-          };
-        }
-        return await this.postprocessGrepLines({
-          toolCallId,
-          fs,
-          processService,
-          workspace,
-          pathClass,
-          args,
-          mode,
-          rawLines: nativeRawLines,
-          bufferTruncated: nativeRes.bufferTruncated,
-          timedOut: nativeRes.timedOut,
-          searchWarning: nativeStderr !== '' ? nativeStderr : undefined,
-          alreadySorted: mode === 'files_with_matches',
-          signal,
-          pathIndex,
-        });
       } catch (error) {
         if (signal.aborted) {
           return { isError: true, output: 'Grep aborted' };
@@ -348,7 +344,7 @@ export class GrepTool implements IGrepTool {
           try {
             firstRun = await runRgOnce(
               processService,
-              buildRgArgs(rgPath, args, plan),
+              buildRgArgs(rgPath, args, plan, nativeHeapExceeded),
               signal,
               { cwd: plan.cwd },
             );
@@ -358,7 +354,7 @@ export class GrepTool implements IGrepTool {
               rgPath = await resolveRg();
               firstRun = await runRgOnce(
                 processService,
-                buildRgArgs(rgPath, args, plan),
+                buildRgArgs(rgPath, args, plan, nativeHeapExceeded),
                 signal,
                 { cwd: plan.cwd },
               );

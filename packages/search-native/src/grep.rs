@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io;
+use std::io::{self, BufRead, BufReader, Seek};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -18,7 +18,9 @@ use crate::{
     CancellableReader, CANCEL_ERR_MSG, DEFAULT_MAX_OUTPUT_BYTES,
 };
 
-const SMALL_MULTILINE_FILE_BYTES: u64 = 256 * 1024;
+const DEFAULT_HEAP_BYTES: usize = 256 * 1024 * 1024;
+const PARALLEL_BUFFER_BYTES: usize = 8 * 1024 * 1024;
+static LARGE_MULTILINE_BUFFER: Mutex<()> = Mutex::new(());
 const MAX_MULTILINE_LOOKAHEAD_BYTES: usize = 64 * 1024;
 
 #[napi(object)]
@@ -41,6 +43,7 @@ pub struct NativeGrepOptions {
     pub candidates: Option<Vec<String>>,
     pub timeout_ms: Option<u32>,
     pub max_output_bytes: Option<u32>,
+    pub max_heap_bytes: Option<u32>,
     pub threads: Option<u32>,
 }
 
@@ -69,6 +72,7 @@ pub struct NativeGrepResult {
     pub aborted: bool,
     pub timed_out: bool,
     pub buffer_truncated: bool,
+    pub heap_limit_exceeded: Option<bool>,
     pub error: Option<String>,
     pub stderr: Option<String>,
     pub files: Option<Vec<NativeGrepFileMatch>>,
@@ -99,6 +103,7 @@ fn error_result(message: String) -> NativeGrepResult {
         aborted: false,
         timed_out: false,
         buffer_truncated: false,
+        heap_limit_exceeded: None,
         error: Some(message),
         stderr: None,
         files: None,
@@ -114,9 +119,11 @@ fn build_searcher(
     before_context: usize,
     after_context: usize,
     explicit_single_file: bool,
+    heap_limit: Option<usize>,
 ) -> Searcher {
     let mut sb = SearcherBuilder::new();
     sb.bom_sniffing(true);
+    sb.heap_limit(heap_limit);
     sb.multi_line(multiline);
     sb.binary_detection(if explicit_single_file {
         BinaryDetection::convert(b'\x00')
@@ -271,21 +278,32 @@ impl<'a> ContentSink<'a> {
         if self.cancel.is_stopped_fast() {
             return false;
         }
-        let text = String::from_utf8_lossy(strip_line_ending(raw)).into_owned();
+        let raw = strip_line_ending(raw);
         let path_str = self.resolve_display_path().to_owned();
+        let remaining = self
+            .remaining_budget
+            .unwrap_or(usize::MAX)
+            .saturating_sub(self.used_bytes)
+            .saturating_sub(path_str.len() + 12);
+        if raw.len() > remaining {
+            self.cancel.mark_truncated();
+            return false;
+        }
+        let text = String::from_utf8_lossy(raw);
         let cost = path_str.len() + text.len() + 12;
-        if let Some(budget) = self.remaining_budget {
-            if self.used_bytes.saturating_add(cost) > budget {
-                self.cancel.mark_truncated();
-                return false;
-            }
+        if self
+            .remaining_budget
+            .is_some_and(|budget| self.used_bytes.saturating_add(cost) > budget)
+        {
+            self.cancel.mark_truncated();
+            return false;
         }
         self.used_bytes += cost;
         self.records.push(NativeGrepContentRecord {
             kind: kind.to_owned(),
             path: Some(path_str),
             line_number: line_number.map(|n| n as f64),
-            text: Some(text),
+            text: Some(text.into_owned()),
         });
         true
     }
@@ -342,6 +360,8 @@ struct SharedCollector {
     mode: OutputMode,
     has_context: bool,
     max_output_bytes: Option<usize>,
+    heap_limit: Option<usize>,
+    heap_limit_exceeded: AtomicBool,
     written_bytes: AtomicUsize,
     files: Mutex<Vec<(String, u64)>>,
     counts: Mutex<Vec<(String, u64)>>,
@@ -350,11 +370,18 @@ struct SharedCollector {
 }
 
 impl SharedCollector {
-    fn new(mode: OutputMode, has_context: bool, max_output_bytes: Option<usize>) -> Self {
+    fn new(
+        mode: OutputMode,
+        has_context: bool,
+        max_output_bytes: Option<usize>,
+        heap_limit: Option<usize>,
+    ) -> Self {
         Self {
             mode,
             has_context,
             max_output_bytes,
+            heap_limit,
+            heap_limit_exceeded: AtomicBool::new(false),
             written_bytes: AtomicUsize::new(0),
             files: Mutex::new(Vec::new()),
             counts: Mutex::new(Vec::new()),
@@ -455,22 +482,68 @@ impl SharedCollector {
 fn run_search_sink<S: Sink<Error = io::Error>>(
     searcher: &mut Searcher,
     matcher: &RegexMatcher,
-    file: File,
-    entry: Option<&ignore::DirEntry>,
-    multiline: bool,
+    mut file: File,
+    collector: &SharedCollector,
     cancel: &CancelState,
     sink: &mut S,
 ) -> Result<(), io::Error> {
-    if multiline {
-        let small = entry
-            .and_then(|e| e.metadata().ok())
-            .map_or(false, |md| md.len() <= SMALL_MULTILINE_FILE_BYTES);
-        if small {
-            return searcher.search_file(matcher, &file, sink);
+    let multiline = searcher.multi_line_with_matcher(matcher);
+    let directory = searcher.binary_detection().quit_byte().is_some();
+    let reader = CancellableReader::new(&mut file, cancel);
+    let mut result = if multiline && directory {
+        // Same initial binary probe as grep-searcher, before it reads the entire
+        // file. Leave BOM transcoding and explicit file searches to the library.
+        let mut buffered = BufReader::with_capacity(64 * 1024, reader);
+        let prefix = buffered.fill_buf()?;
+        if !prefix.starts_with(b"\xff\xfe")
+            && !prefix.starts_with(b"\xfe\xff")
+            && !prefix.starts_with(b"\xef\xbb\xbf")
+            && prefix.contains(&0)
+        {
+            return Ok(());
         }
+        searcher.search_reader(matcher, buffered, &mut *sink)
+    } else {
+        searcher.search_reader(matcher, reader, &mut *sink)
+    };
+    // MultiLine fills its entire input before calling the sink. Only this path
+    // can retry with a larger scratch buffer without duplicating sink output.
+    if multiline
+        && collector
+            .heap_limit
+            .is_some_and(|max| max > PARALLEL_BUFFER_BYTES)
+        && allocation_limit(&result)
+    {
+        let _lease = LARGE_MULTILINE_BUFFER
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if cancel.is_stopped_fast() || cancel.poll_deadline() {
+            return Err(io::Error::other(CANCEL_ERR_MSG));
+        }
+        file.rewind()?;
+        let mut large = build_searcher(
+            collector.mode,
+            true,
+            searcher.line_number(),
+            searcher.before_context(),
+            searcher.after_context(),
+            !directory,
+            collector.heap_limit,
+        );
+        result = large.search_reader(matcher, CancellableReader::new(file, cancel), sink);
     }
-    let reader = CancellableReader::new(file, cancel);
-    searcher.search_reader(matcher, reader, sink)
+    if allocation_limit(&result) {
+        collector.heap_limit_exceeded.store(true, Ordering::Relaxed);
+        cancel.mark_truncated();
+    }
+    result
+}
+
+fn allocation_limit(result: &io::Result<()>) -> bool {
+    result.as_ref().is_err_and(|err| {
+        err.kind() == io::ErrorKind::Other
+            && err.to_string().starts_with("configured allocation limit (")
+    })
 }
 
 fn search_one_file(
@@ -480,7 +553,6 @@ fn search_one_file(
     display_root: &str,
     file_path: &Path,
     entry: Option<&ignore::DirEntry>,
-    multiline: bool,
     collector: &SharedCollector,
     cancel: &CancelState,
 ) {
@@ -498,7 +570,7 @@ fn search_one_file(
     match collector.mode {
         OutputMode::FilesWithMatches => {
             let mut sink = QuietSink { matched: false };
-            match run_search_sink(searcher, matcher, file, entry, multiline, cancel, &mut sink) {
+            match run_search_sink(searcher, matcher, file, collector, cancel, &mut sink) {
                 Ok(()) => {
                     if sink.matched {
                         let mtime_secs = if let Some(e) = entry {
@@ -529,7 +601,7 @@ fn search_one_file(
                 cancel,
                 count: 0,
             };
-            match run_search_sink(searcher, matcher, file, entry, multiline, cancel, &mut sink) {
+            match run_search_sink(searcher, matcher, file, collector, cancel, &mut sink) {
                 Ok(()) => {
                     if sink.count > 0 && !cancel.is_cancelled() {
                         let disp = format_entry_path(walk_root, display_root, file_path);
@@ -550,7 +622,7 @@ fn search_one_file(
                 return;
             }
             let mut sink = ContentSink::new(walk_root, display_root, file_path, cancel, budget);
-            match run_search_sink(searcher, matcher, file, entry, multiline, cancel, &mut sink) {
+            match run_search_sink(searcher, matcher, file, collector, cancel, &mut sink) {
                 Ok(()) => {
                     if !cancel.is_cancelled() && !sink.records.is_empty() {
                         let key = sink.resolve_display_path().to_owned();
@@ -582,6 +654,7 @@ pub(crate) fn execute_grep(
             aborted: true,
             timed_out: false,
             buffer_truncated: false,
+            heap_limit_exceeded: None,
             error: None,
             stderr: None,
             files: None,
@@ -677,7 +750,18 @@ pub(crate) fn execute_grep(
         Err(err) => return error_result(format!("{}: {err}", options.root)),
     };
 
-    let collector = Arc::new(SharedCollector::new(mode, has_context, max_output_bytes));
+    let heap_limit = match options.max_heap_bytes {
+        None => Some(DEFAULT_HEAP_BYTES),
+        Some(0) => None,
+        Some(bytes) => Some(bytes as usize),
+    };
+    let parallel_limit = heap_limit.map(|max| max.min(PARALLEL_BUFFER_BYTES));
+    let collector = Arc::new(SharedCollector::new(
+        mode,
+        has_context,
+        max_output_bytes,
+        heap_limit,
+    ));
 
     if path_has_vcs_component(&walk_root, &vcs_dirs) {
         return finalize_grep(collector, cancel, mode);
@@ -691,6 +775,7 @@ pub(crate) fn execute_grep(
             before_context,
             after_context,
             true,
+            parallel_limit,
         );
         search_one_file(
             &mut searcher,
@@ -699,7 +784,6 @@ pub(crate) fn execute_grep(
             &display_root,
             &walk_root,
             None,
-            multiline,
             &collector,
             &cancel,
         );
@@ -720,6 +804,7 @@ pub(crate) fn execute_grep(
                 before_context,
                 after_context,
                 false,
+                parallel_limit,
             );
             for (i, rel) in filtered_candidates.iter().enumerate() {
                 if cancel.is_stopped_fast() || ((i & 63) == 63 && cancel.poll_deadline()) {
@@ -733,7 +818,6 @@ pub(crate) fn execute_grep(
                     &display_root,
                     &abs,
                     None,
-                    multiline,
                     &collector,
                     &cancel,
                 );
@@ -757,6 +841,7 @@ pub(crate) fn execute_grep(
                             before_context,
                             after_context,
                             false,
+                            parallel_limit,
                         );
                         let mut ops: u32 = 0;
                         loop {
@@ -780,7 +865,6 @@ pub(crate) fn execute_grep(
                                 display_root,
                                 &abs,
                                 None,
-                                multiline,
                                 &collector,
                                 &cancel,
                             );
@@ -834,6 +918,7 @@ pub(crate) fn execute_grep(
             before_context,
             after_context,
             false,
+            parallel_limit,
         );
         let mut ops: u32 = 0;
         Box::new(move |entry_res| {
@@ -865,7 +950,6 @@ pub(crate) fn execute_grep(
                 &display_root,
                 entry.path(),
                 Some(&entry),
-                multiline,
                 &collector,
                 &cancel,
             );
@@ -894,6 +978,7 @@ fn finalize_grep(
             aborted: true,
             timed_out: false,
             buffer_truncated: false,
+            heap_limit_exceeded: None,
             error: None,
             stderr: None,
             files: None,
@@ -902,6 +987,10 @@ fn finalize_grep(
         };
     }
 
+    let heap_limit_exceeded = collector
+        .heap_limit_exceeded
+        .load(Ordering::Relaxed)
+        .then_some(true);
     let stderr = collector
         .stderr
         .lock()
@@ -929,6 +1018,7 @@ fn finalize_grep(
                 aborted: false,
                 timed_out,
                 buffer_truncated,
+                heap_limit_exceeded,
                 error: None,
                 stderr,
                 files: Some(files),
@@ -954,6 +1044,7 @@ fn finalize_grep(
                 aborted: false,
                 timed_out,
                 buffer_truncated,
+                heap_limit_exceeded,
                 error: None,
                 stderr,
                 files: None,
@@ -990,6 +1081,7 @@ fn finalize_grep(
                 aborted: false,
                 timed_out,
                 buffer_truncated,
+                heap_limit_exceeded,
                 error: None,
                 stderr,
                 files: None,

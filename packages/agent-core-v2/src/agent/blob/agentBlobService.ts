@@ -16,6 +16,7 @@ export function defaultAgentBlobCacheMaxBytes(sharedCage: boolean = isSharedPoin
 
 export interface IAgentBlobCache {
   readonly _serviceBrand: undefined;
+  readonly generation: number;
   readonly sizeBytes: number;
   readonly maxSizeBytes: number;
 

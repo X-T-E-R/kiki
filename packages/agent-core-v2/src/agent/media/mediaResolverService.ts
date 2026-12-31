@@ -74,6 +74,7 @@ import {
 } from './mediaRef';
 import { ISessionMediaStore } from './sessionMediaStore';
 import { IAgentMediaResolverService } from './mediaResolver';
+import { MediaMemo } from './mediaMemo';
 import { IImageConfigBridge } from './imageConfigBridge';
 import { createVideoUploader } from './registerMediaTools';
 import {
@@ -140,6 +141,13 @@ export class AgentMediaResolverService implements IAgentMediaResolverService {
     @ref(ISessionContext) private readonly sessionRef?: LiveRef<ISessionContext>,
   ) {
     this.states.contributeState(mediaResolvedKey);
+    this.memo = new MediaMemo(blobs);
+  }
+
+  private readonly memo: MediaMemo;
+
+  dispose(): void {
+    this.memo.dispose();
   }
 
   private get resolved(): Map<string, ContentPart> {
@@ -155,7 +163,6 @@ export class AgentMediaResolverService implements IAgentMediaResolverService {
   private readonly poisonedMedia = new Set<string>();
   private readonly uploadCacheByUrl = new Map<string, Set<string>>();
   private readonly evictedUploadCacheKeys = new Set<string>();
-  private readonly memoKeysByUrl = new Map<string, Set<string>>();
   private readonly videoMemoExpiresAt = new Map<string, number>();
   private readonly hostPinnedStatMemo = new Map<string, HostPinnedStatFingerprint>();
   private readonly responsesAudioMemo = new Map<string, ResponsesAudioOutcome>();
@@ -166,22 +173,25 @@ export class AgentMediaResolverService implements IAgentMediaResolverService {
     durationSecondsHint: number | undefined,
     inputTruncated: boolean | undefined,
     signal: AbortSignal | undefined,
+    generation: number,
   ): Promise<ResponsesAudioOutcome> {
     const digest = createHash('sha256').update(bytes).digest('hex');
     const key = `${digest}\0${mimeType}\0${durationSecondsHint !== undefined ? String(durationSecondsHint) : ''}\0${inputTruncated === true ? '1' : '0'}`;
     const cached = this.responsesAudioMemo.get(key);
     if (cached !== undefined) {
+      this.memo.touch(key);
       this.responsesAudioMemo.delete(key);
       this.responsesAudioMemo.set(key, cached);
       return cached;
     }
     const outcome = await prepareResponsesAudio(bytes, mimeType, durationSecondsHint, inputTruncated, signal);
     if (!outcome.ok && outcome.rejection === 'unconvertible') return outcome;
-    this.responsesAudioMemo.delete(key);
+    const size = outcome.ok ? outcome.data.buffer.byteLength : key.length;
+    if (!this.memo.retain(key, size, [], generation, () => this.responsesAudioMemo.delete(key))) return outcome;
     this.responsesAudioMemo.set(key, outcome);
     if (this.responsesAudioMemo.size > RESPONSES_AUDIO_MEMO_CAPACITY) {
       const oldest = this.responsesAudioMemo.keys().next().value;
-      if (oldest !== undefined) this.responsesAudioMemo.delete(oldest);
+      if (oldest !== undefined) this.memo.delete(oldest);
     }
     return outcome;
   }
@@ -204,27 +214,7 @@ export class AgentMediaResolverService implements IAgentMediaResolverService {
         }
         this.uploadCacheByUrl.delete(key);
       }
-      const memoEntries = this.memoKeysByUrl.get(key);
-      if (memoEntries !== undefined) {
-        for (const entry of memoEntries) {
-          const sep = entry.indexOf('\0');
-          if (sep <= 0) continue;
-          const kind = entry.slice(0, sep);
-          const memoKey = entry.slice(sep + 1);
-          if (kind === 'resolved') {
-            this.resolved.delete(memoKey);
-            this.videoMemoExpiresAt.delete(memoKey);
-            this.hostPinnedStatMemo.delete(memoKey);
-          } else if (kind === 'image') {
-            const existing = this.imageMemo.get(memoKey);
-            if (existing !== undefined) {
-              this.imageMemoBytes -= existing.bytes;
-              this.imageMemo.delete(memoKey);
-            }
-          }
-        }
-        this.memoKeysByUrl.delete(key);
-      }
+      this.memo.invalidate(key);
     }
   }
 
@@ -243,18 +233,23 @@ export class AgentMediaResolverService implements IAgentMediaResolverService {
     }
   }
 
-  private rememberMemoKey(urls: readonly (string | undefined)[], kind: 'resolved' | 'image', cacheKey: string): void {
-    const entry = `${kind}\0${cacheKey}`;
-    for (const url of urls) {
-      if (url === undefined || url.length === 0) continue;
-      const key = mediaUrlKey(url);
-      let entries = this.memoKeysByUrl.get(key);
-      if (entries === undefined) {
-        entries = new Set<string>();
-        this.memoKeysByUrl.set(key, entries);
-      }
-      entries.add(entry);
-    }
+  private rememberResolved(
+    cacheKey: string, part: ContentPart, rawUrl: string | undefined, generation: number,
+    expiresAtMs?: number, stat?: HostPinnedStatFingerprint,
+  ): void {
+    const url = mediaPartUrl(part);
+    const urls = [rawUrl, url].filter((value) => value !== undefined).map(mediaUrlKey);
+    const bytes = url?.length ?? (part.type === 'text' ? part.text.length * 2 : cacheKey.length);
+    if (urls.some((key) => this.poisonedMedia.has(key))) return;
+    const retained = this.memo.retain(cacheKey, bytes, urls, generation, () => {
+      this.resolved.delete(cacheKey);
+      this.videoMemoExpiresAt.delete(cacheKey);
+      this.hostPinnedStatMemo.delete(cacheKey);
+    });
+    if (!retained) return;
+    this.resolved.set(cacheKey, part);
+    if (expiresAtMs !== undefined) this.videoMemoExpiresAt.set(cacheKey, expiresAtMs);
+    if (stat !== undefined) this.hostPinnedStatMemo.set(cacheKey, stat);
   }
 
   private isPoisoned(url: string, isolateUrls?: ReadonlySet<string>): boolean {
@@ -273,6 +268,7 @@ export class AgentMediaResolverService implements IAgentMediaResolverService {
   ): Promise<readonly Message[]> {
     if (!messages.some(hasResolvableMediaPart)) return messages;
 
+    const generation = this.memo.generation;
     const isolatedKeys = isolateUrls !== undefined && isolateUrls.size > 0
       ? new Set([...isolateUrls].map((url) => mediaUrlKey(url)))
       : undefined;
@@ -303,19 +299,19 @@ export class AgentMediaResolverService implements IAgentMediaResolverService {
         let losslessTransfer = false;
         let resolved: ContentPart;
         if (daemonPart?.kind === 'video') {
-          resolved = await this.resolveVideoPart(daemonPart.ref, requester, signal, rawUrl);
+          resolved = await this.resolveVideoPart(daemonPart.ref, requester, signal, rawUrl, generation);
         } else if (daemonPart?.kind === 'image') {
-          const imageOutcome = await this.resolveImagePart(daemonPart.ref, requester, signal, headers, rawUrl);
+          const imageOutcome = await this.resolveImagePart(daemonPart.ref, requester, signal, headers, rawUrl, generation);
           resolved = imageOutcome.part;
           losslessTransfer = imageOutcome.lossless && part.type === 'image_url' && resolved.type === 'image_url';
         } else if (daemonPart?.kind === 'audio') {
-          resolved = await this.resolveAudioPart(daemonPart.ref, requester, signal, rawUrl);
+          resolved = await this.resolveAudioPart(daemonPart.ref, requester, signal, rawUrl, generation);
         } else if (part.type === 'image_url') {
           resolved = await this.resolveInlineImagePart(part, requester, signal);
         } else if (part.type === 'video_url') {
-          resolved = await this.resolveInlineVideoPart(part, requester, signal);
+          resolved = await this.resolveInlineVideoPart(part, requester, signal, generation);
         } else if (part.type === 'audio_url') {
-          resolved = await this.resolveInlineAudioPart(part, requester, signal);
+          resolved = await this.resolveInlineAudioPart(part, requester, signal, generation);
         } else {
           resolved = part;
         }
@@ -371,13 +367,17 @@ export class AgentMediaResolverService implements IAgentMediaResolverService {
     requester: ModelRequester,
     signal: AbortSignal | undefined,
     rawUrl: string | undefined,
+    generation: number,
   ): Promise<ContentPart> {
     if (!requester.model.capabilities.audio_in) {
       return { type: 'text', text: AUDIO_UNAVAILABLE_TEXT };
     }
     const cacheKey = `audio\0${ref.fileId}\0${ref.fullResolution === true ? 'full' : 'auto'}${isResponsesAudioTarget(requester) ? '\0responses' : ''}`;
     const memoed = this.resolved.get(cacheKey);
-    if (memoed !== undefined) return memoed;
+    if (memoed !== undefined) {
+      this.memo.touch(cacheKey);
+      return memoed;
+    }
     try {
       signal?.throwIfAborted();
       const file = await this.mediaStore.open(ref.fileId, 'wav') ?? await this.mediaStore.open(ref.fileId);
@@ -404,7 +404,7 @@ export class AgentMediaResolverService implements IAgentMediaResolverService {
         let finalMime: string = prepared.mimeType;
         let finalDuration: number | undefined = prepared.durationSeconds;
         if (isResponsesAudioTarget(requester)) {
-          const responsesAudio = await this.prepareResponsesAudioMemoized(prepared.data, prepared.mimeType, prepared.durationSeconds, prepared.truncated, signal);
+          const responsesAudio = await this.prepareResponsesAudioMemoized(prepared.data, prepared.mimeType, prepared.durationSeconds, prepared.truncated, signal, generation);
           if (!responsesAudio.ok) {
             return { type: 'text', text: responsesAudioRejectionText(responsesAudio.rejection) };
           }
@@ -423,8 +423,7 @@ export class AgentMediaResolverService implements IAgentMediaResolverService {
             ...(prepared.truncated === true ? { truncated: true } : {}),
           },
         };
-        this.resolved.set(cacheKey, part);
-        this.rememberMemoKey([rawUrl, part.audioUrl.url], 'resolved', cacheKey);
+        this.rememberResolved(cacheKey, part, rawUrl, generation);
         return part;
       }
     } catch {
@@ -437,6 +436,7 @@ export class AgentMediaResolverService implements IAgentMediaResolverService {
     part: Extract<ContentPart, { type: 'audio_url' }>,
     requester: ModelRequester,
     signal: AbortSignal | undefined,
+    generation: number,
   ): Promise<ContentPart> {
     if (!requester.model.capabilities.audio_in) {
       return { type: 'text', text: AUDIO_UNAVAILABLE_TEXT };
@@ -446,7 +446,7 @@ export class AgentMediaResolverService implements IAgentMediaResolverService {
       return { type: 'text', text: AUDIO_UNAVAILABLE_TEXT };
     }
     if (url.startsWith(HOSTREF_PROTOCOL)) {
-      return this.resolveHostPinnedAudioPart(part, url, requester, signal);
+      return this.resolveHostPinnedAudioPart(part, url, requester, signal, generation);
     }
     if (url.startsWith('blobref:')) {
       const ref = parseMediaBlobRef(url);
@@ -475,7 +475,7 @@ export class AgentMediaResolverService implements IAgentMediaResolverService {
       let emittedDuration: number | undefined = part.audioUrl.durationSeconds;
       let bytesChanged = false;
       if (isResponsesAudioTarget(requester)) {
-        const responsesAudio = await this.prepareResponsesAudioMemoized(bytes, mime, part.audioUrl.durationSeconds, part.audioUrl.truncated, signal);
+        const responsesAudio = await this.prepareResponsesAudioMemoized(bytes, mime, part.audioUrl.durationSeconds, part.audioUrl.truncated, signal, generation);
         if (!responsesAudio.ok) {
           return { type: 'text', text: responsesAudioRejectionText(responsesAudio.rejection) };
         }
@@ -507,7 +507,7 @@ export class AgentMediaResolverService implements IAgentMediaResolverService {
       }
       const integrityMime = effectiveMime !== 'audio/octet-stream' ? effectiveMime : mime;
       if (isResponsesAudioTarget(requester)) {
-        const responsesAudio = await this.prepareResponsesAudioMemoized(decoded.bytes, integrityMime, part.audioUrl.durationSeconds, part.audioUrl.truncated, signal);
+        const responsesAudio = await this.prepareResponsesAudioMemoized(decoded.bytes, integrityMime, part.audioUrl.durationSeconds, part.audioUrl.truncated, signal, generation);
         if (!responsesAudio.ok) {
           return { type: 'text', text: responsesAudioRejectionText(responsesAudio.rejection) };
         }
@@ -542,6 +542,7 @@ export class AgentMediaResolverService implements IAgentMediaResolverService {
     part: Extract<ContentPart, { type: 'video_url' }>,
     requester: ModelRequester,
     signal: AbortSignal | undefined,
+    generation: number,
   ): Promise<ContentPart> {
     if (!requester.model.capabilities.video_in) {
       return { type: 'text', text: VIDEO_UNSUPPORTED_TEXT };
@@ -551,7 +552,7 @@ export class AgentMediaResolverService implements IAgentMediaResolverService {
       return { type: 'text', text: VIDEO_UNAVAILABLE_TEXT };
     }
     if (url.startsWith(HOSTREF_PROTOCOL)) {
-      return this.resolveHostPinnedVideoPart(part, url, requester, signal);
+      return this.resolveHostPinnedVideoPart(part, url, requester, signal, generation);
     }
     if (url.startsWith('blobref:')) {
       const ref = parseMediaBlobRef(url);
@@ -640,6 +641,7 @@ export class AgentMediaResolverService implements IAgentMediaResolverService {
     signal: AbortSignal | undefined,
     headers: Readonly<Record<string, string>> | undefined,
     rawUrl: string | undefined,
+    generation: number,
   ): Promise<{ readonly part: ContentPart; readonly lossless: boolean }> {
     if (!requester.model.capabilities.image_in) {
       return { part: degradedImage(await this.displayPath(ref)), lossless: false };
@@ -721,8 +723,12 @@ export class AgentMediaResolverService implements IAgentMediaResolverService {
       imageUrl: { url: `data:${resolved.mimeType};base64,${resolved.bytes.toString('base64')}` },
     };
     if (resolved.bytes.length <= IMAGE_MEMO_MAX_BYTES) {
-      this.memoizeImage(cacheKey, part, resolved.bytes.length, resolved.mimeType, lossless);
-      this.rememberMemoKey([rawUrl, part.imageUrl.url], 'image', cacheKey);
+      const urls = [rawUrl, part.imageUrl.url].filter((value) => value !== undefined).map(mediaUrlKey);
+      const size = resolved.bytes.length;
+      if (!urls.some((key) => this.poisonedMedia.has(key)) && this.memo.retain(cacheKey, part.imageUrl.url.length, urls, generation, () => {
+        this.imageMemoBytes -= size;
+        this.imageMemo.delete(cacheKey);
+      })) this.memoizeImage(cacheKey, part, size, resolved.mimeType, lossless);
     }
     return { part, lossless };
   }
@@ -833,6 +839,7 @@ export class AgentMediaResolverService implements IAgentMediaResolverService {
     const entry = this.imageMemo.get(cacheKey);
     if (entry === undefined) return undefined;
     if (!isModelAcceptedImageMime(entry.mimeType, undefined, policy.acceptedTypes)) return undefined;
+    this.memo.touch(cacheKey);
     this.imageMemo.delete(cacheKey);
     this.imageMemo.set(cacheKey, entry);
     return entry;
@@ -845,15 +852,11 @@ export class AgentMediaResolverService implements IAgentMediaResolverService {
     mimeType: string,
     lossless: boolean,
   ): void {
-    const previous = this.imageMemo.get(cacheKey);
-    if (previous !== undefined) this.imageMemoBytes -= previous.bytes;
-    this.imageMemo.delete(cacheKey);
     this.imageMemo.set(cacheKey, { part, bytes, mimeType, lossless });
     this.imageMemoBytes += bytes;
-    for (const [key, entry] of this.imageMemo) {
+    for (const key of this.imageMemo.keys()) {
       if (this.imageMemoBytes <= IMAGE_MEMO_MAX_TOTAL_BYTES) return;
-      this.imageMemo.delete(key);
-      this.imageMemoBytes -= entry.bytes;
+      this.memo.delete(key);
     }
   }
 
@@ -862,6 +865,7 @@ export class AgentMediaResolverService implements IAgentMediaResolverService {
     requester: ModelRequester,
     signal: AbortSignal | undefined,
     rawUrl: string | undefined,
+    generation: number,
   ): Promise<ContentPart> {
     const model = requester.model;
     if (!model.capabilities.video_in) return videoTag(await this.displayPath(ref));
@@ -871,17 +875,16 @@ export class AgentMediaResolverService implements IAgentMediaResolverService {
 
     const memoed = this.resolved.get(cacheKey);
     if (memoed !== undefined) {
+      this.memo.touch(cacheKey);
       const expiresAtMs = this.videoMemoExpiresAt.get(cacheKey);
       if (expiresAtMs !== undefined && Date.now() >= expiresAtMs) {
-        this.resolved.delete(cacheKey);
-        this.videoMemoExpiresAt.delete(cacheKey);
+        this.memo.delete(cacheKey);
       } else if (memoed.type === 'video_url' && memoed.videoUrl.url.startsWith('ms://')) {
         const localState = await this.preflightLocalMedia(ref, signal);
         if (localState === 'ok') {
           return memoed;
         }
-        this.resolved.delete(cacheKey);
-        this.videoMemoExpiresAt.delete(cacheKey);
+        this.memo.delete(cacheKey);
         void this.blobs.delete(CACHE_SCOPE, blobKey(cacheKey)).catch(() => undefined);
         return localState === 'empty'
           ? { type: 'text', text: VIDEO_CORRUPT_TEXT }
@@ -892,15 +895,7 @@ export class AgentMediaResolverService implements IAgentMediaResolverService {
     }
 
     const { part, memoize, expiresAtMs } = await this.resolveVideoUncached(ref, requester, cacheKey, signal, rawUrl);
-    if (memoize) {
-      this.resolved.set(cacheKey, part);
-      if (expiresAtMs !== undefined) {
-        this.videoMemoExpiresAt.set(cacheKey, expiresAtMs);
-      } else {
-        this.videoMemoExpiresAt.delete(cacheKey);
-      }
-      this.rememberMemoKey([rawUrl, mediaPartUrl(part)], 'resolved', cacheKey);
-    }
+    if (memoize) this.rememberResolved(cacheKey, part, rawUrl, generation, expiresAtMs);
     return part;
   }
 
@@ -1128,6 +1123,7 @@ export class AgentMediaResolverService implements IAgentMediaResolverService {
     url: string,
     requester: ModelRequester,
     signal: AbortSignal | undefined,
+    generation: number,
   ): Promise<ContentPart> {
     const parsed = parseHostPinnedUrl(url);
     const documents = this.documentsRef?.current;
@@ -1143,6 +1139,7 @@ export class AgentMediaResolverService implements IAgentMediaResolverService {
     const memoed = this.resolved.get(cacheKey);
     const cachedStat = this.hostPinnedStatMemo.get(cacheKey);
     if (memoed !== undefined && cachedStat !== undefined) {
+      this.memo.touch(cacheKey);
       try {
         const currentStat = await statHostPinnedRef(record);
         signal?.throwIfAborted();
@@ -1156,12 +1153,10 @@ export class AgentMediaResolverService implements IAgentMediaResolverService {
         }
       } catch (error) {
         if (signal?.aborted) throw error;
-        this.resolved.delete(cacheKey);
-        this.hostPinnedStatMemo.delete(cacheKey);
+        this.memo.delete(cacheKey);
         return { type: 'text', text: AUDIO_UNAVAILABLE_TEXT };
       }
-      this.resolved.delete(cacheKey);
-      this.hostPinnedStatMemo.delete(cacheKey);
+      this.memo.delete(cacheKey);
     }
     let opened: Awaited<ReturnType<typeof openVerifiedHostPinnedStream>> | undefined;
     try {
@@ -1181,7 +1176,7 @@ export class AgentMediaResolverService implements IAgentMediaResolverService {
       let emittedDuration: number | undefined = part.audioUrl.durationSeconds;
       let bytesChanged = false;
       if (isResponsesAudioTarget(requester)) {
-        const responsesAudio = await this.prepareResponsesAudioMemoized(bytes, mime, part.audioUrl.durationSeconds, part.audioUrl.truncated, signal);
+        const responsesAudio = await this.prepareResponsesAudioMemoized(bytes, mime, part.audioUrl.durationSeconds, part.audioUrl.truncated, signal, generation);
         if (!responsesAudio.ok) {
           return { type: 'text', text: responsesAudioRejectionText(responsesAudio.rejection) };
         }
@@ -1202,9 +1197,7 @@ export class AgentMediaResolverService implements IAgentMediaResolverService {
       };
       const verifiedStat = await statHostPinnedRef(record).catch(() => undefined);
       if (verifiedStat !== undefined) {
-        this.resolved.set(cacheKey, resolvedPart);
-        this.hostPinnedStatMemo.set(cacheKey, verifiedStat);
-        this.rememberMemoKey([url, mediaPartUrl(resolvedPart)], 'resolved', cacheKey);
+        this.rememberResolved(cacheKey, resolvedPart, url, generation, undefined, verifiedStat);
       }
       return resolvedPart;
     } catch (error) {
@@ -1221,6 +1214,7 @@ export class AgentMediaResolverService implements IAgentMediaResolverService {
     url: string,
     requester: ModelRequester,
     signal: AbortSignal | undefined,
+    generation: number,
   ): Promise<ContentPart> {
     const parsed = parseHostPinnedUrl(url);
     const documents = this.documentsRef?.current;
@@ -1238,11 +1232,10 @@ export class AgentMediaResolverService implements IAgentMediaResolverService {
     const memoed = this.resolved.get(cacheKey);
     const cachedStat = this.hostPinnedStatMemo.get(cacheKey);
     if (memoed !== undefined && cachedStat !== undefined) {
+      this.memo.touch(cacheKey);
       const expiresAtMs = this.videoMemoExpiresAt.get(cacheKey);
       if (expiresAtMs !== undefined && Date.now() >= expiresAtMs) {
-        this.resolved.delete(cacheKey);
-        this.videoMemoExpiresAt.delete(cacheKey);
-        this.hostPinnedStatMemo.delete(cacheKey);
+        this.memo.delete(cacheKey);
       } else {
         try {
           const currentStat = await statHostPinnedRef(record);
@@ -1257,15 +1250,11 @@ export class AgentMediaResolverService implements IAgentMediaResolverService {
           }
         } catch (error) {
           if (signal?.aborted) throw error;
-          this.resolved.delete(cacheKey);
-          this.videoMemoExpiresAt.delete(cacheKey);
-          this.hostPinnedStatMemo.delete(cacheKey);
+          this.memo.delete(cacheKey);
           void this.blobs.delete(CACHE_SCOPE, blobKey(cacheKey)).catch(() => undefined);
           return { type: 'text', text: VIDEO_UNAVAILABLE_TEXT };
         }
-        this.resolved.delete(cacheKey);
-        this.videoMemoExpiresAt.delete(cacheKey);
-        this.hostPinnedStatMemo.delete(cacheKey);
+        this.memo.delete(cacheKey);
       }
     }
 
@@ -1280,10 +1269,7 @@ export class AgentMediaResolverService implements IAgentMediaResolverService {
           type: 'video_url',
           videoUrl: { ...part.videoUrl, url: msUrl, id: cachedUpload.llmFileId },
         };
-        this.resolved.set(cacheKey, reused);
-        this.videoMemoExpiresAt.set(cacheKey, cachedUpload.uploadedAtMs + UPLOAD_CACHE_TTL_MS);
-        this.hostPinnedStatMemo.set(cacheKey, verifiedStat);
-        this.rememberMemoKey([url, msUrl], 'resolved', cacheKey);
+        this.rememberResolved(cacheKey, reused, url, generation, cachedUpload.uploadedAtMs + UPLOAD_CACHE_TTL_MS, verifiedStat);
         this.rememberUploadCache([url, msUrl], CACHE_SCOPE, blobKey(cacheKey));
         return reused;
       } catch (error) {
@@ -1340,14 +1326,8 @@ export class AgentMediaResolverService implements IAgentMediaResolverService {
       }
       const verifiedStat = await statHostPinnedRef(record).catch(() => undefined);
       if (verifiedStat !== undefined) {
-        this.resolved.set(cacheKey, resolvedPart);
-        this.hostPinnedStatMemo.set(cacheKey, verifiedStat);
-        if (uploadedAtMs !== undefined) {
-          this.videoMemoExpiresAt.set(cacheKey, uploadedAtMs + UPLOAD_CACHE_TTL_MS);
-        } else {
-          this.videoMemoExpiresAt.delete(cacheKey);
-        }
-        this.rememberMemoKey([url, mediaPartUrl(resolvedPart)], 'resolved', cacheKey);
+        const expiresAt = uploadedAtMs === undefined ? undefined : uploadedAtMs + UPLOAD_CACHE_TTL_MS;
+        this.rememberResolved(cacheKey, resolvedPart, url, generation, expiresAt, verifiedStat);
       }
       return resolvedPart;
     } catch (error) {
