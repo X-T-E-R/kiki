@@ -7,6 +7,8 @@ import {
   harnessAccountSourceDefinitionSchema,
   harnessQuotaSourceDefinitionSchema,
   llmProviderContributionDefinitionSchema,
+  managedProcessDefinitionSchema,
+  type ManagedProcessDefinition,
   mediaProviderDefinitionSchema,
   pluginAppearanceContributionSchema,
   pluginGuiSlotDeclarationSchema,
@@ -360,6 +362,7 @@ export interface PluginExtension {
   readonly harnessQuotaSources?: readonly HarnessQuotaSourceDefinition[];
   readonly imAdapters?: readonly PluginImAdapterDefinition[];
   readonly llmProviders?: readonly LlmProviderContributionDefinition[];
+  readonly managedProcesses?: readonly ManagedProcessDefinition[];
   readonly providerQuotaSources?: readonly ProviderQuotaSourceDefinition[];
   readonly dependencies?: Readonly<Record<string, string>>;
   readonly mediaSources?: readonly PluginMediaSourceGroup[];
@@ -408,6 +411,7 @@ export async function parsePluginExtension(
     harnessQuotaSources: z.array(harnessQuotaSourceDefinitionSchema).max(20).optional(),
     imAdapters: z.array(pluginImAdapterDefinitionSchema).max(20).optional(),
     llmProviders: z.array(llmProviderContributionDefinitionSchema).max(20).optional(),
+    managedProcesses: z.array(managedProcessDefinitionSchema).optional(),
     providerQuotaSources: z.array(providerQuotaSourceDefinitionSchema).max(20).optional(),
     dependencies: z.record(z.string().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/), z.string().refine((range) => validRange(range) !== null)).optional(),
     mediaSources: z.array(mediaSourceGroupSchema).max(1000).optional(),
@@ -462,7 +466,7 @@ export async function parsePluginExtension(
   if ((value.tools !== undefined || value.sessionSources !== undefined || value.mediaProviders !== undefined || value.asrProviders !== undefined || value.harnessAccountSources !== undefined || value.harnessQuotaSources !== undefined || value.imAdapters !== undefined || (value.llmProviders?.length ?? 0) > 0 || (value.providerQuotaSources?.length ?? 0) > 0 || value.slots !== undefined || value.activation !== undefined || hasManifestRoutes || hasPromptContext) && value.entry === undefined) {
     diagnostics.push({ severity: 'error', message: 'x-kiki.entry is required for executable contributions' });
   }
-  for (const definitions of [value.sessionSources, value.mediaProviders, value.asrProviders, value.harnessAccountSources, value.harnessQuotaSources, value.imAdapters, value.llmProviders, value.providerQuotaSources]) {
+  for (const definitions of [value.sessionSources, value.mediaProviders, value.asrProviders, value.harnessAccountSources, value.harnessQuotaSources, value.imAdapters, value.llmProviders, value.providerQuotaSources, value.managedProcesses]) {
     if (new Set(definitions?.map((item) => item.id)).size !== (definitions?.length ?? 0)) {
       diagnostics.push({ severity: 'error', message: 'Duplicate executable contribution id' });
     }
@@ -557,7 +561,19 @@ export async function parsePluginExtension(
     checkAborted(signal);
     panels.push({ ...panel, file, assetFiles });
   }
+  for (const process of value.managedProcesses ?? []) {
+    if (!value.permissions?.exec?.includes(process.command) || panels.length === 0 || !value.entry) {
+      diagnostics.push({ severity: 'error', message: `Managed process ${process.id} requires an executable panel and exact permissions.exec grant` });
+    }
+  }
   for (const provider of value.llmProviders ?? []) {
+    if (provider.schemaVersion === 2) {
+      const binding = parsedSettings?.schema.properties[provider.bindingSetting];
+      const alias = parsedSettings?.schema.properties[`plugin_${provider.bindingSetting}_secret`];
+      if (value.permissions?.secrets !== true || binding?.type !== 'string' || !binding.secret || (alias && !alias.secret)) {
+        diagnostics.push({ severity: 'error', message: `LLM provider ${provider.id} requires a declared secret bindingSetting and permissions.secrets` });
+      }
+    }
     if (provider.panelId !== undefined && !panels.some((panel) => panel.id === provider.panelId)) {
       diagnostics.push({ severity: 'error', message: `LLM provider ${provider.id} references unknown panel ${provider.panelId}` });
     }
@@ -690,6 +706,7 @@ export async function parsePluginExtension(
     harnessQuotaSources: value.harnessQuotaSources,
     imAdapters: value.imAdapters,
     llmProviders: value.llmProviders,
+    managedProcesses: value.managedProcesses,
     providerQuotaSources: value.providerQuotaSources,
     dependencies: value.dependencies,
     mediaSources: value.mediaSources,

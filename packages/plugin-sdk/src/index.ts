@@ -2,7 +2,7 @@ import type { Buffer } from 'node:buffer';
 import type { HarnessAccountSourceDefinition, HarnessAccountAdapter } from './harness-account.js';
 import type { HarnessQuotaSourceDefinition, HarnessQuotaAdapter, PluginHarnessQuotaApi } from './harness-quota.js';
 import type { PluginImAdapterDefinition, PluginImAdapter } from './im.js';
-import type { LlmProviderContributionDefinition, LlmProviderAdapter } from './llm-provider.js';
+import type { LlmProviderContributionDefinition, LlmProviderAdapter, NativeLlmProviderDefinition, NativeLlmProviderAdapter } from './llm-provider.js';
 import type { MediaProviderDefinition, MediaProviderAdapter, PluginMediaApi } from './media.js';
 import type { AsrProviderDefinition, AsrProviderAdapter } from './asr.js';
 import type { PluginMessagesApi } from './messages.js';
@@ -126,7 +126,8 @@ export interface PluginRegistrationApi {
   registerHarnessAccountSource(definition: HarnessAccountSourceDefinition, adapter: HarnessAccountAdapter): void;
   registerHarnessQuotaSource(definition: HarnessQuotaSourceDefinition, adapter: HarnessQuotaAdapter): void;
   registerImAdapter(definition: PluginImAdapterDefinition, adapter: PluginImAdapter): void;
-  registerLlmProvider(definition: LlmProviderContributionDefinition, adapter: LlmProviderAdapter): PluginRegistrationHandle;
+  registerLlmProvider(definition: Extract<LlmProviderContributionDefinition, { schemaVersion: 1 }>, adapter: LlmProviderAdapter): PluginRegistrationHandle;
+  registerLlmProvider(definition: NativeLlmProviderDefinition, adapter: NativeLlmProviderAdapter): PluginRegistrationHandle;
   registerProviderQuotaSource(definition: ProviderQuotaSourceDefinition, adapter: ProviderQuotaAdapter): PluginRegistrationHandle;
 }
 

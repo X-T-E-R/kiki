@@ -383,8 +383,7 @@ export function createProviderQuotaService(core: Scope, fetchImpl: typeof fetch 
             signal.throwIfAborted();
             const readResult = await quotaSource.runtime.read(descriptor.id, signal);
             if (!readResult.ok) {
-              const reason = readResult.reason === 'unsupported' ? 'request_failed' : readResult.reason;
-              throw new QuotaFailure(reason, {
+              throw new QuotaFailure(readResult.reason, {
                 partialMeters: readResult.partialMeters?.map(toProtocolQuotaMeter),
               });
             }

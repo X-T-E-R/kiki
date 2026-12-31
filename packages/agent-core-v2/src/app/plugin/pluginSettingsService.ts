@@ -1,4 +1,4 @@
-import type { MediaKind } from '@kiki/protocol';
+import { decodeLlmBinding, type MediaKind } from '@kiki/protocol';
 import { createDecorator } from '#/_base/di/instantiation';
 import { Service } from '#/_base/di/service';
 import { ScopeActivation, registerScopedService } from '#/_base/di/scope';
@@ -23,7 +23,10 @@ export interface PluginSettingsUpdate {
   readonly values: Record<string, string | number | boolean | null>;
 }
 
+type BindingUpdate = (pluginId: string, settings: Record<string, string | number | boolean>, persist: () => Promise<void>) => Promise<void>;
+
 export interface IPluginSettingsService {
+  bindNativeUpdates?(handler: BindingUpdate): { dispose(): void };
   readonly _serviceBrand: undefined;
   inspect(pluginId: string): Promise<SettingsView>;
   update(input: PluginSettingsUpdate): Promise<SettingsView>;
@@ -40,6 +43,13 @@ export class PluginSettingsService extends Service implements IPluginSettingsSer
     @IConfigService private readonly configService: IConfigService,
     @IPluginService private readonly plugins: IPluginService,
   ) { super(); }
+
+  private updateBinding?: BindingUpdate;
+
+  bindNativeUpdates(handler: BindingUpdate) {
+    this.updateBinding = handler;
+    return { dispose: () => { if (this.updateBinding === handler) this.updateBinding = undefined; } };
+  }
 
   private async extension(pluginId: string): Promise<PluginExtension | undefined> {
     const id = currentPluginId(pluginId);
@@ -101,14 +111,31 @@ export class PluginSettingsService extends Service implements IPluginSettingsSer
       }
     }
     if (extension?.mediaScriptProvider !== undefined) scriptSources(updated);
-    await this.configService.replace(PLUGIN_SETTINGS_SECTION, { ...current, [pluginId]: updated });
+    const next = { ...current, [pluginId]: updated };
+    const bindings = extension?.llmProviders?.filter((provider) => provider.schemaVersion === 2 && Object.hasOwn(values, provider.bindingSetting));
+    if (bindings?.length) {
+      if (!this.updateBinding) throw new Error('Native provider host unavailable');
+      const expected = this.configService.inspect(PLUGIN_SETTINGS_SECTION).userValue;
+      const settings = this.executionSettings(extension, updated);
+      for (const provider of bindings) {
+        if (provider.schemaVersion === 2 && values[provider.bindingSetting] !== null) decodeLlmBinding(settings[provider.bindingSetting]);
+      }
+      await this.updateBinding(pluginId, settings, () => this.configService.replaceSections(
+        { [PLUGIN_SETTINGS_SECTION]: next }, undefined, { [PLUGIN_SETTINGS_SECTION]: expected },
+      ));
+    } else {
+      await this.configService.replace(PLUGIN_SETTINGS_SECTION, next);
+    }
     return this.inspect(pluginId);
   }
 
   async forExecution(pluginId: string): Promise<Record<string, string | number | boolean>> {
     const extension = await this.extension(pluginId);
+    return this.executionSettings(extension, await this.stored(pluginId));
+  }
+
+  private executionSettings(extension: PluginExtension | undefined, stored: Record<string, string | number | boolean>) {
     const schema = extension?.settings?.schema;
-    const stored = await this.stored(pluginId);
     const own: Record<string, string | number | boolean> = {};
     for (const [key, property] of Object.entries(schema?.properties ?? {})) {
       if (property.secret && extension?.permissions?.secrets !== true) continue;
@@ -161,11 +188,11 @@ function assertValidSettingValue(
   value: string | number | boolean,
 ): void {
   if (typeof value !== property.type) {
-    throw new Error(`Invalid type for setting ${key}`);
+    throw new TypeError(`Invalid type for setting ${key}`);
   }
   if (typeof value === 'number') {
     if (!Number.isFinite(value)) {
-      throw new Error(`Invalid number for setting ${key}`);
+      throw new TypeError(`Invalid number for setting ${key}`);
     }
     if (property.integer === true && !Number.isInteger(value)) {
       throw new Error(`Expected integer for setting ${key}`);

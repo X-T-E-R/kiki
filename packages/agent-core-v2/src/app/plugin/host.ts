@@ -14,6 +14,8 @@ import { HostProcessError, HostProcessErrorCode } from '#/os/interface/hostProce
 
 import {
   PLUGIN_IM_COMPLETE_LIMITS, PLUGIN_IM_DIAGNOSTIC_LIMITS,
+  decodeLlmBinding, managedProcessRequestSchema, nativePluginLlmProviderDescriptionSchema, type NativePluginLlmProviderDescription,
+  type ManagedProcessRequest, type ManagedProcessStatus,
   asrProviderDefinitionSchema, asrTranscribeInputSchema, asrTranscribeResultSchema, harnessAccountConnectionSchema, harnessAccountListSchema, harnessAccountSourceDefinitionSchema, harnessQuotaActionResponseSchema, harnessQuotaBatchSchema, harnessQuotaSourceDefinitionSchema, llmProviderContributionDefinitionSchema, mediaProviderDefinitionSchema,
   pluginImAdapterDefinitionSchema, pluginImDiagnosticReportSchema, pluginImHistoryPageSchema, pluginImHistoryRequestSchema, pluginLlmProviderDescriptionSchema, pluginLlmStreamEventSchema, pluginProviderQuotaReadResultSchema, pluginProviderQuotaTargetDescriptorSchema, providerQuotaSourceDefinitionSchema, sessionSourceDefinitionSchema,
   type AsrProviderDefinition, type AsrTranscribeInput, type AsrTranscribeResult, type HarnessAccount, type HarnessAccountConnection, type HarnessAccountPrepareInput, type HarnessAccountSourceDefinition,
@@ -97,6 +99,7 @@ type Invocation = Omit<PluginInvocation, 'reportControl'> & {
 
 interface Call {
   readonly invocation?: Invocation;
+  readonly bindingWrites?: Set<string>;
   readonly interruptTool?: (reason: Error) => void;
   binding?: PluginControlBinding;
   readonly resolve: (value: unknown) => void;
@@ -113,6 +116,7 @@ interface Call {
 export interface PluginHostModelServices {
   readonly models: { list(options?: { readonly candidates?: readonly string[] }): Promise<import('@kiki/protocol').PluginModelCatalog> };
   readonly credentials: import('@kiki/protocol').PluginCredentialsApi;
+  readonly managedProcess?: (request: ManagedProcessRequest) => Promise<ManagedProcessStatus>;
 }
 
 const childPid = z.number().int().positive();
@@ -192,12 +196,30 @@ export class PluginHost {
   private shutdown?: Promise<void>;
   private interruption?: Promise<void>;
 
+  private assertPublicResult(settings: Record<string, unknown>, value: unknown, writes?: Set<string>): void {
+    const credentials = new Set(writes);
+    for (const definition of this.llmProviders) {
+      if (definition.schemaVersion !== 2 || settings[definition.bindingSetting] === undefined) continue;
+      const binding = decodeLlmBinding(settings[definition.bindingSetting]);
+      if (binding.auth !== 'anonymous') credentials.add(binding.key);
+    }
+    if (credentials.size === 0) return;
+    JSON.stringify(value, (_name, item: unknown) => {
+      if (typeof item === 'string') {
+        for (const key of credentials) {
+          if (item.includes(key)) throw new Error('Gateway credential in plugin response');
+        }
+      }
+      return item;
+    });
+  }
+
   async describeLlmProvider(
     providerId: string,
     settings: Record<string, unknown>,
     dataDir: string,
     signal?: AbortSignal,
-  ): Promise<{ readonly description: PluginLlmProviderDescription; readonly supportsForceRefreshAuth: boolean }> {
+  ): Promise<{ readonly description: PluginLlmProviderDescription | NativePluginLlmProviderDescription; readonly supportsForceRefreshAuth: boolean }> {
     const raw = await this.requestCancellable(
       'llm-provider-describe',
       { providerId, settings, dataDir, kikiHome: this.kikiHome },
@@ -209,6 +231,17 @@ export class PluginHost {
         }
       },
     );
+    const definition = this.llmProviders.find((item) => item.id === providerId);
+    if (definition?.schemaVersion === 2) {
+      const binding = decodeLlmBinding(settings[definition.bindingSetting]);
+      const native = nativePluginLlmProviderDescriptionSchema.safeParse(raw);
+      if (!native.success || native.data.target.baseUrl !== binding.baseUrl || native.data.target.auth !== binding.auth ||
+        native.data.target.revision !== binding.revision || native.data.models.some((model) => !model.id.startsWith(`${providerId}/`))) {
+        throw new Error(`Invalid native description or mismatched gateway binding for ${providerId}`);
+      }
+      this.assertPublicResult(settings, native.data);
+      return { description: native.data, supportsForceRefreshAuth: false };
+    }
     const parsed = pluginLlmProviderDescriptionSchema.safeParse(raw);
     if (!parsed.success) {
       throw new Error(`Plugin ${this.id} returned invalid LLM provider description for ${providerId}: ${parsed.error.message}`);
@@ -256,6 +289,7 @@ export class PluginHost {
         }
       },
     );
+    this.assertPublicResult(settings, raw);
     if (!Array.isArray(raw)) throw new Error(`Plugin ${this.id} returned invalid quota target list`);
     const result: PluginProviderQuotaTargetDescriptor[] = [];
     for (const entry of raw) {
@@ -284,6 +318,7 @@ export class PluginHost {
         }
       },
     );
+    this.assertPublicResult(settings, raw);
     const parsed = pluginProviderQuotaReadResultSchema.safeParse(raw);
     if (!parsed.success) {
       throw new Error(`Plugin ${this.id} returned invalid quota read result for ${sourceId}`);
@@ -1006,7 +1041,7 @@ export class PluginHost {
         signal?.removeEventListener('abort', cancel);
         this.pending.delete(requestId);
         this.scheduleIdle();
-        if (error !== undefined) reject(error);
+        if (error !== undefined) reject(this.llmProviders.some((definition) => definition.schemaVersion === 2) && !controller.signal.aborted ? new Error('Gateway panel request failed') : error);
         else if (JSON.stringify(value)?.length > MAX_RPC_LINE_CHARS - 1024) reject(new Error('Plugin panel response exceeds RPC limit'));
         else resolve(value);
       };
@@ -1021,9 +1056,15 @@ export class PluginHost {
       const cancel = () => interrupt(signal?.reason instanceof Error ? signal.reason : abortError('Plugin panel request cancelled'));
       signal?.addEventListener('abort', cancel, { once: true });
       const invocation = this.invocation(context, context.panelInstanceId === undefined ? 'host' : 'panel', context.panelId);
+      const bindingWrites = new Set<string>();
       this.pending.set(requestId, {
         invocation,
-        resolve: (result) => finish(undefined, result),
+        bindingWrites,
+        resolve: (result) => {
+          try { this.assertPublicResult(settings, result, bindingWrites); }
+          catch (error) { finish(error as Error); return; }
+          finish(undefined, result);
+        },
         reject: (error) => finish(error),
         signal: controller.signal,
       });
@@ -1227,10 +1268,11 @@ export class PluginHost {
       });
       const reportUnexpected = (reason: Error, code?: number | null, signal?: NodeJS.Signals | null) => {
         if (this.stopped || this.interruption || this.child !== child) return;
-        const cleaned = sanitizePluginStderr(stderrTail);
+        const native = this.llmProviders.some((definition) => definition.schemaVersion === 2);
+        const cleaned = native ? '' : sanitizePluginStderr(stderrTail);
         this.onUnexpectedExit?.({
           pluginId: this.id,
-          reason: reason.message,
+          reason: native ? 'Native provider host exited' : reason.message,
           code,
           signal,
           activeHarnessLeases: this.harnessAccountLeases.size,
@@ -1477,12 +1519,20 @@ export class PluginHost {
       const candidates = Array.isArray(raw) ? raw.filter((item): item is string => typeof item === 'string') : undefined;
       return this.modelServices?.models.list(candidates === undefined ? undefined : { candidates });
     }
+    if (action === 'managed-process') {
+      if (!this.pending.get(id)?.invocation?.panelId || !this.modelServices?.managedProcess) throw new Error('Panel action unavailable');
+      return this.modelServices.managedProcess(managedProcessRequestSchema.parse(input));
+    }
     if (action === 'harness-quota-cached') return this.quotaCache?.() ?? { sources: [] };
     if (action === 'credential-status' || action === 'credential-set') {
       const value = input as { setting?: unknown; value?: unknown };
       if (typeof value?.setting !== 'string' || this.modelServices === undefined) throw new Error('Invalid credential setting');
       if (action === 'credential-status') return this.modelServices.credentials.status(value.setting);
       if (value.value !== null && typeof value.value !== 'string') throw new Error('Invalid credential value');
+      if (value.value !== null && this.llmProviders.some((def) => def.schemaVersion === 2 && def.bindingSetting === value.setting)) {
+        const binding = decodeLlmBinding(value.value);
+        if (binding.auth !== 'anonymous') call.bindingWrites?.add(binding.key);
+      }
       return this.modelServices.credentials.set(value.setting, value.value);
     }
     if (action === 'start') {

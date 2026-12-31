@@ -1,12 +1,16 @@
 import type {
   LlmProviderContributionDefinition,
   PluginLlmProviderDescription,
+  NativePluginLlmProviderDescription,
   ProviderQuotaSourceDefinition,
 } from '@kiki/protocol';
 import { Disposable, toDisposable } from '#/_base/di/lifecycle';
 import { ScopeActivation, registerScopedService } from '#/_base/di/scope';
 import { Emitter, type Event } from '#/_base/event';
 import { abortable } from '#/_base/utils/abort';
+import { IConfigService } from '#/app/config/config';
+import type { ModelsSection } from '#/kosong/model/model';
+import { buildModelIdLookupIndex, resolveModelIdWithIndex } from '#/kosong/model/resolveModelId';
 import { LifecycleScope } from '#/app/scopes';
 import type { ChatProvider } from '#/kosong/contract/provider';
 import {
@@ -35,6 +39,7 @@ export class PluginLlmDirectoryService extends Disposable implements IPluginLlmD
     this.resolveIndexReady = resolve;
   });
 
+  private readonly nativeDescriptions = new Map<string, NativePluginLlmProviderDescription>();
   private readonly providersById = new Map<string, PluginLlmProviderEntry>();
   private readonly modelsById = new Map<string, PluginModelLookup>();
   private readonly quotaSourcesByPlugin = new Map<string, readonly PluginProviderQuotaSourceEntry[]>();
@@ -42,9 +47,19 @@ export class PluginLlmDirectoryService extends Disposable implements IPluginLlmD
   private readonly _onDidChange = this._register(new Emitter<PluginLlmDirectoryChangeEvent>());
   readonly onDidChange: Event<PluginLlmDirectoryChangeEvent> = this._onDidChange.event;
 
-  constructor() {
+  constructor(
+    @IConfigService private readonly config?: IConfigService,
+  ) {
     super();
+    if (config) this._register(config.onDidSectionChange((event) => {
+      if (event.domain !== 'models' && event.domain !== 'modelAliases') return;
+      for (const [id, description] of this.nativeDescriptions) {
+        const provider = this.providersById.get(id)!;
+        this.commitProviderDescription(provider.pluginId, provider.generation, id, description, false);
+      }
+    }));
     this._register(toDisposable(() => {
+      this.nativeDescriptions.clear();
       this.providersById.clear();
       this.modelsById.clear();
       this.quotaSourcesByPlugin.clear();
@@ -121,18 +136,22 @@ export class PluginLlmDirectoryService extends Disposable implements IPluginLlmD
       });
     }
 
-    for (const [providerId, entry] of [...this.providersById.entries()]) {
+    for (const [providerId, entry] of this.providersById) {
       if (entry.pluginId.toLowerCase() === pluginKey && !seenIds.has(providerId)) {
+        this.nativeDescriptions.delete(providerId);
         this.providersById.delete(providerId);
         this.describeFlights.delete(providerId);
       }
     }
     for (const entry of nextEntries) {
+      this.nativeDescriptions.delete(entry.definition.id);
       this.providersById.set(entry.definition.id, entry);
       this.describeFlights.delete(entry.definition.id);
     }
 
-    const nextQuotas: PluginProviderQuotaSourceEntry[] = input.quotaSources.map((item) => ({
+    const nextQuotas: PluginProviderQuotaSourceEntry[] = input.quotaSources.filter((item) =>
+      seenIds.has(item.definition.providerId) || !input.llmProviders.some(({ definition }) => definition.schemaVersion === 2 && definition.id === item.definition.providerId),
+    ).map((item) => ({
       pluginId: input.pluginId,
       generation: input.generation,
       definition: item.definition,
@@ -150,19 +169,39 @@ export class PluginLlmDirectoryService extends Disposable implements IPluginLlmD
     pluginId: string,
     generation: number,
     providerId: string,
-    description: PluginLlmProviderDescription,
+    description: PluginLlmProviderDescription | NativePluginLlmProviderDescription,
     supportsForceRefreshAuth: boolean,
   ): boolean {
     const current = this.providersById.get(providerId);
     if (current === undefined || current.pluginId.toLowerCase() !== pluginId.toLowerCase() || current.generation !== generation) {
       return false;
     }
+    let models = description.models;
+    let statusText = description.statusText;
+    if ('target' in description) {
+      this.nativeDescriptions.set(providerId, description);
+      const configured = this.config?.get<ModelsSection>('models') ?? {};
+      const index = buildModelIdLookupIndex(configured);
+      const aliases = this.config?.get('modelAliases') ?? {};
+      const conflicts: string[] = [];
+      models = description.models.filter(({ id }) => {
+        const owner = this.modelsById.get(id)?.provider.definition.id;
+        if ((owner !== undefined && owner !== providerId) || Object.hasOwn(aliases, id) || resolveModelIdWithIndex(configured, index, id)) {
+          conflicts.push(id);
+          return false;
+        }
+        return true;
+      });
+      if (conflicts.length > 0) statusText = `Model conflict: ${conflicts.join(', ')}`.slice(0, 512);
+      if (current.target === description.target && current.models.length === models.length && models.every((item, i) => item === current.models[i])) return true;
+    }
     const next: PluginLlmProviderEntry = {
       ...current,
       readiness: description.readiness,
-      statusText: description.statusText,
+      target: 'target' in description ? description.target : undefined,
+      statusText,
       accountSummary: description.accountSummary,
-      models: description.models,
+      models,
       supportsForceRefreshAuth,
     };
     this.providersById.set(providerId, next);
@@ -181,11 +220,14 @@ export class PluginLlmDirectoryService extends Disposable implements IPluginLlmD
     if (current === undefined || current.pluginId.toLowerCase() !== pluginId.toLowerCase() || current.generation !== generation) {
       return false;
     }
+    this.nativeDescriptions.delete(providerId);
     this.providersById.set(providerId, {
       ...current,
       readiness: 'degraded',
-      statusText,
+      statusText: current.definition.schemaVersion === 2 ? 'Gateway description failed' : statusText,
+      models: current.definition.schemaVersion === 2 ? [] : current.models,
     });
+    this.rebuildModelIndex();
     this.bump('degraded', pluginId, providerId);
     return true;
   }
@@ -193,8 +235,9 @@ export class PluginLlmDirectoryService extends Disposable implements IPluginLlmD
   withdrawPlugin(pluginId: string): void {
     const pluginKey = pluginId.toLowerCase();
     let changed = false;
-    for (const [providerId, entry] of [...this.providersById.entries()]) {
+    for (const [providerId, entry] of this.providersById) {
       if (entry.pluginId.toLowerCase() === pluginKey) {
+        this.nativeDescriptions.delete(providerId);
         this.providersById.delete(providerId);
         this.describeFlights.delete(providerId);
         changed = true;
@@ -240,14 +283,14 @@ export class PluginLlmDirectoryService extends Disposable implements IPluginLlmD
     return out;
   }
 
-  async ensureProviderDescribed(providerId: string, signal?: AbortSignal): Promise<PluginLlmProviderEntry | undefined> {
+  async ensureProviderDescribed(providerId: string, signal?: AbortSignal, refresh = false): Promise<PluginLlmProviderEntry | undefined> {
     await this.waitForManifestIndex(signal);
     const current = this.providersById.get(providerId);
     if (current === undefined) return undefined;
-    if (current.readiness !== 'initializing') return current;
+    if (!refresh && current.readiness !== 'initializing') return current;
     const existingFlight = this.describeFlights.get(providerId);
     let flightPromise: Promise<PluginLlmProviderEntry | undefined>;
-    if (existingFlight !== undefined && existingFlight.generation === current.generation) {
+    if (!refresh && existingFlight !== undefined && existingFlight.generation === current.generation) {
       flightPromise = existingFlight.promise;
     } else {
       const generation = current.generation;
@@ -258,6 +301,7 @@ export class PluginLlmDirectoryService extends Disposable implements IPluginLlmD
       const flight = (async () => {
         try {
           const described = await current.runtime.describe();
+          if (this.describeFlights.get(providerId)?.promise !== flightEntry.promise) return this.getProvider(providerId);
           this.commitProviderDescription(
             pluginId,
             generation,
@@ -266,6 +310,7 @@ export class PluginLlmDirectoryService extends Disposable implements IPluginLlmD
             described.supportsForceRefreshAuth,
           );
         } catch (error) {
+          if (this.describeFlights.get(providerId)?.promise !== flightEntry.promise) return this.getProvider(providerId);
           this.markProviderDegraded(
             pluginId,
             generation,
@@ -289,7 +334,7 @@ export class PluginLlmDirectoryService extends Disposable implements IPluginLlmD
 
   createChatProvider(providerId: string, modelId: string, wireModel: string): ChatProvider | undefined {
     const entry = this.providersById.get(providerId);
-    if (entry === undefined) return undefined;
+    if (entry === undefined || entry.definition.schemaVersion === 2) return undefined;
     const pinnedRuntime = entry.runtime;
     return createPluginLlmChatProvider({
       providerId,

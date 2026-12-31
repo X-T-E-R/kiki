@@ -1084,11 +1084,11 @@ describe('Model assembly (pure data)', () => {
       const auth = catalog.get('codex').authProvider;
       await expect(auth.getAuth()).resolves.toEqual({
         apiKey: jwt('account-one'), headers: { 'chatgpt-account-id': 'account-one',
-          Authorization: `Bearer ${jwt('account-one')}`, originator: 'kiki', 'OpenAI-Beta': 'responses=experimental' },
+          Authorization: `Bearer ${jwt('account-one')}`, originator: 'kiki' },
       });
       await expect(auth.getAuth({ force: true })).resolves.toEqual({
         apiKey: jwt('account-two'), headers: { 'chatgpt-account-id': 'account-two',
-          Authorization: `Bearer ${jwt('account-two')}`, originator: 'kiki', 'OpenAI-Beta': 'responses=experimental' },
+          Authorization: `Bearer ${jwt('account-two')}`, originator: 'kiki' },
       });
       expect(tokens.calls).toEqual([{}, { force: true }]);
     } finally {

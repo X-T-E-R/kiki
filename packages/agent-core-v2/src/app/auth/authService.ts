@@ -957,6 +957,11 @@ export class AuthSummaryService implements IAuthSummaryService {
     if (configured === undefined && directory !== undefined) {
       await directory.waitForManifestIndex();
       if (requestedModelId !== undefined && requestedModelId !== '') {
+        const providerId = requestedModelId.split('/', 1)[0]!;
+        const owner = directory.getProvider(providerId);
+        if (owner?.definition.schemaVersion === 2 && owner.readiness === 'initializing' && !Object.hasOwn(providers, providerId)) {
+          await directory.ensureProviderDescribed(providerId);
+        }
         modelId = this.modelService.resolveId(requestedModelId);
         configured = modelId === undefined ? undefined : this.modelService.get(modelId);
       }

@@ -37,6 +37,18 @@ function searchQuotaFixture(providerId: string, keys: NbSearchKeyUsageView['keys
 }
 
 describe('provider quotas', () => {
+  it.each(['unsupported', 'auth_required'] as const)('clears same-revision quota and partial data on %s after a transient failure', async (reason) => {
+    const { service, target, fetchQuota, advance } = fixture();
+    const ready = (await service.refresh(target.id)).sources[0]!;
+    expect(ready.meters).toHaveLength(1);
+    advance(60_000);
+    fetchQuota.mockRejectedValueOnce(new QuotaFailure('request_failed'));
+    expect((await service.refresh(target.id)).sources[0]).toMatchObject({ status: 'stale', meters: ready.meters });
+    advance(60_000);
+    fetchQuota.mockRejectedValueOnce(new QuotaFailure(reason, { partialMeters: ready.meters }));
+    expect((await service.refresh(target.id)).sources[0]).toMatchObject({ status: reason, reason, meters: [] });
+    expect((await service.snapshot()).sources[0]?.data_as_of).toBeUndefined();
+  });
   it('projects Zhihu capability meters with daily reset metadata and independent units', async () => {
     const checkedAt = '2026-11-15T12:00:00Z';
     const resetAt = new Date(Date.now() + 86_400_000).toISOString();

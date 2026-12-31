@@ -38,6 +38,7 @@ export interface InspectedResolvedModel {
   readonly maxContextSize: number;
   readonly autoCompact?: number;
   readonly contextStrategy?: 'summarize' | 'auto' | 'fresh';
+  readonly switchMode?: ModelRecord['switchMode'];
   readonly maxInputSize?: number;
   readonly maxOutputSize?: number;
   readonly displayName?: string;
@@ -246,6 +247,7 @@ interface ResolvedModelLike {
   readonly maxContextSize: number;
   readonly autoCompact?: number;
   readonly contextStrategy?: 'summarize' | 'auto' | 'fresh';
+  readonly switchMode?: ModelRecord['switchMode'];
   readonly maxInputSize?: number;
   readonly maxOutputSize?: number;
   readonly displayName?: string;
@@ -426,6 +428,7 @@ export function assembleModelInspection(args: {
       maxContextSize: model.maxContextSize,
       autoCompact: model.autoCompact,
       contextStrategy: model.contextStrategy,
+      switchMode: model.switchMode,
       maxInputSize: model.maxInputSize,
       maxOutputSize: model.maxOutputSize,
       displayName: model.displayName,

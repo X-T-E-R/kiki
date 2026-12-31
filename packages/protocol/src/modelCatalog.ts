@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { pluginLlmProviderReadinessSchema } from '@kiki/plugin-sdk/llm-provider';
+import { nativeModelProtocolSchema, pluginEffectiveProtocolSchema, pluginLlmProviderReadinessSchema } from '@kiki/plugin-sdk/llm-provider';
 import { contextStrategySchema } from './contextStrategy';
 import { modelSwitchModeSchema } from './modelAlias';
 import { decisionProtocolSchema, decisionProtocolForProviderType } from './decision';
@@ -15,10 +15,10 @@ export * from './questionGuard';
 export * from './nativeTools';
 
 /** API payload and transport protocol, independent of request identity. */
-export const modelProtocolSchema = /* @__PURE__ */ z.enum(['anthropic', 'openai', 'openai_responses', 'google-genai']);
+export const modelProtocolSchema = nativeModelProtocolSchema;
 export type ModelProtocol = z.infer<typeof modelProtocolSchema>;
 
-export const effectiveModelProtocolSchema = /* @__PURE__ */ z.enum(['anthropic', 'openai', 'openai_responses', 'google-genai', 'plugin']);
+export const effectiveModelProtocolSchema = pluginEffectiveProtocolSchema;
 export type EffectiveModelProtocol = z.infer<typeof effectiveModelProtocolSchema>;
 
 export const modelProtocolSourceSchema = /* @__PURE__ */ z.enum(['model', 'provider', 'vendor', 'plugin']);

@@ -66,6 +66,7 @@ import {
   mergeProviderRequestAuth,
   mergeRequestHeaders,
   requireProviderApiKey,
+  requestIdentityFetchForAuth,
   resolveAuthBackedClient,
 } from '../request-auth';
 import { llmGoogleGenAIFetch } from '../http-transport';
@@ -2002,7 +2003,7 @@ export class GoogleGenAIChatProvider implements ChatProvider {
     };
     const observedScopeRef: { current?: string } = {};
     const existingFetch = existingHttpOptions?.['fetch'];
-    const baseFetch: typeof fetch = typeof existingFetch === 'function'
+    const baseFetch: typeof fetch = requestAuth?.gateway ? requestIdentityFetchForAuth(requestAuth) : typeof existingFetch === 'function'
       ? (existingFetch as typeof fetch)
       : llmGoogleGenAIFetch;
     const wrappedFetch: typeof fetch = async (input, init) => {
@@ -2015,7 +2016,7 @@ export class GoogleGenAIChatProvider implements ChatProvider {
     };
     const { headers: _ignoredHttpHeaders, ...restExistingHttpOptions } = existingHttpOptions ?? {};
     const httpOptions: Record<string, unknown> = {
-      ...restExistingHttpOptions,
+      ...(requestAuth?.gateway ? { retryOptions: { attempts: 1 } } : restExistingHttpOptions),
       fetch: wrappedFetch,
       ...(httpHeaders !== undefined ? { headers: httpHeaders } : {}),
       ...(Object.keys(extraBody).length > 0 ? { extraBody } : {}),

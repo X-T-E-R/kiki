@@ -110,6 +110,7 @@ export * from '@kiki/plugin-sdk/im';
 export * from '@kiki/plugin-sdk/llm-provider';
 export * from '@kiki/plugin-sdk/messages';
 export * from '@kiki/plugin-sdk/provider-quota';
+export { managedProcessDefinitionSchema, managedProcessRequestSchema, type ManagedProcessDefinition, type ManagedProcessRequest, type ManagedProcessStatus } from '@kiki/plugin-sdk';
 export { pluginModelTargetSchema, pluginModelRequestSchema, type PluginModelTarget, type PluginModelRequest, type PluginModelEvent, type PluginModelsApi, type PluginCredentialsApi, type PluginCredentialStatus, type PluginRegistrationHandle } from '@kiki/plugin-sdk';
 export * from './media-management';
 export * from './rest/persona';

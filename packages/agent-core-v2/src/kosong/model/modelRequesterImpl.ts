@@ -22,7 +22,7 @@ import type {
   VideoUploadInput,
 } from '#/kosong/contract/provider';
 import { translateProviderError } from '#/kosong/protocol/errors';
-import type { IPluginLlmDirectoryService } from './pluginLlmDirectory';
+import type { IPluginLlmDirectoryService, PluginLlmProviderEntry } from './pluginLlmDirectory';
 import type { IProtocolAdapterRegistry } from '#/kosong/protocol/protocol';
 
 import type { AuthProvider, Model } from './catalog';
@@ -75,6 +75,7 @@ const AUXILIARY_TOOL_ISOLATION_PURPOSES: ReadonlySet<string> = new Set([
 export class ModelRequesterImpl implements ModelRequester {
   private cachedChatProvider: ChatProvider | undefined;
   private readonly adapterBindingKey: string | undefined;
+  private readonly nativeProvider?: PluginLlmProviderEntry;
 
   constructor(
     readonly model: Model,
@@ -82,6 +83,7 @@ export class ModelRequesterImpl implements ModelRequester {
     private readonly admission?: RequestAdmissionPort,
     private readonly pluginLlm?: IPluginLlmDirectoryService,
   ) {
+    if (model.pluginOwner && model.protocol !== 'plugin') this.nativeProvider = pluginLlm?.getProvider(model.pluginOwner.providerId);
     this.adapterBindingKey = this.currentAdapterBindingKey();
   }
 
@@ -98,7 +100,10 @@ export class ModelRequesterImpl implements ModelRequester {
 
   private assertAdapterBinding(): void {
     const { id } = this.model;
-    if (this.currentAdapterBindingKey() !== this.adapterBindingKey) {
+    const owner = this.model.pluginOwner;
+    if (this.currentAdapterBindingKey() !== this.adapterBindingKey || (owner && this.model.protocol !== 'plugin' && (
+      !this.nativeProvider || this.nativeProvider.generation !== owner.generation || this.nativeProvider !== this.pluginLlm?.getProvider(owner.providerId)
+    ))) {
       throw new Error2(CONFIG_INVALID_ERROR_CODE, `Model '${id}' adapter generation changed; rebind required.`);
     }
   }
@@ -107,7 +112,7 @@ export class ModelRequesterImpl implements ModelRequester {
     this.assertAdapterBinding();
     const model = this.model;
     if (this.cachedChatProvider !== undefined) return this.cachedChatProvider;
-    if (model.pluginOwner !== undefined) {
+    if (model.pluginOwner !== undefined && model.protocol === 'plugin') {
       const created = this.pluginLlm?.createChatProvider(model.pluginOwner.providerId, model.id, model.name);
       if (created === undefined) {
         throw new Error2(CONFIG_INVALID_ERROR_CODE, `Plugin provider '${model.pluginOwner.providerId}' is no longer available.`);
@@ -147,7 +152,8 @@ export class ModelRequesterImpl implements ModelRequester {
     }
     const queue = new AsyncEventQueue<ModelRequestEvent>();
     const controller = new AbortController();
-    const requestSignal = signal === undefined ? controller.signal : AbortSignal.any([signal, controller.signal]);
+    const lifetime = this.nativeProvider?.runtime.lifetime;
+    const requestSignal = AbortSignal.any([controller.signal, ...(signal ? [signal] : []), ...(lifetime ? [lifetime] : [])]);
     const completion = this.runRequest(input, requestSignal, queue, params).then(
       () => queue.end(),
       (error) => queue.fail(error),
@@ -261,6 +267,9 @@ export class ModelRequesterImpl implements ModelRequester {
     try {
       result = await this.runWithAuthRefresh(
         async (auth, requestSignal) => {
+          const session = attribution.sessionId === undefined ? undefined : encodeURIComponent(attribution.sessionId) +
+            (attribution.agentId === 'main' ? '' : `:${encodeURIComponent(attribution.agentId!)}`);
+          if (auth?.gateway && session) auth = { ...auth, gateway: { ...auth.gateway, session } };
           const initialAuthScope = authPrincipalFingerprint(auth, {
             ...this.model.headers,
             ...nativeHeaders,
@@ -289,7 +298,7 @@ export class ModelRequesterImpl implements ModelRequester {
             signal,
             streamIdleTimeoutMs: params?.streamIdleTimeoutMs,
             streamTaps: params.streamTaps,
-            cacheKey: params?.cacheKey,
+            cacheKey: params?.cacheKey ?? (auth?.gateway ? session : undefined),
             threadScopeKey:
               params.attribution.sessionId !== undefined && params.attribution.agentId !== undefined
                 ? `${params.attribution.sessionId}\0${params.attribution.agentId}`
@@ -463,7 +472,7 @@ export class ModelRequesterImpl implements ModelRequester {
                 },
                 signal: requestSignal,
                 auth,
-                responsesTransport,
+                responsesTransport: auth?.gateway ? undefined : responsesTransport,
                 responsesWebSocket: selection?.config,
                 responsesBaselinePolicyKey,
               },

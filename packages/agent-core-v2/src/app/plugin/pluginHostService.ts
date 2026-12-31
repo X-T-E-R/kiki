@@ -4,6 +4,7 @@ import { COMPUTER_CONFIG_SECTION, type ComputerConfig } from '#/app/computer/con
 import { computerToolDescription } from '#/mcpCore/computer';
 import { createHash } from 'node:crypto';
 import {
+  decodeLlmBinding, type NativePluginLlmProviderDescription, type PluginLlmBinding,
   asrTranscribeInputSchema, asrTranscribeResultSchema, harnessAccountListInputSchema, harnessAccountPrepareInputSchema, pluginGuiSlotDeclarationSchema, pluginHttpRouteDeclarationSchema, pluginWsTopicDeclarationSchema,
   type AsrProviderDefinition, type AsrProviderRegistration, type AsrTranscribeInput, type AsrTranscribeResult,
   type HarnessAccount, type HarnessAccountConnection, type HarnessAccountPrepareInput,
@@ -62,6 +63,8 @@ import { builtinHistory, builtinHistoryEntry } from '#/app/pluginImport/builtinH
 import { IPluginService } from './plugin';
 import { PluginChanged } from './pluginEvents';
 import { IPluginSettingsService } from './pluginSettingsService';
+import { IHostProcessService } from '#/os/interface/hostProcess';
+import { ManagedProcesses } from './managedProcesses';
 import { normalizePluginRouteSubpath, type PluginTool } from './contributions';
 import type { PluginInfo } from './types';
 import { sourceSchema, sourceValues, sourceActive, sourceDefaults, scriptSources, scriptDefinition, scriptEnvironmentKey, type MediaSettingValues } from './mediaSourceSettings';
@@ -184,6 +187,10 @@ export class PluginHostService extends Service implements IPluginHostService {
   private closing = false;
   private shutdown: Promise<void> | undefined;
   private readonly ownSettingsWrites = new Set<string>();
+  private readonly bindingWrites = new Set<string>();
+  private readonly managed = new Map<string, ManagedProcesses>();
+  private readonly nativePlugins = new Map<string, readonly string[]>();
+  private readonly llmLifetimes = new Map<string, AbortController>();
   private readonly prerequisiteInstalls = new Map<string, Promise<string>>();
   private readonly residentWork = new Set<Promise<void>>();
   private readonly residentLifecycle = new Set<Promise<void>>();
@@ -299,8 +306,11 @@ export class PluginHostService extends Service implements IPluginHostService {
     @ref(ISessionIndex) private readonly sessionIndex?: LiveRef<ISessionIndex>,
     @ref(IEventService) private readonly eventService?: LiveRef<IEventService>,
     @ref(IPluginLlmDirectoryService) private readonly llmDirectory?: LiveRef<IPluginLlmDirectoryService>,
+    @ref(IHostProcessService) private readonly hostProcesses?: LiveRef<IHostProcessService>,
   ) {
     super();
+    if (settings.bindNativeUpdates) this._register(settings.bindNativeUpdates((id, candidate, persist) =>
+      this.updateNativeBinding(id, candidate, persist)));
     if (this.sessions?.onWillCloseSession) this._register(this.sessions.onWillCloseSession(({ sessionId }) => {
       this.panelAccess.revoke(target => target.sessionId === sessionId, 'Panel session closed');
     }));
@@ -418,6 +428,7 @@ export class PluginHostService extends Service implements IPluginHostService {
           this.hosts.delete(id);
           this.hostSignatures.delete(id);
           await host?.stopAndWait().catch(recordFailure);
+          await this.managed.get(id)?.stopAll().then(() => this.managed.delete(id), recordFailure);
         }));
         for (const error of failures) event.reportFailure?.(error);
       })().catch((error: unknown) => {
@@ -466,14 +477,28 @@ export class PluginHostService extends Service implements IPluginHostService {
       })());
     }));
     if (this.configService !== undefined) this._register(this.configService.onDidSectionChange((event) => {
-      if (event.domain !== 'pluginSettings' || this.closing) return;
+      if (this.closing) return;
+      if (event.domain === 'providers') {
+        const changed = [...this.nativePlugins].filter(([, providers]) => providers.some((id) =>
+          Object.hasOwn(event.value ?? {}, id) !== Object.hasOwn(event.previousValue ?? {}, id))).map(([id]) => id);
+        if (changed.length > 0) {
+          this.withdrawLlmProviders(changed);
+          void this.reconcileLlmProviders(changed).catch(onUnexpectedError);
+        }
+      }
+      if (event.domain !== 'pluginSettings') return;
       const current = event.value as Record<string, unknown> | undefined;
       const previous = event.previousValue as Record<string, unknown> | undefined;
-      const ids = [...new Set([...Object.keys(current ?? {}), ...Object.keys(previous ?? {})])]
-        .filter((id) => !this.ownSettingsWrites.has(id) && JSON.stringify(current?.[id]) !== JSON.stringify(previous?.[id]));
+      const changed = [...new Set([...Object.keys(current ?? {}), ...Object.keys(previous ?? {})])]
+        .filter((id) => JSON.stringify(current?.[id]) !== JSON.stringify(previous?.[id]));
+      const ids = changed.filter((id) => !this.ownSettingsWrites.has(id));
+      const rebind = changed.filter((id) => !this.bindingWrites.has(id) && (this.nativePlugins.has(id) || ids.includes(id)));
+      if (rebind.length > 0) {
+        this.withdrawLlmProviders(rebind.filter((id) => this.nativePlugins.has(id)));
+        void this.reconcileLlmProviders(rebind).catch(onUnexpectedError);
+      }
       if (ids.length === 0) return;
       void Promise.allSettled([
-        this.reconcileLlmProviders(ids),
         this.reconcileExtensionPorts(ids),
         this.reconcileResidents(ids, true),
       ]).then((results) => {
@@ -534,6 +559,7 @@ export class PluginHostService extends Service implements IPluginHostService {
     this.dynamicE12Cache.clear();
     this.e5TimeoutCooldowns.clear();
     await Promise.all(hosts.map((host) => host.stopAndWait().catch(recordFailure)));
+    await Promise.all([...this.managed.values()].map((owner) => owner.stopAll().catch(recordFailure)));
     if (failures.size > 0) throw new AggregateError(failures, 'Plugin process cleanup failed');
   }
 
@@ -544,6 +570,8 @@ export class PluginHostService extends Service implements IPluginHostService {
       : affected.map((id) => id.toLowerCase());
     for (const id of ids) {
       this.llmPluginGenerations.set(id, (this.llmPluginGenerations.get(id) ?? 0) + 1);
+      this.llmLifetimes.get(id)?.abort();
+      this.llmLifetimes.delete(id);
       const controllers = this.llmActiveControllers.get(id);
       if (controllers !== undefined) {
         this.llmActiveControllers.delete(id);
@@ -577,9 +605,43 @@ export class PluginHostService extends Service implements IPluginHostService {
     };
   }
 
-  private async reconcileLlmProviders(affected?: readonly string[]): Promise<void> {
+  private async updateNativeBinding(id: string, settings: Record<string, string | number | boolean>, persist: () => Promise<void>): Promise<void> {
+    if (this.closing || this.globalGate || this.gates.has(id)) throw new Error('Plugin unavailable');
+    const info = await this.plugins.getPluginInfo({ id });
+    const prepared = new Map<string, NativePluginLlmProviderDescription>();
+    const generation = this.llmPluginGenerations.get(id);
+    const dataDir = path.join(this.bootstrap.homeDir, 'plugins', 'data', info.id);
+    for (const definition of info.manifest?.kiki?.llmProviders ?? []) {
+      if (definition.schemaVersion !== 2 || settings[definition.bindingSetting] === undefined) continue;
+      if (!info.enabled || info.state !== 'ok') throw new Error('Plugin unavailable');
+      const tracked = this.trackLlmController(id);
+      try {
+        const { description } = await this.getHost(info).describeLlmProvider(definition.id, settings, dataDir, tracked.controller.signal);
+        if (!('target' in description) || description.readiness !== 'ready') throw new Error('Gateway not ready');
+        prepared.set(definition.id, description);
+      } catch {
+        throw new Error(`Could not verify gateway binding for ${definition.id}`);
+      } finally { tracked.release(); }
+    }
+    if (this.closing || this.globalGate || this.gates.has(id) || this.llmPluginGenerations.get(id) !== generation || this.bindingWrites.has(id)) {
+      throw new Error('Plugin binding changed; retry');
+    }
+    this.bindingWrites.add(id);
+    try {
+      await persist();
+      this.withdrawLlmProviders([id]);
+      if (prepared.size === 0) await this.managed.get(id)?.stopAll();
+      await this.reconcileLlmProviders([id], { descriptions: prepared, settings });
+    } finally { this.bindingWrites.delete(id); }
+  }
+
+  private async reconcileLlmProviders(affected?: readonly string[], prepared?: {
+    readonly descriptions: ReadonlyMap<string, NativePluginLlmProviderDescription>;
+    readonly settings: Record<string, string | number | boolean>;
+  }): Promise<void> {
     const directory = this.llmDirectory?.current;
     if (directory === undefined || this.closing) return;
+    const before = new Map(this.llmPluginGenerations);
     const installed = await this.plugins.listPlugins();
     if (this.llmDirectory?.current !== directory || this.closing) return;
     const targetFilter = affected === undefined ? undefined : new Set(affected.map((id) => id.toLowerCase()));
@@ -596,7 +658,9 @@ export class PluginHostService extends Service implements IPluginHostService {
       if (info === undefined || !info.enabled || info.state !== 'ok') return { id, info: undefined };
       try {
         await this.checkDependencies(info);
-        return { id, info };
+        const settings = info.manifest?.kiki?.llmProviders?.some((item) => item.schemaVersion === 2)
+          ? await this.settings.forExecution(info.id) : undefined;
+        return { id, info, settings };
       } catch {
         return { id, info: undefined };
       }
@@ -604,10 +668,26 @@ export class PluginHostService extends Service implements IPluginHostService {
     if (this.llmDirectory?.current !== directory || this.closing) return;
 
     const describeTasks: Array<() => Promise<void>> = [];
-    for (const { id, info } of infos) {
+    for (const { id, info, settings: snapshot } of infos) {
+      if (before.get(id) !== this.llmPluginGenerations.get(id)) continue;
       const kiki = info?.manifest?.kiki;
-      const llmDefs = kiki?.llmProviders ?? [];
-      const quotaDefs = kiki?.providerQuotaSources ?? [];
+      const bindings = new Map<string, PluginLlmBinding>();
+      const nativeIds = kiki?.llmProviders?.filter((item) => item.schemaVersion === 2).map((item) => item.id) ?? [];
+      if (nativeIds.length > 0) this.nativePlugins.set(id, nativeIds);
+      else this.nativePlugins.delete(id);
+      const llmDefs = (kiki?.llmProviders ?? []).filter((definition) => {
+        if (definition.schemaVersion === 1) return true;
+        const value = snapshot?.[definition.bindingSetting];
+        if (value === undefined) return false;
+        if (this.connections?.get(definition.id)) {
+          this.logger?.current?.warn('Native plugin provider conflicts with configured provider', { providerId: definition.id });
+          return false;
+        }
+        try { bindings.set(definition.id, decodeLlmBinding(value)); }
+        catch { this.logger?.current?.warn('Invalid native gateway binding', { providerId: definition.id }); return false; }
+        return true;
+      });
+      const quotaDefs = (kiki?.providerQuotaSources ?? []).filter((item) => !nativeIds.includes(item.providerId) || bindings.has(item.providerId));
       if (info === undefined || kiki?.entry === undefined || (llmDefs.length === 0 && quotaDefs.length === 0)) {
         this.withdrawLlmProviders([id]);
         continue;
@@ -616,13 +696,21 @@ export class PluginHostService extends Service implements IPluginHostService {
       const generation = (this.llmPluginGenerations.get(pluginKey) ?? 0) + 1;
       this.llmPluginGenerations.set(pluginKey, generation);
       const dataDir = path.join(this.bootstrap.homeDir, 'plugins', 'data', info.id);
+      const lifetime = new AbortController();
+      this.llmLifetimes.get(pluginKey)?.abort();
+      this.llmLifetimes.set(pluginKey, lifetime);
       const llmProviders = llmDefs.map((definition) => ({
         definition,
         runtime: {
+          lifetime: definition.schemaVersion === 2 ? lifetime.signal : undefined,
+          credential: () => {
+            const binding = bindings.get(definition.id);
+            return binding?.auth === 'anonymous' ? undefined : binding?.key;
+          },
           describe: async (signal?: AbortSignal) => {
             const tracked = this.trackLlmController(pluginKey, signal);
             try {
-              const settings = await this.settings.forExecution(info.id);
+              const settings = snapshot ?? await this.settings.forExecution(info.id);
               tracked.controller.signal.throwIfAborted();
               return await this.getHost(info).describeLlmProvider(definition.id, settings, dataDir, tracked.controller.signal);
             } finally {
@@ -657,7 +745,8 @@ export class PluginHostService extends Service implements IPluginHostService {
           listTargets: async (signal?: AbortSignal) => {
             const tracked = this.trackLlmController(pluginKey, signal);
             try {
-              const settings = await this.settings.forExecution(info.id);
+              const settings = snapshot ?? await this.settings.forExecution(info.id);
+              lifetime.signal.throwIfAborted();
               tracked.controller.signal.throwIfAborted();
               return await this.getHost(info).listProviderQuotaTargets(definition.id, settings, dataDir, tracked.controller.signal);
             } finally {
@@ -667,7 +756,8 @@ export class PluginHostService extends Service implements IPluginHostService {
           read: async (targetId: string, signal?: AbortSignal) => {
             const tracked = this.trackLlmController(pluginKey, signal);
             try {
-              const settings = await this.settings.forExecution(info.id);
+              const settings = snapshot ?? await this.settings.forExecution(info.id);
+              lifetime.signal.throwIfAborted();
               tracked.controller.signal.throwIfAborted();
               return await this.getHost(info).readProviderQuota(definition.id, targetId, settings, dataDir, tracked.controller.signal);
             } finally {
@@ -690,6 +780,13 @@ export class PluginHostService extends Service implements IPluginHostService {
         });
       }
       for (const providerId of acceptedProviders) {
+        const definition = llmDefs.find((item) => item.id === providerId);
+        const verified = definition?.schemaVersion === 2 && prepared && snapshot?.[definition.bindingSetting] === prepared.settings[definition.bindingSetting]
+          ? prepared.descriptions.get(providerId) : undefined;
+        if (verified) {
+          directory.commitProviderDescription(info.id, generation, providerId, verified, false);
+          continue;
+        }
         describeTasks.push(async () => {
           await directory.ensureProviderDescribed(providerId);
         });
@@ -719,26 +816,7 @@ export class PluginHostService extends Service implements IPluginHostService {
     }
     const entry = directory.getProvider(event.id);
     if (entry === undefined || entry.pluginId.toLowerCase() !== pluginKey) return;
-    const generation = entry.generation;
-    const work = entry.runtime.describe().then(
-      (described) => {
-        directory.commitProviderDescription(
-          pluginId,
-          generation,
-          event.id,
-          described.description,
-          described.supportsForceRefreshAuth,
-        );
-      },
-      (error: unknown) => {
-        directory.markProviderDegraded(
-          pluginId,
-          generation,
-          event.id,
-          error instanceof Error ? error.message : String(error),
-        );
-      },
-    );
+    const work = directory.ensureProviderDescribed(event.id, undefined, true).then(() => undefined);
     this.extensionDiscoveries.add(work);
     void work.finally(() => {
       this.extensionDiscoveries.delete(work);
@@ -1700,6 +1778,19 @@ export class PluginHostService extends Service implements IPluginHostService {
           this.navigationRequest = { id: ++this.nextNavigationId, pluginId: info.id, sessionId, at: Date.now() };
         }, im: () => this.outboundIm }, this.bootstrap.homeDir, info.manifest?.kiki?.imAdapters, info.manifest?.kiki?.harnessAccountSources, {
         models: { list: (options) => pluginModelCatalog(this.modelCatalog, options?.candidates) },
+        managedProcess: (request) => {
+          const definition = info.manifest?.kiki?.managedProcesses?.find((item) => item.id === request.id);
+          const processes = this.hostProcesses?.current;
+          if (!definition || !processes || this.closing || this.globalGate || this.gates.has(info.id) || this.hosts.get(info.id) !== host) {
+            throw new Error('Managed process unavailable');
+          }
+          let owner = this.managed.get(info.id);
+          if (!owner) {
+            owner = new ManagedProcesses(processes, onUnexpectedError);
+            this.managed.set(info.id, owner);
+          }
+          return owner.run(definition, request.operation);
+        },
         credentials: {
           status: async (setting) => credentialStatus(await this.settings.inspect(info.id), setting),
           set: async (setting, value) => {
@@ -1710,6 +1801,7 @@ export class PluginHostService extends Service implements IPluginHostService {
       }, info.manifest?.kiki?.harnessQuotaSources, () => this.cachedHarnessQuota(), (exit) => {
         if (!this.closing) {
           this.revokePanels([info.id]);
+          void this.managed.get(info.id)?.stopAll().catch(onUnexpectedError);
           this.logger?.current?.warn('Plugin host exited unexpectedly', exit);
         }
       }, info.manifest?.kiki?.asrProviders, asrStringSettings(info), info.manifest?.kiki?.llmProviders, info.manifest?.kiki?.providerQuotaSources, (event) => {

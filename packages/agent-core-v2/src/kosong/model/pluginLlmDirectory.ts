@@ -1,6 +1,9 @@
 import type {
   LlmProviderContributionDefinition,
   PluginLlmProviderDescription,
+  NativePluginLlmProviderDescription,
+  NativePluginModelDescriptor,
+  PluginLlmTarget,
   PluginLlmProviderReadiness,
   PluginLlmStreamEvent,
   PluginLlmStreamRequest,
@@ -14,7 +17,9 @@ import type { Event } from '#/_base/event';
 import type { ChatProvider } from '#/kosong/contract/provider';
 
 export interface PluginLlmProviderRuntime {
-  describe(signal?: AbortSignal): Promise<{ readonly description: PluginLlmProviderDescription; readonly supportsForceRefreshAuth: boolean }>;
+  describe(signal?: AbortSignal): Promise<{ readonly description: PluginLlmProviderDescription | NativePluginLlmProviderDescription; readonly supportsForceRefreshAuth: boolean }>;
+  readonly credential?: () => string | undefined;
+  readonly lifetime?: AbortSignal;
   stream(request: PluginLlmStreamRequest, signal?: AbortSignal): AsyncIterable<PluginLlmStreamEvent>;
   forceRefreshAuth(signal?: AbortSignal): Promise<boolean>;
 }
@@ -31,14 +36,30 @@ export interface PluginLlmProviderEntry {
   readonly readiness: PluginLlmProviderReadiness;
   readonly statusText?: string;
   readonly accountSummary?: string;
-  readonly models: readonly PluginModelDescriptor[];
+  readonly models: readonly (PluginModelDescriptor | NativePluginModelDescriptor)[];
+  readonly target?: PluginLlmTarget;
   readonly supportsForceRefreshAuth: boolean;
   readonly runtime: PluginLlmProviderRuntime;
 }
 
 export interface PluginModelLookup {
   readonly provider: PluginLlmProviderEntry;
-  readonly descriptor: PluginModelDescriptor;
+  readonly descriptor: PluginModelDescriptor | NativePluginModelDescriptor;
+}
+
+export function pluginLookupToModelRecord({ provider, descriptor }: PluginModelLookup): import('./model').ModelRecord {
+  return {
+    providerId: provider.definition.id,
+    protocol: 'protocol' in descriptor ? descriptor.protocol : undefined,
+    name: descriptor.wireModel,
+    displayName: descriptor.displayName,
+    maxContextSize: descriptor.maxContextSize,
+    maxInputSize: descriptor.maxInputSize,
+    maxOutputSize: descriptor.maxOutputSize,
+    capabilities: [...descriptor.capabilities],
+    supportEfforts: descriptor.supportEfforts === undefined ? undefined : [...descriptor.supportEfforts],
+    defaultEffort: descriptor.defaultEffort,
+  };
 }
 
 export interface PluginProviderQuotaSourceEntry {
@@ -81,7 +102,7 @@ export interface IPluginLlmDirectoryService {
     pluginId: string,
     generation: number,
     providerId: string,
-    description: PluginLlmProviderDescription,
+    description: PluginLlmProviderDescription | NativePluginLlmProviderDescription,
     supportsForceRefreshAuth: boolean,
   ): boolean;
 
@@ -101,7 +122,7 @@ export interface IPluginLlmDirectoryService {
   getModel(modelId: string): PluginModelLookup | undefined;
   resolveModelId(id: string): string | undefined;
   listQuotaSources(): readonly PluginProviderQuotaSourceEntry[];
-  ensureProviderDescribed(providerId: string, signal?: AbortSignal): Promise<PluginLlmProviderEntry | undefined>;
+  ensureProviderDescribed(providerId: string, signal?: AbortSignal, refresh?: boolean): Promise<PluginLlmProviderEntry | undefined>;
   createChatProvider(providerId: string, modelId: string, wireModel: string): ChatProvider | undefined;
 }
 

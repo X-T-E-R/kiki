@@ -2,7 +2,7 @@ import { Disposable } from '#/_base/di/lifecycle';
 import { ref, type LiveRef } from '#/_base/di/instantiation';
 import { ScopeActivation, registerScopedService } from '#/_base/di/scope';
 import { AsyncEmitter, type Event, type IWaitUntil } from '#/_base/event';
-import { IPluginLlmDirectoryService, type PluginModelLookup } from './pluginLlmDirectory';
+import { IPluginLlmDirectoryService, pluginLookupToModelRecord } from './pluginLlmDirectory';
 import { LifecycleScope } from '#/app/scopes';
 
 import { deepEqual, diffRecords, isEmptyDiff } from '#/_base/utils/recordDiff';
@@ -24,21 +24,6 @@ import {
 export { resolveModelId };
 
 const NO_ABORT = new AbortController().signal;
-
-function pluginLookupToModelRecord(lookup: PluginModelLookup): ModelRecord {
-  const { provider, descriptor } = lookup;
-  return {
-    providerId: provider.definition.id,
-    name: descriptor.wireModel,
-    displayName: descriptor.displayName,
-    maxContextSize: descriptor.maxContextSize,
-    maxInputSize: descriptor.maxInputSize,
-    maxOutputSize: descriptor.maxOutputSize,
-    capabilities: [...descriptor.capabilities],
-    supportEfforts: descriptor.supportEfforts === undefined ? undefined : [...descriptor.supportEfforts],
-    defaultEffort: descriptor.defaultEffort,
-  };
-}
 
 /** Stays on `Disposable` rather than `Service`: its own `get` collides with the Fiber vocabulary. */
 export class ModelService extends Disposable implements IModelService {

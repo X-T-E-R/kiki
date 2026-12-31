@@ -129,6 +129,7 @@ import {
   authPrincipalFingerprint,
   mergeProviderRequestAuth,
   requestIdentityFetchForAuth,
+  requireProviderApiKey,
   mergeRequestHeaders,
   resolveAuthBackedClient,
 } from '../request-auth';
@@ -2831,6 +2832,7 @@ export class AnthropicChatProvider implements ChatProvider {
   }
 
   private _requireApiKey(auth: ProviderRequestAuth | undefined): string {
+    if (auth?.gateway) return requireProviderApiKey('AnthropicChatProvider', auth);
     const apiKey = auth?.apiKey ?? this._apiKey;
     if (apiKey === undefined || apiKey.length === 0) {
       throw new ChatProviderError(

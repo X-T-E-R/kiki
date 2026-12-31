@@ -920,7 +920,9 @@ for await (const line of input) {
         },
         registerLlmProvider(definition, adapter) {
           if (typeof definition?.id !== 'string' || llmProviders.has(definition.id) ||
-            typeof adapter?.describe !== 'function' || typeof adapter?.stream !== 'function') {
+            typeof adapter?.describe !== 'function' || (definition.schemaVersion === 2
+              ? adapter.stream !== undefined || adapter.forceRefreshAuth !== undefined
+              : typeof adapter.stream !== 'function')) {
             throw new Error('Invalid or duplicate LLM provider');
           }
           llmProviders.set(definition.id, { definition, adapter });
@@ -1300,7 +1302,7 @@ for await (const line of input) {
     pending.set(message.id, controller);
     Promise.resolve().then(() => {
       if (typeof handlePanelRequest !== 'function') throw new Error('Plugin has no panel backend');
-      return handlePanelRequest(message.params.action, message.params.args, { settings: message.params.settings ?? {}, kikiHome: message.params.kikiHome, dataDir: message.params.dataDir, ...invocationContext(message, controller.signal), ...modelContext(message.id, controller.signal, false), signal: controller.signal });
+      return handlePanelRequest(message.params.action, message.params.args, { managedProcess: input => modelRpc(message.id, 'managed-process', input), settings: message.params.settings ?? {}, kikiHome: message.params.kikiHome, dataDir: message.params.dataDir, ...invocationContext(message, controller.signal), ...modelContext(message.id, controller.signal, false), signal: controller.signal });
     }).then(
       (result) => send({ id: message.id, result }),
       (error) => send({ id: message.id, error: { code: -32000, message: String(error) } }),

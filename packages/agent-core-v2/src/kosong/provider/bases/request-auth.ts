@@ -73,6 +73,9 @@ export function authPrincipalFingerprint(
   headers?: Headers | Readonly<Record<string, string>>,
   defaultApiKey?: string,
 ): string {
+  if (auth?.gateway) {
+    return createHash('sha256').update(JSON.stringify([auth.gateway.baseUrl, auth.gateway.revision, auth.apiKey])).digest('hex');
+  }
   const stableHeaders = new Map<string, string>();
   const tokenHeaders = new Map<string, string>();
   const collect = (source: Headers | Readonly<Record<string, string>> | undefined): void => {
@@ -135,6 +138,7 @@ export function requireProviderApiKey(
   auth: ProviderRequestAuth | undefined,
   defaultApiKey?: string,
 ): string {
+  if (auth?.gateway?.auth === 'anonymous') return 'sdk-transport-only';
   const apiKey = auth?.apiKey ?? defaultApiKey;
   if (apiKey === undefined || apiKey.length === 0) {
     throw new ChatProviderError(
@@ -221,7 +225,7 @@ export const requestIdentityFetch: typeof fetch = (input, init) => fetchWithRequ
 
 export function requestIdentityFetchForAuth(auth: ProviderRequestAuth | undefined): typeof fetch {
   const oauthHeaders = boundOAuthHeaders(auth);
-  return (input, init) => fetchWithRequestIdentity(input, init, oauthHeaders);
+  return (input, init) => fetchWithRequestIdentity(input, init, oauthHeaders, auth);
 }
 
 export const MAX_SSE_LINE_BYTES = 16 * 1024 * 1024;
@@ -313,12 +317,34 @@ async function fetchWithRequestIdentity(
   input: Parameters<typeof fetch>[0],
   init?: Parameters<typeof fetch>[1],
   oauthHeaders?: Headers,
+  auth?: ProviderRequestAuth,
 ): Promise<Response> {
   const request = new Request(input, { ...init, redirect: 'error' });
   const finalRequest = !request.headers.has(SUPPRESS_REQUEST_IDENTITY_HEADER) && !request.headers.has(SUPPRESS_USER_AGENT_HEADER) && oauthHeaders === undefined
     ? request
     : new Request(request, { headers: finalizeHeaders(request.headers, oauthHeaders), redirect: 'error' });
+  const gateway = auth?.gateway;
+  if (gateway) {
+    if (!finalRequest.url.startsWith(`${gateway.baseUrl}/`)) throw new ChatProviderError('Gateway target changed');
+    const headers = finalRequest.headers;
+    for (const name of [...TOKEN_AUTH_HEADERS, ...STABLE_ACCOUNT_HEADERS, 'api-key', 'x-goog-api-key', 'proxy-authorization', 'cookie']) headers.delete(name);
+    if (gateway.auth !== 'anonymous') {
+      const key = requireProviderApiKey('Gateway', auth);
+      if (gateway.protocol === 'anthropic') headers.set('x-api-key', key);
+      else if (gateway.protocol === 'google-genai') headers.set('x-goog-api-key', key);
+      else headers.set('authorization', `Bearer ${key}`);
+    }
+    if (gateway.sessionHeader && gateway.session) headers.set(gateway.sessionHeader, gateway.session);
+  }
   const response = await llmFetch(finalRequest, init);
+  if (gateway && !response.ok && auth.apiKey) {
+    const headers = new Headers(response.headers);
+    headers.delete('content-length');
+    headers.delete('content-encoding');
+    headers.forEach((value, name) => { if (value.includes(auth.apiKey!)) headers.delete(name); });
+    const body = (await response.text()).replaceAll(auth.apiKey, '[redacted]');
+    return new Response(body, { status: response.status, headers });
+  }
   return guardSseLineLengthResponse(response);
 }
 

@@ -718,7 +718,7 @@ function toReadonlyPluginModelEntity(item: ModelCatalogItem): ModelEntity {
     enabled: true,
     provider_source: 'provider',
     remote_id: item.remote_id,
-    effective_protocol: 'plugin',
+    effective_protocol: item.effective_protocol,
     protocol_source: 'plugin',
     effective_parameters: {},
     parameter_sources: {},

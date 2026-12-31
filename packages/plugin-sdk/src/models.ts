@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { pluginEffectiveProtocolSchema } from './llm-provider.js';
 import type { PluginInvocation } from './invocation.js';
 
 export const pluginModelTargetSchema = z.union([
@@ -50,7 +51,7 @@ export const pluginModelCatalogSchema = z.object({
     display_name: z.string().min(1).optional(),
     max_context_size: z.number().int().min(0),
     effective_capabilities: z.array(z.string()).optional(),
-    effective_protocol: z.enum(['anthropic', 'openai', 'openai_responses', 'google-genai', 'plugin']).optional(),
+    effective_protocol: pluginEffectiveProtocolSchema.optional(),
   }).strict()),
   connections: z.array(z.object({
     id: z.string().min(1),
@@ -75,6 +76,19 @@ export interface PluginCredentialsApi {
   set(setting: string, value: string | null): Promise<PluginCredentialStatus>;
 }
 
+export const managedProcessDefinitionSchema = z.object({
+  id: z.string().regex(/^[a-z0-9][a-z0-9-]{0,63}$/),
+  command: z.string().trim().min(1),
+  args: z.array(z.string()),
+}).strict();
+export type ManagedProcessDefinition = Readonly<z.infer<typeof managedProcessDefinitionSchema>>;
+export const managedProcessRequestSchema = z.object({
+  id: managedProcessDefinitionSchema.shape.id,
+  operation: z.enum(['start', 'status', 'stop']),
+}).strict();
+export type ManagedProcessRequest = Readonly<z.infer<typeof managedProcessRequestSchema>>;
+export type ManagedProcessStatus = { readonly running: true; readonly pid: number } | { readonly running: false };
+
 /** Context for handlePanelRequest; model execution requires an admitted agent tool call. */
 export interface PluginPanelContext extends PluginInvocation {
   /** Only a live, authenticated panel mount has origin 'panel'. Host RPCs do not grant human input authority. */
@@ -86,6 +100,7 @@ export interface PluginPanelContext extends PluginInvocation {
   readonly dataDir?: string;
   readonly models: Pick<PluginModelsApi, 'list'>;
   readonly credentials: PluginCredentialsApi;
+  managedProcess(request: ManagedProcessRequest): Promise<ManagedProcessStatus>;
   /** Aborted when the caller disconnects, the request times out, or the plugin host stops. */
   readonly signal: AbortSignal;
 }

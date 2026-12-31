@@ -1,4 +1,9 @@
 import { z } from 'zod';
+import { pluginLlmTargetSchema } from './llm-binding.js';
+export * from './llm-binding.js';
+
+export const nativeModelProtocolSchema = z.enum(['anthropic', 'openai', 'openai_responses', 'google-genai']);
+export const pluginEffectiveProtocolSchema = z.enum([...nativeModelProtocolSchema.options, 'plugin']);
 
 const slugSchema = z.string().regex(/^[a-z0-9][a-z0-9-]{0,63}$/);
 const nonEmptyString = z.string().min(1);
@@ -34,7 +39,7 @@ export const pluginModelDescriptorSchema = /* @__PURE__ */ z.object({
 }).strict();
 export type PluginModelDescriptor = Readonly<z.infer<typeof pluginModelDescriptorSchema>>;
 
-export const llmProviderContributionDefinitionSchema = /* @__PURE__ */ z.object({
+const streamDefinition = z.object({
   schemaVersion: z.literal(1),
   id: slugSchema,
   label: nonEmptyString.max(128),
@@ -45,7 +50,14 @@ export const llmProviderContributionDefinitionSchema = /* @__PURE__ */ z.object(
     'Duplicate default model id',
   ),
 }).strict();
+const nativeDefinition = streamDefinition.extend({
+  schemaVersion: z.literal(2),
+  bindingSetting: nonEmptyString,
+  defaultModels: z.tuple([]),
+});
+export const llmProviderContributionDefinitionSchema = z.discriminatedUnion('schemaVersion', [streamDefinition, nativeDefinition]);
 export type LlmProviderContributionDefinition = Readonly<z.infer<typeof llmProviderContributionDefinitionSchema>>;
+export type NativeLlmProviderDefinition = Readonly<z.infer<typeof nativeDefinition>>;
 
 export const pluginLlmProviderDescriptionSchema = /* @__PURE__ */ z.object({
   readiness: z.enum(['ready', 'auth_required', 'degraded']),
@@ -57,6 +69,29 @@ export const pluginLlmProviderDescriptionSchema = /* @__PURE__ */ z.object({
   ),
 }).strict();
 export type PluginLlmProviderDescription = Readonly<z.infer<typeof pluginLlmProviderDescriptionSchema>>;
+
+export const nativePluginModelDescriptorSchema = pluginModelDescriptorSchema.extend({
+  id: nonEmptyString,
+  wireModel: nonEmptyString,
+  protocol: nativeModelProtocolSchema,
+});
+export type NativePluginModelDescriptor = Readonly<z.infer<typeof nativePluginModelDescriptorSchema>>;
+
+export const nativePluginLlmProviderDescriptionSchema = pluginLlmProviderDescriptionSchema.extend({
+  target: pluginLlmTargetSchema,
+  models: z.array(nativePluginModelDescriptorSchema).refine(
+    (models) => new Set(models.map((item) => item.id)).size === models.length,
+    'Duplicate native model id',
+  ),
+}).refine((description) => description.readiness === 'ready' || description.models.length === 0,
+  'Only ready providers may publish native models');
+export type NativePluginLlmProviderDescription = Readonly<z.infer<typeof nativePluginLlmProviderDescriptionSchema>>;
+
+export interface NativeLlmProviderAdapter {
+  describe(context: PluginLlmProviderContext): Promise<NativePluginLlmProviderDescription>;
+  stream?: never;
+  forceRefreshAuth?: never;
+}
 
 export interface PluginLlmProviderContext {
   readonly signal: AbortSignal;

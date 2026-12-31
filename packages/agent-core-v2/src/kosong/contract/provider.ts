@@ -76,6 +76,7 @@ export interface StreamedMessage {
 }
 
 export interface ProviderRequestAuth {
+  readonly gateway?: import('@kiki/protocol').PluginLlmTarget & { readonly protocol: import('@kiki/protocol').ModelProtocol; readonly session?: string };
   apiKey?: string;
   headers?: Record<string, string>;
 }

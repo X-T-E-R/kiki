@@ -15,7 +15,7 @@ export class QuotaFailure extends Error {
   readonly partialMeters?: ProviderQuotaMeter[];
   readonly exposureDisabled?: boolean;
   constructor(
-    readonly reason: 'auth_required' | 'token_expired' | 'invalid_response' | 'request_failed' | 'rate_limited',
+    readonly reason: 'unsupported' | 'auth_required' | 'token_expired' | 'invalid_response' | 'request_failed' | 'rate_limited',
     options?: { readonly status?: number; readonly partialMeters?: ProviderQuotaMeter[]; readonly exposureDisabled?: boolean },
   ) {
     super(reason);
@@ -36,9 +36,9 @@ export class ProviderQuotaService {
 
   async snapshot(): Promise<ProviderQuotaSnapshot> {
     const targets = await this.targets(); const enabled = await this.preferences.read(); const now = this.now();
-    const revisions = new Map(targets.map((target) => [target.id, target.revision]));
-    for (const id of this.cache.keys()) if (!revisions.has(id)) this.cache.delete(id);
-    for (const [id, entry] of [...this.controllers.entries()]) {
+    const revisions = new Map(targets.filter((target) => target.active && target.supported && enabled[target.id] !== false).map((target) => [target.id, target.revision]));
+    for (const [id, entry] of this.cache) if (revisions.get(id) !== entry.revision) this.cache.delete(id);
+    for (const [id, entry] of this.controllers) {
       const currentRevision = revisions.get(id);
       if (currentRevision === undefined || currentRevision !== entry.revision) {
         entry.controller.abort();
@@ -100,7 +100,9 @@ export class ProviderQuotaService {
     const latest = (await this.targets()).find((candidate) => candidate.id === target.id);
     if (signal.aborted || !latest || latest.revision !== target.revision || !latest.active || (await this.preferences.read())[target.id] === false) return;
     const previous = this.cache.get(target.id);
-    const keep = reason !== undefined && reason !== 'auth_required' && reason !== 'no_data' && previous?.revision === target.revision;
+    const temporary = reason === 'request_failed' || reason === 'rate_limited' || reason === 'invalid_response';
+    const keep = temporary && previous?.revision === target.revision;
+    if (!temporary) partialMeters = undefined;
     let nextMeters = meters;
     let nextDataAt: number | undefined;
     if (reason === undefined) {
@@ -130,16 +132,16 @@ export class ProviderQuotaService {
     const anyReadable = entry?.meters.some((meter) => meter.remaining !== null || meter.used !== null || meter.limit !== null) ?? false;
     let status: ProviderQuotaSource['status'] = 'unknown';
     if (!enabled) status = 'off';
-    else if (!target.supported) status = 'unsupported';
+    else if (!target.supported || entry?.reason === 'unsupported') status = 'unsupported';
     else if (entry?.reason === 'auth_required') status = 'auth_required';
     else if (entry?.dataAt !== undefined && (expired || entry.reason || partial && anyReadable)) status = 'stale';
     else if (entry?.reason === 'no_data') status = 'unknown';
     else if (entry?.reason || partial && !anyReadable && entry?.meters.some((meter) => meter.status === 'error')) status = 'error';
     else if (!(partial && !anyReadable) && entry?.dataAt !== undefined) status = 'ready';
-    const reason = status === 'unsupported' ? target.unsupportedReason ?? 'no_official_quota_api' : status === 'off' ? 'disabled' : entry?.reason ?? (expired ? 'cache_expired' : partial ? 'partial_data' : entry ? undefined : 'not_refreshed');
-    const messages: Record<string, string> = { disabled: '此来源已关闭，不会发起额度请求。', no_official_quota_api: '此来源暂无可用的官方额度接口；本地消耗不代表厂商余额。', key_quota_exposure_disabled: '该网关已由管理员关闭凭据额度展示（托管态正常，不影响使用）。', not_refreshed: '尚未查询，点击刷新获取官方额度。', no_data: '官方接口未返回可读额度；不代表剩余为零。', cache_expired: '这是上次查询结果，请刷新确认当前额度。', partial_data: '部分额度表项状态异常，详见各表项说明。', auth_required: '登录或凭据已失效，请在对应来源重新连接后刷新。', token_expired: 'Antigravity 的本地登录已过期，请先发起一次 Antigravity 对话自动续期后再刷新额度。', invalid_response: '官方接口响应不符合已知格式，请稍后重试。', request_failed: '额度查询失败，请稍后重试。', rate_limited: '官方接口暂时限流，请稍后重试。' };
+    const reason = status === 'unsupported' ? target.unsupportedReason ?? entry?.reason ?? 'no_official_quota_api' : status === 'off' ? 'disabled' : entry?.reason ?? (expired ? 'cache_expired' : partial ? 'partial_data' : entry ? undefined : 'not_refreshed');
+    const messages: Record<string, string> = { unsupported: '此来源未开放额度查询。', disabled: '此来源已关闭，不会发起额度请求。', no_official_quota_api: '此来源暂无可用的官方额度接口；本地消耗不代表厂商余额。', key_quota_exposure_disabled: '该网关已由管理员关闭凭据额度展示（托管态正常，不影响使用）。', not_refreshed: '尚未查询，点击刷新获取官方额度。', no_data: '官方接口未返回可读额度；不代表剩余为零。', cache_expired: '这是上次查询结果，请刷新确认当前额度。', partial_data: '部分额度表项状态异常，详见各表项说明。', auth_required: '登录或凭据已失效，请在对应来源重新连接后刷新。', token_expired: 'Antigravity 的本地登录已过期，请先发起一次 Antigravity 对话自动续期后再刷新额度。', invalid_response: '官方接口响应不符合已知格式，请稍后重试。', request_failed: '额度查询失败，请稍后重试。', rate_limited: '官方接口暂时限流，请稍后重试。' };
     return { id: target.id, label: target.label, kind: target.kind, provider_id: target.providerId, account_label: target.accountLabel,
-      enabled, supported: target.supported, status, reason, message: reason ? messages[reason] ?? reason : undefined,
+      enabled, supported: target.supported && status !== 'unsupported', status, reason, message: reason ? messages[reason] ?? reason : undefined,
       revision: target.revision,
       checked_at: entry ? new Date(entry.checked).toISOString() : undefined, data_as_of: entry?.dataAt !== undefined ? new Date(entry.dataAt).toISOString() : undefined,
       refresh_after: entry ? new Date(entry.checked + RETRY).toISOString() : undefined, stale_at: entry?.dataAt !== undefined ? new Date(entry.dataAt + TTL).toISOString() : undefined,

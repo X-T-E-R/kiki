@@ -10,7 +10,7 @@ import { ref, type LiveRef } from '#/_base/di/instantiation';
 import { IModelAliasService } from '#/app/modelAliases/modelAlias';
 import { Disposable, type IDisposable } from '#/_base/di/lifecycle';
 import { IModelRecipeNativeToolsResolver } from './modelRecipeSettingsResolver';
-import { IPluginLlmDirectoryService, type PluginLlmProviderEntry, type PluginModelLookup } from './pluginLlmDirectory';
+import { IPluginLlmDirectoryService, pluginLookupToModelRecord, type PluginLlmProviderEntry, type PluginModelLookup } from './pluginLlmDirectory';
 import { applyModelSettings } from './modelSettings';
 import { explainModelProtocol, type ExplainedModelProtocol } from './modelProtocol';
 import type { ProviderAdapterDefinition } from '#/kosong/protocol/extensionRegistry';
@@ -289,7 +289,16 @@ export class ModelCatalog extends Disposable implements IModelCatalog {
     }
     const pluginProvider = this.pluginLlm?.current?.getProvider(providerId);
     if (pluginProvider !== undefined) {
-      const descriptor = pluginProvider.models.find((item) => item.wireModel === modelName || item.id === modelName) ?? {
+      let match = pluginProvider.models.find((item) => item.wireModel === modelName || item.id === modelName);
+      if (pluginProvider.definition.schemaVersion === 2) {
+        const exact = pluginProvider.models.find((item) => item.id === modelName);
+        const candidates = exact ? [exact] : pluginProvider.models.filter((item) => item.wireModel === modelName);
+        if (candidates.length !== 1) {
+          throw new Error2(CONFIG_INVALID_ERROR_CODE, `${candidates.length > 0 ? 'Ambiguous' : 'Unknown'} model for plugin provider '${providerId}'`);
+        }
+        match = candidates[0];
+      }
+      const descriptor = match ?? {
         id: `connection:${providerId}/${modelName}`,
         wireModel: modelName,
         maxContextSize,
@@ -1016,19 +1025,10 @@ export class ModelCatalog extends Disposable implements IModelCatalog {
     overrideRecord?: ModelRecord,
   ): ModelCatalogItem {
     const { provider, descriptor } = lookup;
-    const baseRecord: ModelRecord = {
-      providerId: provider.definition.id,
-      name: descriptor.wireModel,
-      displayName: descriptor.displayName,
-      maxContextSize: descriptor.maxContextSize,
-      maxInputSize: descriptor.maxInputSize,
-      maxOutputSize: descriptor.maxOutputSize,
-      capabilities: [...descriptor.capabilities],
-      supportEfforts: descriptor.supportEfforts === undefined ? undefined : [...descriptor.supportEfforts],
-      defaultEffort: descriptor.defaultEffort,
-    };
+    const baseRecord = pluginLookupToModelRecord(lookup);
+    const protocol = baseRecord.protocol ?? 'plugin';
     const merged = overrideRecord === undefined ? baseRecord : { ...baseRecord, ...overrideRecord, providerId: provider.definition.id, name: descriptor.wireModel };
-    const effective = effectiveModelConfig(merged, 'plugin');
+    const effective = effectiveModelConfig(merged, protocol);
     const declared = new Set((effective.capabilities ?? []).map((item) => item.trim().toLowerCase()));
     const alwaysThinking = declared.has('always_thinking');
     const effectiveCapabilities: string[] = [];
@@ -1050,7 +1050,7 @@ export class ModelCatalog extends Disposable implements IModelCatalog {
     const recipe = rawRecipe === undefined || rawRecipe === '' || rawRecipe === 'off' ? undefined : rawRecipe;
     return {
       id: descriptor.id,
-      effective_protocol: 'plugin',
+      effective_protocol: protocol,
       protocol_source: 'plugin',
       endpoint_source: 'none',
       auth_source: 'none',
@@ -1082,24 +1082,15 @@ export class ModelCatalog extends Disposable implements IModelCatalog {
     recipeSettings?: Record<string, unknown>,
   ): { model: Model; credentials: readonly string[] } {
     const { provider, descriptor } = lookup;
-    const baseRecord: ModelRecord = {
-      providerId: provider.definition.id,
-      name: descriptor.wireModel,
-      displayName: descriptor.displayName,
-      maxContextSize: descriptor.maxContextSize,
-      maxInputSize: descriptor.maxInputSize,
-      maxOutputSize: descriptor.maxOutputSize,
-      capabilities: [...descriptor.capabilities],
-      supportEfforts: descriptor.supportEfforts === undefined ? undefined : [...descriptor.supportEfforts],
-      defaultEffort: descriptor.defaultEffort,
-    };
+    const baseRecord = pluginLookupToModelRecord(lookup);
+    const protocol = baseRecord.protocol ?? 'plugin';
     const mergedRecord: ModelRecord = overrideRecord === undefined
       ? baseRecord
       : { ...baseRecord, ...overrideRecord, providerId: provider.definition.id, name: descriptor.wireModel };
     const configuredModel = applyModelSettings(mergedRecord, recipeSettings);
     trace.capture(TRACE.configuredModel, configuredModel);
     trace.record('model.record', { kind: 'builtin', detail: `plugin '${provider.pluginId}' provider '${provider.definition.id}'` });
-    const model = effectiveModelConfig(configuredModel, 'plugin');
+    const model = effectiveModelConfig(configuredModel, protocol);
     trace.capture(TRACE.effectiveModel, model);
     const generation = resolveGenerationParameters(undefined, configuredModel);
     trace.capture(TRACE.generationParameters, generation);
@@ -1120,9 +1111,16 @@ export class ModelCatalog extends Disposable implements IModelCatalog {
       && !model.supportEfforts.includes(selectedEffort)) {
       throw new Error2(CONFIG_INVALID_ERROR_CODE, `Model "${id}" does not support thinking effort "${selectedEffort}"`);
     }
+    const target = provider.target;
+    const baseUrl = target === undefined ? undefined : protocol === 'openai' || protocol === 'openai_responses' ? `${target.baseUrl}/v1` : target.baseUrl;
+    const imagePolicy = resolveImagePolicy(protocol, undefined, configuredModel.images);
     const authProvider: AuthProvider = {
       canRefresh: provider.supportsForceRefreshAuth,
       getAuth: async (options) => {
+        if (target && protocol !== 'plugin') {
+          provider.runtime.lifetime?.throwIfAborted();
+          return { apiKey: provider.runtime.credential?.(), gateway: { ...target, protocol } };
+        }
         if (options?.force === true && provider.supportsForceRefreshAuth) {
           await provider.runtime.forceRefreshAuth();
         }
@@ -1135,7 +1133,9 @@ export class ModelCatalog extends Disposable implements IModelCatalog {
         name: descriptor.wireModel,
         pricingModel: configuredModel.pricingModel,
         aliases: model.aliases ?? [],
-        protocol: 'plugin',
+        protocol,
+        baseUrl,
+        providerOptions: buildProtocolProviderOptions(model, protocol, undefined, baseUrl, imagePolicy.acceptedTypes),
         protocolSource: 'plugin',
         pluginOwner: {
           pluginId: provider.pluginId,
@@ -1168,9 +1168,9 @@ export class ModelCatalog extends Disposable implements IModelCatalog {
         preferredThinkingEffort: generation.sources.thinkingEffort?.detail === '[models.*] legacy generation fields'
           ? undefined : generation.values.thinkingEffort,
         alwaysThinking: declared.has('always_thinking'),
-        providerType: 'plugin',
+        providerType: protocol,
         providerName: provider.definition.id,
-        imagePolicy: resolveImagePolicy('plugin', undefined, configuredModel.images),
+        imagePolicy,
         authProvider,
         credentialSource: 'none',
       },
