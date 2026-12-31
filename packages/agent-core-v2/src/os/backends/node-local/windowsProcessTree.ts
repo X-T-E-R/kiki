@@ -1,8 +1,9 @@
-import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
+import { execFile, spawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { constants as osConstants, setPriority } from 'node:os';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { connect, type Socket } from 'node:net';
 import { resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
@@ -29,7 +30,7 @@ function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void; reje
   return { promise, resolve, reject };
 }
 
-export async function killWindowsProcessTree(pid: number, gracefulRoot?: Pick<ChildProcess, 'pid' | 'exitCode'>): Promise<void> {
+export async function killWindowsProcessTree(pid: number, shutdownConfirmed?: () => boolean): Promise<void> {
   const killer = spawn('taskkill', ['/T', '/F', '/PID', String(pid)], { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true });
   let stderr = '';
   killer.stderr.setEncoding('utf8').on('data', (text: string) => { stderr += text; });
@@ -44,14 +45,11 @@ export async function killWindowsProcessTree(pid: number, gracefulRoot?: Pick<Ch
       killer.once('error', (error) => { failure('control', error); });
       killer.once('close', (code) => {
         if (code === 0) return resolve();
-        if (code === 128 && gracefulRoot?.pid === pid && gracefulRoot.exitCode === 0) {
-          const targets = [...stderr.matchAll(/^[^\d\r\n]*(\d+)/gm)];
-          if (targets.length === 1 && targets[0]?.[1] === String(pid)) {
-            try { process.kill(pid, 0); }
-            catch (error) {
-              if (error instanceof Error && 'code' in error && error.code === 'ESRCH') return resolve();
-              return failure('terminate', error, code);
-            }
+        if (code === 128 && shutdownConfirmed?.()) {
+          try { process.kill(pid, 0); }
+          catch (error) {
+            if (error instanceof Error && 'code' in error && error.code === 'ESRCH') return resolve();
+            return failure('terminate', error, code);
           }
         }
         failure('terminate', undefined, code);
@@ -63,6 +61,21 @@ export async function killWindowsProcessTree(pid: number, gracefulRoot?: Pick<Ch
       }, CONTROL_TIMEOUT_MS);
     });
   } finally { clearTimeout(timeout); }
+}
+
+export async function killWindowsChildTrees(parentPid: number, workers: ReadonlySet<number>): Promise<void> {
+  if (workers.size === 0) return;
+  const helper = windowsProcessHelper();
+  try {
+    if (!helper) throw new Error('Windows process helper is missing.');
+    await promisify(execFile)(helper, ['--terminate-children', String(parentPid), ...Array.from(workers, String)], {
+      windowsHide: true, timeout: CONTROL_TIMEOUT_MS,
+    });
+  } catch (error) {
+    throw new HostProcessError(HostProcessErrorCode.KillFailed, `Failed to terminate workers of process ${parentPid}.`, {
+      details: { cleanupComplete: false, phase: 'terminate', pid: parentPid }, cause: error,
+    });
+  }
 }
 
 export async function connectWindowsHelperPipe(
@@ -565,12 +578,16 @@ async function launchWindowsProcessTreeOnce(
   } finally { child.off('error', onError); }
 }
 
-export async function spawnWindowsProcessTree(command: string, args: readonly string[], options: SpawnOptions, mergeStderr: boolean, ownerLifetime = false): Promise<WindowsProcessTree> {
-  const helper = process.env['KIKI_WINDOWS_PROCESS_HELPER'] ?? [
+function windowsProcessHelper(): string | undefined {
+  return process.env['KIKI_WINDOWS_PROCESS_HELPER'] ?? [
     './windows-process-helper.exe',
     './native/windows-process-helper.exe',
     '../../../../dist/windows-process-helper.exe',
   ].map((path) => fileURLToPath(new URL(path, import.meta.url))).find(existsSync);
+}
+
+export async function spawnWindowsProcessTree(command: string, args: readonly string[], options: SpawnOptions, mergeStderr: boolean, ownerLifetime = false): Promise<WindowsProcessTree> {
+  const helper = windowsProcessHelper();
   if (!helper) {
     throw new HostProcessError(HostProcessErrorCode.SpawnFailed, 'Windows Bash process helper is missing. Rebuild or reinstall Kiki with its native assets.', {
       details: { command, phase: 'helper', helperMissing: true },

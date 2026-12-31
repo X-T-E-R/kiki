@@ -9,7 +9,8 @@ import { z } from 'zod';
 import { mergeChildEnv } from '@kiki/kaos/exec-env';
 import { abortable, abortError } from '#/_base/utils/abort';
 import { kikiChildDefaults } from '#/app/bootstrap/childEnvironment';
-import { killWindowsProcessTree } from '#/os/backends/node-local/windowsProcessTree';
+import { killWindowsChildTrees, killWindowsProcessTree } from '#/os/backends/node-local/windowsProcessTree';
+import { HostProcessError, HostProcessErrorCode } from '#/os/interface/hostProcess';
 
 import {
   PLUGIN_IM_COMPLETE_LIMITS, PLUGIN_IM_DIAGNOSTIC_LIMITS,
@@ -114,8 +115,13 @@ export interface PluginHostModelServices {
   readonly credentials: import('@kiki/protocol').PluginCredentialsApi;
 }
 
+const childPid = z.number().int().positive();
+const childStarted = z.object({ pid: childPid, route: z.boolean() });
+
 export class PluginHost {
   private child: ChildProcessWithoutNullStreams | undefined;
+  private readonly routeWorkers = new Set<number>();
+  private readonly independentChildren = new Set<number>();
   private lineReader?: ReturnType<typeof createInterface>;
   private handshakeFailures = 0;
   private handshakeCooldownUntil = 0;
@@ -1042,7 +1048,8 @@ export class PluginHost {
     const interrupt = (reason: Error) => {
       rejectInterrupted(reason);
       if (this.stopped || this.activating || !this.started) return;
-      this.interruption ??= this.interruptSlot(reason, signal);
+      this.interruption ??= this.interruptSlot(reason, signal?.aborted === true ||
+        (process.platform === 'win32' && request.slot === 'E12:server-gui-slots'));
     };
     const abort = () => interrupt(signal?.reason instanceof Error ? signal.reason : abortError('Plugin slot invocation cancelled'));
     const timer = setTimeout(() => interrupt(new Error('Plugin slot invocation timed out; its side effects were not replayed')), timeoutMs);
@@ -1062,15 +1069,15 @@ export class PluginHost {
     }
   }
 
-  private async interruptSlot(reason: Error, signal?: AbortSignal): Promise<void> {
+  private async interruptSlot(reason: Error, drain: boolean): Promise<void> {
     const child = this.child;
     try {
-      if (signal?.aborted) await this.drainChild(SHUTDOWN_EXIT_GRACE_MS);
+      if (drain) await this.drainChild(SHUTDOWN_EXIT_GRACE_MS);
     } finally {
       if (this.child === child) this.terminate(reason);
       await this.waitForExit(INTERRUPT_EXIT_GRACE_MS);
+      this.interruption = undefined;
     }
-    this.interruption = undefined;
   }
 
   stopAndWait(): Promise<void> {
@@ -1082,11 +1089,30 @@ export class PluginHost {
   private async drainChild(graceMs: number): Promise<void> {
     const child = this.child;
     if (child === undefined) return;
-    this.send({ id: ++this.nextId, method: 'shutdown', params: {} });
+    const id = ++this.nextId;
+    let confirmed = false;
+    let failure: Error | undefined;
+    this.clearIdle();
+    this.pending.set(id, {
+      resolve: value => { confirmed = value === true; },
+      reject: error => { failure = error; },
+    });
+    this.send({ id, method: 'shutdown', params: {} });
     await this.waitForExit(graceMs);
-    if (process.platform === 'win32' && this.pending.size > 0 && this.child === child && child.pid !== undefined &&
+    const pid = child.pid;
+    const shutdownConfirmed = () => confirmed && child.exitCode === 0;
+    if (process.platform === 'win32' && this.child === child && pid !== undefined && this.routeWorkers.size > 0 &&
         child.exitCode === null && child.signalCode === null && !child.killed) {
-      await killWindowsProcessTree(child.pid, child);
+      if (this.independentChildren.size === 0) await killWindowsProcessTree(pid, shutdownConfirmed);
+      else {
+        this.send({ method: 'cancel', params: { id } });
+        await killWindowsChildTrees(pid, this.routeWorkers);
+      }
+    }
+    if (!shutdownConfirmed()) {
+      throw new HostProcessError(HostProcessErrorCode.KillFailed, `Plugin ${this.id} shutdown incomplete`, {
+        details: { cleanupComplete: false, phase: 'shutdown', pid, exitCode: child.exitCode }, cause: failure,
+      });
     }
   }
 
@@ -1102,7 +1128,6 @@ export class PluginHost {
   private waitForExit(timeoutMs: number): Promise<void> {
     return new Promise((resolve) => {
       const timer = setTimeout(resolve, timeoutMs);
-      timer.unref();
       void this.exited.finally(() => {
         clearTimeout(timer);
         resolve();
@@ -1341,6 +1366,13 @@ export class PluginHost {
             this.scheduleIdle();
           } else if (message.method === 'register-error') {
             throw new Error(message.params?.message ?? 'Plugin registration failed');
+          } else if (message.method === 'child-started') {
+            const { pid, route } = childStarted.parse(message.params);
+            (route ? this.routeWorkers : this.independentChildren).add(pid);
+          } else if (message.method === 'child-exited') {
+            const pid = childPid.parse(message.params?.pid);
+            this.routeWorkers.delete(pid);
+            this.independentChildren.delete(pid);
           } else if (message.method === 'progress') {
             this.pending.get(message.params?.id)?.onProgress?.(message.params.update);
           } else if (message.method === 'settings-update') {
@@ -1550,6 +1582,8 @@ export class PluginHost {
     lineReader?.close();
     const child = this.child;
     this.child = undefined;
+    this.routeWorkers.clear();
+    this.independentChildren.clear();
     this.activitySubscription?.dispose();
     this.activitySubscription = undefined;
     for (const controller of this.imCalls.values()) controller.abort();

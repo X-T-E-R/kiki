@@ -1,3 +1,6 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { channel } from 'node:diagnostics_channel';
+import { once } from 'node:events';
 import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
 import path from 'node:path';
@@ -260,13 +263,13 @@ const isStreamOpen = (stream) =>
   !stream.writableEnded &&
   (stream.errored === undefined || stream.errored === null) &&
   (stream.writableErrored === undefined || stream.writableErrored === null);
-const send = (message) => {
+const send = (message, callback) => {
   if (!isStreamOpen(rpcStream)) {
     stopWithOwner();
     return false;
   }
   try {
-    return rpcWrite(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`);
+    return rpcWrite(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`, callback);
   } catch (error) {
     if (isBrokenPipeError(error)) {
       stopWithOwner();
@@ -782,6 +785,45 @@ async function openLlmProviderStream(message) {
   }
 }
 
+const routeScope = new AsyncLocalStorage();
+const routeWorkers = new Set();
+let shutdownFailed = false;
+if (process.platform === 'win32') {
+  channel('tracing:child_process.spawn:end').subscribe(({ process: child }) => {
+    const pid = child.pid ?? child._handle.pid;
+    const route = routeScope.getStore() === true;
+    if (route) routeWorkers.add(child);
+    send({ method: 'child-started', params: { pid, route } });
+    child.once('exit', () => {
+      routeWorkers.delete(child);
+      send({ method: 'child-exited', params: { pid } });
+    });
+  });
+  process.once('exit', () => {
+    for (const worker of routeWorkers) worker.kill('SIGKILL');
+  });
+}
+
+async function shutdownRequest(id) {
+  const controller = new AbortController();
+  try {
+    const drain = shutdown();
+    pending.set(id, controller);
+    await Promise.race([drain, once(controller.signal, 'abort')]);
+    controller.signal.throwIfAborted();
+    if (routeWorkers.size > 0) throw new Error('Plugin export still running');
+    send({ id, result: true }, () => process.exit(0));
+  } catch {
+    shutdownFailed = true;
+    await Promise.allSettled([...routeWorkers].map(async worker => {
+      const exited = once(worker, 'exit');
+      worker.kill('SIGKILL');
+      await exited;
+    }));
+    send({ id, error: { code: -32000, message: 'Plugin shutdown failed' } }, () => process.exit(1));
+  } finally { pending.delete(id); }
+}
+
 function shutdown() {
   if (shuttingDown !== undefined) return shuttingDown;
   lifetime.abort();
@@ -921,7 +963,9 @@ for await (const line of input) {
           ? handleRouteRequest
           : undefined;
       if (typeof handler !== 'function') throw new Error('Plugin did not register the requested slot');
-      const value = await handler(payload, { ...context, pluginId, generation, attemptId, conversationRevision, settings });
+      const route = context.slot === 'E12:server-gui-slots' && payload?.kind === 'http-route';
+      const value = await routeScope.run(route, handler, payload, { ...context, pluginId, generation, attemptId, conversationRevision, settings });
+      if (shutdownFailed) throw new Error('Plugin invocation was withdrawn');
       const result = { ...identity(), ok: true, value };
       if (Buffer.byteLength(JSON.stringify(result)) > 16 * 1024 * 1024 - 1024) throw new Error('Plugin slot response exceeds RPC limit');
       send({ id: message.id, result });
@@ -964,8 +1008,7 @@ for await (const line of input) {
     continue;
   }
   if (message.method === 'shutdown') {
-    void shutdown().then(() => send({ id: message.id, result: true }),
-      () => send({ id: message.id, error: { code: -32000, message: 'Plugin shutdown failed' } })).finally(() => process.exit());
+    void shutdownRequest(message.id);
     continue;
   }
   if (message.method === 'cancel') {

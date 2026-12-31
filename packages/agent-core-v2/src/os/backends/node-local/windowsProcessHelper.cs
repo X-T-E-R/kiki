@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
@@ -570,8 +571,81 @@ public static class WindowsProcessHelper
         }
     }
 
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct ProcessEntry
+    {
+        public uint size, usage, pid;
+        public UIntPtr heap;
+        public uint moduleId, threads, parentPid;
+        public int priority;
+        public uint flags;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string file;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern SafeFileHandle CreateToolhelp32Snapshot(uint flags, uint pid);
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern bool Process32First(SafeFileHandle snapshot, ref ProcessEntry entry);
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern bool Process32Next(SafeFileHandle snapshot, ref ProcessEntry entry);
+
+    static void TerminateChildTree(uint pid, Dictionary<uint, List<uint>> children, long snapshotTime, long parentCreated = 0)
+    {
+        const uint terminate = 1, synchronize = 0x100000;
+        IntPtr handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | terminate | synchronize, false, pid);
+        if (handle == IntPtr.Zero && Marshal.GetLastWin32Error() == 87) return;
+        Check(handle != IntPtr.Zero, "OpenProcess");
+        try
+        {
+            long created, exited, kernel, user;
+            Check(GetProcessTimes(handle, out created, out exited, out kernel, out user), "GetProcessTimes");
+            if (created < parentCreated || created > snapshotTime) return;
+            if (!TerminateProcess(handle, 1) && WaitForSingleObject(handle, 0) != 0) throw new Win32Exception(Marshal.GetLastWin32Error(), "TerminateProcess");
+            Check(WaitForSingleObject(handle, 0xffffffff) == 0, "WaitForSingleObject");
+            List<uint> nested;
+            if (children.TryGetValue(pid, out nested))
+            {
+                children.Remove(pid);
+                foreach (uint child in nested) TerminateChildTree(child, children, snapshotTime, created);
+            }
+        }
+        finally { CloseHandle(handle); }
+    }
+
+    static int TerminateChildren(string[] args)
+    {
+        uint parentPid = uint.Parse(args[1]);
+        var targets = new HashSet<uint>();
+        for (int i = 2; i < args.Length; i++) targets.Add(uint.Parse(args[i]));
+        var children = new Dictionary<uint, List<uint>>();
+        const uint snapshotProcesses = 2;
+        using (var snapshot = CreateToolhelp32Snapshot(snapshotProcesses, 0))
+        {
+            Check(!snapshot.IsInvalid, "CreateToolhelp32Snapshot");
+            long snapshotTime = DateTime.UtcNow.ToFileTimeUtc();
+            var entry = new ProcessEntry { size = (uint)Marshal.SizeOf(typeof(ProcessEntry)) };
+            Check(Process32First(snapshot, ref entry), "Process32First");
+            do
+            {
+                List<uint> group;
+                if (!children.TryGetValue(entry.parentPid, out group)) children[entry.parentPid] = group = new List<uint>();
+                group.Add(entry.pid);
+            } while (Process32Next(snapshot, ref entry));
+            if (Marshal.GetLastWin32Error() != 18) throw new Win32Exception(Marshal.GetLastWin32Error(), "Process32Next");
+            List<uint> direct;
+            if (children.TryGetValue(parentPid, out direct))
+                foreach (uint pid in direct) if (targets.Contains(pid)) TerminateChildTree(pid, children, snapshotTime);
+        }
+        return 0;
+    }
+
     public static int Main(string[] args)
     {
+        if (args.Length >= 3 && args[0] == "--terminate-children")
+        {
+            try { return TerminateChildren(args); }
+            catch (Exception error) { Console.Error.WriteLine(error.Message); return 1; }
+        }
         if (args.Length == 2 && args[0] == "--sparse-worker" && args[1] == "v1") return RunSparseWorker();
         if (args.Length == 2 && args[0] == "--pinned-reader" && args[1] == "v1") return RunPinnedReader();
         if (args.Length != 1) return 2;
