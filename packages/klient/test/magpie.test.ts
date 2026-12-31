@@ -18,7 +18,10 @@ let readOnly = false;
 let items: { id: string; reason: string; protocol?: string }[];
 let published: ReturnType<typeof model>[];
 let gatewayDefault: string | undefined;
+const hidden = 'managed:kimi-code/kimi-k2';
+let folded: boolean;
 let legacy: boolean;
+let lookupError: number | undefined;
 let virtualAlias: string | undefined;
 let defaultModel: string | undefined;
 let client: ReturnType<typeof createKlient>;
@@ -35,15 +38,25 @@ async function respond(req: IncomingMessage, res: ServerResponse) {
     data = [{ id, type: 'plugin', has_api_key: false, status: 'connected', default_model: gatewayDefault,
       models: published.map(item => item.id), plugin: { plugin_id: id, readiness: 'ready', model_count: published.length } }];
   } else if (path === '/api/klient/call' && operation === 'listModels') {
-    data = legacy ? [...published, { id: 'shared-kimi', provider_id: 'managed:kimi-code', remote_id: 'kimi', max_context_size: 4096 }] : published;
+    data = folded ? [...published, { id: 'kimi-code/kimi-k2', provider_id: 'managed:kimi-code', remote_id: 'kimi-k2', max_context_size: 131072 }]
+      : legacy ? [...published, { id: 'shared-kimi', provider_id: 'managed:kimi-code', remote_id: 'kimi', max_context_size: 4096 }] : published;
+  } else if (path === '/api/klient/call' && operation === 'readModel') {
+    if (lookupError || !folded || body?.params?.[0] !== hidden) {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ code: lookupError ?? 40413, msg: 'Model lookup failed', request_id: 'test' }));
+      return;
+    }
+    data = { id: hidden, provider_id: 'managed:kimi-code', provider_source: 'provider', remote_id: 'kimi-k2',
+      enabled: true, max_context_size: 131072, effective_parameters: {}, parameter_sources: {}, revision: 'saved', issues: [] };
   } else if (path === '/api/klient/call' && operation === 'setDefaultModel') {
     defaultModel = body!.params?.[0];
     data = { default_model: defaultModel, model: published.find(item => item.id === defaultModel) };
   } else if (path === '/api/config') {
     data = { default_model: defaultModel, models: legacy ? { 'shared-kimi': { aliases: ['short-name'] } } : {} };
   } else if (path === '/api/model-aliases') {
-    data = { items: virtualAlias ? [{ name: virtualAlias, strategy: 'off', revision: '1', primary_model: 'shared-kimi',
-      targets: [{ model: 'shared-kimi', resolved: legacy }] }] : [] };
+    const primary = folded ? hidden : 'shared-kimi';
+    data = { items: virtualAlias ? [{ name: virtualAlias, strategy: 'off', revision: '1', primary_model: primary,
+      targets: [{ model: primary, resolved: folded || legacy }] }] : [] };
   } else if (path === '/api/usage/provider-quotas' || (path === '/api/usage/provider-quotas/refresh' && body?.source_id === sourceId && enabled)) {
     data = { schema_version: '1', generated_at: new Date().toISOString(), sources: [{
       id: sourceId, label: 'Magpie', kind: 'provider', provider_id: id, account_label: 'Gateway',
@@ -68,7 +81,8 @@ beforeEach(async () => {
   items = ['one', 'two'].map(name => ({ id: name, reason: '', protocol: 'openai' }));
   published = [model('one'), model('two')];
   defaultModel = gatewayDefault = virtualAlias = undefined;
-  legacy = false;
+  legacy = folded = false;
+  lookupError = undefined;
   enabled = true;
   readOnly = false;
   calls.length = 0;
@@ -105,6 +119,25 @@ describe('Magpie catalog handoff', () => {
     expect(await runMagpie(client, { action: 'select', model: model('one').id })).toMatchObject({ ok: false });
     expect(defaultModel).toBe(name);
     expect(calls).not.toContain(refresh);
+    expect(calls).not.toContain('setDefaultModel');
+  });
+  it.each(['legacy-choice', hidden])('does not replace %s when the display list folds its managed model', async name => {
+    folded = true;
+    virtualAlias = 'legacy-choice';
+    defaultModel = name;
+    published = [model('one')];
+    items = items.slice(0, 1);
+    expect(await connect()).toMatchObject({ state: 'ready', defaultModel: name });
+    expect(await runMagpie(client, { action: 'select', model: model('one').id })).toMatchObject({ ok: false, defaultModel: name });
+    expect(await runMagpie(client, { action: 'connect', args: { mode: 'local' }, model: model('one').id })).toMatchObject({ defaultModel: name });
+    expect(defaultModel).toBe(name);
+    expect(calls).not.toContain('setDefaultModel');
+  });
+  it('does not treat a failed lookup as a missing default', async () => {
+    defaultModel = hidden;
+    lookupError = 50001;
+    await expect(runMagpie(client, { action: 'select', model: model('one').id })).rejects.toMatchObject({ code: 50001 });
+    expect(defaultModel).toBe(hidden);
     expect(calls).not.toContain('setDefaultModel');
   });
   it.each([model('two').id, model('one', 'old-gateway').id])('repairs a removed default %s only on a write action', async stale => {

@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { modelEntitySchema, modelProtocolSchema, type ProviderQuotaSnapshot } from '@kiki/protocol';
+import { ErrorCode, modelEntitySchema, modelProtocolSchema, type ProviderQuotaSnapshot } from '@kiki/protocol';
 import type { Klient } from './core/klient.js';
 
 export const MAGPIE_ID = 'magpie-bridge';
@@ -111,15 +111,13 @@ export async function finishMagpie(client: Klient, action: string, result: unkno
   }
   const config = await rest.config.get();
   const current = config.default_model;
-  const available = (id: string) => items.some(item => item.id === id && item.enabled !== false);
   let defaultModel = current;
-  if (current && !available(current)) {
+  if (current && !items.some(item => item.id === current && item.enabled !== false)) {
     const alias = (await rest.modelAliases.list()).items.find(item => item.name === current);
-    const primary = alias?.targets[0];
     const slash = current.lastIndexOf('/');
     const prefix = current.slice(0, slash);
-    const resolved = alias
-      ? primary?.resolved && available(primary.model)
+    let resolved = alias
+      ? alias.targets[0]?.resolved
       : items.some(item => {
           if (item.enabled === false) return false;
           const record = config.models?.[item.id];
@@ -130,6 +128,14 @@ export async function finishMagpie(client: Klient, action: string, result: unkno
             ? item.id.endsWith(`/${current}`) || item.remote_id === current || item.remote_id.endsWith(`/${current}`)
             : item.id === current.slice(slash + 1) && (item.provider_id === prefix || item.provider_id.endsWith(`:${prefix}`));
         });
+    // Managed duplicates can be folded out of listModels without losing their saved IDs.
+    if (!alias && !resolved) {
+      try {
+        resolved = (await kosong.readModel(current)).enabled !== false;
+      } catch (error) {
+        if (!(error instanceof Error && 'code' in error && error.code === ErrorCode.MODEL_NOT_FOUND)) throw error;
+      }
+    }
     if (!resolved) defaultModel = undefined;
   }
   if (action === 'select' && defaultModel && defaultModel !== choice) {
