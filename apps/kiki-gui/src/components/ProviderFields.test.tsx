@@ -1150,7 +1150,11 @@ describe('Connections list', () => {
     const card = container.querySelector<HTMLElement>('[data-first-run-card="lanes"]')!;
     expect(card).not.toBeNull();
     expect([...card.querySelectorAll<HTMLElement>('[data-first-run-lane]')].map((lane) => lane.dataset['firstRunLane']))
-      .toEqual(['magpie', 'key']);
+      .toEqual(['key', 'magpie']);
+    expect(card.textContent).not.toContain('Other address');
+    await act(async () => { card.querySelector<HTMLButtonElement>('[data-first-run-lane="magpie"]')!.click(); });
+    expect(card.querySelector('[data-first-run-open-lane="magpie"]')?.textContent).toContain('Other address');
+    await act(async () => { card.querySelector<HTMLButtonElement>('[data-first-run-switch]')!.click(); });
 
     // Opening the key lane shows the directory picker, and "Another service or a custom address" opens the full form in place.
     await act(async () => { card.querySelector<HTMLButtonElement>('[data-first-run-lane="key"]')!.click(); });
@@ -1258,7 +1262,7 @@ describe('Connections list', () => {
     const dialog = document.body.querySelector<HTMLElement>('[role="dialog"], [role="alertdialog"]')!;
     expect(dialog).not.toBeNull();
     expect(dialog.textContent).toContain('Local Kiki credentials for Kimi Code will be signed out and cleared.');
-    expect(dialog.textContent).toContain('After removal, new connections use Magpie or an API key.');
+    expect(dialog.textContent).toContain('After removal, new connections can be added via an API key or a model plugin.');
     await act(async () => { buttonByText(dialog, 'Remove provider').click(); });
     expect(deleteProviderEntity).toHaveBeenCalledWith('managed:kimi-code');
   });
@@ -1285,7 +1289,7 @@ describe('Connections list', () => {
     await act(async () => { removeBtn.click(); });
     const dialog = document.body.querySelector<HTMLElement>('[role="dialog"], [role="alertdialog"]')!;
     expect(dialog).not.toBeNull();
-    expect(dialog.textContent).toContain('After removal, new connections use Magpie or an API key.');
+    expect(dialog.textContent).toContain('After removal, new connections can be added via an API key or a model plugin.');
     await act(async () => { buttonByText(dialog, 'Remove provider').click(); });
     expect(deleteProviderEntity).toHaveBeenCalledWith('managed:kimi-code');
   });

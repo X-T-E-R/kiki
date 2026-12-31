@@ -57,7 +57,7 @@ export function ModelConnectCard({
   const { scopeId, meta } = useConnection();
   const { t, locale, setLocale } = useI18n();
   const queryClient = useQueryClient();
-  const [keyOpen, setKeyOpen] = useState(false);
+  const [openLane, setOpenLane] = useState<'key' | 'magpie'>();
 
   const connected = useCallback(async (name: string | undefined) => {
     void onConnected(name);
@@ -74,7 +74,7 @@ export function ModelConnectCard({
   const inSettings = surface === 'settings';
   const card = (
     <section
-      data-first-run-card={keyOpen ? 'key' : 'lanes'}
+      data-first-run-card={openLane ?? 'lanes'}
       aria-labelledby={inSettings ? undefined : 'first-run-card-title'}
       aria-label={inSettings ? t('st.connections.addTitle') : undefined}
       className={inSettings
@@ -97,25 +97,35 @@ export function ModelConnectCard({
       )}
 
       <div className={`divide-y divide-hairline ${inSettings ? '' : 'border-t border-hairline'}`}>
-        {!keyOpen ? (
+        {openLane === undefined ? (
           <>
-            <MagpieLane key={`${scopeId}:${meta?.server_id}`} onHold={onHold} onConnected={() => { void connected('Magpie'); }} />
-            <button type="button" data-first-run-lane="key" className={LANE_ROW} onClick={() => { setKeyOpen(true); }}>
+            <button type="button" data-first-run-lane="key" className={LANE_ROW} onClick={() => { setOpenLane('key'); }}>
               <LaneLabel title={keyTitle} line={t('firstRun.lane.key.line')} />
+              <Icon name="chevron" size={14} className="shrink-0 text-ink-faint" />
+            </button>
+            <button type="button" data-first-run-lane="magpie" className={LANE_ROW} onClick={() => { setOpenLane('magpie'); }}>
+              <LaneLabel
+                title={locale === 'zh' ? '连接 Magpie' : 'Connect Magpie'}
+                line={locale === 'zh' ? '使用本机或远端网关' : 'Use a local or remote gateway'}
+              />
               <Icon name="chevron" size={14} className="shrink-0 text-ink-faint" />
             </button>
           </>
         ) : (
           <>
-            <div data-first-run-open-lane="key" className="space-y-3 px-4 pt-3 pb-4">
-              <LaneLabel title={keyTitle} line={t('firstRun.lane.key.line')} />
-              <KeyLane onConnected={connected} onHold={onHold} onOpenCustomForm={onOpenCustomForm} />
-            </div>
+            {openLane === 'key' ? (
+              <div data-first-run-open-lane="key" className="space-y-3 px-4 pt-3 pb-4">
+                <LaneLabel title={keyTitle} line={t('firstRun.lane.key.line')} />
+                <KeyLane onConnected={connected} onHold={onHold} onOpenCustomForm={onOpenCustomForm} />
+              </div>
+            ) : (
+              <MagpieLane key={`${scopeId}:${meta?.server_id}`} onHold={onHold} onConnected={() => { void connected(undefined); }} />
+            )}
             <button
               type="button"
               data-first-run-switch
               className={LANE_ROW}
-              onClick={() => { setKeyOpen(false); }}
+              onClick={() => { setOpenLane(undefined); }}
             >
               <span className="min-w-0 flex-1 text-[13px] text-ink-soft">{t('firstRun.lane.switch')}</span>
               <Icon name="chevron" size={14} className="shrink-0 text-ink-faint" />

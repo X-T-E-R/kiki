@@ -61,14 +61,14 @@ export function MagpieLane({ onHold, onConnected }: { onHold: () => void; onConn
       setPreparing(false);
     }
   };
-  const primary = start ? (zh ? '启动 Magpie 网关并连接' : 'Start Magpie and connect') : (zh ? '连接 Magpie' : 'Connect Magpie');
+  const primary = start ? (zh ? '启动 Magpie 网关并连接' : 'Start Magpie and connect') : (zh ? '连接本机' : 'Connect locally');
   return (
-    <div>
+    <div data-first-run-open-lane="magpie">
       <div className="flex items-center gap-2 pr-3">
-        <button type="button" data-first-run-lane="magpie" disabled={disabled}
+        <button type="button" data-first-run-magpie-local disabled={disabled}
           onClick={() => { setRemote(false); void connect(false); }}
           className="min-h-12 min-w-0 flex-1 px-4 py-2.5 text-left hover:bg-ink/[0.03] focus-visible:outline-selected-ink">
-          <span className="block text-[14px] font-medium text-selected-ink">{primary}</span>
+          <span className="block text-[14px] font-normal text-ink">{primary}</span>
           <span className="mt-0.5 block text-[12.5px] leading-snug break-all text-ink-soft">
             {zh ? '运行 Kiki 的电脑' : 'Computer running Kiki'}{name && ` · ${name}`}
             {start && (zh ? ' · 随 Kiki 服务停止' : ' · Stops with Kiki')}

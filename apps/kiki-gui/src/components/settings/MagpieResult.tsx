@@ -23,7 +23,7 @@ export function useMagpieResult(onConnected?: () => void) {
       if (next.state === 'ready') onConnected?.();
     } catch {
       if (attempt !== current.current) return;
-      setResult({ ok: false, state: 'failed', message: locale === 'zh' ? '请检查 Kiki 服务和 Magpie 插件，再试一次。' : 'Check the Kiki server and Magpie plugin, then retry.' });
+      setResult({ ok: false, state: 'failed', message: locale === 'zh' ? '请检查 Kiki 服务和插件连接，再试一次。' : 'Check the Kiki server and plugin connection, then retry.' });
     } finally {
       if (attempt === current.current) setBusy(false);
       for (const key of ['models', 'providers', 'auth', 'config', 'provider-quotas', 'plugin-settings']) {

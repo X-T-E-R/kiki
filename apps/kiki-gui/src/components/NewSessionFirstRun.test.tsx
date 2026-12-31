@@ -786,7 +786,7 @@ describe('first run without a model', () => {
     const seat = await renderSeat();
     expect(seat.querySelector('[data-first-run-card="lanes"]')).not.toBeNull();
     expect([...seat.querySelectorAll<HTMLElement>('[data-first-run-lane]')].map((lane) => lane.dataset['firstRunLane']))
-      .toEqual(['magpie', 'key']);
+      .toEqual(['key', 'magpie']);
     expect(document.querySelector('[role="dialog"], [aria-modal="true"]')).toBeNull();
     // The wordmark alone above the card: no claim, no target row, no starters.
     expect(page.querySelector('[data-hero-masthead]')).not.toBeNull();
@@ -891,8 +891,12 @@ describe('Magpie on the Kiki server', () => {
   const id = 'magpie-bridge/test/example';
   const source = { id: 'plugin-quota:magpie-bridge/quotas/gateway', enabled: true, provider_id: 'magpie-bridge',
     auth: { action: 'open_plugin_panel', plugin_id: 'magpie-bridge', panel_id: 'connection' }, meters: [] };
-  const press = async (card: HTMLElement) => {
+  const openGateway = async (card: HTMLElement) => {
     await act(async () => { card.querySelector<HTMLButtonElement>('[data-first-run-lane="magpie"]')!.click(); });
+    await settle();
+  };
+  const pressLocal = async (card: HTMLElement) => {
+    await act(async () => { card.querySelector<HTMLButtonElement>('[data-first-run-magpie-local]')!.click(); });
     await settle();
   };
   beforeEach(() => {
@@ -910,29 +914,55 @@ describe('Magpie on the Kiki server', () => {
   it('names the host before acting and offers an explicit start only when needed', async () => {
     const connected = vi.fn();
     const card = await mountCard(connected);
+    expect(card.textContent).not.toMatch(/remote-workstation|Other address/);
+    expect(rest.connections.handshake).not.toHaveBeenCalled();
+    await openGateway(card);
     expect(card.textContent).toContain('remote-workstation');
+    expect(card.textContent).toContain('Other address');
+    expect(firstRun.client.listPlugins).not.toHaveBeenCalled();
     expect(rest.plugins.panelBridge).not.toHaveBeenCalled();
     expect(firstRun.client.probeOriginalOAuth).not.toHaveBeenCalled();
     expect(firstRun.client.listOAuthMethods).not.toHaveBeenCalled();
     rest.plugins.panelBridge.mockResolvedValueOnce({ result: { ok: false, canStart: true, message: 'Stopped' } });
-    await press(card);
+    await pressLocal(card);
     expect(rest.plugins.panelBridge).toHaveBeenCalledWith('magpie-bridge', 'connection', { method: 'plugin.call', action: 'connect', args: { mode: 'local' } });
     expect(card.textContent).toContain('Start Magpie and connect');
     expect(connected).not.toHaveBeenCalled();
-    await press(card);
+    await pressLocal(card);
     expect(rest.plugins.panelBridge).toHaveBeenLastCalledWith('magpie-bridge', 'connection', { method: 'plugin.call', action: 'start', args: { mode: 'local' } });
     expect(rest.providerQuotas.refresh).toHaveBeenCalledExactlyOnceWith(source.id);
     expect(kosong.setDefaultModel).toHaveBeenCalledExactlyOnceWith(id);
-    expect(connected).toHaveBeenCalledExactlyOnceWith('Magpie');
+    expect(connected).toHaveBeenCalledExactlyOnceWith(undefined);
   });
 
-  it('connects on the first press without refreshing a disabled source or replacing the default', async () => {
+  it('shows the default model without exposing plugin or binding IDs under the composer', async () => {
+    const { ConnectedLine } = await import('./firstRun/ConnectedLine');
+    const item = { id, provider_id: 'magpie-bridge', remote_id: 'example' };
+    firstRun.client.listModels.mockResolvedValueOnce({ items: [item] });
+    const container = document.createElement('div');
+    const root = createRoot(container);
+    roots.push(root);
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={new QueryClient()}>
+          <I18nProvider><ConnectedLine name={undefined} model={id} /></I18nProvider>
+        </QueryClientProvider>,
+      );
+    });
+    await settle();
+    expect(container.textContent).toContain('New conversations use example');
+    expect(container.textContent).not.toMatch(/magpie/i);
+  });
+
+  it('connects on the first local press without refreshing a disabled source or replacing the default', async () => {
     rest.providerQuotas.snapshot.mockResolvedValueOnce({ sources: [{ ...source, enabled: false }] });
     rest.config.get.mockResolvedValueOnce({ default_model: 'other/default' });
     const connected = vi.fn();
-    await press(await mountCard(connected));
+    const card = await mountCard(connected);
+    await openGateway(card);
+    await pressLocal(card);
     expect(rest.plugins.panelBridge).toHaveBeenCalledOnce();
-    expect(connected).toHaveBeenCalledExactlyOnceWith('Magpie');
+    expect(connected).toHaveBeenCalledExactlyOnceWith(undefined);
     expect(kosong.setDefaultModel).not.toHaveBeenCalled();
     expect(rest.providerQuotas.refresh).not.toHaveBeenCalled();
   });

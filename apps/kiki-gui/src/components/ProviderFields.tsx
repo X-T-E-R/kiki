@@ -1925,7 +1925,7 @@ export function ProviderEditor({
                 : accountFacts?.connected
                   ? t('st.providers.removeOAuthSignedInC1', { id: accountLabel ?? provider.id })
                   : t('st.confirm.removeC1', { id: provider.id }),
-              locale === 'zh' ? '移除后，新增连接仅支持 Magpie 或 API Key。' : 'After removal, new connections use Magpie or an API key.',
+              locale === 'zh' ? '移除后，可通过 API Key 或模型插件重新添加连接。' : 'After removal, new connections can be added via an API key or a model plugin.',
             ]
           : [t('st.confirm.removeC1', { id: provider.id }), t('st.confirm.removeC2')]}
         confirmLabel={t('st.confirm.removeAction')}
