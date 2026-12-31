@@ -63,6 +63,7 @@ import GREP_DESCRIPTION from './grep.md?raw';
 import { type GrepInput, GrepInputSchema, IGrepTool } from './grep';
 
 const RG_MAX_COLUMNS = 500;
+const RG_HEAP_FALLBACK_PREVIEW_COLUMNS = 64 * 1024;
 const DEFAULT_HEAD_LIMIT = 250;
 const MTIME_STAT_CONCURRENCY = 32;
 const GREP_SLOW_PHASE_MS = 1000;
@@ -92,6 +93,7 @@ interface RgSearchPlan {
   readonly cwd?: string;
   readonly pathClass: PathClass;
   readonly escapeLiteral: boolean;
+  readonly nativeHeapExceeded: boolean;
   readonly candidates?: readonly string[];
 }
 
@@ -303,6 +305,7 @@ export class GrepTool implements IGrepTool {
       cwd: searchesDirectory ? searchRoot : undefined,
       pathClass,
       escapeLiteral: processService instanceof SshHostProcessService && pathClass === 'win32',
+      nativeHeapExceeded,
       candidates,
     };
     const resolveRg = async (): Promise<string> => {
@@ -344,7 +347,7 @@ export class GrepTool implements IGrepTool {
           try {
             firstRun = await runRgOnce(
               processService,
-              buildRgArgs(rgPath, args, plan, nativeHeapExceeded),
+              buildRgArgs(rgPath, args, plan),
               signal,
               { cwd: plan.cwd },
             );
@@ -354,7 +357,7 @@ export class GrepTool implements IGrepTool {
               rgPath = await resolveRg();
               firstRun = await runRgOnce(
                 processService,
-                buildRgArgs(rgPath, args, plan, nativeHeapExceeded),
+                buildRgArgs(rgPath, args, plan),
                 signal,
                 { cwd: plan.cwd },
               );
@@ -582,7 +585,7 @@ export class GrepTool implements IGrepTool {
     );
     onResultCount(displayedLines.length);
     const contentBody = displayedLines.join('\n');
-    const body = contentBody === '' ? 'No matches found' : contentBody;
+    const body = contentBody === '' && !bufferTruncated ? 'No matches found' : contentBody;
     const combined = [...headerLines, body, ...messages].filter((part) => part !== '').join('\n');
 
     const builder = new ToolOutputAccumulator();
@@ -768,7 +771,7 @@ function buildRgArgs(
   rgPath: string,
   args: GrepInput,
   plan: RgSearchPlan,
-  singleThreaded = false,
+  singleThreaded = plan.nativeHeapExceeded,
 ): string[] {
   const cmd: string[] = [rgPath];
   if (singleThreaded) cmd.push('-j', '1');
@@ -776,6 +779,8 @@ function buildRgArgs(
   const mode = args.output_mode ?? 'files_with_matches';
   if (mode !== 'content') {
     cmd.push('--max-columns', String(RG_MAX_COLUMNS));
+  } else if (plan.nativeHeapExceeded) {
+    cmd.push('--max-columns', String(RG_HEAP_FALLBACK_PREVIEW_COLUMNS), '--max-columns-preview');
   }
   cmd.push('--null');
   for (const dir of VCS_DIRECTORIES_TO_EXCLUDE) {

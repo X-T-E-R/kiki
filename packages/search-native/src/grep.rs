@@ -19,8 +19,8 @@ use crate::{
     CancellableReader, CANCEL_ERR_MSG, DEFAULT_MAX_OUTPUT_BYTES,
 };
 
-const PARALLEL_BUFFER_BYTES: usize = 8 * 1024 * 1024;
-const BINARY_PROBE_BYTES: usize = 64 * 1024;
+const DEFAULT_PARALLEL_BUFFER_BYTES: usize = 8 * 1024 * 1024;
+const LINE_BUFFER_BYTES: usize = 64 * 1024;
 const MAX_MULTILINE_LOOKAHEAD_BYTES: usize = 64 * 1024;
 
 #[napi(object)]
@@ -123,7 +123,7 @@ fn build_searcher(
 ) -> Searcher {
     let mut sb = SearcherBuilder::new();
     sb.bom_sniffing(true);
-    sb.heap_limit(heap_limit);
+    sb.heap_limit(heap_limit.map(|limit| limit.min(LINE_BUFFER_BYTES)));
     sb.multi_line(multiline);
     sb.binary_detection(if explicit_single_file {
         BinaryDetection::convert(b'\x00')
@@ -245,6 +245,7 @@ struct ContentSink<'a> {
     display_path: Option<String>,
     cancel: &'a CancelState,
     remaining_budget: Option<usize>,
+    line_limit: Option<usize>,
     used_bytes: usize,
     records: Vec<NativeGrepContentRecord>,
 }
@@ -255,7 +256,7 @@ impl<'a> ContentSink<'a> {
         display_root: &'a str,
         file_path: &'a Path,
         cancel: &'a CancelState,
-        remaining_budget: Option<usize>,
+        collector: &SharedCollector,
     ) -> Self {
         Self {
             walk_root,
@@ -263,7 +264,8 @@ impl<'a> ContentSink<'a> {
             file_path,
             display_path: None,
             cancel,
-            remaining_budget,
+            remaining_budget: collector.remaining_budget(),
+            line_limit: collector.parallel_limit.map(|_| LINE_BUFFER_BYTES),
             used_bytes: 0,
             records: Vec::new(),
         }
@@ -274,11 +276,14 @@ impl<'a> ContentSink<'a> {
             .get_or_insert_with(|| format_entry_path(self.walk_root, self.display_root, self.file_path))
     }
 
-    fn push_line(&mut self, kind: &str, line_number: Option<u64>, raw: &[u8]) -> bool {
+    fn push_line(&mut self, kind: &str, line_number: Option<u64>, raw: &[u8]) -> io::Result<bool> {
         if self.cancel.is_stopped_fast() {
-            return false;
+            return Ok(false);
         }
         let raw = strip_line_ending(raw);
+        if self.line_limit.is_some_and(|limit| raw.len() > limit) {
+            return Err(io::ErrorKind::OutOfMemory.into());
+        }
         let path_str = self.resolve_display_path().to_owned();
         let remaining = self
             .remaining_budget
@@ -287,7 +292,7 @@ impl<'a> ContentSink<'a> {
             .saturating_sub(path_str.len() + 12);
         if raw.len() > remaining {
             self.cancel.mark_truncated();
-            return false;
+            return Ok(false);
         }
         let text = String::from_utf8_lossy(raw);
         let cost = path_str.len() + text.len() + 12;
@@ -296,16 +301,30 @@ impl<'a> ContentSink<'a> {
             .is_some_and(|budget| self.used_bytes.saturating_add(cost) > budget)
         {
             self.cancel.mark_truncated();
-            return false;
+            return Ok(false);
         }
+        self.records
+            .try_reserve(1)
+            .map_err(|_| io::ErrorKind::OutOfMemory)?;
+        let text = match text {
+            std::borrow::Cow::Borrowed(s) => {
+                let mut owned = String::new();
+                owned
+                    .try_reserve_exact(s.len())
+                    .map_err(|_| io::ErrorKind::OutOfMemory)?;
+                owned.push_str(s);
+                owned
+            }
+            std::borrow::Cow::Owned(s) => s,
+        };
         self.used_bytes += cost;
         self.records.push(NativeGrepContentRecord {
             kind: kind.to_owned(),
             path: Some(path_str),
             line_number: line_number.map(|n| n as f64),
-            text: Some(text.into_owned()),
+            text: Some(text),
         });
-        true
+        Ok(true)
     }
 }
 
@@ -320,7 +339,7 @@ impl Sink for ContentSink<'_> {
         let base_line = mat.line_number();
         for (idx, line) in mat.lines().enumerate() {
             let line_no = base_line.map(|n| n + idx as u64);
-            if !self.push_line("match", line_no, line) {
+            if !self.push_line("match", line_no, line)? {
                 return Ok(false);
             }
         }
@@ -332,7 +351,7 @@ impl Sink for ContentSink<'_> {
         _searcher: &Searcher,
         context: &SinkContext<'_>,
     ) -> Result<bool, io::Error> {
-        Ok(self.push_line("context", context.line_number(), context.bytes()))
+        self.push_line("context", context.line_number(), context.bytes())
     }
 
     fn context_break(&mut self, _searcher: &Searcher) -> Result<bool, io::Error> {
@@ -345,6 +364,9 @@ impl Sink for ContentSink<'_> {
                 return Ok(false);
             }
         }
+        self.records
+            .try_reserve(1)
+            .map_err(|_| io::ErrorKind::OutOfMemory)?;
         self.used_bytes += 3;
         self.records.push(NativeGrepContentRecord {
             kind: "separator".to_owned(),
@@ -426,16 +448,21 @@ impl SharedCollector {
     fn append_matches(
         &self,
         file_key: String,
-        records: Vec<NativeGrepContentRecord>,
+        mut records: Vec<NativeGrepContentRecord>,
         used_bytes: usize,
         cancel: &CancelState,
     ) {
-        if records.is_empty() {
+        if self.heap_limit_exceeded.load(Ordering::Relaxed) {
             return;
         }
         let Ok(mut guard) = self.file_matches.lock() else {
             return;
         };
+        if guard.try_reserve(1).is_err() {
+            self.heap_limit_exceeded.store(true, Ordering::Relaxed);
+            cancel.mark_truncated();
+            return;
+        }
         let Some(limit) = self.max_output_bytes else {
             guard.push((file_key, records));
             return;
@@ -452,8 +479,8 @@ impl SharedCollector {
             self.written_bytes.store(total + used_bytes, Ordering::Relaxed);
             return;
         }
-        let mut kept = Vec::new();
-        for rec in records {
+        let mut kept = 0;
+        for rec in &records {
             let cost = rec.path.as_ref().map_or(0, String::len)
                 + rec.text.as_ref().map_or(0, String::len)
                 + 12;
@@ -462,10 +489,11 @@ impl SharedCollector {
                 break;
             }
             total += cost;
-            kept.push(rec);
+            kept += 1;
         }
-        if !kept.is_empty() {
-            guard.push((file_key, kept));
+        if kept > 0 {
+            records.truncate(kept);
+            guard.push((file_key, records));
         }
         self.written_bytes.store(total, Ordering::Relaxed);
     }
@@ -484,10 +512,10 @@ static MULTILINE_BYTES: AtomicUsize = AtomicUsize::new(0);
 struct MultilineLease(usize);
 
 impl MultilineLease {
-    fn acquire(bytes: usize) -> io::Result<Self> {
+    fn acquire(bytes: usize, limit: usize) -> io::Result<Self> {
         MULTILINE_BYTES
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-                (used + bytes <= PARALLEL_BUFFER_BYTES).then_some(used + bytes)
+                used.checked_add(bytes).filter(|&total| total <= limit)
             })
             .map(|_| Self(bytes))
             .map_err(|_| io::ErrorKind::OutOfMemory.into())
@@ -549,16 +577,21 @@ fn search_multiline<S: Sink<Error = io::Error>>(
     use io::ErrorKind::OutOfMemory;
 
     let mut reader = CancellableReader::new(file, cancel);
+    let length = file.metadata()?.len();
+    let probe_size = length
+        .saturating_add(1)
+        .min(limit.unwrap_or(usize::MAX).min(LINE_BUFFER_BYTES) as u64)
+        as usize;
     let _probe = limit
-        .map(|_| MultilineLease::acquire(BINARY_PROBE_BYTES))
+        .map(|max| MultilineLease::acquire(probe_size, max))
         .transpose()?;
     let mut prefix = Vec::new();
     prefix
-        .try_reserve_exact(BINARY_PROBE_BYTES)
+        .try_reserve_exact(probe_size)
         .map_err(|_| OutOfMemory)?;
     reader
         .by_ref()
-        .take(BINARY_PROBE_BYTES as u64)
+        .take(probe_size as u64)
         .read_to_end(&mut prefix)?;
     let bom = has_bom(&prefix);
     if searcher.binary_detection().quit_byte().is_some() && !bom && prefix.contains(&0) {
@@ -570,10 +603,9 @@ fn search_multiline<S: Sink<Error = io::Error>>(
     if prefix.len() >= limit {
         return Err(OutOfMemory.into());
     }
-    if prefix.len() < BINARY_PROBE_BYTES && !bom {
+    if prefix.len() < probe_size && !bom {
         return searcher.search_slice(matcher, &prefix, sink);
     }
-    let length = file.metadata()?.len();
     if length >= limit as u64 {
         return Err(OutOfMemory.into());
     }
@@ -582,7 +614,7 @@ fn search_multiline<S: Sink<Error = io::Error>>(
     let extra = capacity
         .checked_sub(if bom { 0 } else { prefix.len() })
         .ok_or(OutOfMemory)?;
-    let _lease = MultilineLease::acquire(extra)?;
+    let _lease = MultilineLease::acquire(extra, limit)?;
     let mut bytes = if bom {
         Vec::new()
     } else {
@@ -675,12 +707,11 @@ fn search_one_file(
             }
         }
         OutputMode::Content => {
-            let budget = collector.remaining_budget();
-            if budget == Some(0) {
+            let mut sink = ContentSink::new(walk_root, display_root, file_path, cancel, collector);
+            if sink.remaining_budget == Some(0) {
                 cancel.mark_truncated();
                 return;
             }
-            let mut sink = ContentSink::new(walk_root, display_root, file_path, cancel, budget);
             match run_search_sink(searcher, matcher, file, collector, cancel, &mut sink) {
                 Ok(()) => {
                     if !cancel.is_cancelled() && !sink.records.is_empty() {
@@ -810,9 +841,9 @@ pub(crate) fn execute_grep(
     };
 
     let parallel_limit = match options.max_heap_bytes {
-        None => Some(PARALLEL_BUFFER_BYTES),
+        None => Some(DEFAULT_PARALLEL_BUFFER_BYTES),
         Some(0) => None,
-        Some(bytes) => Some((bytes as usize).min(PARALLEL_BUFFER_BYTES)),
+        Some(bytes) => Some(bytes as usize),
     };
     let collector = Arc::new(SharedCollector::new(
         mode,
@@ -1116,30 +1147,36 @@ fn finalize_grep(
                 .lock()
                 .map(|mut g| std::mem::take(&mut *g))
                 .unwrap_or_default();
-            file_groups.sort_by(|a, b| a.0.cmp(&b.0));
+            file_groups.sort_unstable_by(|a, b| a.0.cmp(&b.0));
             let total_records: usize = file_groups.iter().map(|(_, recs)| recs.len()).sum();
             let sep_count = if collector.has_context && file_groups.len() > 1 {
                 file_groups.len() - 1
             } else {
                 0
             };
-            let mut matches = Vec::with_capacity(total_records + sep_count);
-            for (idx, (_, mut recs)) in file_groups.into_iter().enumerate() {
-                if collector.has_context && idx > 0 {
-                    matches.push(NativeGrepContentRecord {
-                        kind: "separator".to_owned(),
-                        path: None,
-                        line_number: None,
-                        text: None,
-                    });
+            let mut matches = Vec::new();
+            let exhausted = heap_limit_exceeded.is_some()
+                || matches
+                    .try_reserve_exact(total_records + sep_count)
+                    .is_err();
+            if !exhausted {
+                for (idx, (_, mut recs)) in file_groups.into_iter().enumerate() {
+                    if collector.has_context && idx > 0 {
+                        matches.push(NativeGrepContentRecord {
+                            kind: "separator".to_owned(),
+                            path: None,
+                            line_number: None,
+                            text: None,
+                        });
+                    }
+                    matches.append(&mut recs);
                 }
-                matches.append(&mut recs);
             }
             NativeGrepResult {
                 aborted: false,
                 timed_out,
-                buffer_truncated,
-                heap_limit_exceeded,
+                buffer_truncated: buffer_truncated || exhausted,
+                heap_limit_exceeded: exhausted.then_some(true),
                 error: None,
                 stderr,
                 files: None,

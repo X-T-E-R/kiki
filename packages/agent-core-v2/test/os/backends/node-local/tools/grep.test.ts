@@ -1604,6 +1604,14 @@ describe('GrepTool', () => {
     );
   });
 
+  it('does not report a miss when the first rg record exceeds the output cap', async () => {
+    const stdout = `/workspace/src/a.ts:1:hit${'x'.repeat(10 * 1024 * 1024)}\n`;
+    const tool = new GrepTool(createFakeKaos({ exec: async () => processWithOutput(stdout) }), workspace);
+    const result = await executeTool(tool, context({ pattern: 'hit', output_mode: 'content' }));
+    expect(result.output).toContain('Output truncated at');
+    expect(result.output).not.toContain('No matches found');
+  });
+
   it('marks pagination totals as partial when rg output hit the byte cap', async () => {
     const line = (i: number) => `/workspace/src/f${String(i)}.ts:1:${'x'.repeat(11_000)}`;
     const stdout = `${Array.from({ length: 1000 }, (_, i) => line(i)).join('\n')}\n`;
@@ -2549,6 +2557,9 @@ describe('GrepTool native search engine integration', () => {
       expect(result.output).toBe('sample.ts');
       expect(spawnSpy.mock.calls[0]?.[1]).toContain('-j');
       vi.stubEnv('KIKI_GREP_HEAP_BYTES', '0');
+      expect((await executeTool(tool, context(args))).output).toBe('sample.ts');
+      await writeFile(join(dir, 'sample.ts'), 'x'.repeat(9 * 1024 * 1024) + '\nfirst\nsecond\n');
+      vi.stubEnv('KIKI_GREP_HEAP_BYTES', String(16 * 1024 * 1024));
       expect((await executeTool(tool, context(args))).output).toBe('sample.ts');
       expect(spawnSpy).toHaveBeenCalledTimes(1);
     } finally { vi.unstubAllEnvs(); }

@@ -1,5 +1,6 @@
 """Run after the npm backend build on Windows with Node, rg, pnpm and pywin32."""
 import contextlib
+import hashlib
 import http.client
 import json
 import os
@@ -87,10 +88,18 @@ class BackendTest(unittest.TestCase):
         info['BasicLimitInformation']['LimitFlags'] |= win32job.JOB_OBJECT_LIMIT_PROCESS_MEMORY
         info['ProcessMemoryLimit'] = 320 * MIB
         win32job.SetInformationJobObject(self.job, win32job.JobObjectExtendedLimitInformation, info)
+        job = win32job.QueryInformationJobObject(self.job, win32job.JobObjectExtendedLimitInformation)
+        self.assertEqual(job['ProcessMemoryLimit'], 320 * MIB)
+        print('node', NODE, 'process limit', job['ProcessMemoryLimit'], flush=True)
         out = self.enterContext(tempfile.TemporaryDirectory(dir=APP))
         fixture = CORE / 'test/os/backends/node-local/tools/grep-memory.mjs'
         subprocess.run([shutil.which('pnpm.cmd'), 'exec', 'tsdown', str(fixture), '--config', 'tsdown.config.ts', '--out-dir', out], cwd=APP, check=True, timeout=90)
         shutil.copytree(APP / 'native/search-native', Path(out) / 'node_modules/@kiki/search-native')
+        addon = 'prebuilds/win32-x64/search-native.node'
+        roots = (ROOT / 'packages/search-native', APP / 'native/search-native', Path(out) / 'node_modules/@kiki/search-native')
+        hashes = [hashlib.sha256((root / addon).read_bytes()).hexdigest() for root in roots]
+        print('source, npm and loaded addon', hashes, flush=True)
+        self.assertEqual(len(set(hashes)), 1)
         self.env['NODE_PATH'] = str(CORE / 'node_modules')
         block = (b'z' * 127 + b'\n') * (MIB // 128)
         tail = b'needle\nsecond\n'
@@ -132,12 +141,46 @@ class BackendTest(unittest.TestCase):
                     expected.append('large.txt')
                 self.run_grep(out, folder, 'auto' if length < limit else 'rg', expected)
 
+        with tempfile.TemporaryDirectory(dir=self.root) as folder:
+            path = Path(folder) / 'one.txt'
+            path.write_bytes(b'z' * (7 * MIB - 15) + b'\n' + tail)
+            self.assertEqual(path.stat().st_size, 7 * MIB)
+            for i in range(11):
+                os.link(path, path.with_name(f'{i}.txt'))
+            self.env['GREP_TEST_PATTERN'] = 'needle'
+            with self.subTest(case='long first line'):
+                self.run_grep(out, folder, 'rg', [p.name for p in Path(folder).iterdir()])
+            del self.env['GREP_TEST_PATTERN']
+
+        with tempfile.TemporaryDirectory(dir=self.root) as folder:
+            path = Path(folder) / 'one.txt'
+            path.write_bytes(b'needle' + b'z' * (limit - 15) + b'\nsecond\n')
+            self.assertEqual(path.stat().st_size, limit - 1)
+            self.env['GREP_TEST_CONTENT'] = '1'
+            for budget in (None, 4 * MIB):
+                if budget is not None:
+                    self.env['KIKI_GREP_HEAP_BYTES'] = str(budget)
+                with self.subTest(case='long content', budget=budget):
+                    self.run_grep(out, folder, 'rg', ['one.txt'])
+            del self.env['GREP_TEST_CONTENT'], self.env['KIKI_GREP_HEAP_BYTES']
+            path.write_bytes(b'\xff\xfe' + 'needle\nsecond\n'.encode('utf-16-le'))
+            self.run_grep(out, folder, 'native', ['one.txt'])
+            write_sample(path, MIB + len(tail))
+            self.env['KIKI_GREP_HEAP_BYTES'] = '0'
+            self.run_grep(out, folder, 'native', ['one.txt'])
+            write_sample(path, 9 * MIB + len(tail))
+            self.env['KIKI_GREP_HEAP_BYTES'] = str(16 * MIB)
+            self.run_grep(out, folder, 'auto', ['one.txt'])
+
     def run_grep(self, out, folder, engine, expected):
         p = self.spawn(Path(out) / 'main.mjs', folder, engine, *expected, stdin=subprocess.PIPE)
         result = p.communicate(b'start', timeout=60)[0].decode(errors='replace')
         print(engine, expected, hex(p.returncode), result[:500], flush=True)
         self.assertEqual(p.returncode, 0)
-        self.assertEqual(json.loads(result.splitlines()[-1])['paths'], len(expected))
+        receipt = json.loads(result.splitlines()[-1])
+        self.assertEqual(receipt['paths'], len(expected))
+        self.assertEqual(Path(receipt['addon']).resolve(), Path(out, 'node_modules/@kiki/search-native/prebuilds/win32-x64/search-native.node').resolve())
+        until(self.active, lambda n: n == 0, 10)
 
     def cli(self, *args, expect_success=True):
         p = self.spawn('--use-system-ca', '--max-old-space-size=8192', APP / 'dist/main.mjs', *args, '--home', self.home, '--json')

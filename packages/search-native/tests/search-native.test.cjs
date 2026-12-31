@@ -58,14 +58,15 @@ void test('grepNative bounds multiline heap before buffering binary trees and di
     const small = writeFile(root, 'small.txt', 'needle\nsecond\n');
     writeFile(root, 'binary.bin', Buffer.alloc(1024 * 1024));
     const options = { root, pattern: 'needle.*?second', multiline: true, maxHeapBytes: 65536 };
-    const first = await searchNative.grepNative(options);
+    const first = await searchNative.grepNative({ ...options, threads: 1 });
+    assert.equal(first.heapLimitExceeded, undefined);
     assert.equal(first.stderr, undefined);
     assert.deepEqual(first.files.map((f) => path.basename(f.path)), [path.basename(small)]);
     const utf16 = writeFile(root, 'utf16.txt', Buffer.from('\uFEFFneedle\nsecond\n', 'utf16le'));
     const encoded = await searchNative.grepNative({ ...options, root: utf16, outputMode: 'content' });
     assert.deepEqual(encoded.matches.map((m) => m.text), ['needle', 'second']);
     const edge = path.join(root, 'edge.txt');
-    for (const maxHeapBytes of [65536, undefined]) {
+    for (const maxHeapBytes of [4096, 65536, undefined]) {
       const limit = maxHeapBytes ?? 8 * 1024 * 1024;
       for (const delta of [-1, 0, 1, -1]) {
         fs.writeFileSync(edge, 'x'.repeat(limit + delta - 15) + '\nneedle\nsecond\n');
@@ -77,19 +78,41 @@ void test('grepNative bounds multiline heap before buffering binary trees and di
     fs.unlinkSync(edge);
     const large = writeFile(root, 'large.txt', 'x\n'.repeat(4_500_000) + 'needle\nsecond\nneedle\nsecond\n');
     const query = { root, pattern: options.pattern, multiline: true, outputMode: 'count_matches' };
-    for (const maxHeapBytes of [undefined, 256 * 1024 * 1024]) {
-      const capped = await searchNative.grepNative({ ...query, maxHeapBytes });
-      assert.equal(capped.heapLimitExceeded, true);
+    const capped = await searchNative.grepNative(query);
+    assert.equal(capped.heapLimitExceeded, true);
+    for (const maxHeapBytes of [0, 16 * 1024 * 1024]) {
+      const counts = await searchNative.grepNative({ ...query, maxHeapBytes });
+      assert.equal(counts.heapLimitExceeded, undefined);
+      assert.equal(counts.stderr, undefined);
+      assert.deepEqual(Object.fromEntries(counts.counts.map((f) => [path.basename(f.path), f.count])), {
+        'small.txt': 1, 'utf16.txt': 1, 'large.txt': 2,
+      });
     }
-    const counts = await searchNative.grepNative({ ...query, maxHeapBytes: 0 });
-    assert.equal(counts.stderr, undefined);
-    assert.deepEqual(Object.fromEntries(counts.counts.map((f) => [path.basename(f.path), f.count])), {
-      'small.txt': 1, 'utf16.txt': 1, 'large.txt': 2,
-    });
     const limited = await searchNative.grepNative({ ...options, root: large });
     assert.equal(limited.heapLimitExceeded, true);
     const uncapped = await searchNative.grepNative({ ...options, root: large, maxHeapBytes: 0 });
     assert.equal(uncapped.files.length, 1);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+void test('grepNative hands off oversized reader lines and content before copying them across N-API', async () => {
+  const root = makeTempDir('kiki-search-native-lines-');
+  try {
+    const file = writeFile(root, 'long.txt', 'z'.repeat(65535) + '\nneedle\n');
+    const options = { root: file, pattern: 'needle', multiline: true };
+    assert.equal((await searchNative.grepNative(options)).files.length, 1);
+    fs.writeFileSync(file, 'z'.repeat(65536) + '\nneedle\n');
+    assert.equal((await searchNative.grepNative(options)).heapLimitExceeded, true);
+    assert.equal((await searchNative.grepNative({ ...options, maxHeapBytes: 0 })).files.length, 1);
+    fs.writeFileSync(file, 'needle' + 'z'.repeat(8_388_593) + '\nsecond\n');
+    const query = { ...options, pattern: 'needle.*?second' };
+    assert.equal((await searchNative.grepNative(query)).files.length, 1);
+    const content = await searchNative.grepNative({ ...query, outputMode: 'content' });
+    assert.equal(content.heapLimitExceeded, true);
+    assert.deepEqual(content.matches, []);
+    const full = await searchNative.grepNative({ ...query, outputMode: 'content', maxHeapBytes: 0 });
+    assert.equal(full.heapLimitExceeded, undefined);
+    assert.deepEqual(full.matches.map((record) => record.text.length), [8_388_599, 6]);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
